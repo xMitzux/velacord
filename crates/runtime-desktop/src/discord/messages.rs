@@ -11,9 +11,9 @@ use phoenix_runtime::{
    account,
    calendar::Moment,
    discord::{
-      RequestAction,
+      RequestVerdict,
       api_path,
-      observe_request,
+      watch_request,
    },
    gateway,
 };
@@ -59,7 +59,7 @@ fn writes_message(method: &str, path: &str) -> bool {
    sent_to(method, path).is_some() || edits() == Some(true)
 }
 
-pub fn decide(sent: &Sent<'_>) -> RequestAction {
+pub fn decide(sent: &Sent<'_>) -> RequestVerdict {
    let Sent {
       method,
       url,
@@ -68,17 +68,17 @@ pub fn decide(sent: &Sent<'_>) -> RequestAction {
    } = sent;
    account::nudge();
    if let Some(cleaned) = image_metadata::cleaned(method, url, body) {
-      return RequestAction::Replace(cleaned);
+      return RequestVerdict::Replace(cleaned);
    }
    let channel = api_path(url).and_then(|path| sent_to(method, path));
    let changed = match channel.map(|channel| sends::intercept(&channel, body)) {
-      None | Some(RequestAction::Pass) => None,
-      Some(RequestAction::Replace(body)) => Some(body),
+      None | Some(RequestVerdict::Pass) => None,
+      Some(RequestVerdict::Replace(body)) => Some(body),
       Some(decided) => return decided,
    };
-   let action = observe_request(method, url, headers, changed.as_deref().unwrap_or(body));
+   let action = watch_request(method, url, headers, changed.as_deref().unwrap_or(body));
    match changed {
-      Some(body) if matches!(action, RequestAction::Pass) => RequestAction::Replace(body),
+      Some(body) if matches!(action, RequestVerdict::Pass) => RequestVerdict::Replace(body),
       _ => action,
    }
 }

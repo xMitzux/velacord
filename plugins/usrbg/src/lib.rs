@@ -3,41 +3,30 @@ use std::{
    collections::HashMap,
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   host::now,
-   http::{
-      Method,
-      Request,
-      fetch,
+use velacord_sdk::{
+   Icon,
+   Spot,
+   Tree,
+   app,
+   screen::{
+      self,
+      Tab,
    },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
+   view::{
       Align,
       Button,
-      ButtonStyle,
+      ButtonLook,
       Card,
-      Component,
-      Image,
-      Mounted,
+      Gap,
+      Lettering,
       Node,
-      ProfileTab,
-      Space,
+      Part,
+      Picture,
       Stack,
-      Text,
-      TextStyle,
-      add_profile_tab,
-      open_url,
-      toast,
+      Touch,
+      Words,
    },
+   web,
 };
 
 const VIOLET: u32 = 0x7C5CF6;
@@ -65,19 +54,19 @@ struct Banners {
 struct Shown {
    _root:    Node,
    _parts:   Vec<Node>,
-   _mounted: Mounted,
+   _mounted: screen::Shown,
 }
 
 thread_local! {
-   static TAB: RefCell<Option<ProfileTab>> = const { RefCell::new(None) };
+   static TAB: RefCell<Option<Tab>> = const { RefCell::new(None) };
    static BANNERS: RefCell<Option<Banners>> = const { RefCell::new(None) };
    static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
    static LAST_USER: RefCell<Option<u64>> = const { RefCell::new(None) };
 }
 
 fn parse_banners(body: &[u8]) -> Option<Banners> {
-   let list = Value::parse(std::str::from_utf8(body).ok()?)?;
-   let field = |key: &str| list.get(key).and_then(|value| value.text());
+   let list = Tree::parse(std::str::from_utf8(body).ok()?)?;
+   let field = |key: &str| list.field(key).and_then(|value| value.as_text());
    let base = format!(
       "{}/{}/{}",
       field("endpoint")?.trim_end_matches('/'),
@@ -85,21 +74,21 @@ fn parse_banners(body: &[u8]) -> Option<Banners> {
       field("prefix").unwrap_or_default()
    );
    let tags = list
-      .get("users")?
+      .at("users")?
       .entries()
       .into_iter()
-      .filter_map(|(id, tag)| Some((id.parse().ok()?, tag.text()?)))
+      .filter_map(|(id, tag)| Some((id.parse().ok()?, tag.as_text()?)))
       .collect();
    Some(Banners {
       base,
       tags,
-      loaded: now(),
+      loaded: app::clock(),
    })
 }
 
 async fn load_banners() -> Result<(), String> {
-   let response = fetch(Request {
-      method:  Method::Get,
+   let response = web::fetch(web::Request {
+      method:  web::Method::Get,
       url:     LIST_URL.to_owned(),
       headers: Vec::new(),
       body:    None,
@@ -118,7 +107,7 @@ async fn ensure_banners() -> Result<(), String> {
    let fresh = BANNERS.with_borrow(|banners| {
       banners
          .as_ref()
-         .is_some_and(|banners| now().saturating_sub(banners.loaded) < FRESH_MS)
+         .is_some_and(|banners| app::clock().saturating_sub(banners.loaded) < FRESH_MS)
    });
    if fresh {
       return Ok(());
@@ -134,79 +123,97 @@ fn banner_url(user: u64) -> Option<String> {
    })
 }
 
-fn text(value: &str, style: TextStyle) -> Result<Node, String> {
-   Node::create(Hook::Part.into(), &Component::Text(Text {
-      value: value.to_owned(),
-      style,
-      color: None,
-   }))
+fn text(value: &str, style: Lettering) -> Result<Node, String> {
+   Node::new(
+      Hook::Part.into(),
+      &Part::Words(Words {
+         text:      value.to_owned(),
+         lettering: style,
+         color:     None,
+      }),
+   )
    .map_err(|err| err.name().to_owned())
 }
 
 fn button(tag: Hook, label: &str) -> Result<Node, String> {
-   Node::create(tag.into(), &Component::Button(Button {
-      label:    label.to_owned(),
-      icon:     None,
-      style:    ButtonStyle::Secondary,
-      active:   false,
-      disabled: false,
-   }))
+   Node::new(
+      tag.into(),
+      &Part::Button(Button {
+         label:    label.to_owned(),
+         icon:     None,
+         look:     ButtonLook::Second,
+         active:   false,
+         disabled: false,
+      }),
+   )
    .map_err(|err| err.name().to_owned())
 }
 
 fn card(title: &str, accent: u32) -> Result<Node, String> {
-   Node::create_card(Hook::Part.into(), &Card {
-      title:  Some(title.to_owned()),
-      accent: Some(accent),
-   })
+   Node::new(
+      Hook::Part.into(),
+      &Part::Card(Card {
+         title: Some(title.to_owned()),
+         edge:  Some(accent),
+      }),
+   )
    .or_else(|_| {
-      let fallback = Node::create(Hook::Part.into(), &Component::Column(Stack {
-         gap:   Space::Sm,
-         align: Align::Stretch,
-         wrap:  false,
-      }))
+      let fallback = Node::new(
+         Hook::Part.into(),
+         &Part::Column(Stack {
+            gap:   Gap::Small,
+            align: Align::Stretch,
+            wraps: false,
+         }),
+      )
       .map_err(|err| err.name().to_owned())?;
-      fallback.insert(&text(title, TextStyle::Heading)?, None);
+      fallback.put(&text(title, Lettering::Title)?, None);
       Ok(fallback)
    })
 }
 
 fn show(user: u64, problem: Option<&str>) -> Result<(), String> {
-   let root = Node::create(Hook::Part.into(), &Component::Column(Stack {
-      gap:   Space::Md,
-      align: Align::Stretch,
-      wrap:  false,
-   }))
+   let root = Node::new(
+      Hook::Part.into(),
+      &Part::Column(Stack {
+         gap:   Gap::Medium,
+         align: Align::Stretch,
+         wraps: false,
+      }),
+   )
    .map_err(|err| err.name().to_owned())?;
    let mut parts = Vec::new();
    let section = if let Some(problem) = problem {
       let section = card("Banners unavailable", RED)?;
-      parts.push(text(problem, TextStyle::Muted)?);
+      parts.push(text(problem, Lettering::Quiet)?);
       parts.push(button(Hook::Reload, "Try again")?);
       section
    } else if let Some(url) = banner_url(user) {
       let section = card("USRBG banner", VIOLET)?;
       parts.push(
-         Node::create(Hook::Part.into(), &Component::Image(Image {
-            url,
-            width: BANNER_WIDTH,
-            height: BANNER_HEIGHT,
-         }))
+         Node::new(
+            Hook::Part.into(),
+            &Part::Picture(Picture {
+               url,
+               width: BANNER_WIDTH,
+               height: BANNER_HEIGHT,
+            }),
+         )
          .map_err(|err| err.name().to_owned())?,
       );
-      parts.push(text("This banner comes from USRBG.", TextStyle::Muted)?);
+      parts.push(text("This banner comes from USRBG.", Lettering::Quiet)?);
       section
    } else {
       let section = card("No banner yet", VIOLET)?;
-      parts.push(text("This person has no USRBG banner.", TextStyle::Muted)?);
+      parts.push(text("This person has no USRBG banner.", Lettering::Quiet)?);
       section
    };
    for part in &parts {
-      section.insert(part, None);
+      section.put(part, None);
    }
-   root.insert(&section, None);
+   root.put(&section, None);
    let how_to = button(Hook::HowTo, "Get your own banner")?;
-   root.insert(&how_to, None);
+   root.put(&how_to, None);
    parts.push(how_to);
    parts.push(section);
    let mounted = TAB
@@ -223,12 +230,12 @@ fn show(user: u64, problem: Option<&str>) -> Result<(), String> {
 
 async fn open_for(user: u64) {
    let problem = ensure_banners().await.err().map(|err| {
-      write(Level::Warn, &format!("usrbg: {err}"));
+      app::warn(&format!("usrbg: {err}"));
       "Banners could not be loaded right now."
    });
    if let Err(err) = show(user, problem) {
-      write(Level::Warn, &format!("usrbg: {err}"));
-      toast("The banner could not be shown");
+      app::warn(&format!("usrbg: {err}"));
+      screen::toast("The banner could not be shown");
    }
 }
 
@@ -236,39 +243,40 @@ struct Usrbg;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   min_velacord: "2026.12.22.0400",
-   grants: [http],
    description: "Shows free profile banners from USRBG. On a computer, right-click a message and pick Banner. On a phone, open the Banner tab on a profile",
    warning: "When you open Banner, loads the banner list and that person's banner from USRBG, which can see whose banner you look at",
    version: "1.1.2",
    author: "Velacord",
 )]
 impl Plugin for Usrbg {
-   async fn init() -> Result<(), String> {
-      let tab = add_profile_tab(Hook::Tab.into(), "Banner", 0).map_err(|err| err.name().to_owned())?;
-      if let Err(err) = tab.set_icon(&Icon::Mana("Image".to_owned())) {
-         write(Level::Info, &format!("usrbg: no icon for the Banner row: {}", err.name()));
+   async fn start() -> Result<(), String> {
+      let tab = screen::add_tab(Hook::Tab, "Banner", 0).map_err(|err| err.name().to_owned())?;
+      if let Err(err) = tab.icon(&Icon::Named("Image".to_owned())) {
+         app::note(&format!(
+            "usrbg: no icon for the Banner row: {}",
+            err.name()
+         ));
       }
       TAB.set(Some(tab));
       Ok(())
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: Place) {
+   async fn touched(tag: Hook, event: Touch, _place: Spot) {
       match (tag, event) {
-         (_, Event::Opened(user)) => {
+         (_, Touch::Opened(user)) => {
             LAST_USER.set(Some(user));
             open_for(user).await;
          },
-         (Hook::HowTo, Event::Press) => {
-            match open_url(HOW_TO_URL) {
-               Ok(()) => toast("Opening the USRBG banner request page"),
-               Err(_) => toast("The page could not be opened"),
+         (Hook::HowTo, Touch::Pressed) => {
+            match screen::open_link(HOW_TO_URL) {
+               Ok(()) => screen::toast("Opening the USRBG banner request page"),
+               Err(_) => screen::toast("The page could not be opened"),
             }
          },
-         (Hook::Reload, Event::Press) => {
+         (Hook::Reload, Touch::Pressed) => {
             BANNERS.set(None);
             if let Some(user) = LAST_USER.with_borrow(|user| *user) {
-               toast("Loading banners again");
+               screen::toast("Loading banners again");
                open_for(user).await;
             }
          },

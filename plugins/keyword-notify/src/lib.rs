@@ -15,31 +15,22 @@ use history::{
    Match,
 };
 use page::Choices;
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   settings::Value as SettingValue,
-   ui::{
-      copy,
-      notify,
-      open_url,
-      toast,
+   options,
+   screen::{
+      self,
+      Note,
    },
 };
-use velacord_sdk::Event;
 
 const LONGEST_SNIPPET: usize = 140;
 
@@ -56,7 +47,7 @@ struct State {
    choices:       Option<Choices>,
    history:       History,
    run:           u64,
-   subscriptions: Vec<Subscription>,
+   subscriptions: Vec<Listener>,
 }
 
 thread_local! {
@@ -73,19 +64,19 @@ struct Found {
    snippet: String,
 }
 
-fn id_in(value: &Value, key: &str) -> Option<u64> {
-   value.get(key)?.unsigned()
+fn id_in(value: &Tree, key: &str) -> Option<u64> {
+   value.field(key)?.as_id()
 }
 
-fn text_in(value: &Value, key: &str) -> Option<String> {
+fn text_in(value: &Tree, key: &str) -> Option<String> {
    value
-      .get(key)?
-      .text()
+      .field(key)?
+      .as_text()
       .filter(|text| !text.trim().is_empty())
 }
 
-fn is_true(value: &Value, key: &str) -> bool {
-   value.get(key).and_then(|flag| flag.boolean()) == Some(true)
+fn is_true(value: &Tree, key: &str) -> bool {
+   value.field(key).and_then(|flag| flag.as_truth()) == Some(true)
 }
 
 fn snippet_of(content: &str) -> String {
@@ -109,7 +100,11 @@ impl State {
    }
 
    fn watched(&self) -> Vec<u64> {
-      let Some(choices) = self.choices.as_ref().filter(|choices| !choices.keywords.list.is_empty()) else {
+      let Some(choices) = self
+         .choices
+         .as_ref()
+         .filter(|choices| !choices.keywords.list.is_empty())
+      else {
          return Vec::new();
       };
       self
@@ -120,14 +115,14 @@ impl State {
          .collect()
    }
 
-   fn check(&mut self, message: &Value, guild: u64) -> Option<Found> {
+   fn check(&mut self, message: &Tree, guild: u64) -> Option<Found> {
       let choices = self.choices.as_ref()?;
       if choices.keywords.list.is_empty() || !choices.watches(guild) {
          return None;
       }
       let content = text_in(message, "content")?;
-      let author = message.get("author")?;
-      let is_mine = id_in(&author, "id") == current_user();
+      let author = message.at("author")?;
+      let is_mine = id_in(&author, "id") == app::me();
       let is_automatic = is_true(&author, "bot") || id_in(message, "webhook_id").is_some();
       let id = id_in(message, "id")?;
       if is_mine || is_automatic || self.history.has_seen(id) {
@@ -159,7 +154,7 @@ impl State {
          .as_ref()
          .is_some_and(|choices| choices.catch_up_after.is_some());
       if is_wanted {
-         defer(Hook::CatchUp.into(), self.run);
+         app::later(Hook::CatchUp, self.run);
       }
    }
 }
@@ -204,19 +199,24 @@ async fn record(found: Found) -> Match {
 }
 
 fn announce(entry: &Match) {
-   notify(
+   screen::notify(&Note::new(
       &format!("\u{201c}{}\u{201d} in {}", entry.text, entry.place),
-      Some(&format!("{}: {}", entry.author, entry.snippet)),
-      false,
-   );
+      &format!("{}: {}", entry.author, entry.snippet),
+   ));
 }
 
 fn open(entry: &Match) {
-   let path = format!("channels/{}/{}/{}", entry.guild, entry.channel, entry.message);
-   if let Err(err) = open_url(&format!("discord://-/{path}")) {
-      write(Level::Warn, &format!("keyword-notify: a message did not open: {}", err.name()));
-      copy(&format!("https://discord.com/{path}"));
-      toast("Couldn't open the message. Its link is copied");
+   let path = format!(
+      "channels/{}/{}/{}",
+      entry.guild, entry.channel, entry.message
+   );
+   if let Err(err) = screen::open_link(&format!("discord://-/{path}")) {
+      app::warn(&format!(
+         "keyword-notify: a message did not open: {}",
+         err.name()
+      ));
+      screen::copy(&format!("https://discord.com/{path}"));
+      screen::toast("Couldn't open the message. Its link is copied");
    }
 }
 
@@ -226,7 +226,9 @@ fn add_server(guild: u64, name: Option<String>) {
       if known.is_some() && (name.is_none() || known == name.as_ref()) {
          return;
       }
-      state.servers.insert(guild, name.unwrap_or_else(|| unnamed(guild)));
+      state
+         .servers
+         .insert(guild, name.unwrap_or_else(|| unnamed(guild)));
       state.show_settings();
    });
 }
@@ -235,7 +237,10 @@ async fn replace_servers(ids: Vec<u64>) {
    if ids.is_empty() {
       return;
    }
-   let saved = places::saved_servers().await.into_iter().collect::<HashMap<_, _>>();
+   let saved = places::saved_servers()
+      .await
+      .into_iter()
+      .collect::<HashMap<_, _>>();
    STATE.with_borrow_mut(|state| {
       let servers = ids
          .into_iter()
@@ -255,12 +260,18 @@ async fn replace_servers(ids: Vec<u64>) {
    });
 }
 
-async fn update_servers(payload: &Payload) {
-   let json = payload.json();
-   let event = payload.event();
+async fn update_servers(payload: &Heard) {
+   let json = payload;
+   let event = payload.name.clone();
    if event == Event::ReadySupplemental.name() {
-      let guilds = json.get("guilds").map(|guilds| guilds.items()).unwrap_or_default();
-      replace_servers(guilds.iter().filter_map(|guild| id_in(guild, "id")).collect()).await;
+      let guilds = json.list("guilds");
+      replace_servers(
+         guilds
+            .iter()
+            .filter_map(|guild| id_in(guild, "id"))
+            .collect(),
+      )
+      .await;
       return;
    }
    let Some(guild) = id_in(&json, "id") else {
@@ -281,7 +292,6 @@ struct KeywordNotify;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, discord_read],
    description: "Tells you when somebody writes one of your words, or something that fits your regex, on the servers you choose",
    version: "1.0.3",
    author: "Velacord",
@@ -289,27 +299,32 @@ struct KeywordNotify;
    enabled: false,
 )]
 impl Plugin for KeywordNotify {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let servers = places::saved_servers().await.into_iter().collect();
       STATE.with_borrow_mut(|state| {
          state.servers = servers;
          state.history = History::load();
          state.show_settings();
       });
-      let everywhere = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let mut subscriptions = vec![subscribe(Hook::Message.into(), Event::MessageCreate.name(), everywhere)?];
-      for event in [Event::ReadySupplemental, Event::GuildCreate, Event::GuildDelete] {
-         match subscribe(Hook::Servers.into(), event.name(), everywhere) {
+      let everywhere = Only::ALL;
+      let mut subscriptions = vec![events::listen(
+         Hook::Message,
+         Event::MessageCreate,
+         everywhere,
+      )?];
+      for event in [
+         Event::ReadySupplemental,
+         Event::GuildCreate,
+         Event::GuildDelete,
+      ] {
+         match events::listen(Hook::Servers, event, everywhere) {
             Ok(subscription) => subscriptions.push(subscription),
             Err(err) => {
-               write(
-                  Level::Warn,
-                  &format!("keyword-notify: the list of servers may be old, no {}: {}", event.name(), err.name()),
-               );
+               app::warn(&format!(
+                  "keyword-notify: the list of servers may be old, no {}: {}",
+                  event.name(),
+                  err.name()
+               ));
             },
          }
       }
@@ -320,7 +335,7 @@ impl Plugin for KeywordNotify {
       Ok(())
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       if tag == Hook::Servers {
          update_servers(payload).await;
          return;
@@ -329,19 +344,19 @@ impl Plugin for KeywordNotify {
          return;
       };
       add_server(guild, None);
-      let found = STATE.with_borrow_mut(|state| state.check(&payload.json(), guild));
+      let found = STATE.with_borrow_mut(|state| state.check(payload, guild));
       if let Some(found) = found {
          announce(&record(found).await);
       }
    }
 
-   async fn deferred(tag: Hook, run: u64) {
+   async fn later(tag: Hook, run: u64) {
       if tag == Hook::CatchUp {
          catch_up::keep_checking(run).await;
       }
    }
 
-   async fn setting_changed(key: String, _value: SettingValue) {
+   async fn changed(key: String, _value: options::Value) {
       STATE.with_borrow_mut(|state| {
          state.show_settings();
          if key == page::CATCH_UP {
@@ -350,7 +365,7 @@ impl Plugin for KeywordNotify {
       });
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == page::HISTORY {
          STATE.with_borrow_mut(|state| {
             state.history.clear();

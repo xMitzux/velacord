@@ -129,19 +129,19 @@ mod tests {
    use super::*;
    use crate::{
       Header,
-      PluginState,
+      PluginStatus,
    };
 
    #[test]
    fn a_report_names_the_device_the_plugins_and_the_log() {
       let plugin = |name: &str, state| {
          PluginInfo {
-            name: name.to_owned(),
-            state,
-            installed: true,
-            header: Header::default(),
-            settings: Vec::new(),
             permissions: Vec::new(),
+            settings: Vec::new(),
+            header: Header::default(),
+            name: name.to_owned(),
+            installed: true,
+            state,
          }
       };
       let line = |text: &str| {
@@ -154,9 +154,9 @@ mod tests {
       let mut report = Report {
          about:    vec![("System", "Windows".to_owned())],
          plugins:  vec![
-            plugin("a", PluginState::On),
-            plugin("b", PluginState::Off),
-            plugin("c", PluginState::Failed("no".to_owned())),
+            plugin("a", PluginStatus::On),
+            plugin("b", PluginStatus::Off),
+            plugin("c", PluginStatus::Failed("no".to_owned())),
          ],
          problems: 2,
          lines:    vec![line("new"), line("old")],

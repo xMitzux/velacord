@@ -2,7 +2,7 @@ use crate::{
    Found,
    index::{
       Body,
-      Index,
+      CodeMap,
       Isa,
       Line,
       Op,
@@ -29,7 +29,7 @@ pub struct HeaderSite {
 }
 
 pub(super) struct Search<'a> {
-   pub ix:         &'a Index<'a>,
+   pub ix:         &'a CodeMap<'a>,
    pub builders:   &'a [usize],
    pub child_node: usize,
    pub template:   usize,
@@ -207,7 +207,7 @@ impl Search<'_> {
       let next = after.find(|step| {
          listed |= step.op.store().is_some_and(|(value, place)| {
             let counts = matches!(value, Value::Imm(count) if COUNTS.contains(&count));
-            counts && (place.offset, place.size) == (COUNT, 8)
+            counts && (place.disp, place.size) == (COUNT, 8)
          });
          flow::calls(step)
       })?;

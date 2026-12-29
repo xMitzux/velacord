@@ -11,8 +11,8 @@ use iced_x86::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Native,
       Reg,
       Step,
@@ -23,16 +23,16 @@ use crate::{
 };
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct ViewEntry {
+pub struct ViewSpot {
    pub name:   String,
    pub entity: bool,
    pub render: usize,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct Views {
+pub struct ViewList {
    pub helper:  ViewHelper,
-   pub named:   Vec<ViewEntry>,
+   pub named:   Vec<ViewSpot>,
    pub checked: usize,
    pub unnamed: Vec<usize>,
 }
@@ -52,10 +52,10 @@ struct Closure<'ix> {
 }
 
 #[derive(Default)]
-struct Names<'ix>(Vec<(usize, &'ix str)>);
+struct KnownNames<'ix>(Vec<(usize, &'ix str)>);
 
-impl<'ix> Names<'ix> {
-   fn passed_in(ix: &'ix Index<'_>, funcs: &[Func<'_>], text: [Option<Reg>; 2]) -> Self {
+impl<'ix> KnownNames<'ix> {
+   fn passed_in(ix: &'ix CodeMap<'_>, funcs: &[Func<'_>], text: [Option<Reg>; 2]) -> Self {
       let [Some(ptr), Some(len)] = text else {
          return Self::default();
       };
@@ -89,7 +89,9 @@ fn is_type(name: &str) -> bool {
       && last.is_some_and(|last| last.starts_with(|c: char| c.is_ascii_uppercase()))
 }
 
-fn takes_most_types<'a, 'ix: 'a>(names: impl Iterator<Item = &'a Names<'ix>>) -> Option<usize> {
+fn takes_most_types<'a, 'ix: 'a>(
+   names: impl Iterator<Item = &'a KnownNames<'ix>>,
+) -> Option<usize> {
    let mut counts = HashMap::<usize, usize>::new();
    for (callee, _) in names
       .flat_map(|names| &names.0)
@@ -103,7 +105,7 @@ fn takes_most_types<'a, 'ix: 'a>(names: impl Iterator<Item = &'a Names<'ix>>) ->
    Some(most.0)
 }
 
-fn closure_call(ix: &Index<'_>, table: usize) -> Option<usize> {
+fn closure_call(ix: &CodeMap<'_>, table: usize) -> Option<usize> {
    let [once, call] = [0x18, 0x20].map(|slot| ix.code_at(table + slot));
    ix.vtable(table)
       .filter(|closure| closure.size < 0x1000)
@@ -111,7 +113,7 @@ fn closure_call(ix: &Index<'_>, table: usize) -> Option<usize> {
       .and(call)
 }
 
-fn pushed(ix: &Index<'_>, step: &Step) -> Option<Reg> {
+fn pushed(ix: &CodeMap<'_>, step: &Step) -> Option<Reg> {
    let insn = ix.x86(step)?;
    let reg = insn.op0_register();
    if insn.op0_kind() != OpKind::Register || !reg.is_gpr64() {
@@ -120,7 +122,7 @@ fn pushed(ix: &Index<'_>, step: &Step) -> Option<Reg> {
    Reg::try_from(reg.number()).ok()
 }
 
-fn closure_at<'ix>(ix: &'ix Index<'ix>, maker: Func<'ix>, site: usize) -> Option<Closure<'ix>> {
+fn closure_at<'ix>(ix: &'ix CodeMap<'ix>, maker: Func<'ix>, site: usize) -> Option<Closure<'ix>> {
    const OUTGOING: isize = 0x100;
    let body = maker.body();
    let call = body.line(body.find(site)?)?;
@@ -157,7 +159,7 @@ fn closure_at<'ix>(ix: &'ix Index<'ix>, maker: Func<'ix>, site: usize) -> Option
       })
 }
 
-fn closures_for<'ix>(ix: &'ix Index<'ix>, cached: &Func<'_>) -> Found<Vec<Closure<'ix>>> {
+fn closures_for<'ix>(ix: &'ix CodeMap<'ix>, cached: &Func<'_>) -> Found<Vec<Closure<'ix>>> {
    let mut sites = ix.call_sites(cached.start);
    sites.sort_unstable();
    let mut closures = sites
@@ -177,13 +179,13 @@ fn closures_for<'ix>(ix: &'ix Index<'ix>, cached: &Func<'_>) -> Found<Vec<Closur
    Ok(closures)
 }
 
-fn updated_in<'ix>(ix: &'ix Index<'ix>, render: usize) -> Names<'ix> {
+fn updated_in<'ix>(ix: &'ix CodeMap<'ix>, render: usize) -> KnownNames<'ix> {
    const WRAPPER: usize = 0x200;
    let text = [ix.isa.arg(2), ix.isa.arg(3)];
    let Ok(func) = ix.func(render) else {
-      return Names::default();
+      return KnownNames::default();
    };
-   let direct = Names::passed_in(ix, &[func], text);
+   let direct = KnownNames::passed_in(ix, &[func], text);
    if !direct.0.is_empty() {
       return direct;
    }
@@ -193,22 +195,22 @@ fn updated_in<'ix>(ix: &'ix Index<'ix>, render: usize) -> Names<'ix> {
       .filter_map(|callee| ix.func(callee).ok())
       .filter(|callee| callee.size() < WRAPPER)
       .collect::<Vec<_>>();
-   Names::passed_in(ix, &wrappers, text)
+   KnownNames::passed_in(ix, &wrappers, text)
 }
 
-pub fn views(ix: &Index<'_>) -> Found<Views> {
+pub fn views(ix: &CodeMap<'_>) -> Found<ViewList> {
    let cached = ix
       .literal(b"a cached view is entity-backed")
       .one("cached view helper")?;
    let closures = closures_for(ix, &cached)?;
 
    let text = [ix.isa.slot_arg(0), ix.isa.slot_arg(1)];
-   let mut built = HashMap::<usize, [Names<'_>; 2]>::new();
-   let mut updated = HashMap::<usize, Names<'_>>::new();
+   let mut built = HashMap::<usize, [KnownNames<'_>; 2]>::new();
+   let mut updated = HashMap::<usize, KnownNames<'_>>::new();
    for Closure { maker, render, .. } in &closures {
       built.entry(maker.start).or_insert_with(|| {
          let outer = maker.callers().into_iter().collect::<Vec<_>>();
-         [&[*maker][..], &outer].map(|funcs| Names::passed_in(ix, funcs, text))
+         [&[*maker][..], &outer].map(|funcs| KnownNames::passed_in(ix, funcs, text))
       });
       updated
          .entry(*render)
@@ -249,7 +251,7 @@ pub fn views(ix: &Index<'_>) -> Found<Views> {
    for (render, names) in known {
       match names.into_iter().lone() {
          Some((name, entity)) => {
-            entries.push(ViewEntry {
+            entries.push(ViewSpot {
                name: name.to_owned(),
                entity,
                render,
@@ -259,7 +261,7 @@ pub fn views(ix: &Index<'_>) -> Found<Views> {
       }
    }
    entries.sort_by(|one, other| one.name.cmp(&other.name));
-   Ok(Views {
+   Ok(ViewList {
       helper: ViewHelper {
          func: cached.start,
          calls: ix.call_sites(cached.start).len(),

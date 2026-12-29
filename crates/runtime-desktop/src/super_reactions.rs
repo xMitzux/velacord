@@ -15,14 +15,14 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::reactions::{
    self,
-   ReactionPoll,
+   ReactionCheck,
 };
 
 use crate::{
    detour::Original,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    switches::Flag,
 };
@@ -33,10 +33,10 @@ type ReactedFn = unsafe extern "C" fn(*const c_void, *const Asked, usize) -> boo
 
 #[repr(C)]
 struct Asked {
-   channel: *const u64,
-   message: *const u64,
-   emoji:   *const c_void,
-   burst:   *mut u8,
+   channel:  *const u64,
+   message:  *const u64,
+   emoji:    *const c_void,
+   as_super: *mut u8,
 }
 
 struct Clicks(Mutex<Vec<([u64; 2], Instant)>>);
@@ -78,7 +78,7 @@ const NOT_STARTED: u8 = 0;
 
 const STEPS: [PollFn; MOST] = [step::<0>, step::<1>, step::<2>, step::<3>];
 static POLLS: [Original<PollFn>; MOST] = [const { Original::new() }; MOST];
-static FIELDS: OnceLock<Vec<ReactionPoll>> = OnceLock::new();
+static FIELDS: OnceLock<Vec<ReactionCheck>> = OnceLock::new();
 static CLICK: Original<ClickFn> = Original::new();
 static REACTED: Original<ReactedFn> = Original::new();
 static ALWAYS_SUPER: Flag = Flag::off();
@@ -88,9 +88,9 @@ thread_local! {
    static HAD_NORMAL: Cell<bool> = const { Cell::new(false) };
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let polls = match located::get("reactions::reaction_polls", || {
-      reactions::reaction_polls(ix)
+      reactions::reaction_checks(ix)
    }) {
       Ok(polls) if polls.len() <= MOST => polls,
       Ok(polls) => {
@@ -102,7 +102,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
       Err(err) => return log::warn!("super reactions: {err}, reactions keep their kind"),
    };
    match located::get("reactions::burst_entry", || {
-      reactions::burst_entry(ix, &polls)
+      reactions::super_entry(ix, &polls)
    }) {
       Ok(found) => unsafe {
          if REACTED.at_entry(
@@ -145,35 +145,39 @@ unsafe extern "C" fn clicked(
    channel: u64,
    message: u64,
    emoji: usize,
-   burst: usize,
+   as_super: usize,
    location: usize,
-   add_only: usize,
+   only_add: usize,
    cx: usize,
 ) {
    let click = CLICK.function();
-   let turns_super = ALWAYS_SUPER.is_on() && is_no(burst);
-   if turns_super && is_no(add_only) {
+   let turns_super = ALWAYS_SUPER.is_on() && is_no(as_super);
+   if turns_super && is_no(only_add) {
       CLICKS.add(channel, message, Instant::now());
    }
-   let burst = if turns_super { 1 } else { burst };
-   unsafe { click(pane, channel, message, emoji, burst, location, add_only, cx) }
+   let as_super = if turns_super { 1 } else { as_super };
+   unsafe {
+      click(
+         pane, channel, message, emoji, as_super, location, only_add, cx,
+      )
+   }
 }
 
 unsafe extern "C" fn reacted(client: *const c_void, asked: *const Asked, caller: usize) -> bool {
    let check = REACTED.function();
    let ask = || unsafe { check(client, asked, caller) };
-   let (channel, message, burst) = unsafe {
+   let (channel, message, as_super) = unsafe {
       let asked = &*asked;
-      (*asked.channel, *asked.message, asked.burst)
+      (*asked.channel, *asked.message, asked.as_super)
    };
    let ours = CLICKS.take(channel, message, Instant::now());
    HAD_NORMAL.set(false);
    if !ours {
       return ask();
    }
-   unsafe { burst.write(0) };
+   unsafe { as_super.write(0) };
    let normal = ask();
-   unsafe { burst.write(1) };
+   unsafe { as_super.write(1) };
    HAD_NORMAL.set(normal);
    normal
 }

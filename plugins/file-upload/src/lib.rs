@@ -1,34 +1,22 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
+use velacord_sdk::{
+   Tree,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      CommandOption,
-      CommandShape,
-      File,
-      Invocation,
-      OptionKind,
-      OptionValue,
-      Outcome,
-      declare_command,
+      Field,
+      Form,
+      Given,
+      PickedFile,
+      Takes,
    },
-   host::now,
-   http::{
-      FetchError,
-      Method as HttpMethod,
-      Request as HttpRequest,
-      Response as HttpResponse,
-      fetch,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   types::Place,
-   ui::{
-      insert_composer,
-      toast,
+   screen,
+   web::{
+      self,
+      WebTrouble,
    },
 };
 
@@ -36,72 +24,89 @@ const NEST_UPLOAD: &str = "https://nest.rip/api/files/upload";
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const NAME_LETTERS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Service {
-   #[choice(value = "zipline", label = "Zipline")]
+   #[offer(value = "zipline", label = "Zipline")]
    Zipline,
-   #[choice(value = "nest", label = "Nest")]
+   #[offer(value = "nest", label = "Nest")]
    Nest,
-   #[choice(value = "webdav", label = "WebDAV")]
+   #[offer(value = "webdav", label = "WebDAV")]
    WebDav,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "service",
       title = "Upload service",
-      description = "Where /upload puts your files",
-      default = Service::Zipline
+      about = "Where /upload puts your files",
+      usual = Service::Zipline
    )]
    service:         Service,
-   #[setting(
+   #[option(
       key = "ziplineUrl",
       title = "Zipline address",
-      description = "The address of your Zipline, like https://files.example.com",
-      default = ""
+      about = "The address of your Zipline, like https://files.example.com",
+      usual = ""
    )]
    zipline_url:     String,
-   #[setting(
+   #[option(
       key = "ziplineToken",
       title = "Zipline token",
-      description = "Found in your Zipline under Manage token",
-      default = "",
+      about = "Found in your Zipline under Manage token",
+      usual = "",
       secret
    )]
    zipline_token:   String,
-   #[setting(key = "nestToken", title = "Nest token", description = "Your Nest API token", default = "", secret)]
+   #[option(
+      key = "nestToken",
+      title = "Nest token",
+      about = "Your Nest API token",
+      usual = "",
+      secret
+   )]
    nest_token:      String,
-   #[setting(
+   #[option(
       key = "webdavFolder",
       title = "WebDAV folder",
-      description = "The folder address files are saved to, like https://cloud.example.com/remote.php/dav/files/me/uploads",
-      default = ""
+      about = "The folder address files are saved to, like https://cloud.example.com/remote.php/dav/files/me/uploads",
+      usual = ""
    )]
    webdav_folder:   String,
-   #[setting(key = "webdavUser", title = "WebDAV user name", description = "Leave empty if no login is needed", default = "")]
+   #[option(
+      key = "webdavUser",
+      title = "WebDAV user name",
+      about = "Leave empty if no login is needed",
+      usual = ""
+   )]
    webdav_user:     String,
-   #[setting(key = "webdavPassword", title = "WebDAV password", description = "An app password works best", default = "", secret)]
+   #[option(
+      key = "webdavPassword",
+      title = "WebDAV password",
+      about = "An app password works best",
+      usual = "",
+      secret
+   )]
    webdav_password: String,
-   #[setting(
+   #[option(
       key = "webdavPublic",
       title = "WebDAV public address",
-      description = "Where others can open the files, like https://files.example.com. Empty uses the folder address",
-      default = ""
+      about = "Where others can open the files, like https://files.example.com. Empty uses the folder address",
+      usual = ""
    )]
    webdav_public:   String,
-   #[setting(
+   #[option(
       key = "randomName",
       title = "Give files a random name",
-      description = "Hides the original file name, keeps the extension",
-      default = false
+      about = "Hides the original file name, keeps the extension",
+      usual = false
    )]
    random_name:     bool,
-   #[setting(
+   #[option(
       key = "sendNow",
       title = "Send the link right away",
-      description = "When off, the link goes into the message box so you can add text first",
-      default = false
+      about = "When off, the link goes into the message box so you can add text first",
+      usual = false
    )]
    send_now:        bool,
 }
@@ -127,10 +132,18 @@ impl From<Options> for Setup {
          zipline_url:     options.zipline_url.trim().trim_end_matches('/').to_owned(),
          zipline_token:   options.zipline_token.trim().to_owned(),
          nest_token:      options.nest_token.trim().to_owned(),
-         webdav_folder:   options.webdav_folder.trim().trim_end_matches('/').to_owned(),
+         webdav_folder:   options
+            .webdav_folder
+            .trim()
+            .trim_end_matches('/')
+            .to_owned(),
          webdav_user:     options.webdav_user.trim().to_owned(),
          webdav_password: options.webdav_password,
-         webdav_public:   options.webdav_public.trim().trim_end_matches('/').to_owned(),
+         webdav_public:   options
+            .webdav_public
+            .trim()
+            .trim_end_matches('/')
+            .to_owned(),
          random_name:     options.random_name,
          send_now:        options.send_now,
       }
@@ -150,13 +163,14 @@ fn setup() -> Setup {
 fn encode_base64(bytes: &[u8]) -> String {
    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
    for chunk in bytes.chunks(3) {
-      let joined = chunk
-         .iter()
-         .enumerate()
-         .fold(0u32, |acc, (at, byte)| acc | (u32::from(*byte) << (16 - 8 * at)));
+      let joined = chunk.iter().enumerate().fold(0u32, |acc, (at, byte)| {
+         acc | (u32::from(*byte) << (16 - 8 * at))
+      });
       for at in 0..4 {
          if at <= chunk.len() {
-            out.push(char::from(BASE64[((joined >> (18 - 6 * at)) & 0x3F) as usize]));
+            out.push(char::from(
+               BASE64[((joined >> (18 - 6 * at)) & 0x3F) as usize],
+            ));
          } else {
             out.push('=');
          }
@@ -166,14 +180,19 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
 fn extension(name: &str) -> &str {
-   name.rfind('.')
+   name
+      .rfind('.')
       .map(|dot| &name[dot..])
-      .filter(|tail| tail.len() > 1 && tail.len() <= 12 && tail[1..].bytes().all(|byte| byte.is_ascii_alphanumeric()))
+      .filter(|tail| {
+         tail.len() > 1
+            && tail.len() <= 12
+            && tail[1..].bytes().all(|byte| byte.is_ascii_alphanumeric())
+      })
       .unwrap_or("")
 }
 
 fn random_name(original: &str) -> String {
-   let mut seed = now() ^ 0x9E37_79B9_7F4A_7C15;
+   let mut seed = app::clock() ^ 0x9E37_79B9_7F4A_7C15;
    let mut out = String::with_capacity(12);
    for _ in 0..10 {
       seed ^= seed << 13;
@@ -216,12 +235,15 @@ fn encoded_path(name: &str) -> String {
    out
 }
 
-fn multipart(file: &File, name: &str) -> (String, Vec<u8>) {
-   let boundary = format!("----velacord{:016x}", now().wrapping_mul(0x2545_F491_4F6C_DD1D));
-   let kind = if file.content_type.is_empty() {
+fn multipart(file: &PickedFile, name: &str) -> (String, Vec<u8>) {
+   let boundary = format!(
+      "----velacord{:016x}",
+      app::clock().wrapping_mul(0x2545_F491_4F6C_DD1D)
+   );
+   let kind = if file.kind.is_empty() {
       "application/octet-stream"
    } else {
-      file.content_type.as_str()
+      file.kind.as_str()
    };
    let mut body = Vec::with_capacity(file.bytes.len() + 256);
    body.extend_from_slice(
@@ -236,12 +258,12 @@ fn multipart(file: &File, name: &str) -> (String, Vec<u8>) {
    (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
-fn reason_for(err: &FetchError) -> &'static str {
+fn reason_for(err: &WebTrouble) -> &'static str {
    match err {
-      FetchError::BadUrl => "The upload address in the settings doesn't look right.",
-      FetchError::Timeout => "The upload took too long.",
-      FetchError::TooLarge => "The file is too big to upload.",
-      FetchError::Network(_) => "Couldn't reach the upload service.",
+      WebTrouble::BadUrl => "The upload address in the settings doesn't look right.",
+      WebTrouble::TooSlow => "The upload took too long.",
+      WebTrouble::TooBig => "The file is too big to upload.",
+      WebTrouble::Broken(_) => "Couldn't reach the upload service.",
    }
 }
 
@@ -256,16 +278,21 @@ fn status_reason(status: u16) -> &'static str {
    }
 }
 
-async fn post(url: String, token: &str, file: &File, name: &str) -> Result<HttpResponse, &'static str> {
+async fn post(
+   url: String,
+   token: &str,
+   file: &PickedFile,
+   name: &str,
+) -> Result<web::Answer, &'static str> {
    let (kind, body) = multipart(file, name);
-   let response = fetch(HttpRequest {
-      method:  HttpMethod::Post,
+   let response = web::fetch(web::Request {
+      method: web::Method::Post,
       url,
       headers: vec![
          ("Authorization".to_owned(), token.to_owned()),
          ("Content-Type".to_owned(), kind),
       ],
-      body:    Some(body),
+      body: Some(body),
    })
    .await
    .map_err(|err| reason_for(&err))?;
@@ -276,54 +303,61 @@ async fn post(url: String, token: &str, file: &File, name: &str) -> Result<HttpR
    }
 }
 
-fn parsed(response: &HttpResponse) -> Option<Value> {
-   Value::parse(&String::from_utf8_lossy(&response.body))
+fn parsed(response: &web::Answer) -> Option<Tree> {
+   Tree::parse(&String::from_utf8_lossy(&response.body))
 }
 
-async fn to_zipline(setup: &Setup, file: &File, name: &str) -> Result<String, &'static str> {
+async fn to_zipline(setup: &Setup, file: &PickedFile, name: &str) -> Result<String, &'static str> {
    if setup.zipline_url.is_empty() || setup.zipline_token.is_empty() {
       return Err("Add your Zipline address and token in the plugin settings first.");
    }
-   let response = post(format!("{}/api/upload", setup.zipline_url), &setup.zipline_token, file, name).await?;
+   let response = post(
+      format!("{}/api/upload", setup.zipline_url),
+      &setup.zipline_token,
+      file,
+      name,
+   )
+   .await?;
    let first = parsed(&response)
-      .and_then(|reply| reply.get("files"))
+      .and_then(|reply| reply.at("files"))
       .and_then(|files| files.items().into_iter().next());
    first
-      .and_then(|entry| entry.text().or_else(|| entry.get("url")?.text()))
+      .and_then(|entry| entry.as_text().or_else(|| entry.text("url")))
       .filter(|link| link.starts_with("http"))
       .ok_or("The service answered, but sent no link back.")
 }
 
-async fn to_nest(setup: &Setup, file: &File, name: &str) -> Result<String, &'static str> {
+async fn to_nest(setup: &Setup, file: &PickedFile, name: &str) -> Result<String, &'static str> {
    if setup.nest_token.is_empty() {
       return Err("Add your Nest token in the plugin settings first.");
    }
    let response = post(NEST_UPLOAD.to_owned(), &setup.nest_token, file, name).await?;
    parsed(&response)
-      .and_then(|reply| reply.get("fileURL").or_else(|| reply.get("url"))?.text())
+      .and_then(|reply| reply.at("fileURL").or_else(|| reply.at("url"))?.as_text())
       .filter(|link| link.starts_with("http"))
       .ok_or("The service answered, but sent no link back.")
 }
 
-async fn to_webdav(setup: &Setup, file: &File, name: &str) -> Result<String, &'static str> {
+async fn to_webdav(setup: &Setup, file: &PickedFile, name: &str) -> Result<String, &'static str> {
    if setup.webdav_folder.is_empty() {
       return Err("Add your WebDAV folder in the plugin settings first.");
    }
    let path = encoded_path(name);
    let mut headers = vec![(
       "Content-Type".to_owned(),
-      if file.content_type.is_empty() {
+      if file.kind.is_empty() {
          "application/octet-stream".to_owned()
       } else {
-         file.content_type.clone()
+         file.kind.clone()
       },
    )];
    if !setup.webdav_user.is_empty() {
-      let login = encode_base64(format!("{}:{}", setup.webdav_user, setup.webdav_password).as_bytes());
+      let login =
+         encode_base64(format!("{}:{}", setup.webdav_user, setup.webdav_password).as_bytes());
       headers.push(("Authorization".to_owned(), format!("Basic {login}")));
    }
-   let response = fetch(HttpRequest {
-      method: HttpMethod::Put,
+   let response = web::fetch(web::Request {
+      method: web::Method::Put,
       url: format!("{}/{path}", setup.webdav_folder),
       headers,
       body: Some(file.bytes.clone()),
@@ -341,24 +375,24 @@ async fn to_webdav(setup: &Setup, file: &File, name: &str) -> Result<String, &'s
    Ok(format!("{base}/{path}"))
 }
 
-fn shape() -> CommandShape {
-   CommandShape::Options(vec![CommandOption {
+fn shape() -> Form {
+   Form::Fields(vec![Field {
       name: "file".to_owned(),
-      description: "The file to upload".to_owned(),
-      kind: OptionKind::Attachment,
-      required: true,
+      about: "The file to upload".to_owned(),
+      takes: Takes::File,
+      needed: true,
       ..Default::default()
    }])
 }
 
-async fn run_upload(file: File) -> Outcome {
+async fn run_upload(file: PickedFile) -> commands::Answer {
    let setup = setup();
    let name = if setup.random_name {
-      random_name(&file.filename)
+      random_name(&file.name)
    } else {
-      safe_name(&file.filename)
+      safe_name(&file.name)
    };
-   toast("Uploading the file");
+   screen::toast("Uploading the file");
    let result = match setup.service {
       Service::Zipline => to_zipline(&setup, &file, &name).await,
       Service::Nest => to_nest(&setup, &file, &name).await,
@@ -367,69 +401,74 @@ async fn run_upload(file: File) -> Outcome {
    let link = match result {
       Ok(link) => link,
       Err(reason) => {
-         write(Level::Info, &format!("file-upload: {reason}"));
-         toast(&format!("Upload failed. {reason}"));
-         return Outcome::None;
+         app::note(&format!("file-upload: {reason}"));
+         screen::toast(&format!("Upload failed. {reason}"));
+         return commands::Answer::Nothing;
       },
    };
    if setup.send_now {
-      toast("Uploaded, sending the link");
-      return Outcome::Send(link);
+      screen::toast("Uploaded, sending the link");
+      return commands::Answer::Send(link);
    }
-   match insert_composer(&link) {
-      Ok(()) => toast("Uploaded, the link is in your message box"),
+   match screen::write(&link) {
+      Ok(()) => screen::toast("Uploaded, the link is in your message box"),
       Err(_) => {
-         velacord::plugin::ui::copy(&link);
-         toast("Uploaded, the link was copied");
+         screen::copy(&link);
+         screen::toast("Uploaded, the link was copied");
       },
    }
-   Outcome::None
+   commands::Answer::Nothing
 }
 
 struct FileUpload;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [http],
+   options: Options,
    description: "Uploads a file to your own Zipline, Nest or WebDAV storage with /upload and gives you the link",
    warning: "Sends the file you pick with /upload, and the token or password you entered, to the service you chose: your Zipline, nest.rip or your WebDAV storage. Use addresses that start with https, otherwise they travel unprotected",
    version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for FileUpload {
-   async fn init() -> Result<(), String> {
-      let command = declare_command(0, "upload", "Uploads a file to your own storage and gives you the link", None, &shape())
-         .map_err(|_| "Couldn't add the /upload command".to_owned())?;
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
+         0u32,
+         "upload",
+         "Uploads a file to your own storage and gives you the link",
+         None,
+         &shape(),
+      )
+      .map_err(|_| "Couldn't add the /upload command".to_owned())?;
       COMMAND.set(Some(command));
       Ok(())
    }
 
-   async fn invoked(_tag: u32, invocation: Invocation, _place: Place) -> Outcome {
-      let file = invocation.arguments.into_iter().find_map(|argument| {
-         match argument.value {
-            OptionValue::Attachment(file) => Some(file),
+   async fn run(_tag: u32, invocation: Call) -> commands::Answer {
+      let file = invocation.given.into_iter().find_map(|argument| {
+         match argument.1 {
+            Given::File(file) => Some(file),
             _ => None,
          }
       });
       let Some(file) = file else {
-         toast("Pick a file to upload");
-         return Outcome::None;
+         screen::toast("Pick a file to upload");
+         return commands::Answer::Nothing;
       };
       if file.bytes.is_empty() {
-         toast("That file is empty");
-         return Outcome::None;
+         screen::toast("That file is empty");
+         return commands::Answer::Nothing;
       }
       if BUSY.replace(true) {
-         toast("Still uploading the last file, please wait");
-         return Outcome::None;
+         screen::toast("Still uploading the last file, please wait");
+         return commands::Answer::Nothing;
       }
       let outcome = run_upload(file).await;
       BUSY.set(false);
       outcome
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       SETUP.set(Some(options.into()));
-      toast("Saved");
+      screen::toast("Saved");
    }
 }

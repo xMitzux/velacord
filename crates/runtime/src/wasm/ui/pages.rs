@@ -10,32 +10,39 @@ use wasmtime::component::Resource;
 
 use super::{
    Node,
-   UiError,
-   UiEvent,
    mounts::{
       Kind,
-      Mounted,
+      Shown,
    },
-   refusal,
    tree::{
       Keys,
-      Made,
       Tree,
+      WeakTree,
    },
-   ui,
 };
 use crate::{
    DialogSize,
    DialogSpec,
-   PageEvent,
    PageSpec,
-   WasmTab,
+   PageTouch,
+   PluginTab,
    wasm::{
       Guest,
+      bindings::velacord::api::{
+         screen,
+         view::{
+            Part,
+            Touch,
+         },
+      },
       lock,
       next_id,
       places,
       session::Session,
+      trouble::{
+         Trouble,
+         platform,
+      },
    },
 };
 
@@ -124,11 +131,11 @@ pub(super) fn redraw(tree: &Tree) {
 }
 
 impl Guest {
-   fn free_tree(&self, node: &Resource<Node>) -> Result<Tree, UiError> {
+   fn free_tree(&self, node: &Resource<Node>) -> Result<Tree, Trouble> {
       let tree = self.tree(node)?;
       let taken = tree.data().page.is_some() || tree.parent().is_some();
       if taken {
-         Err(UiError::WrongKind)
+         Err(Trouble::Invalid)
       } else {
          Ok(tree)
       }
@@ -137,9 +144,9 @@ impl Guest {
    fn show(
       &mut self,
       sheet: Sheet,
-      tab: Option<(&WasmTab, u64)>,
-   ) -> Result<Resource<Mounted>, UiError> {
-      let platform = crate::platform().ok_or(UiError::NotOnThisPlatform)?;
+      tab: Option<(&PluginTab, u64)>,
+   ) -> Result<Resource<Shown>, Trouble> {
+      let platform = platform()?;
       let id = next_id();
       let (spec, keys) = sheet.draw();
       sheet.belongs_to(Some(id));
@@ -150,23 +157,22 @@ impl Guest {
          keys,
       });
       let shown = match tab {
-         Some((tab, user)) => platform.show_tab(tab, user, id, &spec),
+         Some((tab, user)) => platform.fill_tab(tab, user, id, &spec),
          None => platform.open_page(id, &spec),
       };
       if let Err(refused) = shown {
          forget(id);
-         return Err(refusal(refused));
+         return Err(refused.into());
       }
-      let mounted = self.table.push(Mounted::new(Kind::Page, id));
-      mounted.map_err(|_| UiError::NotOnThisPlatform)
+      self.keep(Shown::new(Kind::Page, id))
    }
 
-   pub(crate) fn show_page(
+   pub(crate) fn put_page(
       &mut self,
       title: String,
       root: &Resource<Node>,
-      tab: Option<(&WasmTab, u64)>,
-   ) -> Result<Resource<Mounted>, UiError> {
+      tab: Option<(&PluginTab, u64)>,
+   ) -> Result<Resource<Shown>, Trouble> {
       let root = self.free_tree(root)?;
       self.show(
          Sheet {
@@ -180,14 +186,14 @@ impl Guest {
 
    pub(super) fn show_dialog(
       &mut self,
-      dialog: ui::Dialog,
+      dialog: screen::Dialog,
       root: &Resource<Node>,
       footer: Option<&Resource<Node>>,
-   ) -> Result<Resource<Mounted>, UiError> {
+   ) -> Result<Resource<Shown>, Trouble> {
       let footer = footer.map(|footer| self.free_tree(footer)).transpose()?;
       let root = self.free_tree(root)?;
       if footer.as_ref().is_some_and(|footer| footer.is(&root)) {
-         return Err(UiError::WrongKind);
+         return Err(Trouble::Invalid);
       }
       let sheet = Sheet {
          title: dialog.title,
@@ -202,58 +208,58 @@ impl Guest {
    }
 }
 
-fn note(tree: &Tree, event: PageEvent) -> (u32, UiEvent, bool) {
+fn note(tree: &Tree, event: PageTouch) -> (u32, Touch, bool) {
    let mut data = tree.data();
    let mut looks_different = false;
    let told = match event {
-      PageEvent::Pressed(_) => UiEvent::Press,
-      PageEvent::Dismissed => UiEvent::Dismissed,
-      PageEvent::Typed(_, text) => {
-         looks_different = data.made.is_a_choice();
+      PageTouch::Pressed(_) => Touch::Pressed,
+      PageTouch::Dismissed => Touch::Closed,
+      PageTouch::Typed(_, text) => {
+         looks_different = data.part.is_a_choice();
          data.typed = Some(text.clone());
-         UiEvent::Input(text)
+         Touch::Typed(text)
       },
-      PageEvent::Toggled(_, on) => {
-         looks_different = data.made.is_a_choice();
-         if let Made::Checkbox(checkbox) = &mut data.made {
-            checkbox.checked = on;
+      PageTouch::Toggled(_, on) => {
+         looks_different = data.part.is_a_choice();
+         if let Part::Checkbox(check) = &mut data.part {
+            check.on = on;
             looks_different = true;
          }
-         UiEvent::Toggled(on)
+         Touch::Switched(on)
       },
    };
    (data.tag, told, looks_different)
 }
 
-pub fn event(id: u64, event: PageEvent) {
+pub fn event(id: u64, event: PageTouch) {
    let (session, tree) = {
       let pages = lock(&PAGES);
       let Some(page) = pages.get(&id) else {
          return;
       };
       let tree = match &event {
-         PageEvent::Dismissed => Some(page.sheet.root.clone()),
-         PageEvent::Pressed(key) | PageEvent::Toggled(key, _) | PageEvent::Typed(key, _) => {
-            page.keys.get(key).and_then(super::tree::WeakTree::reach)
+         PageTouch::Dismissed => Some(page.sheet.root.clone()),
+         PageTouch::Pressed(key) | PageTouch::Toggled(key, _) | PageTouch::Typed(key, _) => {
+            page.keys.get(key).and_then(WeakTree::reach)
          },
       };
       (page.session.upgrade(), tree)
    };
-   if matches!(event, PageEvent::Dismissed) {
+   if matches!(event, PageTouch::Dismissed) {
       forget(id);
    }
    let (Some(session), Some(tree)) = (session, tree) else {
       return;
    };
-   let (tag, told, looks_different) = note(&tree, event);
-   let place = places::here();
+   let (tag, touch, looks_different) = note(&tree, event);
+   let spot = places::here();
    session.run(Box::new(move |accessor, exports| {
       Box::pin(async move {
          if looks_different {
             redraw(&tree);
          }
-         match &exports.ui {
-            Some(handler) => handler.call_on_event(accessor, tag, told, place).await,
+         match &exports.touch {
+            Some(handler) => handler.call_touched(accessor, tag, touch, spot).await,
             None => Ok(()),
          }
       })
@@ -263,33 +269,37 @@ pub fn event(id: u64, event: PageEvent) {
 #[cfg(test)]
 mod tests {
    use super::*;
+   use crate::wasm::bindings::velacord::api::view::{
+      Check,
+      Pick,
+   };
 
    #[test]
    fn a_checkbox_changes_right_away_and_a_button_does_not() {
-      let checkbox = ui::Checkbox {
-         label:   String::new(),
-         checked: false,
+      let check = Check {
+         on:    false,
+         label: String::new(),
       };
-      let tree = Tree::new(4, Made::Checkbox(checkbox));
-      let (tag, told, looks_different) = note(&tree, PageEvent::Toggled(0, true));
-      assert!(tag == 4 && looks_different && matches!(told, UiEvent::Toggled(true)));
-      assert!(matches!(&tree.data().made, Made::Checkbox(checkbox) if checkbox.checked));
-      assert!(!note(&tree, PageEvent::Pressed(0)).2);
+      let tree = Tree::new(4, Part::Checkbox(check));
+      let (tag, told, looks_different) = note(&tree, PageTouch::Toggled(0, true));
+      assert!(tag == 4 && looks_different && matches!(told, Touch::Switched(true)));
+      assert!(matches!(&tree.data().part, Part::Checkbox(check) if check.on));
+      assert!(!note(&tree, PageTouch::Pressed(0)).2);
    }
 
    #[test]
    fn typed_text_is_remembered_and_only_a_choice_is_drawn_again() {
-      let line = Tree::new(1, Made::Component(ui::Component::Divider));
-      assert!(!note(&line, PageEvent::Typed(0, "a".to_owned())).2);
+      let line = Tree::new(1, Part::Line);
+      assert!(!note(&line, PageTouch::Typed(0, "a".to_owned())).2);
       assert_eq!(line.data().typed.as_deref(), Some("a"));
-      let select = ui::Select {
-         entries:  Vec::new(),
-         selected: None,
+      let pick = Pick {
+         chosen: None,
+         offers: Vec::new(),
       };
       assert!(
          note(
-            &Tree::new(1, Made::Select(select)),
-            PageEvent::Typed(0, "b".to_owned())
+            &Tree::new(1, Part::Dropdown(pick)),
+            PageTouch::Typed(0, "b".to_owned())
          )
          .2
       );
@@ -297,7 +307,7 @@ mod tests {
 
    #[test]
    fn a_sheet_marks_all_its_parts() {
-      let line = || Tree::new(0, Made::Component(ui::Component::Divider));
+      let line = || Tree::new(0, Part::Line);
       let footer = line();
       let sheet = Sheet {
          title:  "T".to_owned(),

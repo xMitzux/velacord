@@ -73,24 +73,18 @@ fn thread_time() -> Option<Duration> {
       safe fn GetCurrentThread() -> isize;
       fn GetThreadTimes(
          thread: isize,
-         created: *mut u64,
-         exited: *mut u64,
-         kernel: *mut u64,
-         user: *mut u64,
+         began: &mut u64,
+         ended: &mut u64,
+         in_system: &mut u64,
+         in_code: &mut u64,
       ) -> i32;
    }
    const UNIT: u64 = 100;
-   let [mut created, mut exited, mut kernel, mut user] = [0; 4];
-   let told = unsafe {
-      GetThreadTimes(
-         GetCurrentThread(),
-         &raw mut created,
-         &raw mut exited,
-         &raw mut kernel,
-         &raw mut user,
-      )
-   };
-   (told != 0).then(|| Duration::from_nanos((kernel + user).saturating_mul(UNIT)))
+   let mut times = [0; 4];
+   let [began, ended, in_system, in_code] = &mut times;
+   let known = unsafe { GetThreadTimes(GetCurrentThread(), began, ended, in_system, in_code) != 0 };
+   let [.., in_system, in_code] = times;
+   known.then(|| Duration::from_nanos((in_system + in_code).saturating_mul(UNIT)))
 }
 
 #[cfg(unix)]

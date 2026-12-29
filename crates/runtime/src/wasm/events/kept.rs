@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use phoenix_sigs::registry::EventId;
+use phoenix_sigs::registry::EventNumber;
 use serde_json::Value as Json;
 
 use super::{
@@ -8,8 +8,8 @@ use super::{
    latest,
 };
 use crate::wasm::{
-   bindings::velacord::plugin::gateway::Filter,
-   entities::snowflake,
+   bindings::velacord::api::events::Only,
+   data::snowflake,
    lock,
    next_id,
    packed::Packed,
@@ -68,7 +68,7 @@ pub fn keeps(name: &str, json: &str) -> bool {
 
 struct Kept {
    id:    u64,
-   event: EventId,
+   event: EventNumber,
    list:  Option<List>,
    text:  Packed,
 }
@@ -128,8 +128,8 @@ impl Kept {
       }
    }
 
-   fn suits(&self, event: EventId, filter: &Filter) -> bool {
-      let elsewhere = |list: &List| filter.guild.is_some_and(|guild| list.guild != Some(guild));
+   fn suits(&self, event: EventNumber, only: &Only) -> bool {
+      let elsewhere = |list: &List| only.guild.is_some_and(|guild| list.guild != Some(guild));
       self.event == event && !self.list.as_ref().is_some_and(elsewhere)
    }
 }
@@ -147,7 +147,7 @@ fn drop_old_lists(kept: &mut Vec<Kept>) {
    kept.retain(|_| stays.pop().unwrap_or_default());
 }
 
-fn put(event: EventId, list: Option<List>, json: &str) {
+fn put(event: EventNumber, list: Option<List>, json: &str) {
    let fresh = Kept {
       id: next_id(),
       event,
@@ -196,7 +196,7 @@ fn sessions_in(login: &str, me: impl FnOnce() -> Option<u64>) -> Option<Json> {
 
 pub(super) fn store(
    kind: Kind,
-   event: EventId,
+   event: EventNumber,
    json: &str,
    parsed: impl FnOnce() -> Option<Json>,
 ) -> bool {
@@ -251,11 +251,11 @@ pub fn own_sessions() -> Option<Json> {
    text.parse()
 }
 
-fn read(event: EventId, filter: &Filter, known: &[u64]) -> Vec<(u64, Json)> {
+fn read(event: EventNumber, only: &Only, known: &[u64]) -> Vec<(u64, Json)> {
    let kept = lock(&KEPT);
    let wanted = kept
       .iter()
-      .filter(|kept| kept.suits(event, filter) && !known.contains(&kept.id));
+      .filter(|kept| kept.suits(event, only) && !known.contains(&kept.id));
    let texts = wanted
       .map(|kept| (kept.id, kept.text.clone()))
       .collect::<Vec<_>>();
@@ -263,19 +263,19 @@ fn read(event: EventId, filter: &Filter, known: &[u64]) -> Vec<(u64, Json)> {
    let parsed = texts
       .into_iter()
       .filter_map(|(id, text)| Some((id, text.parse()?)));
-   parsed.filter(|(_, json)| fits(filter, json)).collect()
+   parsed.filter(|(_, json)| fits(only, json)).collect()
 }
 
 pub(super) fn catch_up(
-   event: EventId,
+   event: EventNumber,
    name: &str,
-   filter: &Filter,
+   only: &Only,
    listen: impl FnOnce(),
 ) -> Vec<Json> {
-   let mut found = read(event, filter, &[]);
+   let mut found = read(event, only, &[]);
    listen();
    let known = found.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-   let newer = read(event, filter, &known);
+   let newer = read(event, only, &known);
    let current = lock(&KEPT).iter().map(|kept| kept.id).collect::<Vec<_>>();
    found.retain(|(id, _)| current.contains(id));
    let mut events = found
@@ -292,20 +292,20 @@ pub(super) fn catch_up(
 #[cfg(test)]
 mod tests {
    use phoenix_sigs::registry::{
-      GatewayEntry,
-      GatewayRegistry,
+      EventRow,
+      EventTable,
    };
    use serde_json::json;
 
    use super::*;
 
-   fn event() -> EventId {
-      let only = GatewayEntry {
+   fn event() -> EventNumber {
+      let only = EventRow {
          name:    LIST.to_owned(),
          handler: 0,
          slots:   Vec::new(),
       };
-      GatewayRegistry::from_entries(vec![only]).id(LIST).unwrap()
+      EventTable::from_entries(vec![only]).id(LIST).unwrap()
    }
 
    const LIST: &str = "GUILD_MEMBER_LIST_UPDATE";
@@ -384,15 +384,15 @@ mod tests {
 
    #[test]
    fn a_list_of_another_server_does_not_suit() {
-      let filter = |guild| {
-         Filter {
+      let only = |guild| {
+         Only {
             channel: None,
             guild,
             author: None,
          }
       };
       let list = kept(1, Some(("a", 1)));
-      let suits = |kept: &Kept, guild| kept.suits(event(), &filter(guild));
+      let suits = |kept: &Kept, guild| kept.suits(event(), &only(guild));
       assert!(suits(&list, None) && suits(&list, Some(1)) && !suits(&list, Some(2)));
       assert!(suits(&kept(1, None), Some(2)));
    }

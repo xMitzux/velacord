@@ -26,9 +26,9 @@ const COUNTED: u64 = 1 << 22;
 const ONLY_YOU_CAN_SEE_THIS: u32 = 1 << 6;
 
 pub struct Options<'a> {
-   pub author:   &'a str,
-   pub guild_id: Option<&'a str>,
    pub embeds:   &'a RawValue,
+   pub guild_id: Option<&'a str>,
+   pub author:   &'a str,
 }
 
 #[derive(Serialize)]

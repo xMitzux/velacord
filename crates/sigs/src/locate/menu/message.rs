@@ -19,8 +19,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Line,
       Op,
       Reg,
@@ -32,7 +32,7 @@ use crate::{
          Val,
       },
    },
-   layout::SCRATCH_CAP,
+   layout::SCRATCH_BYTES,
    locate::parts::Boxed,
    pick::Pick,
 };
@@ -80,7 +80,7 @@ pub struct ItemCalls {
    pub add:   usize,
 }
 
-pub fn message_context_menu(ix: &Index<'_>) -> Found<MessageMenu> {
+pub fn message_context_menu(ix: &CodeMap<'_>) -> Found<MessageMenu> {
    let builders = ix.text_users(b"MessageContextMenu");
    let menus = builders
       .iter()
@@ -101,7 +101,7 @@ fn offset(what: &str, at: Option<isize>) -> Found<usize> {
       .ok_or_else(|| format!("the message menu shows no {what}"))
 }
 
-fn menu_from(ix: &Index<'_>, build: &Func<'_>) -> Found<MessageMenu> {
+fn menu_from(ix: &CodeMap<'_>, build: &Func<'_>) -> Found<MessageMenu> {
    let body = build.flat_body();
    let input = Input::new(ix, &body)?;
    let cloned = input.cloned().or_else(|| input.boxed());
@@ -126,7 +126,7 @@ fn menu_from(ix: &Index<'_>, build: &Func<'_>) -> Found<MessageMenu> {
       },
    };
    let end = layout.entry.at.checked_add(layout.entry.bytes);
-   if end.is_none_or(|end| end > layout.bytes) || layout.bytes > SCRATCH_CAP {
+   if end.is_none_or(|end| end > layout.bytes) || layout.bytes > SCRATCH_BYTES {
       return Err(format!("a menu item cannot be {layout:x?}"));
    }
    Ok(MessageMenu {
@@ -156,14 +156,14 @@ struct Cloned {
 }
 
 struct Input<'a> {
-   ix:    &'a Index<'a>,
+   ix:    &'a CodeMap<'a>,
    body:  &'a Body,
    given: Reg,
    holds: Vec<RegSet>,
 }
 
 impl<'a> Input<'a> {
-   fn new(ix: &'a Index<'a>, body: &'a Body) -> Found<Self> {
+   fn new(ix: &'a CodeMap<'a>, body: &'a Body) -> Found<Self> {
       const HEAD: usize = 64;
       let input = ix.isa.takes_after_slot(0)?;
       let head = &body.steps[..body.steps.len().min(HEAD)];
@@ -192,12 +192,12 @@ impl<'a> Input<'a> {
       let this = self.ix.isa.arg(0)?;
       self.head().find_map(|(at, step, holds)| {
          match step.op {
-            Op::Offset { reg, base, offset }
-               if reg == this && holds.has(base) && FIELDS.contains(&offset) =>
+            Op::Offset { reg, base, disp }
+               if reg == this && holds.has(base) && FIELDS.contains(&disp) =>
             {
                let call = self.call_after(at, REACH)?;
                Some(Cloned {
-                  message: offset,
+                  message: disp,
                   at:      call,
                   held:    self.ix.isa.ret(),
                })
@@ -213,7 +213,7 @@ impl<'a> Input<'a> {
       let to = self.ix.isa.arg(0)?;
       self.head().find_map(|(at, step, holds)| {
          let (reg, from) = step.op.loads_word()?;
-         if reg != self.given || !holds.has(from.base) || !FIELDS.contains(&from.offset) {
+         if reg != self.given || !holds.has(from.base) || !FIELDS.contains(&from.disp) {
             return None;
          }
          let call = self.body.line(self.call_after(at, CALL)?)?;
@@ -230,7 +230,7 @@ impl<'a> Input<'a> {
             }
          })?;
          Some(Cloned {
-            message: from.offset,
+            message: from.disp,
             at: copy.at,
             held,
          })
@@ -242,9 +242,7 @@ impl<'a> Input<'a> {
          let words = step.op.loads().map(|(_, from)| from);
          words.filter(move |from| from.size == 8 && holds.has(from.base))
       });
-      let loads = loads
-         .map(|from| from.offset)
-         .filter(|at| FIELDS.contains(at));
+      let loads = loads.map(|from| from.disp).filter(|at| FIELDS.contains(at));
       let loads = loads.collect::<Vec<_>>();
       loads.iter().find_map(|at| {
          let beside = loads.iter().find(|other| at.abs_diff(**other) == 8)?;
@@ -255,7 +253,7 @@ impl<'a> Input<'a> {
 
 const LOOKUPS: usize = 2;
 
-fn passed_on(ix: &Index<'_>, steps: &[Step], entry: Reg, lookups: usize) -> Option<isize> {
+fn passed_on(ix: &CodeMap<'_>, steps: &[Step], entry: Reg, lookups: usize) -> Option<isize> {
    const ARGS: Range<usize> = 0..4;
    let holds = RegSet::along(ix.isa, steps, entry);
    steps.iter().zip(holds).find_map(|(step, holds)| {
@@ -269,7 +267,7 @@ fn passed_on(ix: &Index<'_>, steps: &[Step], entry: Reg, lookups: usize) -> Opti
    })
 }
 
-fn channel_lookup(ix: &Index<'_>, func: usize, entry: Reg, lookups: usize) -> Option<isize> {
+fn channel_lookup(ix: &CodeMap<'_>, func: usize, entry: Reg, lookups: usize) -> Option<isize> {
    const HEAD: usize = 32;
    const REACH: usize = 3;
    const CHANNEL: std::ops::RangeInclusive<isize> = 0x100..=0x300;
@@ -300,13 +298,13 @@ fn channel_lookup(ix: &Index<'_>, func: usize, entry: Reg, lookups: usize) -> Op
       .enumerate()
       .find_map(|(at, (step, holds))| {
          match step.op {
-            Op::Offset { reg, base, offset }
+            Op::Offset { reg, base, disp }
                if base != ix.isa.sp()
                   && holds.has(base)
-                  && CHANNEL.contains(&offset)
+                  && CHANNEL.contains(&disp)
                   && reaches_call(at, reg) =>
             {
-               Some(offset)
+               Some(disp)
             },
             _ => None,
          }
@@ -330,7 +328,7 @@ struct Setters {
 }
 
 impl Setters {
-   fn find(ix: &Index<'_>, build: &Func<'_>, body: &Body) -> Found<Self> {
+   fn find(ix: &CodeMap<'_>, build: &Func<'_>, body: &Body) -> Found<Self> {
       const IDS: usize = 3;
       const ICONS: usize = 2;
       const PUSHES: usize = 3;
@@ -371,7 +369,7 @@ impl Setters {
       })
    }
 
-   fn sets_color(&self, ix: &Index<'_>, callee: usize) -> bool {
+   fn sets_color(&self, ix: &CodeMap<'_>, callee: usize) -> bool {
       const LONGEST: usize = 0x80;
       ![self.with_icon, self.with_id, self.vec_push].contains(&callee)
          && ix.func(callee).is_ok_and(|func| func.size() <= LONGEST)
@@ -382,7 +380,7 @@ impl Setters {
       line.reg(self.value) == DANGER
    }
 
-   fn with_color(&self, ix: &Index<'_>, build: &Func<'_>, body: &Body) -> Option<usize> {
+   fn with_color(&self, ix: &CodeMap<'_>, build: &Func<'_>, body: &Body) -> Option<usize> {
       const FEWEST: usize = 2;
       let callees = body.calls().map(|(_, callee)| callee).settled();
       let helpers = callees
@@ -414,7 +412,7 @@ impl Setters {
       (sites >= FEWEST).then_some(setter)
    }
 
-   fn colors(&self, ix: &Index<'_>, body: &Body, only_danger: &mut BTreeMap<usize, bool>) {
+   fn colors(&self, ix: &CodeMap<'_>, body: &Body, only_danger: &mut BTreeMap<usize, bool>) {
       const AFTER: usize = 2;
       let calls = body.calls().collect::<Vec<_>>();
       let icons = calls.iter().enumerate();
@@ -453,7 +451,7 @@ struct Core {
 }
 
 impl Core {
-   fn voted(ix: &Index<'_>, body: &Body) -> Found<Self> {
+   fn voted(ix: &CodeMap<'_>, body: &Body) -> Found<Self> {
       const DEPTH: usize = 3;
       const LONGEST: usize = 0x400;
       const FEWEST: usize = 2;
@@ -481,7 +479,7 @@ impl Core {
          .ok_or_else(|| format!("{votes} constructors of menu items agree on no layout"))
    }
 
-   fn of(ix: &Index<'_>, func: &Func<'_>) -> Option<Self> {
+   fn of(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<Self> {
       let body = Body::given(ix, func.flat_steps(), &[(ix.isa.slot()?, 0)]);
       let (_, props_new) = body
          .calls()
@@ -524,7 +522,7 @@ impl Core {
    }
 }
 
-fn separator_tag(ix: &Index<'_>, push: &Func<'_>, layout: &MenuLayout) -> Option<u64> {
+fn separator_tag(ix: &CodeMap<'_>, push: &Func<'_>, layout: &MenuLayout) -> Option<u64> {
    const BEFORE: usize = 12;
    let mut tags = Vec::new();
    for caller in push.flat_callers().iter() {
@@ -565,7 +563,7 @@ fn lone_tag<'b>(
 }
 
 fn inlined_separators(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    push: &Func<'_>,
    layout: &MenuLayout,
    reach: usize,

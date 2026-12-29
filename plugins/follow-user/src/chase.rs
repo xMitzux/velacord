@@ -37,10 +37,7 @@ impl Voices {
       if before.is_some_and(|spot| spot.channel == channel) {
          return None;
       }
-      let after = Spot {
-         guild,
-         channel,
-      };
+      let after = Spot { guild, channel };
       self.0.insert(user, after);
       Some(Moved {
          before,
@@ -127,7 +124,10 @@ impl Chase {
          self.left_at = Some(at);
          return false;
       }
-      let gone_for = self.left_at.take().map_or(0, |left| at.saturating_sub(left));
+      let gone_for = self
+         .left_at
+         .take()
+         .map_or(0, |left| at.saturating_sub(left));
       if gone_for >= LEAVE_GRACE_MS {
          self.shared.clear();
          self.paused = false;
@@ -137,7 +137,9 @@ impl Chase {
 
    pub fn i_moved(&mut self, moved: Moved, theirs: Option<Spot>) {
       let Some(own) = moved.after else {
-         let was_shared = moved.before.is_some_and(|spot| self.shared.contains(&spot.channel));
+         let was_shared = moved
+            .before
+            .is_some_and(|spot| self.shared.contains(&spot.channel));
          if self.going.is_none() && was_shared && theirs.is_some() {
             self.paused = true;
          }
@@ -173,11 +175,16 @@ impl Chase {
    }
 
    pub fn pace(&mut self, at: u64) -> Pace {
-      self.joins.retain(|join| at.saturating_sub(*join) < HOP_WINDOW_MS);
+      self
+         .joins
+         .retain(|join| at.saturating_sub(*join) < HOP_WINDOW_MS);
       if self.joins.len() >= MOST_HOPS {
          return Pace::TooMany;
       }
-      let since = self.joins.last().map_or(JOIN_GAP_MS, |last| at.saturating_sub(*last));
+      let since = self
+         .joins
+         .last()
+         .map_or(JOIN_GAP_MS, |last| at.saturating_sub(*last));
       if since < JOIN_GAP_MS {
          Pace::Wait(JOIN_GAP_MS - since)
       } else {
@@ -293,9 +300,15 @@ mod tests {
       i(&mut chase, &mut voices, Some(10));
       assert_eq!(i(&mut chase, &mut voices, None), Next::Nothing);
       assert!(chase.paused());
-      assert_eq!(they(&mut chase, &mut voices, Some(20), 5_000), Next::Nothing);
+      assert_eq!(
+         they(&mut chase, &mut voices, Some(20), 5_000),
+         Next::Nothing
+      );
       they(&mut chase, &mut voices, None, 10_000);
-      assert_eq!(they(&mut chase, &mut voices, Some(20), 11_000), Next::Nothing);
+      assert_eq!(
+         they(&mut chase, &mut voices, Some(20), 11_000),
+         Next::Nothing
+      );
       they(&mut chase, &mut voices, None, 20_000);
       assert_eq!(they(&mut chase, &mut voices, Some(20), 30_000), go(20));
       assert!(!chase.paused());

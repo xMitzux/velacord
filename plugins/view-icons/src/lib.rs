@@ -1,28 +1,27 @@
 use std::cell::RefCell;
 
-use velacord::plugin::tweaks::{
-   Held,
-   take,
+use velacord_sdk::tweaks::{
+   self,
+   Kept,
+   Tweak,
 };
-use velacord_sdk::Tweak;
 
 thread_local! {
-   static AVATAR_BUTTONS: RefCell<Option<Held>> = const { RefCell::new(None) };
+   static AVATAR_BUTTONS: RefCell<Option<Kept>> = const { RefCell::new(None) };
 }
 
 struct ViewIcons;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [],
    description: "Lets you copy or save a profile picture when you have it open in full size (Desktop)",
    version: "1.1.1",
    author: "Velacord",
    unlisted: true,
 )]
 impl Plugin for ViewIcons {
-   async fn init() -> Result<(), String> {
-      let avatar_buttons = take(Tweak::SaveAvatars.name()).map_err(|err| {
+   async fn start() -> Result<(), String> {
+      let avatar_buttons = tweaks::take(Tweak::SaveAvatars).map_err(|err| {
          format!(
             "Copying and saving profile pictures isn't possible in this Discord version: {}",
             err.name()

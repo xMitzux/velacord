@@ -1,4 +1,3 @@
-#[cfg(x86_desktop)] use std::cell::Cell;
 use std::{
    ptr,
    sync::{
@@ -32,7 +31,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    redraw,
    switches::locked,
@@ -122,31 +121,6 @@ fn now() -> u64 {
    millis(START.get_or_init(Instant::now).elapsed())
 }
 
-#[cfg(x86_desktop)]
-thread_local! {
-   static ANOTHER: Cell<bool> = const { Cell::new(false) };
-}
-
-#[cfg(x86_desktop)]
-pub fn frame_again() {
-   ANOTHER.set(true);
-}
-
-#[cfg(x86_desktop)]
-fn asking_for_another(window: Window, draw: impl FnOnce() -> usize) -> usize {
-   let outer = ANOTHER.replace(false);
-   let drawn = draw();
-   if ANOTHER.replace(outer) {
-      unsafe { Status::of(window) }.again();
-   }
-   drawn
-}
-
-#[cfg(not(x86_desktop))]
-fn asking_for_another(_: Window, draw: impl FnOnce() -> usize) -> usize {
-   draw()
-}
-
 unsafe fn on_draw(window: *const usize, requested: usize, second: usize, third: usize) -> usize {
    let draw = DRAW.function();
    let [state, _, status, ping, asked_at] = unsafe { window.cast::<[usize; 5]>().read() };
@@ -162,10 +136,10 @@ unsafe fn on_draw(window: *const usize, requested: usize, second: usize, third: 
       requested: asked_at,
    };
    shown.keep();
-   asking_for_another(shown, || unsafe { draw(window, requested, second, third) })
+   unsafe { draw(window, requested, second, third) }
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = match located::WAYLAND_FRAME.get(ix) {
       Ok(found) => found,
       Err(err) => {
@@ -191,7 +165,7 @@ pub fn force_redraw(_: usize) {
    request_frames();
 }
 
-pub fn request_frames() {
+fn request_frames() {
    let windows = locked(&WINDOWS).clone();
    if windows.is_empty() {
       redraw::invalidate_all();

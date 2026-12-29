@@ -8,54 +8,49 @@ use std::{
    collections::HashMap,
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   entities::Message,
-   host::{
-      now,
-      running_on,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   app::{
+      self,
+      Os,
    },
-   log::{
-      Level,
-      write,
-   },
-   types::{
-      Icon,
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
       Place,
-      Platform,
    },
-   ui::{
-      Action,
-      Align,
-      Button,
-      ButtonStyle,
+   menus::{
+      self,
       Choice,
-      Component,
-      Decorator,
+      Entry,
+      Menu,
+      Row,
+   },
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      Input,
-      InputStyle,
-      MessageAction,
-      Mounted,
-      Node,
-      Piece,
-      Rendered,
-      Space,
-      Stack,
-      Text,
-      TextStyle,
-      add_message_action,
-      decorate,
-      insert_composer,
-      mount,
-      open_dialog,
-      toast,
+      Shown,
+      Slot,
    },
-};
-use velacord_sdk::{
-   Decoration,
-   Slot,
+   view::{
+      Align,
+      Button,
+      ButtonLook,
+      Gap,
+      Input,
+      InputLook,
+      Lettering,
+      Node,
+      Part,
+      Stack,
+      Touch,
+      Words,
+   },
 };
 
 const START: char = '\u{2063}';
@@ -80,27 +75,27 @@ const OPEN_GO: u32 = 22;
 
 const LOCK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path fill="#000" d="M32 9c-7.17 0-13 5.83-13 13v5.35A6 6 0 0 0 15 33v16a6 6 0 0 0 6 6h22a6 6 0 0 0 6-6V33a6 6 0 0 0-4-5.65V22c0-7.17-5.83-13-13-13Zm0 4c4.96 0 9 4.04 9 9v5H23v-5c0-4.96 4.04-9 9-9Z"/></svg>"##;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "savedPasswords",
       title = "Saved passwords",
-      description = "Passwords to try first, separated by commas. The first one is filled in when you hide a message",
-      default = "password, Password"
+      about = "Passwords to try first, separated by commas. The first one is filled in when you hide a message",
+      usual = "password, Password"
    )]
    passwords:   String,
-   #[setting(
+   #[option(
       key = "showButton",
       title = "Chat bar button",
-      description = "Show the lock button in the chat bar",
-      default = true
+      about = "Show the lock button in the chat bar",
+      usual = true
    )]
    show_button: bool,
 }
 
 #[derive(Default)]
 struct Hiding {
-   _mounted: Option<Mounted>,
+   _mounted: Option<Shown>,
    cover:    String,
    secret:   String,
    password: String,
@@ -108,7 +103,7 @@ struct Hiding {
 
 #[derive(Default)]
 struct Opening {
-   _mounted: Option<Mounted>,
+   _mounted: Option<Shown>,
    message:  u64,
    content:  String,
    password: String,
@@ -116,9 +111,9 @@ struct Opening {
 
 #[derive(Default)]
 struct State {
-   button:    Option<(Node, Mounted)>,
-   action:    Option<Action>,
-   decorator: Option<Decorator>,
+   button:    Option<(Node, Shown)>,
+   action:    Option<Entry>,
+   decorator: Option<Marker>,
    revealed:  HashMap<u64, String>,
    hiding:    Option<Hiding>,
    opening:   Option<Opening>,
@@ -168,7 +163,7 @@ fn fresh_salt(secret: &str) -> [u8; 4] {
    let counter = SALT_COUNTER.get().wrapping_add(1);
    SALT_COUNTER.set(counter);
    let mut seed = Vec::new();
-   seed.extend_from_slice(&now().to_be_bytes());
+   seed.extend_from_slice(&app::clock().to_be_bytes());
    seed.extend_from_slice(&counter.to_be_bytes());
    seed.extend_from_slice(secret.as_bytes());
    let hash = sha::digest(&seed);
@@ -194,7 +189,11 @@ fn unseal(bytes: &[u8], password: &str) -> Option<String> {
    let tag = &bytes[5..9];
    let sealed = &bytes[9..];
    let stream = keystream(password, salt, sealed.len());
-   let plain = sealed.iter().zip(stream).map(|(byte, key)| byte ^ key).collect::<Vec<_>>();
+   let plain = sealed
+      .iter()
+      .zip(stream)
+      .map(|(byte, key)| byte ^ key)
+      .collect::<Vec<_>>();
    if check(password, salt, &plain) != tag {
       return None;
    }
@@ -234,7 +233,9 @@ fn from_invisible(content: &str) -> Option<Vec<u8>> {
 }
 
 fn has_secret(content: &str) -> bool {
-   content.find(START).is_some_and(|start| content[start..].contains(END))
+   content
+      .find(START)
+      .is_some_and(|start| content[start..].contains(END))
 }
 
 fn hide(cover: &str, secret: &str, password: &str) -> Result<String, &'static str> {
@@ -263,19 +264,19 @@ fn reveal(content: &str, password: &str) -> Option<String> {
    unseal(&from_invisible(content)?, password)
 }
 
-fn node(tag: u32, component: &Component) -> Option<Node> {
-   Node::create(tag, component)
-      .inspect_err(|err| write(Level::Warn, &format!("building a dialog: {}", err.name())))
+fn node(tag: u32, component: &Part) -> Option<Node> {
+   Node::new(tag, component)
+      .inspect_err(|err| app::warn(&format!("building a dialog: {}", err.name())))
       .ok()
 }
 
 fn column(tag: u32) -> Option<Node> {
    node(
       tag,
-      &Component::Column(Stack {
-         gap:   Space::Md,
+      &Part::Column(Stack {
+         gap:   Gap::Medium,
          align: Align::Stretch,
-         wrap:  false,
+         wraps: false,
       }),
    )
 }
@@ -283,10 +284,10 @@ fn column(tag: u32) -> Option<Node> {
 fn label(value: &str) -> Option<Node> {
    node(
       0,
-      &Component::Text(Text {
-         value: value.to_owned(),
-         style: TextStyle::Label,
-         color: None,
+      &Part::Words(Words {
+         text:      value.to_owned(),
+         lettering: Lettering::Label,
+         color:     None,
       }),
    )
 }
@@ -294,11 +295,11 @@ fn label(value: &str) -> Option<Node> {
 fn input(tag: u32, initial: &str, placeholder: &str, multiline: bool) -> Option<Node> {
    node(
       tag,
-      &Component::Input(Input {
-         initial: initial.to_owned(),
-         placeholder: placeholder.to_owned(),
-         style: InputStyle::Plain,
-         multiline,
+      &Part::Input(Input {
+         text:       initial.to_owned(),
+         hint:       placeholder.to_owned(),
+         look:       InputLook::Normal,
+         many_lines: multiline,
       }),
    )
 }
@@ -306,10 +307,10 @@ fn input(tag: u32, initial: &str, placeholder: &str, multiline: bool) -> Option<
 fn primary(tag: u32, text: &str) -> Option<Node> {
    node(
       tag,
-      &Component::Button(Button {
+      &Part::Button(Button {
          label:    text.to_owned(),
          icon:     None,
-         style:    ButtonStyle::Primary,
+         look:     ButtonLook::Main,
          active:   false,
          disabled: false,
       }),
@@ -319,14 +320,20 @@ fn primary(tag: u32, text: &str) -> Option<Node> {
 fn open_hide() -> Option<()> {
    let password = passwords().into_iter().next().unwrap_or_default();
    let root = column(HIDE_ROOT)?;
-   root.insert(&label("Cover message, everyone sees this")?, None);
-   root.insert(&input(HIDE_COVER, "", "Hey, how was your day?", false)?, None);
-   root.insert(&label("Secret, only people with the password see this")?, None);
-   root.insert(&input(HIDE_SECRET, "", "Your hidden message", true)?, None);
-   root.insert(&label("Password")?, None);
-   root.insert(&input(HIDE_PASSWORD, &password, "Password", false)?, None);
+   root.put(&label("Cover message, everyone sees this")?, None);
+   root.put(
+      &input(HIDE_COVER, "", "Hey, how was your day?", false)?,
+      None,
+   );
+   root.put(
+      &label("Secret, only people with the password see this")?,
+      None,
+   );
+   root.put(&input(HIDE_SECRET, "", "Your hidden message", true)?, None);
+   root.put(&label("Password")?, None);
+   root.put(&input(HIDE_PASSWORD, &password, "Password", false)?, None);
    let footer = primary(HIDE_ADD, "Add to chat bar")?;
-   let mounted = open_dialog(
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    "Hide a secret message".to_owned(),
          subtitle: Some("The secret is tucked invisibly into the cover message".to_owned()),
@@ -348,14 +355,17 @@ fn open_hide() -> Option<()> {
 
 fn open_password(message: u64, content: String) -> Option<()> {
    let root = column(OPEN_ROOT)?;
-   root.insert(&label("None of your saved passwords fit. Type the password for this message")?, None);
-   root.insert(&input(OPEN_PASSWORD, "", "Password", false)?, None);
+   root.put(
+      &label("None of your saved passwords fit. Type the password for this message")?,
+      None,
+   );
+   root.put(&input(OPEN_PASSWORD, "", "Password", false)?, None);
    let footer = primary(OPEN_GO, "Reveal")?;
-   let mounted = open_dialog(
+   let mounted = screen::open_dialog(
       &Dialog {
+         size:     DialogSize::Small,
          title:    "Reveal hidden message".to_owned(),
          subtitle: None,
-         size:     DialogSize::Small,
       },
       &root,
       Some(&footer),
@@ -379,24 +389,24 @@ fn show_revealed(message: u64, text: String) {
       }
       state.revealed.insert(message, text);
       if let Some(decorator) = &state.decorator {
-         decorator.invalidate(Some(message));
+         decorator.refresh(Some(message));
       }
    });
-   toast("Hidden message revealed below the message");
+   screen::toast("Hidden message revealed below the message");
 }
 
-fn button_look() -> Component {
-   Component::Button(Button {
+fn button_look() -> Part {
+   Part::Button(Button {
       label:    "Hide a secret message".to_owned(),
-      icon:     Some(Icon::Svg(LOCK.to_owned())),
-      style:    ButtonStyle::Icon,
+      icon:     Some(Icon::Drawn(LOCK.to_owned())),
+      look:     ButtonLook::Symbol,
       active:   false,
       disabled: false,
    })
 }
 
 fn place_button(show: bool) {
-   let desktop = matches!(running_on(), Platform::Windows | Platform::Linux | Platform::Macos);
+   let desktop = matches!(app::system(), Os::Windows | Os::Linux | Os::Macos);
    let shown = STATE.with_borrow(|state| state.button.is_some());
    if !show || !desktop {
       STATE.with_borrow_mut(|state| state.button = None);
@@ -405,12 +415,12 @@ fn place_button(show: bool) {
    if shown {
       return;
    }
-   let Ok(node) = Node::create(BUTTON, &button_look()) else {
+   let Ok(node) = Node::new(BUTTON, &button_look()) else {
       return;
    };
-   match mount(Slot::ComposerActions.name(), &node) {
+   match screen::place(Slot::ComposerActions, &node) {
       Ok(mounted) => STATE.with_borrow_mut(|state| state.button = Some((node, mounted))),
-      Err(err) => write(Level::Info, &format!("no chat bar button: {}", err.name())),
+      Err(err) => app::note(&format!("no chat bar button: {}", err.name())),
    }
 }
 
@@ -426,15 +436,14 @@ fn try_password() {
          STATE.with_borrow_mut(|state| state.opening = None);
          show_revealed(id, text);
       },
-      None => toast("That password doesn't open this message"),
+      None => screen::toast("That password doesn't open this message"),
    }
 }
 
 struct InvisibleChat;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [],
+   options: Options,
    description: "Hides a password protected secret inside a normal looking message, and reveals ones sent to you",
    version: "1.0.2",
    author: "Velacord",
@@ -442,20 +451,20 @@ struct InvisibleChat;
    enabled: false,
 )]
 impl Plugin for InvisibleChat {
-   async fn init() -> Result<(), String> {
-      let action = add_message_action(ACTION, &MessageAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let action = menus::add(ACTION, Menu::Message, &Row {
+         face:       Choice {
             label:  "Reveal hidden message".to_owned(),
-            icon:   Some(Icon::Mana("LockUnlocked".to_owned())),
+            icon:   Some(Icon::Named("LockUnlocked".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       })
       .map_err(|err| format!("no message menu: {}", err.name()))?;
-      let decorator = decorate(DECOR, Decoration::MessageContent.name(), 0)
-         .inspect_err(|err| write(Level::Info, &format!("no reveal line: {}", err.name())))
+      let decorator = marks::add(DECOR, Place::MessageContent, 0)
+         .inspect_err(|err| app::note(&format!("no reveal line: {}", err.name())))
          .ok();
       STATE.with_borrow_mut(|state| {
          state.action = Some(action);
@@ -465,54 +474,59 @@ impl Plugin for InvisibleChat {
       Ok(())
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       place_button(options.show_button);
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
-      message.content().is_some_and(|content| has_secret(&content))
+   fn message_fits(_tag: u32, message: &Message) -> bool {
+      message
+         .content()
+         .is_some_and(|content| has_secret(&content))
    }
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
+   fn draw(_tag: u32, id: u64) -> Option<Drawing> {
       let text = STATE.with_borrow(|state| state.revealed.get(&id).cloned())?;
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
-            text:  format!("Hidden message: {text}"),
-            color: Some(TEAL),
-            icons: Vec::new(),
+            text:    format!("Hidden message: {text}"),
+            color:   Some(TEAL),
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
-      let (Some(id), Some(content)) = (message.id(), message.content()) else {
-         toast("Couldn't read this message");
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
+      let (Some(id), Some(content)) = (message.id("id"), message.content()) else {
+         screen::toast("Couldn't read this message");
          return;
       };
       if from_invisible(&content).is_none() {
-         toast("This message has no hidden text");
+         screen::toast("This message has no hidden text");
          return;
       }
-      if let Some(text) = passwords().iter().find_map(|password| reveal(&content, password)) {
+      if let Some(text) = passwords()
+         .iter()
+         .find_map(|password| reveal(&content, password))
+      {
          show_revealed(id, text);
          return;
       }
       if open_password(id, content).is_none() {
-         toast("Couldn't open the password box");
+         screen::toast("Couldn't open the password box");
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (BUTTON, Event::Press) => {
+         (BUTTON, Touch::Pressed) => {
             if open_hide().is_none() {
-               toast("Couldn't open the secret message box");
+               screen::toast("Couldn't open the secret message box");
             }
          },
-         (HIDE_ROOT, Event::Dismissed) => STATE.with_borrow_mut(|state| state.hiding = None),
-         (OPEN_ROOT, Event::Dismissed) => STATE.with_borrow_mut(|state| state.opening = None),
-         (HIDE_COVER | HIDE_SECRET | HIDE_PASSWORD, Event::Input(value)) => {
+         (HIDE_ROOT, Touch::Closed) => STATE.with_borrow_mut(|state| state.hiding = None),
+         (OPEN_ROOT, Touch::Closed) => STATE.with_borrow_mut(|state| state.opening = None),
+         (HIDE_COVER | HIDE_SECRET | HIDE_PASSWORD, Touch::Typed(value)) => {
             STATE.with_borrow_mut(|state| {
                if let Some(hiding) = state.hiding.as_mut() {
                   match tag {
@@ -523,14 +537,14 @@ impl Plugin for InvisibleChat {
                }
             });
          },
-         (OPEN_PASSWORD, Event::Input(value)) => {
+         (OPEN_PASSWORD, Touch::Typed(value)) => {
             STATE.with_borrow_mut(|state| {
                if let Some(opening) = state.opening.as_mut() {
                   opening.password = value;
                }
             });
          },
-         (HIDE_ADD, Event::Press) => {
+         (HIDE_ADD, Touch::Pressed) => {
             let Some(made) = STATE.with_borrow(|state| {
                let hiding = state.hiding.as_ref()?;
                Some(hide(&hiding.cover, &hiding.secret, &hiding.password))
@@ -539,21 +553,23 @@ impl Plugin for InvisibleChat {
             };
             match made {
                Ok(text) => {
-                  match insert_composer(&text) {
+                  match screen::write(&text) {
                      Ok(()) => {
                         STATE.with_borrow_mut(|state| state.hiding = None);
-                        toast("Secret message added to the chat bar. Send it when you are ready");
+                        screen::toast(
+                           "Secret message added to the chat bar. Send it when you are ready",
+                        );
                      },
                      Err(err) => {
-                        write(Level::Warn, &format!("filling the chat bar: {}", err.name()));
-                        toast("Couldn't reach the chat bar. Open a channel first");
+                        app::warn(&format!("filling the chat bar: {}", err.name()));
+                        screen::toast("Couldn't reach the chat bar. Open a channel first");
                      },
                   }
                },
-               Err(reason) => toast(reason),
+               Err(reason) => screen::toast(reason),
             }
          },
-         (OPEN_PASSWORD, Event::Submit(value)) => {
+         (OPEN_PASSWORD, Touch::Entered(value)) => {
             STATE.with_borrow_mut(|state| {
                if let Some(opening) = state.opening.as_mut() {
                   opening.password = value;
@@ -561,7 +577,7 @@ impl Plugin for InvisibleChat {
             });
             try_password();
          },
-         (OPEN_GO, Event::Press) => try_password(),
+         (OPEN_GO, Touch::Pressed) => try_password(),
          _ => {},
       }
    }

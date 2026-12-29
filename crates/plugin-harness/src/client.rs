@@ -21,40 +21,41 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
-   BannerPicture,
-   ButtonSpec,
-   ChoiceSpec,
-   CommandRefusal,
+   BannerImage,
+   ButtonParts,
+   ButtonSpot,
+   CommandDenied,
+   Denied,
    Face,
+   GifRow,
    Here,
    Holding,
    Look,
    LookError,
+   MemoryUse,
    MenuTarget,
-   MountSlot,
    Notice,
    PageControl,
    PageSpec,
    PanelSpec,
    Picker,
    Platform,
+   PluginCommand,
+   PluginTab,
+   RowLook,
    ShortcutSpec,
    ThemeInfo,
    Tweak,
-   UiRefusal,
    VoiceRefusal,
    WasmAction,
-   WasmCommand,
-   WasmCompletions,
-   WasmDecorator,
    WasmEmojiAction,
-   WasmGifAction,
+   WasmHints,
+   WasmMark,
    WasmStickerAction,
-   WasmTab,
    account::FrontAccount,
    discord::{
-      Authorization,
-      DiscordError,
+      ApiFault,
+      AppConsent,
    },
    fetch::{
       FetchError,
@@ -112,7 +113,7 @@ pub struct Banner {
 
 pub enum Held {
    Row(MenuTarget, u64, String),
-   Button(MountSlot, u64, String),
+   Button(ButtonSpot, u64, String),
    Page(u64, Box<PageSpec>),
    Look(Look),
    Tweak(Tweak),
@@ -148,6 +149,7 @@ pub struct Book {
    pub opened:   Vec<String>,
    pub copied:   Vec<String>,
    pub picks:    VecDeque<u32>,
+   pub memory:   Option<MemoryUse>,
 }
 
 impl Book {
@@ -234,7 +236,7 @@ trait Refusal {
    const MISSING: Self;
 }
 
-impl Refusal for UiRefusal {
+impl Refusal for Denied {
    const MISSING: Self = Self::NotOnThisPlatform;
 }
 
@@ -246,11 +248,11 @@ impl Refusal for VoiceRefusal {
    const MISSING: Self = Self::NotOnThisPlatform;
 }
 
-impl Refusal for CommandRefusal {
+impl Refusal for CommandDenied {
    const MISSING: Self = Self::NotOnThisPlatform;
 }
 
-impl Refusal for DiscordError {
+impl Refusal for ApiFault {
    const MISSING: Self = Self::NoCommands;
 }
 
@@ -320,7 +322,7 @@ impl Platform for Client {
       path: &str,
       _: Vec<(String, String)>,
       body: Vec<u8>,
-   ) -> Result<Response, DiscordError> {
+   ) -> Result<Response, ApiFault> {
       let route = format!("{method} {path}");
       note(
          "discord",
@@ -333,28 +335,28 @@ impl Platform for Client {
          return Ok(response(200, own.to_string().into_bytes()));
       }
       book().requests.push(asked_for(&route, &body));
-      answer.ok_or(DiscordError::NoSession)
+      answer.ok_or(ApiFault::NoSession)
    }
 
-   fn authorize(&self, _: &Authorization) -> Result<String, DiscordError> {
-      Err(DiscordError::Unsupported)
+   fn authorize(&self, _: &AppConsent) -> Result<String, ApiFault> {
+      Err(ApiFault::Unsupported)
    }
 
-   fn command(&self, name: &str, request: &str) -> Result<String, DiscordError> {
-      ask::<DiscordError>("command", request.to_owned())?;
+   fn command(&self, name: &str, request: &str) -> Result<String, ApiFault> {
+      ask::<ApiFault>("command", request.to_owned())?;
       let known = book()
          .commands
          .as_ref()
          .is_none_or(|names| names.contains(name));
       if !known {
-         return Err(DiscordError::Command {
+         return Err(ApiFault::Command {
             name:    name.to_owned(),
             message: "this Discord build has no such command".to_owned(),
          });
       }
       let answer = commands::answer(&mut world(), request);
       let answer = answer.ok_or_else(|| {
-         DiscordError::CommandPending {
+         ApiFault::CommandPending {
             name: name.to_owned(),
          }
       })?;
@@ -382,7 +384,7 @@ impl Platform for Client {
       title: &str,
       body: Option<&str>,
       _: bool,
-      _: Option<BannerPicture<'_>>,
+      _: Option<BannerImage<'_>>,
    ) {
       note("banner", format!("{plugin:?} {title:?} {body:?}"));
       book().banners.push(Banner {
@@ -395,37 +397,41 @@ impl Platform for Client {
       &self,
       title: Option<&str>,
       message: Option<&str>,
-      options: &[ChoiceSpec],
-   ) -> Result<Option<u32>, UiRefusal> {
-      ask::<UiRefusal>("choose", format!("{title:?} {message:?} {options:?}"))?;
+      options: &[RowLook],
+   ) -> Result<Option<u32>, Denied> {
+      ask::<Denied>("choose", format!("{title:?} {message:?} {options:?}"))?;
       Ok(book().picks.pop_front())
    }
 
-   fn copy(&self, text: &str) -> Result<(), UiRefusal> {
-      ask::<UiRefusal>("copy", format!("{text:?}"))?;
+   fn copy(&self, text: &str) -> Result<(), Denied> {
+      ask::<Denied>("copy", format!("{text:?}"))?;
       book().copied.push(text.to_owned());
       Ok(())
    }
 
-   fn open_url(&self, url: &str) -> Result<(), UiRefusal> {
-      ask::<UiRefusal>("open_url", format!("{url:?}"))?;
+   fn open_url(&self, url: &str) -> Result<(), Denied> {
+      ask::<Denied>("open_url", format!("{url:?}"))?;
       book().opened.push(url.to_owned());
       Ok(())
    }
 
-   fn insert_composer(&self, text: &str) -> Result<(), UiRefusal> {
+   fn memory_use(&self) -> Option<MemoryUse> {
+      book().memory
+   }
+
+   fn insert_composer(&self, text: &str) -> Result<(), Denied> {
       ask("insert_composer", format!("{text:?}"))
    }
 
-   fn mount_button(
+   fn put_button(
       &self,
       plugin: &str,
-      slot: MountSlot,
+      slot: ButtonSpot,
       id: u64,
-      button: &ButtonSpec,
-   ) -> Result<(), UiRefusal> {
-      ask::<UiRefusal>(
-         "mount_button",
+      button: &ButtonParts,
+   ) -> Result<(), Denied> {
+      ask::<Denied>(
+         "put_button",
          format!("{plugin:?} {slot:?} {id} {button:?}"),
       )?;
       let held = Held::Button(slot, id, button.label.clone());
@@ -433,7 +439,7 @@ impl Platform for Client {
       Ok(())
    }
 
-   fn update_button(&self, id: u64, button: &ButtonSpec) {
+   fn update_button(&self, id: u64, button: &ButtonParts) {
       note("update_button", format!("{id} {button:?}"));
       for (_, held) in &mut book().held {
          if let Held::Button(_, known, label) = held
@@ -448,12 +454,12 @@ impl Platform for Client {
       gone("unmount", &id, &format!("button {id}"));
    }
 
-   fn set_folder_icon(&self, id: u64, folder: u64, url: &str) -> Result<(), UiRefusal> {
+   fn set_folder_icon(&self, id: u64, folder: u64, url: &str) -> Result<(), Denied> {
       ask("set_folder_icon", format!("{id} {folder} {url:?}"))
    }
 
-   fn add_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
-      ask::<UiRefusal>("add_shortcut", format!("{id} {shortcut:?}"))?;
+   fn add_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), Denied> {
+      ask::<Denied>("add_shortcut", format!("{id} {shortcut:?}"))?;
       book().hold(format!("shortcut {id}"), Held::Other);
       Ok(())
    }
@@ -462,11 +468,11 @@ impl Platform for Client {
       gone("remove_shortcut", &id, &format!("shortcut {id}"));
    }
 
-   fn user_panels(&self) -> Result<(), UiRefusal> {
+   fn user_panels(&self) -> Result<(), Denied> {
       ask("user_panels", String::new())
    }
 
-   fn profile_cards(&self) -> Result<(), UiRefusal> {
+   fn profile_cards(&self) -> Result<(), Denied> {
       Ok(())
    }
 
@@ -479,8 +485,8 @@ impl Platform for Client {
       gone("remove_user_panel", &id, &format!("panel {id}"));
    }
 
-   fn open_page(&self, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
-      ask::<UiRefusal>("open_page", format!("{id} {page:?}"))?;
+   fn open_page(&self, id: u64, page: &PageSpec) -> Result<(), Denied> {
+      ask::<Denied>("open_page", format!("{id} {page:?}"))?;
       book().hold(format!("page {id}"), Held::Page(id, Box::new(page.clone())));
       Ok(())
    }
@@ -496,7 +502,7 @@ impl Platform for Client {
       }
    }
 
-   fn page_control(&self, control: PageControl) -> Result<(), UiRefusal> {
+   fn page_control(&self, control: PageControl) -> Result<(), Denied> {
       ask("page_control", format!("{control:?}"))
    }
 
@@ -504,22 +510,22 @@ impl Platform for Client {
       gone("close_page", &id, &format!("page {id}"));
    }
 
-   fn tab_added(&self, tab: &WasmTab) -> Result<(), UiRefusal> {
-      ask::<UiRefusal>("tab_added", format!("{tab:?}"))?;
+   fn tab_added(&self, tab: &PluginTab) -> Result<(), Denied> {
+      ask::<Denied>("tab_added", format!("{tab:?}"))?;
       book().hold(format!("tab {}", tab.id), Held::Other);
       Ok(())
    }
 
-   fn show_tab(&self, tab: &WasmTab, user: u64, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
-      ask("show_tab", format!("{tab:?} {user} {id} {page:?}"))
+   fn fill_tab(&self, tab: &PluginTab, user: u64, id: u64, page: &PageSpec) -> Result<(), Denied> {
+      ask("fill_tab", format!("{tab:?} {user} {id} {page:?}"))
    }
 
-   fn tab_removed(&self, tab: &WasmTab) {
+   fn tab_removed(&self, tab: &PluginTab) {
       gone("tab_removed", tab, &format!("tab {}", tab.id));
    }
 
-   fn command_added(&self, command: &WasmCommand) -> Result<(), CommandRefusal> {
-      ask::<CommandRefusal>("command_added", format!("{command:?}"))?;
+   fn command_added(&self, command: &PluginCommand) -> Result<(), CommandDenied> {
+      ask::<CommandDenied>("command_added", format!("{command:?}"))?;
       book().hold(format!("command {}", command.id), Held::Other);
       Ok(())
    }
@@ -528,14 +534,14 @@ impl Platform for Client {
       gone("command_removed", &id, &format!("command {id}"));
    }
 
-   fn completions_added(&self, completions: WasmCompletions) -> Result<(), UiRefusal> {
-      ask::<UiRefusal>("completions_added", format!("{completions:?}"))?;
+   fn hints_added(&self, completions: WasmHints) -> Result<(), Denied> {
+      ask::<Denied>("hints_added", format!("{completions:?}"))?;
       book().hold(format!("completions {}", completions.id), Held::Other);
       Ok(())
    }
 
-   fn completions_removed(&self, id: u64) {
-      gone("completions_removed", &id, &format!("completions {id}"));
+   fn hints_removed(&self, id: u64) {
+      gone("hints_removed", &id, &format!("completions {id}"));
    }
 
    fn pickers(&self, picker: Picker, on: bool) {
@@ -543,15 +549,15 @@ impl Platform for Client {
       book().hold_while(on, &format!("picker {picker:?}"));
    }
 
-   fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
-      ask::<UiRefusal>("double_taps", on.to_string())?;
+   fn double_taps(&self, on: bool) -> Result<(), Denied> {
+      ask::<Denied>("double_taps", on.to_string())?;
       book().hold_while(on, "double taps");
       Ok(())
    }
 
-   fn action_added(&self, action: &WasmAction) -> Result<(), UiRefusal> {
+   fn action_added(&self, action: &WasmAction) -> Result<(), Denied> {
       let label = &action.row.label;
-      ask::<UiRefusal>(
+      ask::<Denied>(
          "action_added",
          format!(
             "{} {:?} {label:?} conditional={}",
@@ -567,22 +573,22 @@ impl Platform for Client {
       gone("action_removed", action, &format!("action {}", action.id));
    }
 
-   fn gif_action_added(&self, action: &WasmGifAction) -> Result<(), UiRefusal> {
-      ask::<UiRefusal>("gif_action_added", format!("{action:?}"))?;
+   fn gif_row_added(&self, action: &GifRow) -> Result<(), Denied> {
+      ask::<Denied>("gif_row_added", format!("{action:?}"))?;
       book().hold(format!("gif action {}", action.id), Held::Other);
       Ok(())
    }
 
-   fn gif_action_removed(&self, action: &WasmGifAction) {
+   fn gif_row_removed(&self, action: &GifRow) {
       gone(
-         "gif_action_removed",
+         "gif_row_removed",
          action,
          &format!("gif action {}", action.id),
       );
    }
 
-   fn emoji_action_added(&self, action: &WasmEmojiAction) -> Result<(), UiRefusal> {
-      ask::<UiRefusal>("emoji_action_added", format!("{action:?}"))?;
+   fn emoji_action_added(&self, action: &WasmEmojiAction) -> Result<(), Denied> {
+      ask::<Denied>("emoji_action_added", format!("{action:?}"))?;
       book().hold(format!("emoji action {}", action.id), Held::Other);
       Ok(())
    }
@@ -595,8 +601,8 @@ impl Platform for Client {
       );
    }
 
-   fn sticker_action_added(&self, action: &WasmStickerAction) -> Result<(), UiRefusal> {
-      ask::<UiRefusal>("sticker_action_added", format!("{action:?}"))?;
+   fn sticker_action_added(&self, action: &WasmStickerAction) -> Result<(), Denied> {
+      ask::<Denied>("sticker_action_added", format!("{action:?}"))?;
       book().hold(format!("sticker action {}", action.id), Held::Other);
       Ok(())
    }
@@ -609,30 +615,30 @@ impl Platform for Client {
       );
    }
 
-   fn decorator_added(&self, decorator: &WasmDecorator) {
-      note("decorator_added", placed(decorator));
+   fn mark_added(&self, decorator: &WasmMark) {
+      note("mark_added", placed(decorator));
       book().hold(format!("decorator {}", decorator.id), Held::Other);
    }
 
-   fn redecorate(&self, decorator: &WasmDecorator, only: Option<u64>) {
+   fn redecorate(&self, decorator: &WasmMark, only: Option<u64>) {
       note("redecorate", format!("{} {only:?}", placed(decorator)));
    }
 
-   fn decorator_removed(&self, decorator: &WasmDecorator) {
+   fn mark_removed(&self, decorator: &WasmMark) {
       gone(
-         "decorator_removed",
+         "mark_removed",
          decorator,
          &format!("decorator {}", decorator.id),
       );
    }
 
-   fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
-      ask::<UiRefusal>("take", format!("{plugin:?} {tweak:?}"))?;
+   fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, Denied> {
+      ask::<Denied>("take", format!("{plugin:?} {tweak:?}"))?;
       Ok(book().keep(Holding::Tweak, Held::Tweak(tweak)))
    }
 
-   fn hide(&self, plugin: &str, id: &str) -> Result<Holding, UiRefusal> {
-      ask::<UiRefusal>("hide", format!("{plugin:?} {id:?}"))?;
+   fn hide(&self, plugin: &str, id: &str) -> Result<Holding, Denied> {
+      ask::<Denied>("hide", format!("{plugin:?} {id:?}"))?;
       Ok(book().keep(Holding::Hidden, Held::Hidden(id.to_owned())))
    }
 
@@ -646,8 +652,8 @@ impl Platform for Client {
       Ok(())
    }
 
-   fn drop_look(&self, id: u64) {
-      gone("drop_look", &id, &format!("look {id}"));
+   fn look_dropped(&self, id: u64) {
+      gone("look_dropped", &id, &format!("look {id}"));
    }
 
    fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {
@@ -682,8 +688,8 @@ impl Platform for Client {
       ask("restart", String::new())
    }
 
-   fn voice_joins(&self, on: bool) -> Result<(), UiRefusal> {
-      ask::<UiRefusal>("voice_joins", on.to_string())?;
+   fn voice_joins(&self, on: bool) -> Result<(), Denied> {
+      ask::<Denied>("voice_joins", on.to_string())?;
       book().hold_while(on, "voice joins");
       Ok(())
    }
@@ -693,7 +699,7 @@ impl Platform for Client {
    }
 }
 
-fn placed(decorator: &WasmDecorator) -> String {
+fn placed(decorator: &WasmMark) -> String {
    format!(
       "{} {:?} priority={}",
       decorator.plugin, decorator.decoration, decorator.priority

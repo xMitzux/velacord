@@ -3,52 +3,45 @@ use std::cell::{
    RefCell,
 };
 
-use exports::velacord::plugin::composer_handler::KeyVerdict;
-use velacord::plugin::{
-   audio::{
-      AudioError,
-      Sound,
-      play,
+use velacord_sdk::{
+   Spot,
+   Trouble,
+   Verdict,
+   app,
+   screen,
+   sound::{
+      self,
+      Clip,
    },
-   composer::{
-      KeyHook,
-      Keystroke,
-      hook_keys,
+   tone::{
+      Note,
+      melody,
    },
-   host::{
-      defer,
-      now,
+   typing::{
+      self,
+      Moment,
+      Stroke,
    },
-   log::{
-      Level,
-      write,
-   },
-   types::Place,
-   ui::toast,
-};
-use velacord_sdk::tone::{
-   Note,
-   melody,
 };
 
 const BEEP: u32 = 1;
 const CAPS_IN_A_ROW: u32 = 3;
 const QUIET_MS: u64 = 60_000;
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "beep",
       title = "Also play a short beep",
-      description = "A soft beep along with the message",
-      default = false
+      about = "A soft beep along with the message",
+      usual = false
    )]
    beep: bool,
 }
 
 thread_local! {
    static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<KeyHook>> = const { RefCell::new(None) };
+   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
    static IN_A_ROW: Counter<u32> = const { Counter::new(0) };
    static WARNED_AT: Counter<u64> = const { Counter::new(0) };
    static SOUND_FAILED: Counter<bool> = const { Counter::new(false) };
@@ -65,7 +58,7 @@ enum Letter {
    Other,
 }
 
-fn letter_kind(key: &Keystroke) -> Letter {
+fn letter_kind(key: &Stroke) -> Letter {
    if key.ctrl || key.alt {
       return Letter::Other;
    }
@@ -87,40 +80,47 @@ fn letter_kind(key: &Keystroke) -> Letter {
 }
 
 fn beep_sound() -> Vec<u8> {
-   melody(&[Note::new(880.0, 70), Note::rest(40), Note::new(660.0, 90)], 0.5)
+   melody(
+      &[Note::new(880.0, 70), Note::rest(40), Note::new(660.0, 90)],
+      0.5,
+   )
 }
 
 struct CapsLockWarning;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [messages, audio],
-   settings: Options,
+   options: Options,
    description: "Tells you when you are typing with Caps Lock on, before you send a shouting message",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for CapsLockWarning {
-   async fn init() -> Result<(), String> {
-      match hook_keys(0) {
+   async fn start() -> Result<(), String> {
+      match typing::follow(0u32, Moment::Key) {
          Ok(hook) => HOOK.set(Some(hook)),
-         Err(err) => write(Level::Info, &format!("caps-lock-warning: no key hook in this build: {}", err.name())),
+         Err(err) => {
+            app::note(&format!(
+               "caps-lock-warning: no key hook in this build: {}",
+               err.name()
+            ))
+         },
       }
       Ok(())
    }
 
-   fn composer_key(_tag: u32, key: Keystroke, _place: Place) -> KeyVerdict {
+   fn before_key(_tag: u32, key: Stroke, _place: Spot) -> Verdict {
       match letter_kind(&key) {
          Letter::CapsLocked => {
             let count = IN_A_ROW.get() + 1;
             IN_A_ROW.set(count);
-            let at = now();
+            let at = app::clock();
             if count >= CAPS_IN_A_ROW && at.saturating_sub(WARNED_AT.get()) >= QUIET_MS {
                WARNED_AT.set(at);
-               toast("Caps Lock is on");
+               screen::toast("Caps Lock is on");
                if options().beep {
-                  defer(BEEP, 0);
+                  app::later(BEEP, 0);
                }
             }
          },
@@ -130,25 +130,25 @@ impl Plugin for CapsLockWarning {
          },
          Letter::Other => {},
       }
-      KeyVerdict::Keep
+      Verdict::Keep
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag != BEEP {
          return;
       }
-      match play(Sound::Bytes(beep_sound()), 50).await {
-         Ok(()) | Err(AudioError::Busy) => {},
+      match sound::play(Clip::Bytes(beep_sound()), 50).await {
+         Ok(()) | Err(Trouble::Busy) => {},
          Err(err) => {
-            write(Level::Warn, &format!("caps-lock-warning: play: {}", err.name()));
+            app::warn(&format!("caps-lock-warning: play: {}", err.name()));
             if !SOUND_FAILED.replace(true) {
-               toast("Caps Lock Warning can't play sounds on this computer");
+               screen::toast("Caps Lock Warning can't play sounds on this computer");
             }
          },
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       OPTIONS.set(Some(options));
    }
 }
@@ -157,8 +157,8 @@ impl Plugin for CapsLockWarning {
 mod tests {
    use super::*;
 
-   fn stroke(text: &str, shift: bool) -> Keystroke {
-      Keystroke {
+   fn stroke(text: &str, shift: bool) -> Stroke {
+      Stroke {
          key: text.to_lowercase(),
          text: Some(text.to_owned()),
          ctrl: false,

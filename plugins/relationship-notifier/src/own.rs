@@ -1,10 +1,9 @@
-use crate::{
-   lists::Kind,
-   velacord::plugin::discord::{
-      Method,
-      Request,
-   },
+use velacord_sdk::rest::{
+   Method,
+   Request,
 };
+
+use crate::lists::Kind;
 
 const COUNTS_FOR_MS: u64 = 20_000;
 
@@ -64,9 +63,11 @@ impl<T> Deeds<T> {
    }
 
    pub fn hold(&mut self, target: Target, now: u64, loss: T) -> Option<T> {
-      let deed = self.0.iter_mut().rev().find(|deed| {
-         deed.target == target && now.saturating_sub(deed.at) <= COUNTS_FOR_MS
-      });
+      let deed = self
+         .0
+         .iter_mut()
+         .rev()
+         .find(|deed| deed.target == target && now.saturating_sub(deed.at) <= COUNTS_FOR_MS);
       let Some(deed) = deed else {
          return Some(loss);
       };

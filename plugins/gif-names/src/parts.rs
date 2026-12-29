@@ -1,73 +1,94 @@
-use crate::{
-   library::NamedGif,
-   velacord::plugin::ui::{
+use velacord_sdk::{
+   Trouble,
+   view::{
       Align,
       Button,
-      ButtonStyle,
-      Component,
-      Image,
+      ButtonLook,
+      Gap,
       Input,
-      InputStyle,
+      InputLook,
+      Lettering,
       Node,
+      Part,
+      Picture,
       Scroll,
-      Space,
       Stack,
-      Text,
-      TextStyle,
-      UiError,
+      Words,
    },
 };
 
+use crate::library::NamedGif;
+
 pub const PLAIN: u32 = 0;
 
-pub fn column(tag: u32, gap: Space, align: Align) -> Result<Node, UiError> {
-   Node::create(tag, &Component::Column(Stack {
-      gap,
-      align,
-      wrap: false,
-   }))
+pub fn column(tag: u32, gap: Gap, align: Align) -> Result<Node, Trouble> {
+   Node::new(
+      tag,
+      &Part::Column(Stack {
+         gap,
+         align,
+         wraps: false,
+      }),
+   )
 }
 
-pub fn row(gap: Space) -> Result<Node, UiError> {
-   Node::create(PLAIN, &Component::Row(Stack {
-      gap,
-      align: Align::Center,
-      wrap: false,
-   }))
+pub fn row(gap: Gap) -> Result<Node, Trouble> {
+   Node::new(
+      PLAIN,
+      &Part::Row(Stack {
+         gap,
+         align: Align::Middle,
+         wraps: false,
+      }),
+   )
 }
 
-pub fn scroll(height: u32) -> Result<Node, UiError> {
-   Node::create(PLAIN, &Component::Scroll(Scroll {
-      max_height: Some(height),
-      columns:    1,
-   }))
+pub fn scroll(height: u32) -> Result<Node, Trouble> {
+   Node::new(
+      PLAIN,
+      &Part::Scroll(Scroll {
+         tallest: Some(height),
+         columns: 1,
+      }),
+   )
 }
 
-pub fn text(value: &str, style: TextStyle) -> Result<Node, UiError> {
-   Node::create(PLAIN, &Component::Text(Text {
-      value: value.to_owned(),
-      style,
-      color: None,
-   }))
+pub fn text(value: &str, style: Lettering) -> Result<Node, Trouble> {
+   Node::new(
+      PLAIN,
+      &Part::Words(Words {
+         text:      value.to_owned(),
+         lettering: style,
+         color:     None,
+      }),
+   )
 }
 
-pub fn button(label: &str, style: ButtonStyle, disabled: bool) -> Component {
-   Component::Button(Button {
+pub fn button(label: &str, style: ButtonLook, disabled: bool) -> Part {
+   Part::Button(Button {
       label: label.to_owned(),
       icon: None,
-      style,
+      look: style,
       active: false,
       disabled,
    })
 }
 
-pub fn field(tag: u32, initial: &str, placeholder: &str, style: InputStyle) -> Result<Node, UiError> {
-   Node::create(tag, &Component::Input(Input {
-      initial: initial.to_owned(),
-      placeholder: placeholder.to_owned(),
-      style,
-      multiline: false,
-   }))
+pub fn field(
+   tag: u32,
+   initial: &str,
+   placeholder: &str,
+   style: InputLook,
+) -> Result<Node, Trouble> {
+   Node::new(
+      tag,
+      &Part::Input(Input {
+         text:       initial.to_owned(),
+         hint:       placeholder.to_owned(),
+         look:       style,
+         many_lines: false,
+      }),
+   )
 }
 
 fn fitted(width: u32, height: u32, widest: u32, tallest: u32) -> (u32, u32) {
@@ -77,21 +98,28 @@ fn fitted(width: u32, height: u32, widest: u32, tallest: u32) -> (u32, u32) {
    let (width, height) = (u64::from(width), u64::from(height));
    let by_height = (width * u64::from(tallest) / height, u64::from(tallest));
    let by_width = (u64::from(widest), height * u64::from(widest) / width);
-   let (wide, tall) = if by_height.0 <= u64::from(widest) { by_height } else { by_width };
+   let (wide, tall) = if by_height.0 <= u64::from(widest) {
+      by_height
+   } else {
+      by_width
+   };
    let pixels = |length: u64| u32::try_from(length).unwrap_or(u32::MAX).max(1);
    (pixels(wide), pixels(tall))
 }
 
-pub fn picture(gif: &NamedGif, widest: u32, tallest: u32) -> Result<Option<Node>, UiError> {
+pub fn picture(gif: &NamedGif, widest: u32, tallest: u32) -> Result<Option<Node>, Trouble> {
    if gif.preview.is_empty() {
       return Ok(None);
    }
    let (width, height) = fitted(gif.width, gif.height, widest, tallest);
-   Node::create(PLAIN, &Component::Image(Image {
-      url: gif.preview.clone(),
-      width,
-      height,
-   }))
+   Node::new(
+      PLAIN,
+      &Part::Picture(Picture {
+         url: gif.preview.clone(),
+         width,
+         height,
+      }),
+   )
    .map(Some)
 }
 

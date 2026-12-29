@@ -9,26 +9,19 @@ use std::{
    },
 };
 
+use velacord_sdk::{
+   ToJson as _,
+   Tree,
+   app,
+   data::Kind,
+   events,
+   rest,
+   store,
+};
+
 use super::codes::{
    Look,
    Nameplate,
-};
-use crate::{
-   FromJson as _,
-   ToJson as _,
-   velacord::plugin::{
-      discord::get,
-      json::{
-         Kind,
-         Value,
-      },
-      log::{
-         Level,
-         write,
-      },
-      rewrite::enqueue,
-      storage,
-   },
 };
 
 const EFFECT: u64 = 1;
@@ -57,7 +50,7 @@ struct Part {
 
 #[derive(velacord_sdk::FromJson)]
 struct Product {
-   #[json(default)]
+   #[json(usual)]
    items: Vec<Part>,
 }
 
@@ -88,7 +81,7 @@ struct Style {
 struct PersonUpdate {
    id:         String,
    channel_id: String,
-   author:     Value,
+   author:     Tree,
 }
 
 thread_local! {
@@ -104,7 +97,9 @@ fn item_key(sku: u64) -> String {
 }
 
 fn known(sku: u64) -> Option<Item> {
-   ITEMS.with_borrow(|items| items.get(&sku).cloned()).flatten()
+   ITEMS
+      .with_borrow(|items| items.get(&sku).cloned())
+      .flatten()
 }
 
 fn part_of(product: Product, sku: u64) -> Option<Item> {
@@ -124,9 +119,7 @@ fn recall(sku: u64) -> bool {
    if ITEMS.with_borrow(|items| items.contains_key(&sku)) {
       return true;
    }
-   let saved = storage::get(&item_key(sku))
-      .and_then(|text| Value::parse(&text))
-      .and_then(Item::from_json);
+   let saved = store::load::<Item>(&item_key(sku));
    let found = saved.is_some();
    if found {
       ITEMS.with_borrow_mut(|items| items.insert(sku, saved));
@@ -143,30 +136,32 @@ async fn look_up(sku: u64) {
    if recall(sku) {
       return;
    }
-   let Ok(response) = get(format!("/collectibles-products/{sku}")).await else {
+   let Ok(response) = rest::get(format!("/collectibles-products/{sku}")).await else {
       return;
    };
    if response.status != 404 && !(200..300).contains(&response.status) {
       return;
    }
-   let item = Product::parse(&response.body).and_then(|product| part_of(product, sku));
+   let item = response
+      .read::<Product>()
+      .and_then(|product| part_of(product, sku));
    if let Some(item) = &item
-      && storage::set(&item_key(sku), &item.to_json()).is_err()
+      && store::save(&item_key(sku), &item).is_err()
    {
-      write(Level::Warn, "storage refused a profile item");
+      app::warn("storage refused a profile item");
    }
    ITEMS.with_borrow_mut(|items| items.insert(sku, item));
 }
 
-fn text_of(value: Option<&Value>, key: &str) -> String {
+fn text_of(value: Option<&Tree>, key: &str) -> String {
    value
-      .and_then(|value| value.get(key)?.text())
+      .and_then(|value| value.field(key)?.as_text())
       .unwrap_or_default()
 }
 
-fn read(profile: &Value) -> Look {
-   let member = profile.get("guild_member_profile");
-   let everywhere = profile.get("user_profile");
+fn read(profile: &Tree) -> Look {
+   let member = profile.at("guild_member_profile");
+   let everywhere = profile.at("user_profile");
    let texts = [
       text_of(member.as_ref(), "pronouns"),
       text_of(member.as_ref(), "bio"),
@@ -176,30 +171,30 @@ fn read(profile: &Value) -> Look {
    Look::read(&texts.each_ref().map(String::as_str))
 }
 
-fn missing(value: &Value, key: &str) -> bool {
-   value.get(key).is_none_or(|found| found.kind() == Kind::Null)
+fn missing(value: &Tree, key: &str) -> bool {
+   value
+      .field(key)
+      .is_none_or(|found| found.sort() == Kind::Nothing)
 }
 
-fn add_collectible(profile: &Value, kind: u64, sku: u64) {
+fn add_collectible(profile: &Tree, kind: u64, sku: u64) {
    let owned = profile
-      .get("collectibles")
-      .filter(|list| list.kind() == Kind::Array)
+      .at("collectibles")
+      .filter(|list| list.sort() == Kind::List)
       .map(|list| list.items())
       .unwrap_or_default();
-   let taken = owned
-      .iter()
-      .any(|item| item.get("type").and_then(|found| found.unsigned()) == Some(kind));
+   let taken = owned.iter().any(|item| item.id("type") == Some(kind));
    if taken {
       return;
    }
    let list = owned
       .iter()
-      .map(Value::to_text)
+      .map(|it| it.json(false))
       .chain([format!(
          "{{\"type\":{kind},\"sku_id\":\"{sku}\",\"expires_at\":null}}"
       )])
       .collect::<Vec<_>>();
-   profile.set("collectibles", &format!("[{}]", list.join(",")));
+   profile.change("collectibles", &format!("[{}]", list.join(",")));
 }
 
 pub fn show_pictures(show: bool) {
@@ -224,36 +219,33 @@ fn chosen_picture(id: Option<&String>) -> Option<String> {
       .flatten()
 }
 
-pub fn keep_pictures_here(change: &Value) {
+pub fn keep_pictures_here(change: &Tree) {
    for key in ["avatar", "banner"] {
       if change
-         .get(key)
-         .and_then(|held| held.text())
+         .field(key)
+         .and_then(|held| held.as_text())
          .is_some_and(|held| held.starts_with(PICTURE_MARK))
       {
-         change.remove(key);
+         change.leave_out(key);
       }
    }
 }
 
-fn dress_profile(profile: &Value, look: &Look) {
-   let Some(page) = profile.get("user_profile") else {
+fn dress_profile(profile: &Tree, look: &Look) {
+   let Some(page) = profile.at("user_profile") else {
       return;
    };
    if let Some(banner) = chosen_picture(look.banner.as_ref()) {
-      page.set("banner", &banner);
-      profile.set("premium_type", &NITRO.to_string());
+      page.change("banner", &banner);
+      profile.change("premium_type", &NITRO.to_string());
    }
    if let Some((primary, accent)) = look.colors
       && missing(&page, "theme_colors")
    {
-      page.set("theme_colors", &format!("[{primary},{accent}]"));
-      let tier = profile
-         .get("premium_type")
-         .and_then(|tier| tier.unsigned())
-         .unwrap_or(0);
+      page.change("theme_colors", &format!("[{primary},{accent}]"));
+      let tier = profile.id("premium_type").unwrap_or(0);
       if tier != NITRO {
-         profile.set("premium_type", &NITRO.to_string());
+         profile.change("premium_type", &NITRO.to_string());
       }
    }
    if let Some(sku) = look.effect
@@ -266,10 +258,10 @@ fn dress_profile(profile: &Value, look: &Look) {
    }
 }
 
-fn dress_user(user: &Value, look: &Look) {
+fn dress_user(user: &Tree, look: &Look) {
    for (key, picture) in [("avatar", &look.avatar), ("banner", &look.banner)] {
       if let Some(picture) = chosen_picture(picture.as_ref()) {
-         user.set(key, &picture);
+         user.change(key, &picture);
       }
    }
    if let Some(sku) = look.decoration
@@ -281,7 +273,7 @@ fn dress_user(user: &Value, look: &Look) {
          sku_id:     sku.to_string(),
          expires_at: None,
       };
-      user.set("avatar_decoration_data", &decoration.to_json());
+      user.change("avatar_decoration_data", &decoration.to_json());
    }
    if let Some(Nameplate { sku, palette }) = &look.nameplate
       && let Some(item) = known(*sku)
@@ -295,15 +287,15 @@ fn dress_user(user: &Value, look: &Look) {
       }
       .to_json();
       match user
-         .get("collectibles")
-         .filter(|owned| owned.kind() == Kind::Object)
+         .at("collectibles")
+         .filter(|owned| owned.sort() == Kind::Object)
       {
          Some(owned) if missing(&owned, "nameplate") => {
-            owned.set("nameplate", &plate);
+            owned.change("nameplate", &plate);
          },
          Some(_) => {},
          None => {
-            user.set("collectibles", &format!("{{\"nameplate\":{plate}}}"));
+            user.change("collectibles", &format!("{{\"nameplate\":{plate}}}"));
          },
       }
    }
@@ -315,7 +307,7 @@ fn dress_user(user: &Value, look: &Look) {
          effect_id: style.effect,
          colors:    style.colors.clone(),
       };
-      user.set("display_name_styles", &style.to_json());
+      user.change("display_name_styles", &style.to_json());
    }
 }
 
@@ -330,11 +322,11 @@ fn remember(user: u64, look: Look) {
       }
       if look.is_empty() {
          if looks.remove(&user).is_some() {
-            storage::delete(&look_key(user));
+            store::forget(&look_key(user));
          }
       } else if looks.len() < MOST_LOOKS || looks.contains_key(&user) {
-         if storage::set(&look_key(user), &look.write().to_json()).is_err() {
-            write(Level::Warn, "storage refused the extras of a person");
+         if store::save(&look_key(user), &look.write()).is_err() {
+            app::warn("storage refused the extras of a person");
          }
          looks.insert(user, look);
       }
@@ -342,11 +334,11 @@ fn remember(user: u64, look: Look) {
 }
 
 fn load_looks() {
-   let saved = storage::keys()
+   let saved = store::keys()
       .into_iter()
       .filter_map(|key| {
          let user = key.strip_prefix(LOOK_KEY)?.parse::<u64>().ok()?;
-         let text = Value::parse(&storage::get(&key)?)?.text()?;
+         let text = Tree::parse(&store::read(&key)?)?.as_text()?;
          Some((user, Look::read(&[&text])))
       })
       .filter(|(_, look)| !look.is_empty())
@@ -357,11 +349,11 @@ fn load_looks() {
    LOOKS.set(saved);
 }
 
-pub async fn dress(profile: &Value) {
-   let Some(user) = profile.get("user") else {
+pub async fn dress(profile: &Tree) {
+   let Some(user) = profile.at("user") else {
       return;
    };
-   let Some(id) = user.get("id").and_then(|id| id.unsigned()) else {
+   let Some(id) = user.id("id") else {
       return;
    };
    let look = read(profile);
@@ -381,15 +373,15 @@ pub async fn dress(profile: &Value) {
    dress_user(&user, &look);
 }
 
-fn own(user: &Value) -> Option<Look> {
-   let id = user.get("id").and_then(|id| id.unsigned())?;
-   user.get("bio")?;
+fn own(user: &Tree) -> Option<Look> {
+   let id = user.id("id")?;
+   user.at("bio")?;
    let look = Look::read(&[&text_of(Some(user), "bio")]);
    remember(id, look.clone());
    (!look.is_empty()).then_some(look)
 }
 
-pub fn dress_own(user: &Value) -> bool {
+pub fn dress_own(user: &Tree) -> bool {
    let Some(look) = own(user) else {
       return true;
    };
@@ -398,7 +390,7 @@ pub fn dress_own(user: &Value) -> bool {
    ready
 }
 
-pub async fn dress_own_fully(user: &Value) {
+pub async fn dress_own_fully(user: &Tree) {
    if let Some(look) = own(user) {
       for sku in needed(&look) {
          look_up(sku).await;
@@ -407,8 +399,8 @@ pub async fn dress_own_fully(user: &Value) {
    }
 }
 
-fn dress_known(user: &Value) {
-   let Some(id) = user.get("id").and_then(|id| id.unsigned()) else {
+fn dress_known(user: &Tree) {
+   let Some(id) = user.id("id") else {
       return;
    };
    let Some(look) = LOOKS.with_borrow(|looks| looks.get(&id).cloned()) else {
@@ -420,9 +412,9 @@ fn dress_known(user: &Value) {
    }
 }
 
-fn keep_plain(id: u64, user: &Value) {
-   if user.get("username").is_some() {
-      PLAIN.with_borrow_mut(|plain| plain.insert(id, user.to_text()));
+fn keep_plain(id: u64, user: &Tree) {
+   if user.at("username").is_some() {
+      PLAIN.with_borrow_mut(|plain| plain.insert(id, user.json(false)));
    }
 }
 
@@ -446,7 +438,11 @@ fn list_of(people: &BTreeSet<u64>) -> String {
 }
 
 pub fn load() {
-   HIDDEN.set(storage::get(HIDDEN_KEY).map(|text| ids(&text)).unwrap_or_default());
+   HIDDEN.set(
+      store::read(HIDDEN_KEY)
+         .map(|text| ids(&text))
+         .unwrap_or_default(),
+   );
    load_looks();
 }
 
@@ -461,7 +457,7 @@ pub fn set_hidden(user: u64, hide: bool) -> bool {
    } else {
       list.remove(&user);
    }
-   if list.len() > MOST_HIDDEN || storage::set(HIDDEN_KEY, &list_of(&list)).is_err() {
+   if list.len() > MOST_HIDDEN || store::write(HIDDEN_KEY, &list_of(&list)).is_err() {
       return false;
    }
    HIDDEN.set(list);
@@ -470,7 +466,7 @@ pub fn set_hidden(user: u64, hide: bool) -> bool {
 }
 
 fn draw_again(user: u64) {
-   let Some(author) = PLAIN.with_borrow(|plain| Value::parse(plain.get(&user)?)) else {
+   let Some(author) = PLAIN.with_borrow(|plain| Tree::parse(plain.get(&user)?)) else {
       return;
    };
    dress_known(&author);
@@ -479,65 +475,75 @@ fn draw_again(user: u64) {
       channel_id: NO_MESSAGE.to_owned(),
       author,
    };
-   if let Err(err) = enqueue("MESSAGE_UPDATE", &update.to_json()) {
-      write(Level::Warn, &format!("drawing a person again: {}", err.name()));
+   if let Err(err) = events::feed("MESSAGE_UPDATE", &update.to_json()) {
+      app::warn(&format!("drawing a person again: {}", err.name()));
    }
 }
 
-pub fn dress_message(message: &Value) {
+pub fn dress_message(message: &Tree) {
    if LOOKS.with_borrow(HashMap::is_empty) {
       return;
    }
-   for owner in [Some(message), message.get("referenced_message").as_ref()]
+   for owner in [Some(message), message.at("referenced_message").as_ref()]
       .into_iter()
       .flatten()
    {
-      if let Some(author) = owner.get("author") {
+      if let Some(author) = owner.at("author") {
          dress_known(&author);
       }
-      for user in owner.get("mentions").map(|list| list.items()).unwrap_or_default() {
+      for user in owner.list("mentions") {
          dress_known(&user);
       }
    }
 }
 
-pub fn dress_start(ready: &Value) {
+pub fn dress_start(ready: &Tree) {
    if LOOKS.with_borrow(HashMap::is_empty) {
       return;
    }
-   let listed = |key: &str| ready.get(key).map(|list| list.items()).unwrap_or_default();
+   let listed = |key: &str| {
+      ready
+         .field(key)
+         .map(|list| list.items())
+         .unwrap_or_default()
+   };
    for user in listed("users") {
       dress_known(&user);
    }
    for friend in listed("relationships") {
-      if let Some(user) = friend.get("user") {
+      if let Some(user) = friend.at("user") {
          dress_known(&user);
       }
    }
    for chat in listed("private_channels") {
-      for user in chat.get("recipients").map(|list| list.items()).unwrap_or_default() {
+      for user in chat.list("recipients") {
          dress_known(&user);
       }
    }
 }
 
-pub fn dress_members(update: &Value) {
+pub fn dress_members(update: &Tree) {
    if LOOKS.with_borrow(HashMap::is_empty) {
       return;
    }
-   let listed = |key: &str| update.get(key).map(|list| list.items()).unwrap_or_default();
+   let listed = |key: &str| {
+      update
+         .field(key)
+         .map(|list| list.items())
+         .unwrap_or_default()
+   };
    let mut entries = listed("members");
    for op in listed("ops") {
-      entries.extend(op.get("items").map(|list| list.items()).unwrap_or_default());
-      entries.extend(op.get("item"));
+      entries.extend(op.list("items"));
+      entries.extend(op.at("item"));
    }
    for entry in entries {
-      let member = entry.get("member").unwrap_or(entry);
-      if let Some(user) = member.get("user") {
+      let member = entry.at("member").unwrap_or(entry);
+      if let Some(user) = member.at("user") {
          dress_known(&user);
       }
    }
-   if let Some(user) = update.get("user") {
+   if let Some(user) = update.at("user") {
       dress_known(&user);
    }
 }
@@ -558,7 +564,10 @@ mod tests {
 
    #[test]
    fn a_picture_name_looks_like_a_moving_avatar() {
-      assert_eq!(picture_name("bYGGXnq"), "a_76656c610762594747586e7100000000");
+      assert_eq!(
+         picture_name("bYGGXnq"),
+         "a_76656c610762594747586e7100000000"
+      );
       for id in ["aB3dE", "abcdefghij"] {
          let name = picture_name(id);
          assert_eq!(name.len(), PICTURE_HEX);

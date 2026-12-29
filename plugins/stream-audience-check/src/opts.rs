@@ -1,26 +1,25 @@
-use crate::velacord::plugin::settings::{
-   Kind,
-   Spec,
-   SwitchSpec,
-   Value as SettingValue,
-   get,
+use velacord_sdk::options::{
+   self,
+   Control,
+   OptionRow,
+   Switch,
 };
 
-pub fn switch(key: &str, title: &str, description: &str, default: bool) -> Spec {
-   Spec {
-      key:         key.to_owned(),
-      title:       title.to_owned(),
-      description: Some(description.to_owned()),
-      kind:        Kind::Switch(SwitchSpec {
-         default,
+pub fn switch(key: &str, title: &str, description: &str, default: bool) -> OptionRow {
+   OptionRow {
+      key:     key.to_owned(),
+      title:   title.to_owned(),
+      about:   Some(description.to_owned()),
+      control: Control::Switch(Switch {
+         on:    default,
          holds: None,
       }),
    }
 }
 
 pub fn flag(key: &str, default: bool) -> bool {
-   match get(key) {
-      SettingValue::Switch(on) => on,
+   match options::read(key) {
+      options::Value::Switch(on) => on,
       _ => default,
    }
 }

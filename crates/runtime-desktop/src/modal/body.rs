@@ -15,7 +15,7 @@ use super::{
       plate,
    },
    spec::{
-      ModalSection,
+      DialogSection,
       OnPress,
       OnTurn,
    },
@@ -24,9 +24,9 @@ use super::{
 use crate::{
    gpui::{
       BtnSize,
-      BtnVariant,
-      RawAnyElement,
+      ButtonKind,
       RawDiv,
+      RawElement,
       Style,
       chrome::faded,
       native_select,
@@ -45,7 +45,7 @@ pub struct Select<'a> {
 }
 
 impl Canvas {
-   pub fn body<'a>(&self, sections: impl IntoIterator<Item = &'a ModalSection>) -> RawDiv {
+   pub fn body<'a>(&self, sections: impl IntoIterator<Item = &'a DialogSection>) -> RawDiv {
       let sections = sections.into_iter().enumerate();
       self
          .ui
@@ -54,30 +54,30 @@ impl Canvas {
          .with_all(sections.filter_map(|(at, section)| self.section(at, section)))
    }
 
-   fn section(&self, at: usize, section: &ModalSection) -> Option<RawDiv> {
+   fn section(&self, at: usize, section: &DialogSection) -> Option<RawDiv> {
       Some(match section {
-         ModalSection::Footer(_) | ModalSection::Dialog { .. } => return None,
-         ModalSection::Badges(badges) => return self.badges(badges),
-         ModalSection::Tree {
+         DialogSection::Footer(_) | DialogSection::Dialog { .. } => return None,
+         DialogSection::Badges(badges) => return self.badges(badges),
+         DialogSection::Tree {
             root,
             page,
             on_event,
          } => return Tree::new(self, *page, on_event).draw(root),
-         ModalSection::Buttons { buttons, title } => {
+         DialogSection::Buttons { buttons, title } => {
             let id = format!("velacord-modal-btn-{at}");
             let row = self.small_buttons(self.ui.wrapping_row(8.0), &id, buttons);
             self.titled(8.0, None, title.as_deref()).with(row)
          },
-         ModalSection::Text { text, title } => {
+         DialogSection::Text { text, title } => {
             let block = self.titled(6.0, None, title.as_deref());
             block.with_all(self.paragraphs(text))
          },
-         ModalSection::Notice {
+         DialogSection::Notice {
             danger,
             title,
             text,
          } => self.notice(*danger, title, text),
-         ModalSection::Code {
+         DialogSection::Code {
             text,
             title,
             highlight,
@@ -92,7 +92,7 @@ impl Canvas {
             let block = self.titled(6.0, None, title.as_deref());
             self.code(block, &code, self.number, at as u64)
          },
-         ModalSection::Rows {
+         DialogSection::Rows {
             rows,
             empty,
             title,
@@ -108,16 +108,16 @@ impl Canvas {
                   rows.map(|(row_at, row)| self.row(row, &format!("velacord-row-{at}-{row_at}"))),
                )
          },
-         ModalSection::Switch { .. }
-         | ModalSection::Select { .. }
-         | ModalSection::Field { .. }
-         | ModalSection::AddField { .. } => return self.control(section),
+         DialogSection::Switch { .. }
+         | DialogSection::Select { .. }
+         | DialogSection::Field { .. }
+         | DialogSection::AddField { .. } => return self.control(section),
       })
    }
 
-   fn control(&self, section: &ModalSection) -> Option<RawDiv> {
+   fn control(&self, section: &DialogSection) -> Option<RawDiv> {
       Some(match section {
-         ModalSection::Switch {
+         DialogSection::Switch {
             id,
             checked,
             label,
@@ -132,7 +132,7 @@ impl Canvas {
                on_toggle.clone(),
             )
          },
-         ModalSection::Select {
+         DialogSection::Select {
             id,
             open,
             checks,
@@ -152,7 +152,7 @@ impl Canvas {
                options,
             })
          },
-         ModalSection::Field {
+         DialogSection::Field {
             id,
             initial,
             multiline,
@@ -172,7 +172,7 @@ impl Canvas {
             let block = self.titled(6.0, Some(label), description.as_deref());
             block.with_all(field)
          },
-         ModalSection::AddField {
+         DialogSection::AddField {
             id,
             placeholder,
             add,
@@ -184,7 +184,7 @@ impl Canvas {
                shape: Shape::line(placeholder),
                on_change,
             });
-            let look = (BtnVariant::Primary, BtnSize::Small);
+            let look = (ButtonKind::Primary, BtnSize::Small);
             let on_click = self.handler(&CLICKED, Action::Press(add.on_press.clone()));
             let id = format!("{id}-add");
             let add = self.ui.kit.button(&id, &add.label, look, on_click);
@@ -231,7 +231,7 @@ impl Canvas {
       self.wide(unsafe { field.draw(self.window, self.app) }?)
    }
 
-   fn native_select(&self, select: &Select<'_>) -> Option<RawAnyElement> {
+   fn native_select(&self, select: &Select<'_>) -> Option<RawElement> {
       if select.checks || !self.ui.kit.holds_elements() {
          return None;
       }
@@ -262,10 +262,8 @@ impl Canvas {
          div
       };
       let (picker, menu) = self.ui.dropdown(
-         select.shown,
-         select.open,
+         (select.shown, select.open, select.checks),
          &options,
-         select.checks,
          clickable,
       );
       block.with(picker).with_all(menu)

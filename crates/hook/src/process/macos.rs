@@ -20,7 +20,7 @@ use crate::{
       FunctionStarts,
       FunctionTable,
       Image,
-      Segment,
+      MappedPart,
    },
 };
 
@@ -36,6 +36,8 @@ unsafe extern "C" {
    fn mach_thread_self() -> Port;
    fn mach_port_deallocate(task: Port, name: Port) -> c_int;
    fn task_threads(task: Port, threads: *mut *mut Port, count: *mut u32) -> c_int;
+   fn thread_get_state(thread: Port, kind: c_int, state: *mut usize, count: *mut u32) -> c_int;
+   fn thread_set_state(thread: Port, kind: c_int, state: *const usize, count: u32) -> c_int;
    fn thread_suspend(thread: Port) -> c_int;
    fn thread_resume(thread: Port) -> c_int;
    fn vm_deallocate(task: Port, addr: usize, len: usize) -> c_int;
@@ -160,15 +162,15 @@ unsafe fn read_headers(header: *const MachHeader, name: *const c_char) -> Option
    Some(image)
 }
 
-unsafe fn map(segment: &SegmentCommand, slide: usize, mapped: &mut Vec<Segment<'static>>) {
+unsafe fn map(segment: &SegmentCommand, slide: usize, mapped: &mut Vec<MappedPart<'static>>) {
    const HOLDS_CODE: u32 = 0x8000_0400;
    const LOCKED_AFTER_START: [&[u8]; 2] = [b"__DATA_CONST", b"__AUTH_CONST"];
 
    let allows = |flag: c_int| segment.allowed & flag != 0;
-   let mut add = |addr: usize, size: usize, executable: bool, writable: bool| {
+   let mut add = |addr: usize, size: usize, holds_code: bool, writable: bool| {
       let addr = addr.wrapping_add(slide);
       let bytes = Cow::Borrowed(unsafe { slice::from_raw_parts(addr as *const u8, size) });
-      mapped.push(Segment { addr, bytes, executable, writable });
+      mapped.push(MappedPart { addr, bytes, holds_code, writable });
    };
    if segment.size == 0 || !allows(libc::PROT_READ) {
       return;
@@ -212,6 +214,37 @@ impl OthersPaused {
    fn others(&self) -> impl Iterator<Item = Port> + use<> {
       let own = self.own;
       self.all().filter(move |thread| *thread != own)
+   }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod registers {
+   pub const KIND: i32 = 4;
+   pub const COUNT: usize = 42;
+   pub const NEXT_AT: usize = 16;
+}
+
+#[cfg(target_arch = "aarch64")]
+mod registers {
+   pub const KIND: i32 = 6;
+   pub const COUNT: usize = 68;
+   pub const NEXT_AT: usize = 32;
+}
+
+impl OthersPaused {
+   fn move_on(&self, steps: &[(usize, usize)]) {
+      for thread in self.others() {
+         let mut all = [0_usize; registers::COUNT / 2];
+         let mut count = registers::COUNT as u32;
+         let known = unsafe { thread_get_state(thread, registers::KIND, all.as_mut_ptr(), &raw mut count) };
+         let next = all[registers::NEXT_AT];
+         if known == 0
+            && let Some((_, to)) = steps.iter().find(|(from, _)| *from == next)
+         {
+            all[registers::NEXT_AT] = *to;
+            unsafe { thread_set_state(thread, registers::KIND, all.as_ptr(), count) };
+         }
+      }
    }
 }
 
@@ -277,6 +310,16 @@ impl Writable {
       Ok(writable)
    }
 
+   pub fn with_others_still(&self, steps: &[(usize, usize)], write: impl FnOnce()) -> io::Result<()> {
+      let status = |status| io::Error::other(format!("task_threads returned {status}"));
+      let held = if self.paused.is_none() { Some(OthersPaused::pause().map_err(status)?) } else { None };
+      write();
+      if let Some(paused) = held.as_ref().or(self.paused.as_ref()) {
+         paused.move_on(steps);
+      }
+      Ok(())
+   }
+
    fn protect(&self, page: usize, allowed: c_int, write: bool) -> Result<(), Refusal> {
       const COPY: c_int = 0x10;
 
@@ -310,9 +353,10 @@ fn allowed_at(addr: usize) -> Option<c_int> {
    let (mut start, mut len, mut object) = (addr, 0, 0);
    let mut info = [0; INFO_LEN];
    let mut info_len = INFO_LEN as u32;
-   let status = unsafe {
+   let answer = unsafe {
+      let ourselves = mach_task_self_;
       vm_region_64(
-         mach_task_self_,
+         ourselves,
          &raw mut start,
          &raw mut len,
          BASIC_INFO,
@@ -321,7 +365,7 @@ fn allowed_at(addr: usize) -> Option<c_int> {
          &raw mut object,
       )
    };
-   (status == 0 && (start..start + len).contains(&addr)).then_some(info[0])
+   (answer == 0 && (start..start + len).contains(&addr)).then_some(info[0])
 }
 
 pub unsafe fn write_new_code(at: usize, code: &[u8]) {

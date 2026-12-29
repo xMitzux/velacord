@@ -10,8 +10,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Isa,
       Reg,
       RegSet,
@@ -27,11 +27,11 @@ const LEN: usize = 0x10;
 const LIST: usize = 0x18;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct SceneDraw {
-   pub draw:    usize,
-   pub entry:   usize,
+pub struct ScenePaint {
    pub quads:   usize,
    pub shadows: Option<usize>,
+   pub draw:    usize,
+   pub entry:   usize,
    #[serde(default)]
    pub clips:   Option<usize>,
    #[serde(default)]
@@ -46,15 +46,14 @@ pub struct SceneLayers {
    pub size: usize,
 }
 
-pub fn scene_draw(ix: &Index<'_>) -> Found<SceneDraw> {
-   match (ix.isa, ix.image.format) {
-      (Isa::Thumb2, _) => Err("scene draw locator requires x86-64 or arm64".to_owned()),
-      (_, Format::MachO) => drawn_by_metal(ix),
+pub fn scene_draw(ix: &CodeMap<'_>) -> Found<ScenePaint> {
+   match ix.image.format {
+      Format::MachO => drawn_by_metal(ix),
       _ => drawn_as_described(ix),
    }
 }
 
-fn drawn_by_metal(ix: &Index<'_>) -> Found<SceneDraw> {
+fn drawn_by_metal(ix: &CodeMap<'_>) -> Found<ScenePaint> {
    const DEPTH: usize = 3;
    let draw = ix
       .text_users(b"draw() called on headless renderer")
@@ -63,7 +62,7 @@ fn drawn_by_metal(ix: &Index<'_>) -> Found<SceneDraw> {
    let quads = drawing.iter().filter_map(|func| quads::offset(ix, func));
    let quads = quads.agreed("Scene::quads offset")?;
    confirm_quads(ix)?;
-   Ok(SceneDraw {
+   Ok(ScenePaint {
       draw: draw.start,
       entry: draw.start,
       quads,
@@ -73,7 +72,7 @@ fn drawn_by_metal(ix: &Index<'_>) -> Found<SceneDraw> {
    })
 }
 
-fn drawn_as_described(ix: &Index<'_>) -> Found<SceneDraw> {
+fn drawn_as_described(ix: &CodeMap<'_>) -> Found<ScenePaint> {
    let described = Described::find(ix)?;
    let quads = described.quads;
    let draw = described.formatter.callers().one("renderer draw")?;
@@ -98,7 +97,7 @@ fn drawn_as_described(ix: &Index<'_>) -> Found<SceneDraw> {
    } else {
       (draw.start, None)
    };
-   Ok(SceneDraw {
+   Ok(ScenePaint {
       draw: draw.start,
       entry,
       quads,
@@ -108,7 +107,7 @@ fn drawn_as_described(ix: &Index<'_>) -> Found<SceneDraw> {
    })
 }
 
-fn confirm_quads(ix: &Index<'_>) -> Found<()> {
+fn confirm_quads(ix: &CodeMap<'_>) -> Found<()> {
    if shaders::QUAD.is_confirmed(ix) {
       return Ok(());
    }
@@ -122,7 +121,7 @@ struct Described<'ix> {
 }
 
 impl<'ix> Described<'ix> {
-   fn find(ix: &'ix Index<'_>) -> Found<Self> {
+   fn find(ix: &'ix CodeMap<'_>) -> Found<Self> {
       const TEXT: &[u8] = b"scene too large:";
       const LONGEST: usize = 0x100;
       const COUNT: u8 = 0xC0;
@@ -164,19 +163,19 @@ impl<'ix> Described<'ix> {
    }
 }
 
-fn words_of(ix: &Index<'_>, funcs: &[Func<'_>], scene: Reg) -> HashSet<usize> {
+fn words_of(ix: &CodeMap<'_>, funcs: &[Func<'_>], scene: Reg) -> HashSet<usize> {
    let mut words = HashSet::new();
    for func in funcs {
       let body = Body::given(ix, func.steps(), &[(scene, 0)]);
       for (step, base) in body.steps.iter().zip(body.from_given()) {
          let read = step.op.loads().filter(|(_, from)| from.size == 8);
-         words.extend(read.filter_map(|(_, from)| usize::try_from(base? + from.offset).ok()));
+         words.extend(read.filter_map(|(_, from)| usize::try_from(base? + from.disp).ok()));
       }
    }
    words
 }
 
-fn layers(ix: &Index<'_>, draw: &Func<'_>, quads: usize) -> Option<SceneLayers> {
+fn layers(ix: &CodeMap<'_>, draw: &Func<'_>, quads: usize) -> Option<SceneLayers> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return None;
    }
@@ -211,7 +210,7 @@ fn layers_in(code: &[u8], ip: u64) -> Option<SceneLayers> {
    layers.settled().into_iter().lone()
 }
 
-fn outermost(ix: &Index<'_>, draw: Func<'_>, scene: Reg) -> usize {
+fn outermost(ix: &CodeMap<'_>, draw: Func<'_>, scene: Reg) -> usize {
    const CLIMBS: usize = 6;
    const MOST_ARGS: usize = 4;
    let hands_on = |caller: &Func<'_>, callee: usize| {
@@ -236,7 +235,7 @@ fn outermost(ix: &Index<'_>, draw: Func<'_>, scene: Reg) -> usize {
    entry.start
 }
 
-fn clips(ix: &Index<'_>, drawing: &[Func<'_>]) -> Option<usize> {
+fn clips(ix: &CodeMap<'_>, drawing: &[Func<'_>]) -> Option<usize> {
    const TRANSFORMS: u64 = 0x400;
    const CLIPS: u64 = 0x100;
    let uploads = drawing.iter().flat_map(Func::calls).settled();
@@ -261,7 +260,7 @@ fn clips(ix: &Index<'_>, drawing: &[Func<'_>]) -> Option<usize> {
    clips.settled().into_iter().lone()
 }
 
-fn capped_words(ix: &Index<'_>, steps: &[Step], arg: Reg) -> Vec<(usize, Option<u64>)> {
+fn capped_words(ix: &CodeMap<'_>, steps: &[Step], arg: Reg) -> Vec<(usize, Option<u64>)> {
    const NEAR: usize = 2;
    let held = RegSet::along(ix.isa, steps, arg);
    let words = steps.iter().zip(held).enumerate();

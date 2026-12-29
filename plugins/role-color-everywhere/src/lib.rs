@@ -4,41 +4,31 @@ use std::{
       HashMap,
       HashSet,
    },
+   slice,
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      defer,
-      now,
-      sleep,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::{
-      Cell,
-      sql,
-   },
-   ui::{
-      Decorator,
-      Piece,
-      Rendered,
-      current_place,
-      decorate,
-      place_moved,
-   },
-};
 use velacord_sdk::{
-   Decoration,
-   Event,
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   screen,
 };
 
 const WATCH_MS: u32 = 500;
@@ -51,20 +41,20 @@ const VOICE_STATE: &str = "VOICE_STATE_UPDATE";
 const MEMBER_LIST: &str = "GUILD_MEMBER_LIST_UPDATE";
 const MEMBERS_CHUNK: &str = "GUILD_MEMBERS_CHUNK";
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "chatMentions",
       title = "Voice channels and mentions",
-      description = "Show role colors in voice channels and on mentions in chat. A mention you are still typing keeps its normal color",
-      default = true
+      about = "Show role colors in voice channels and on mentions in chat. A mention you are still typing keeps its normal color",
+      usual = true
    )]
    chat_mentions: bool,
-   #[setting(
+   #[option(
       key = "memberList",
       title = "Member list role headers",
-      description = "Show role colors in member list role headers",
-      default = true
+      about = "Show role colors in member list role headers",
+      usual = true
    )]
    member_list:   bool,
 }
@@ -110,8 +100,8 @@ struct State {
    queued:    HashSet<(u64, u64)>,
    guild:     Option<u64>,
    watching:  bool,
-   decorator: Option<Decorator>,
-   hooks:     Vec<Subscription>,
+   decorator: Option<Marker>,
+   hooks:     Vec<Listener>,
 }
 
 impl State {
@@ -121,7 +111,13 @@ impl State {
          .filter(|id| **id != guild)
          .filter_map(|id| Some((id, self.roles.get(id)?)))
          .filter(|(_, role)| role.guild == guild && role.color != 0)
-         .max_by(|left, right| left.1.position.cmp(&right.1.position).then(right.0.cmp(left.0)))
+         .max_by(|left, right| {
+            left
+               .1
+               .position
+               .cmp(&right.1.position)
+               .then(right.0.cmp(left.0))
+         })
          .map(|(_, role)| {
             Found {
                color: Some(role.color),
@@ -206,7 +202,7 @@ fn switches() -> (bool, bool) {
 fn invalidate(user: Option<u64>) {
    STATE.with_borrow(|state| {
       if let Some(decorator) = &state.decorator {
-         decorator.invalidate(user);
+         decorator.refresh(user);
       }
    });
 }
@@ -214,29 +210,29 @@ fn invalidate(user: Option<u64>) {
 fn text_of(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
 }
 
-async fn row(table: &str, key: String) -> Option<Value> {
-   let rows = sql(format!("SELECT CAST(v AS TEXT) FROM {table} WHERE k = ? LIMIT 1"), vec![key])
-      .await
-      .ok()?;
-   Value::parse(&text_of(rows.rows.first()?.first())?)
+async fn row(table: &str, key: String) -> Option<Tree> {
+   let rows = past::ask(
+      format!("SELECT CAST(v AS TEXT) FROM {table} WHERE k = ? LIMIT 1"),
+      vec![key],
+   )
+   .await
+   .ok()?;
+   Tree::parse(&text_of(rows.rows.first()?.first())?)
 }
 
-fn id_of(value: &Value) -> Option<u64> {
-   value.unsigned().or_else(|| value.text()?.parse().ok())
+fn id_of(value: &Tree) -> Option<u64> {
+   value.as_id().or_else(|| value.as_text()?.parse().ok())
 }
 
-fn role_color(role: &Value) -> u32 {
-   let direct = role.get("color").and_then(|color| color.unsigned());
-   let nested = role
-      .get("colors")
-      .and_then(|colors| colors.get("primary_color"))
-      .and_then(|color| color.unsigned());
+fn role_color(role: &Tree) -> u32 {
+   let direct = role.id("color");
+   let nested = role.id("colors/primary_color");
    direct
       .filter(|color| *color != 0)
       .or(nested)
@@ -244,53 +240,70 @@ fn role_color(role: &Value) -> u32 {
       .unwrap_or(0)
 }
 
-fn role_extra(role: &Value) -> Vec<u32> {
-   let Some(colors) = role.get("colors") else {
+fn role_extra(role: &Tree) -> Vec<u32> {
+   let Some(colors) = role.at("colors") else {
       return Vec::new();
    };
    ["secondary_color", "tertiary_color"]
       .iter()
-      .filter_map(|key| colors.get(key).and_then(|color| color.unsigned()))
+      .filter_map(|key| colors.field(key).and_then(|color| color.as_id()))
       .filter_map(|color| u32::try_from(color).ok())
       .collect()
 }
 
-fn parse_role(guild: u64, role: &Value) -> Option<(u64, Role)> {
-   let id = role.get("id").as_ref().and_then(id_of)?;
+fn parse_role(guild: u64, role: &Tree) -> Option<(u64, Role)> {
+   let id = role.at("id").as_ref().and_then(id_of)?;
    Some((id, Role {
       guild,
-      position: role.get("position").and_then(|position| position.integer()).unwrap_or(0),
+      position: role.whole("position").unwrap_or(0),
       color: role_color(role),
       extra: role_extra(role),
    }))
 }
 
-fn held_roles(member: &Value) -> Option<Vec<u64>> {
-   Some(member.get("roles")?.items().iter().filter_map(id_of).collect())
+fn held_roles(member: &Tree) -> Option<Vec<u64>> {
+   Some(
+      member
+         .at("roles")?
+         .items()
+         .iter()
+         .filter_map(id_of)
+         .collect(),
+   )
 }
 
-fn user_of(member: &Value) -> Option<u64> {
-   id_of(&member.get("user")?.get("id")?)
+fn user_of(member: &Tree) -> Option<u64> {
+   id_of(&member.at("user")?.at("id")?)
 }
 
-fn guild_of(json: &Value) -> Option<u64> {
-   id_of(&json.get("guild_id")?)
+fn guild_of(json: &Tree) -> Option<u64> {
+   id_of(&json.at("guild_id")?)
 }
 
 async fn all_roles() -> Option<HashMap<u64, Role>> {
-   let rows = sql("SELECT k, CAST(v AS TEXT) FROM guilds".to_owned(), Vec::new()).await.ok()?;
+   let rows = past::ask(
+      "SELECT k, CAST(v AS TEXT) FROM guilds".to_owned(),
+      Vec::new(),
+   )
+   .await
+   .ok()?;
    let mut found = HashMap::new();
    for row in &rows.rows {
       let Some(guild) = text_of(row.first()).and_then(|key| key.trim().parse::<u64>().ok()) else {
          continue;
       };
-      let Some(server) = text_of(row.get(1)).as_deref().and_then(Value::parse) else {
+      let Some(server) = text_of(row.get(1)).as_deref().and_then(Tree::parse) else {
          continue;
       };
-      let Some(roles) = server.get("roles") else {
+      let Some(roles) = server.at("roles") else {
          continue;
       };
-      found.extend(roles.items().iter().filter_map(|role| parse_role(guild, role)));
+      found.extend(
+         roles
+            .items()
+            .iter()
+            .filter_map(|role| parse_role(guild, role)),
+      );
    }
    Some(found)
 }
@@ -304,20 +317,22 @@ async fn load(guild: u64, user: u64) -> bool {
       match state.held.get(&at).cloned().or(saved) {
          Some(held) => state.learn(guild, user, held),
          None => {
-            state.missing.insert(at, now());
+            state.missing.insert(at, app::clock());
             false
          },
       }
    })
 }
 
-fn learn_members(guild: u64, members: &[Value]) {
+fn learn_members(guild: u64, members: &[Tree]) {
    let changed = STATE.with_borrow_mut(|state| {
       members
          .iter()
          .filter_map(|member| {
             let user = user_of(member)?;
-            state.learn(guild, user, held_roles(member)?).then_some(user)
+            state
+               .learn(guild, user, held_roles(member)?)
+               .then_some(user)
          })
          .collect::<Vec<_>>()
    });
@@ -326,11 +341,16 @@ fn learn_members(guild: u64, members: &[Value]) {
    }
 }
 
-fn listed_members(json: &Value) -> Vec<Value> {
+fn listed_members(json: &Tree) -> Vec<Tree> {
    let mut members = Vec::new();
-   for op in json.get("ops").map(|ops| ops.items()).unwrap_or_default() {
-      let many = op.get("items").map(|items| items.items()).unwrap_or_default();
-      members.extend(many.iter().chain(op.get("item").as_ref()).filter_map(|item| item.get("member")));
+   for op in json.list("ops") {
+      let many = op.list("items");
+      members.extend(
+         many
+            .iter()
+            .chain(op.at("item").as_ref())
+            .filter_map(|item| item.at("member")),
+      );
    }
    members
 }
@@ -338,9 +358,7 @@ fn listed_members(json: &Value) -> Vec<Value> {
 struct RoleColorEverywhere;
 
 #[velacord_sdk::plugin(
-   min_velacord: "2026.12.23.1200",
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Shows role colors for people in voice channels, on mentions in chat and on role headers in the member list (Windows and Linux)",
    version: "1.0.6",
@@ -348,12 +366,8 @@ struct RoleColorEverywhere;
    enabled: false,
 )]
 impl Plugin for RoleColorEverywhere {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for (hook, event) in [
          (Hook::Member, Event::GuildMemberUpdate.name()),
@@ -367,23 +381,27 @@ impl Plugin for RoleColorEverywhere {
          (Hook::Server, Event::GuildCreate.name()),
          (Hook::Ready, Event::Ready.name()),
       ] {
-         match subscribe(hook.into(), event, all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Info, &format!("role-color-everywhere: {event} is not tracked: {err:?}")),
+            Err(err) => {
+               app::note(&format!(
+                  "role-color-everywhere: {event} is not tracked: {err:?}"
+               ))
+            },
          }
       }
       let decorator =
-         decorate(Hook::Mention.into(), Decoration::MentionName.name(), 0).map_err(|err| err.name().to_owned())?;
+         marks::add(Hook::Mention, Place::MentionName, 0).map_err(|err| err.name().to_owned())?;
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.decorator = Some(decorator);
       });
-      defer(Hook::Roles.into(), 0);
-      defer(Hook::Watch.into(), 0);
+      app::later(Hook::Roles, 0);
+      app::later(Hook::Watch, 0);
       Ok(())
    }
 
-   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+   fn draw(_tag: Hook, id: u64) -> Option<Drawing> {
       let (mentions, groups) = switches();
       if !mentions && !groups {
          return None;
@@ -399,31 +417,35 @@ impl Plugin for RoleColorEverywhere {
          if let Some(found) = state.colors.get(&at) {
             return found.color.map(|color| (color, found.extra.clone()));
          }
-         if state.missing.get(&at).is_some_and(|since| now().saturating_sub(*since) < MISSING_RETRY_MS) {
+         if state
+            .missing
+            .get(&at)
+            .is_some_and(|since| app::clock().saturating_sub(*since) < MISSING_RETRY_MS)
+         {
             return None;
          }
          if state.queued.insert(at) {
             state.pending.push(at);
-            defer(Hook::Load.into(), id);
+            app::later(Hook::Load, id);
          }
          None
       })?;
-      Some(Rendered {
+      Some(Drawing {
          pieces: extra
             .into_iter()
             .map(|stop| {
                Piece {
-                  text:  String::new(),
-                  color: Some(OPAQUE | stop),
-                  icons: Vec::new(),
+                  text:    String::new(),
+                  color:   Some(OPAQUE | stop),
+                  symbols: Vec::new(),
                }
             })
             .collect(),
-         tint:   Some(OPAQUE | color),
+         wash:   Some(OPAQUE | color),
       })
    }
 
-   async fn deferred(tag: Hook, wait: u64) {
+   async fn later(tag: Hook, wait: u64) {
       match tag {
          Hook::Load => {
             let batch = STATE.with_borrow_mut(|state| std::mem::take(&mut state.pending));
@@ -435,10 +457,10 @@ impl Plugin for RoleColorEverywhere {
          },
          Hook::Roles => {
             if wait > 0 {
-               sleep(SETTLE_MS).await;
+               app::sleep(SETTLE_MS).await;
             }
             let Some(saved) = all_roles().await else {
-               write(Level::Warn, "role-color-everywhere: reading the roles failed");
+               app::warn("role-color-everywhere: reading the roles failed");
                return;
             };
             STATE.with_borrow_mut(|state| {
@@ -464,7 +486,7 @@ impl Plugin for RoleColorEverywhere {
                return;
             }
             loop {
-               let guild = current_place().guild;
+               let guild = screen::here().guild;
                let moved = STATE.with_borrow_mut(|state| {
                   let moved = state.guild != guild;
                   state.guild = guild;
@@ -473,25 +495,25 @@ impl Plugin for RoleColorEverywhere {
                if moved {
                   invalidate(None);
                }
-               place_moved(WATCH_MS).await;
+               screen::moved(WATCH_MS).await;
             }
          },
          _ => {},
       }
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       let changed = match tag {
          Hook::Member => {
             if let Some(guild) = guild_of(&json) {
-               learn_members(guild, &[json]);
+               learn_members(guild, slice::from_ref(&payload.data));
             }
             return;
          },
          Hook::Members => {
             if let Some(guild) = guild_of(&json) {
-               learn_members(guild, &json.get("members").map(|list| list.items()).unwrap_or_default());
+               learn_members(guild, &json.list("members"));
             }
             return;
          },
@@ -502,30 +524,30 @@ impl Plugin for RoleColorEverywhere {
             return;
          },
          Hook::Voice => {
-            if let (Some(guild), Some(member)) = (guild_of(&json), json.get("member")) {
+            if let (Some(guild), Some(member)) = (guild_of(&json), json.at("member")) {
                learn_members(guild, &[member]);
             }
             return;
          },
          Hook::RoleSaved => {
-            let role = guild_of(&json).and_then(|guild| parse_role(guild, &json.get("role")?));
+            let role = guild_of(&json).and_then(|guild| parse_role(guild, &json.at("role")?));
             let Some((id, role)) = role else {
                return;
             };
             STATE.with_borrow_mut(|state| state.save_role(id, role))
          },
          Hook::RoleDelete => {
-            let Some(id) = json.get("role_id").as_ref().and_then(id_of) else {
+            let Some(id) = json.at("role_id").as_ref().and_then(id_of) else {
                return;
             };
             STATE.with_borrow_mut(|state| state.drop_role(id))
          },
          Hook::Server => {
-            let Some(guild) = json.get("id").as_ref().and_then(id_of) else {
+            let Some(guild) = json.at("id").as_ref().and_then(id_of) else {
                return;
             };
             if !STATE.with_borrow(|state| state.roles.values().any(|role| role.guild == guild)) {
-               defer(Hook::Roles.into(), 1);
+               app::later(Hook::Roles, 1);
             }
             return;
          },
@@ -534,7 +556,7 @@ impl Plugin for RoleColorEverywhere {
                state.held.clear();
                state.changed.clear();
             });
-            defer(Hook::Roles.into(), 1);
+            app::later(Hook::Roles, 1);
             return;
          },
          _ => return,
@@ -544,11 +566,11 @@ impl Plugin for RoleColorEverywhere {
       }
    }
 
-   async fn account_switched(_user: u64) {
-      defer(Hook::Roles.into(), 0);
+   async fn account(_user: u64) {
+      app::later(Hook::Roles, 0);
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       SWITCHES.set(Some((options.chat_mentions, options.member_list)));
       invalidate(None);
    }

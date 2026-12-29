@@ -27,8 +27,8 @@ use std::{
 };
 
 use phoenix_runtime::{
+   Denied,
    MemoryUse,
-   UiRefusal,
 };
 
 use super::proc;
@@ -124,7 +124,7 @@ unsafe extern "C" {
 }
 
 #[expect(clippy::unnecessary_wraps, reason = "the other systems can refuse")]
-pub fn trim_memory() -> Result<(), UiRefusal> {
+pub fn trim_memory() -> Result<(), Denied> {
    unsafe { malloc_trim(0) };
    Ok(())
 }
@@ -247,7 +247,10 @@ impl Screen {
          let present = libc::dlsym(saver, c"XScreenSaverQueryExtension".as_ptr());
          let alloc = libc::dlsym(saver, c"XScreenSaverAllocInfo".as_ptr());
          let query = libc::dlsym(saver, c"XScreenSaverQueryInfo".as_ptr());
-         if [open, root, close, present, alloc, query].iter().any(|found| found.is_null()) {
+         if [open, root, close, present, alloc, query]
+            .iter()
+            .any(|found| found.is_null())
+         {
             return None;
          }
          let open: unsafe extern "C" fn(*const c_char) -> Display = std::mem::transmute(open);
@@ -284,8 +287,6 @@ impl Screen {
    }
 
    fn idle(&self) -> Option<u64> {
-      unsafe {
-         ((self.query)(self.display, self.root, self.info) != 0).then(|| (*self.info).idle)
-      }
+      unsafe { ((self.query)(self.display, self.root, self.info) != 0).then(|| (*self.info).idle) }
    }
 }

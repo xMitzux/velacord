@@ -1,43 +1,34 @@
 mod clock;
 mod history;
-mod kit;
 mod media;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
 use media::{
    Item,
    Sort,
 };
-use velacord::plugin::{
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   navigation::open_message,
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      ButtonStyle,
+use velacord_sdk::{
+   Icon,
+   Spot,
+   Tree,
+   app,
+   build,
+   menus::{
+      self,
       Choice,
-      MenuAction,
-      MenuTarget,
-      Mounted,
-      Node,
-      Space,
-      TextStyle,
-      add_menu_action,
-      copy,
-      current_place,
-      open_page,
-      open_url,
-      toast,
+      On,
+      Row,
    },
+   screen,
+   travel,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
+      Node,
+      Touch,
+   },
+   wording,
 };
 
 const PLUGIN: &str = "shared-by";
@@ -62,7 +53,7 @@ struct Entry {
 }
 
 struct Shown {
-   _mounted: Mounted,
+   _mounted: screen::Shown,
    _root:    Node,
    entries:  Vec<Entry>,
    links:    usize,
@@ -70,7 +61,7 @@ struct Shown {
 }
 
 thread_local! {
-   static MENU_ROW: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static MENU_ROW: RefCell<Option<menus::Entry>> = const { RefCell::new(None) };
    static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
    static BUSY: RefCell<bool> = const { RefCell::new(false) };
 }
@@ -79,7 +70,9 @@ fn trim_link(raw: &str) -> &str {
    let mut link = raw;
    loop {
       let before = link.len();
-      link = link.trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_', '~', '|', '`', '\'', '"', '>']);
+      link = link.trim_end_matches([
+         '.', ',', ';', ':', '!', '?', '*', '_', '~', '|', '`', '\'', '"', '>',
+      ]);
       if link.ends_with(')') && link.matches('(').count() < link.matches(')').count() {
          link = &link[..link.len() - 1];
       }
@@ -92,7 +85,11 @@ fn trim_link(raw: &str) -> &str {
 fn links_in(text: &str) -> Vec<String> {
    let mut found = Vec::new();
    let mut rest = text;
-   while let Some(start) = ["https://", "http://"].iter().filter_map(|scheme| rest.find(scheme)).min() {
+   while let Some(start) = ["https://", "http://"]
+      .iter()
+      .filter_map(|scheme| rest.find(scheme))
+      .min()
+   {
       let tail = &rest[start..];
       let end = tail
          .find(|letter: char| letter.is_whitespace() || matches!(letter, '<' | '"' | ']'))
@@ -117,11 +114,16 @@ fn site_of(link: &str) -> String {
       .to_ascii_lowercase()
 }
 
-fn channel_of(message: &Value) -> u64 {
-   history::id_of(message.get("channel_id")).unwrap_or(0)
+fn channel_of(message: &Tree) -> u64 {
+   history::id_of(message.at("channel_id")).unwrap_or(0)
 }
 
-fn collect(messages: &[Value], pictures: &mut Vec<Entry>, files: &mut Vec<Entry>, links: &mut Vec<Entry>) {
+fn collect(
+   messages: &[Tree],
+   pictures: &mut Vec<Entry>,
+   files: &mut Vec<Entry>,
+   links: &mut Vec<Entry>,
+) {
    for message in messages {
       let channel = channel_of(message);
       let Some(id) = history::message_id(message) else {
@@ -157,7 +159,11 @@ fn collect(messages: &[Value], pictures: &mut Vec<Entry>, files: &mut Vec<Entry>
                picture: Some((shown, width, height)),
             });
          } else if !item.embedded {
-            let size = if size > 0 { kit::size(size) } else { String::new() };
+            let size = if size > 0 {
+               wording::size(size)
+            } else {
+               String::new()
+            };
             files.push(Entry {
                label: name,
                detail: [sort.label().to_owned(), size, when.clone()]
@@ -172,16 +178,19 @@ fn collect(messages: &[Value], pictures: &mut Vec<Entry>, files: &mut Vec<Entry>
             });
          }
       }
-      let content = message.get("content").and_then(|content| content.text()).unwrap_or_default();
+      let content = message.text("content").unwrap_or_default();
       for link in links_in(&content) {
          if links.len() >= MOST_LINKS || links.iter().any(|known| known.url == link) {
             continue;
          }
-         if items.iter().any(|item| item.sort.visual() && item.url == link) {
+         if items
+            .iter()
+            .any(|item| item.sort.visual() && item.url == link)
+         {
             continue;
          }
          links.push(Entry {
-            label: kit::clip(&link, LONGEST_LINK),
+            label: wording::clip(&link, LONGEST_LINK),
             detail: format!("{} · {when}", site_of(&link)),
             url: link,
             message: id,
@@ -193,82 +202,120 @@ fn collect(messages: &[Value], pictures: &mut Vec<Entry>, files: &mut Vec<Entry>
 }
 
 fn list_row(index: usize, entry: &Entry) -> Option<Node> {
-   let line = kit::row(0, Space::Sm)?;
-   let words = kit::column(0, Space::Xs)?;
-   kit::add(&words, kit::text(&entry.label, TextStyle::Body));
-   kit::add(&words, kit::text(&entry.detail, TextStyle::Muted));
-   line.insert(&words, None);
+   let line = build::row(0, Gap::Small)?;
+   let words = build::column(0, Gap::Tiny)?;
+   build::add(&words, build::text(&entry.label, Lettering::Normal));
+   build::add(&words, build::text(&entry.detail, Lettering::Quiet));
+   line.put(&words, None);
    let offset = u32::try_from(index).ok()?;
-   kit::add(&line, kit::button(OPEN_BASE + offset, "Open", ButtonStyle::Ghost));
-   kit::add(&line, kit::button(JUMP_BASE + offset, "Go to message", ButtonStyle::Ghost));
-   kit::add(&line, kit::icon_button(COPY_BASE + offset, "Copy link", "Link"));
+   build::add(
+      &line,
+      build::button(OPEN_BASE + offset, "Open", ButtonLook::Bare),
+   );
+   build::add(
+      &line,
+      build::button(JUMP_BASE + offset, "Go to message", ButtonLook::Bare),
+   );
+   build::add(
+      &line,
+      build::symbol(COPY_BASE + offset, "Copy link", "Link"),
+   );
    Some(line)
 }
 
 fn picture_tile(index: usize, entry: &Entry) -> Option<Node> {
-   let cell = kit::column(0, Space::Xs)?;
+   let cell = build::column(0, Gap::Tiny)?;
    let (preview, width, height) = entry.picture.clone()?;
-   let (width, height) = kit::fit(width, height, 200, 150);
-   kit::add(&cell, kit::image(&media::sized(&preview, width, height), width, height));
-   kit::add(&cell, kit::text(&entry.detail, TextStyle::Muted));
-   let tools = kit::row(0, Space::Xs)?;
+   let (width, height) = build::fit(width, height, 200, 150);
+   build::add(
+      &cell,
+      build::picture(&media::sized(&preview, width, height), width, height),
+   );
+   build::add(&cell, build::text(&entry.detail, Lettering::Quiet));
+   let tools = build::row(0, Gap::Tiny)?;
    let offset = u32::try_from(index).ok()?;
-   kit::add(&tools, kit::button(OPEN_BASE + offset, "Open", ButtonStyle::Ghost));
-   kit::add(&tools, kit::button(JUMP_BASE + offset, "Go to message", ButtonStyle::Ghost));
-   cell.insert(&tools, None);
+   build::add(
+      &tools,
+      build::button(OPEN_BASE + offset, "Open", ButtonLook::Bare),
+   );
+   build::add(
+      &tools,
+      build::button(JUMP_BASE + offset, "Go to message", ButtonLook::Bare),
+   );
+   cell.put(&tools, None);
    Some(cell)
 }
 
-fn build(title: &str, pictures: &[Entry], files: &[Entry], links: &[Entry]) -> Option<(Node, Mounted)> {
-   let root = kit::column(PAGE_ROOT, Space::Md)?;
-   let body = kit::scroll()?;
-   let column = kit::column(0, Space::Md)?;
-   let stats = kit::row(0, Space::Sm)?;
-   kit::add(&stats, kit::stat("Pictures", &pictures.len().to_string(), None, None));
-   kit::add(&stats, kit::stat("Files", &files.len().to_string(), None, None));
-   kit::add(&stats, kit::stat("Links", &links.len().to_string(), None, None));
-   kit::add(&column, Some(stats));
-   kit::add(
+fn build(
+   title: &str,
+   pictures: &[Entry],
+   files: &[Entry],
+   links: &[Entry],
+) -> Option<(Node, screen::Shown)> {
+   let root = build::column(PAGE_ROOT, Gap::Medium)?;
+   let body = build::scroll()?;
+   let column = build::column(0, Gap::Medium)?;
+   let stats = build::row(0, Gap::Small)?;
+   build::add(
+      &stats,
+      build::stat("Pictures", &pictures.len().to_string(), None, None),
+   );
+   build::add(
+      &stats,
+      build::stat("Files", &files.len().to_string(), None, None),
+   );
+   build::add(
+      &stats,
+      build::stat("Links", &links.len().to_string(), None, None),
+   );
+   build::add(&column, Some(stats));
+   build::add(
       &column,
-      kit::text("Found with Discord search, newest first. Very old posts may be missing.", TextStyle::Muted),
+      build::text(
+         "Found with Discord search, newest first. Very old posts may be missing.",
+         Lettering::Quiet,
+      ),
    );
    let mut index = 0;
    if !links.is_empty() {
-      let card = kit::card(Some("Links"), None)?;
-      kit::add(&card, kit::button(COPY_LINKS, "Copy all links", ButtonStyle::Secondary));
+      let card = build::card(Some("Links"), None)?;
+      build::add(
+         &card,
+         build::button(COPY_LINKS, "Copy all links", ButtonLook::Second),
+      );
       for entry in links {
-         kit::add(&card, list_row(index, entry));
+         build::add(&card, list_row(index, entry));
          index += 1;
       }
-      column.insert(&card, None);
+      column.put(&card, None);
    }
    if !files.is_empty() {
-      let card = kit::card(Some("Files"), None)?;
+      let card = build::card(Some("Files"), None)?;
       for entry in files {
-         kit::add(&card, list_row(index, entry));
+         build::add(&card, list_row(index, entry));
          index += 1;
       }
-      column.insert(&card, None);
+      column.put(&card, None);
    }
    if !pictures.is_empty() {
-      let card = kit::card(Some("Pictures"), None)?;
-      let grid = kit::grid(3)?;
+      let card = build::card(Some("Pictures"), None)?;
+      let grid = build::grid(3)?;
       for entry in pictures {
-         kit::add(&grid, picture_tile(index, entry));
+         build::add(&grid, picture_tile(index, entry));
          index += 1;
       }
-      card.insert(&grid, None);
-      column.insert(&card, None);
+      card.put(&grid, None);
+      column.put(&card, None);
    }
-   body.insert(&column, None);
-   root.insert(&body, None);
-   let mounted = open_page(title, &root)
-      .inspect_err(|err| write(Level::Warn, &format!("{PLUGIN}: page: {}", err.name())))
+   body.put(&column, None);
+   root.put(&body, None);
+   let mounted = screen::open_page(title, &root)
+      .inspect_err(|err| app::warn(&format!("{PLUGIN}: page: {}", err.name())))
       .ok()?;
    Some((root, mounted))
 }
 
-fn display_name(user: u64, found: &[Value]) -> String {
+fn display_name(user: u64, found: &[Tree]) -> String {
    found
       .iter()
       .find(|message| history::author_id(message) == Some(user))
@@ -276,22 +323,36 @@ fn display_name(user: u64, found: &[Value]) -> String {
       .unwrap_or_else(|| "This person".to_owned())
 }
 
-async fn show(user: u64, place: Place) {
+async fn show(user: u64, place: Spot) {
    let Some(channel) = place.channel else {
-      toast("Open a server or chat first");
+      screen::toast("Open a server or chat first");
       return;
    };
    if BUSY.replace(true) {
-      toast("Still searching, one moment");
+      screen::toast("Still searching, one moment");
       return;
    }
-   toast("Searching what they shared…");
-   let with_links = history::search(PLUGIN, place.guild, channel, &format!("author_id={user}&has=link"), PAGES).await;
-   let with_files = history::search(PLUGIN, place.guild, channel, &format!("author_id={user}&has=file"), PAGES).await;
+   screen::toast("Searching what they shared…");
+   let with_links = history::search(
+      PLUGIN,
+      place.guild,
+      channel,
+      &format!("author_id={user}&has=link"),
+      PAGES,
+   )
+   .await;
+   let with_files = history::search(
+      PLUGIN,
+      place.guild,
+      channel,
+      &format!("author_id={user}&has=file"),
+      PAGES,
+   )
+   .await;
    BUSY.set(false);
    let (with_links, with_files) = match (with_links, with_files) {
       (Err(failure), Err(_)) => {
-         toast(failure.sentence());
+         screen::toast(failure.sentence());
          return;
       },
       (links, files) => (links.unwrap_or_default(), files.unwrap_or_default()),
@@ -306,9 +367,13 @@ async fn show(user: u64, place: Place) {
    all.sort_by_key(|message| std::cmp::Reverse(history::message_id(message).unwrap_or(0)));
    let (mut pictures, mut files, mut links) = (Vec::new(), Vec::new(), Vec::new());
    collect(&all, &mut pictures, &mut files, &mut links);
-   let scope = if place.guild.is_some() { "this server" } else { "this chat" };
+   let scope = if place.guild.is_some() {
+      "this server"
+   } else {
+      "this chat"
+   };
    if pictures.is_empty() && files.is_empty() && links.is_empty() {
-      toast(&format!("Nothing shared by them found in {scope}"));
+      screen::toast(&format!("Nothing shared by them found in {scope}"));
       return;
    }
    let name = display_name(user, &all);
@@ -318,21 +383,26 @@ async fn show(user: u64, place: Place) {
    entries.extend(files.iter().cloned());
    entries.extend(pictures.iter().cloned());
    match build(&title, &pictures, &files, &links) {
-      Some((root, mounted)) => SHOWN.set(Some(Shown {
-         _mounted: mounted,
-         _root: root,
-         entries,
-         links: links.len(),
-         guild: place.guild,
-      })),
-      None => toast("The page could not be opened"),
+      Some((root, mounted)) => {
+         SHOWN.set(Some(Shown {
+            _mounted: mounted,
+            _root: root,
+            entries,
+            links: links.len(),
+            guild: place.guild,
+         }))
+      },
+      None => screen::toast("The page could not be opened"),
    }
 }
 
 fn picked(tag: u32, base: u32) -> Option<(Entry, Option<u64>)> {
    SHOWN.with_borrow(|shown| {
       let shown = shown.as_ref()?;
-      let entry = shown.entries.get(usize::try_from(tag - base).ok()?)?.clone();
+      let entry = shown
+         .entries
+         .get(usize::try_from(tag - base).ok()?)?
+         .clone();
       Some((entry, shown.guild))
    })
 }
@@ -340,7 +410,6 @@ fn picked(tag: u32, base: u32) -> Option<(Entry, Option<u64>)> {
 struct SharedBy;
 
 #[velacord_sdk::plugin(
-   grants: [discord_read, navigation],
    description: "Adds a Shared by them row to people's menu that lists the links, files and pictures they posted in the server or chat you have open",
    warning: "Opens the link you click in your browser",
    version: "1.0.2",
@@ -348,29 +417,29 @@ struct SharedBy;
    enabled: false,
 )]
 impl Plugin for SharedBy {
-   async fn init() -> Result<(), String> {
-      let row = add_menu_action(MENU, MenuTarget::User, &MenuAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let row = menus::add(MENU, On::Person, &Row {
+         face:       Choice {
             label:  "Shared by them".to_owned(),
-            icon:   Some(Icon::Mana("Attachment".to_owned())),
+            icon:   Some(Icon::Named("Attachment".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: false,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: false,
+         children:   Vec::new(),
       })
       .map_err(|err| format!("no menu row: {}", err.name()))?;
       MENU_ROW.set(Some(row));
       Ok(())
    }
 
-   async fn menu_action(_tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
-      show(id, current_place()).await;
+   async fn row_chosen(_tag: u32, _child: Option<u32>, _target: On, id: u64) {
+      show(id, screen::here()).await;
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
-      if !matches!(event, Event::Press) {
-         if tag == PAGE_ROOT && matches!(event, Event::Dismissed) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
+      if !matches!(event, Touch::Pressed) {
+         if tag == PAGE_ROOT && matches!(event, Touch::Closed) {
             SHOWN.set(None);
          }
          return;
@@ -389,35 +458,46 @@ impl Plugin for SharedBy {
             });
             match links {
                Some(links) if !links.is_empty() => {
-                  copy(&links.join("\n"));
-                  toast(&format!("Copied {}", kit::count(links.len(), "link", "links")));
+                  screen::copy(&links.join("\n"));
+                  screen::toast(&format!(
+                     "Copied {}",
+                     wording::count(links.len(), "link", "links")
+                  ));
                },
-               Some(_) => toast("There are no links on this page"),
-               None => toast("The page is no longer open"),
+               Some(_) => screen::toast("There are no links on this page"),
+               None => screen::toast("The page is no longer open"),
             }
          },
-         tag if tag >= COPY_BASE => match picked(tag, COPY_BASE) {
-            Some((entry, _)) => {
-               copy(&entry.url);
-               toast("Link copied");
-            },
-            None => toast("That entry is no longer listed"),
+         tag if tag >= COPY_BASE => {
+            match picked(tag, COPY_BASE) {
+               Some((entry, _)) => {
+                  screen::copy(&entry.url);
+                  screen::toast("Link copied");
+               },
+               None => screen::toast("That entry is no longer listed"),
+            }
          },
-         tag if tag >= JUMP_BASE => match picked(tag, JUMP_BASE) {
-            Some((entry, guild)) => {
-               if entry.channel == 0 || open_message(guild, entry.channel, entry.message).is_err() {
-                  toast("Couldn't jump to that message");
-               }
-            },
-            None => toast("That entry is no longer listed"),
+         tag if tag >= JUMP_BASE => {
+            match picked(tag, JUMP_BASE) {
+               Some((entry, guild)) => {
+                  if entry.channel == 0
+                     || travel::to_message(guild, entry.channel, entry.message).is_err()
+                  {
+                     screen::toast("Couldn't jump to that message");
+                  }
+               },
+               None => screen::toast("That entry is no longer listed"),
+            }
          },
-         tag if tag >= OPEN_BASE => match picked(tag, OPEN_BASE) {
-            Some((entry, _)) => {
-               if open_url(&entry.url).is_err() {
-                  toast("Couldn't open that link");
-               }
-            },
-            None => toast("That entry is no longer listed"),
+         tag if tag >= OPEN_BASE => {
+            match picked(tag, OPEN_BASE) {
+               Some((entry, _)) => {
+                  if screen::open_link(&entry.url).is_err() {
+                     screen::toast("Couldn't open that link");
+                  }
+               },
+               None => screen::toast("That entry is no longer listed"),
+            }
          },
          _ => {},
       }

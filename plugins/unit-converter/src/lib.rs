@@ -1,21 +1,24 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   entities::Message,
-   types::Icon,
-   ui::{
-      Action,
-      Choice,
-      Decorator,
-      MessageAction,
+use velacord_sdk::{
+   Icon,
+   Message,
+   marks::{
+      self,
+      Drawing,
+      Marker,
       Piece,
-      Rendered,
-      add_message_action,
-      decorate,
-      toast,
+      Place,
    },
+   menus::{
+      self,
+      Choice,
+      Entry,
+      Menu,
+      Row,
+   },
+   screen,
 };
-use velacord_sdk::Decoration;
 
 const KEPT_NOTES: usize = 256;
 const MUTED: u32 = 0xFF94_9BA4;
@@ -135,8 +138,8 @@ struct Note {
 #[derive(Default)]
 struct State {
    notes:     Vec<Note>,
-   decorator: Option<Decorator>,
-   action:    Option<Action>,
+   decorator: Option<Marker>,
+   action:    Option<Entry>,
 }
 
 thread_local! {
@@ -146,7 +149,11 @@ thread_local! {
 fn number_text(value: f64) -> String {
    let rounded = format!("{value:.2}");
    let trimmed = rounded.trim_end_matches('0').trim_end_matches('.');
-   if trimmed == "-0" { "0".to_owned() } else { trimmed.to_owned() }
+   if trimmed == "-0" {
+      "0".to_owned()
+   } else {
+      trimmed.to_owned()
+   }
 }
 
 fn read_number(chars: &[char], start: usize) -> Option<(f64, usize)> {
@@ -201,7 +208,11 @@ fn read_unit(chars: &[char], start: usize) -> Option<(Unit, usize)> {
    }
    let word = chars[word_start..at].iter().collect::<String>();
    if word.eq_ignore_ascii_case("fl") {
-      let rest = chars[at..].iter().take(3).collect::<String>().to_lowercase();
+      let rest = chars[at..]
+         .iter()
+         .take(3)
+         .collect::<String>()
+         .to_lowercase();
       if rest == " oz" {
          return Some((Unit::FluidOunce, at + 3));
       }
@@ -258,7 +269,13 @@ fn conversions(content: &str) -> Vec<String> {
 }
 
 fn note_of(id: u64) -> Option<String> {
-   STATE.with_borrow(|state| state.notes.iter().find(|note| note.id == id).map(|note| note.text.clone()))
+   STATE.with_borrow(|state| {
+      state
+         .notes
+         .iter()
+         .find(|note| note.id == id)
+         .map(|note| note.text.clone())
+   })
 }
 
 fn set_note(id: u64, text: Option<String>) {
@@ -271,7 +288,7 @@ fn set_note(id: u64, text: Option<String>) {
          }
       }
       if let Some(decorator) = state.decorator.as_ref() {
-         decorator.invalidate(Some(id));
+         decorator.refresh(Some(id));
       }
    });
 }
@@ -279,23 +296,22 @@ fn set_note(id: u64, text: Option<String>) {
 struct UnitConverter;
 
 #[velacord_sdk::plugin(
-   grants: [],
    description: "Converts metric and imperial units in a message, like km to miles or °C to °F, from the message menu",
    version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for UnitConverter {
-   async fn init() -> Result<(), String> {
-      let decorator = decorate(0, Decoration::MessageContent.name(), 0)?;
-      let action = add_message_action(0, &MessageAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let decorator = marks::add(0u32, Place::MessageContent, 0)?;
+      let action = menus::add(0u32, Menu::Message, &Row {
+         face:       Choice {
             label:  "Convert units".to_owned(),
-            icon:   Some(Icon::Mana("ArrowsLeftRight".to_owned())),
+            icon:   Some(Icon::Named("ArrowsLeftRight".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    vec![],
+         order:      0,
+         asks_first: true,
+         children:   vec![],
       })?;
       STATE.with_borrow_mut(|state| {
          state.decorator = Some(decorator);
@@ -304,43 +320,43 @@ impl Plugin for UnitConverter {
       Ok(())
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
-      message.id().is_some_and(|id| note_of(id).is_some())
+   fn message_fits(_tag: u32, message: &Message) -> bool {
+      message.id("id").is_some_and(|id| note_of(id).is_some())
          || !conversions(&message.content().unwrap_or_default()).is_empty()
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
-      let Some(id) = message.id() else {
-         toast("Couldn't read this message");
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
+      let Some(id) = message.id("id") else {
+         screen::toast("Couldn't read this message");
          return;
       };
       if note_of(id).is_some() {
          set_note(id, None);
-         toast("Conversion hidden");
+         screen::toast("Conversion hidden");
          return;
       }
       let found = conversions(&message.content().unwrap_or_default());
       if found.is_empty() {
-         toast("No units to convert in this message");
+         screen::toast("No units to convert in this message");
          return;
       }
       let text = found.join("  ·  ");
       set_note(id, Some(text));
       match found.len() {
-         1 => toast("Converted, see below the message"),
-         count => toast(&format!("Converted {count} values, see below the message")),
+         1 => screen::toast("Converted, see below the message"),
+         count => screen::toast(&format!("Converted {count} values, see below the message")),
       }
    }
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
+   fn draw(_tag: u32, id: u64) -> Option<Drawing> {
       let text = note_of(id)?;
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
             text,
             color: Some(MUTED),
-            icons: Vec::new(),
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 }

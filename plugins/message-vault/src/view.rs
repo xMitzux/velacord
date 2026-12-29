@@ -3,48 +3,45 @@ use std::{
    collections::HashSet,
 };
 
+use velacord_sdk::{
+   Icon,
+   Spot,
+   ToJson as _,
+   app,
+   build,
+   screen::{
+      self,
+      Dialog,
+      DialogSize,
+      Shown,
+   },
+   view::{
+      Align,
+      Button,
+      ButtonLook,
+      Check,
+      Gap,
+      Lettering,
+      Node,
+      Part,
+      Picture,
+      Scroll,
+      Stack,
+      Touch,
+   },
+};
+
 use crate::{
    Kept,
-   ToJson as _,
    cell_text,
    clock,
-   exports::velacord::plugin::ui_handler::Event,
    images,
-   kit,
    label,
    remove_entry,
    rows,
    set_tracked_servers,
    tracked_servers,
    tracks_dms,
-   velacord::plugin::{
-      host::now,
-      types::{
-         Icon,
-         Place,
-      },
-      ui::{
-         Align,
-         Button,
-         ButtonStyle,
-         Choice,
-         Component,
-         Dialog,
-         DialogSize,
-         Image,
-         Mounted,
-         Node,
-         Space,
-         Stack,
-         TextStyle,
-         Toggle,
-         choose,
-         copy,
-         open_dialog,
-         open_url,
-         toast,
-      },
-   },
    wipe_all,
    with_vault,
 };
@@ -88,7 +85,7 @@ const SCOPES: [(Scope, &str); 4] = [
 ];
 
 struct Vault {
-   _mounted:    Mounted,
+   _mounted:    Shown,
    holder:      Node,
    list:        Option<Node>,
    counter:     Node,
@@ -113,7 +110,7 @@ struct Server {
 }
 
 struct Picker {
-   _mounted: Mounted,
+   _mounted: Shown,
    header:   Node,
    holder:   Node,
    list:     Option<Node>,
@@ -131,36 +128,43 @@ thread_local! {
 const THUMB_WIDTH: u32 = 240;
 const THUMB_HEIGHT: u32 = 160;
 
-fn stack(gap: Space, align: Align, wrap: bool, vertical: bool) -> Option<Node> {
-   let stack = Stack { gap, align, wrap };
-   let component = if vertical {
-      Component::Column(stack)
-   } else {
-      Component::Row(stack)
+fn stack(gap: Gap, align: Align, wrap: bool, vertical: bool) -> Option<Node> {
+   let stack = Stack {
+      gap,
+      align,
+      wraps: wrap,
    };
-   Node::create(0, &component).ok()
+   let component = if vertical {
+      Part::Column(stack)
+   } else {
+      Part::Row(stack)
+   };
+   Node::new(0, &component).ok()
 }
 
-fn button_look(label: &str, style: ButtonStyle, active: bool) -> Component {
-   Component::Button(Button {
+fn button_look(label: &str, style: ButtonLook, active: bool) -> Part {
+   Part::Button(Button {
       label: label.to_owned(),
       icon: None,
-      style,
+      look: style,
       active,
       disabled: false,
    })
 }
 
-fn button(tag: u32, label: &str, style: ButtonStyle) -> Option<Node> {
-   Node::create(tag, &button_look(label, style, false)).ok()
+fn button(tag: u32, label: &str, style: ButtonLook) -> Option<Node> {
+   Node::new(tag, &button_look(label, style, false)).ok()
 }
 
 fn image(url: &str, width: u32, height: u32) -> Option<Node> {
-   Node::create(0, &Component::Image(Image {
-      url: url.to_owned(),
-      width,
-      height,
-   }))
+   Node::new(
+      0,
+      &Part::Picture(Picture {
+         url: url.to_owned(),
+         width,
+         height,
+      }),
+   )
    .ok()
 }
 
@@ -170,12 +174,17 @@ pub(crate) fn avatar_url(user: u64, hash: Option<&str>) -> String {
          let ext = if hash.starts_with("a_") { "gif" } else { "png" };
          format!("https://cdn.discordapp.com/avatars/{user}/{hash}.{ext}?size=64")
       },
-      None => format!("https://cdn.discordapp.com/embed/avatars/{}.png", (user >> 22) % 6),
+      None => {
+         format!(
+            "https://cdn.discordapp.com/embed/avatars/{}.png",
+            (user >> 22) % 6
+         )
+      },
    }
 }
 
 fn when(at: u64) -> String {
-   let gone = now().saturating_sub(at);
+   let gone = app::clock().saturating_sub(at);
    if gone < 60_000 {
       return "just now".to_owned();
    }
@@ -228,27 +237,32 @@ fn fits(kept: &Kept, query: &str, scope: Scope, here: Option<u64>) -> bool {
 }
 
 fn slot_tag(index: u32, slot: u32) -> u32 {
-   ROWS.saturating_add(index.saturating_mul(SLOTS)).saturating_add(slot)
+   ROWS
+      .saturating_add(index.saturating_mul(SLOTS))
+      .saturating_add(slot)
 }
 
 fn edits_node(kept: &Kept) -> Option<Node> {
-   let box_ = kit::card(None, None)?;
+   let box_ = build::card(None, None)?;
    let version = |label: &str, text: &str, color: Option<u32>| -> Option<Node> {
-      let row = stack(Space::Sm, Align::Start, false, false)?;
-      kit::add(
+      let row = stack(Gap::Small, Align::Start, false, false)?;
+      build::add(
          &row,
-         Node::create(0, &kit::line(label, TextStyle::Label, color)).ok(),
+         Node::new(0, &build::words(label, Lettering::Label, color)).ok(),
       );
-      kit::add(
+      build::add(
          &row,
-         kit::text(if text.is_empty() { "(empty)" } else { text }, TextStyle::Body),
+         build::text(
+            if text.is_empty() { "(empty)" } else { text },
+            Lettering::Normal,
+         ),
       );
       Some(row)
    };
    for (number, edit) in (1..).zip(&kept.edits) {
-      kit::add(&box_, version(&format!("V{number}"), &edit.text, None));
+      build::add(&box_, version(&format!("V{number}"), &edit.text, None));
    }
-   kit::add(&box_, version("NOW", &kept.text, Some(GREEN)));
+   build::add(&box_, version("NOW", &kept.text, Some(GREEN)));
    Some(box_)
 }
 
@@ -258,19 +272,19 @@ fn attachments_node(
    open: &HashSet<(u64, usize)>,
    large: &mut Vec<(usize, String)>,
 ) -> Option<Node> {
-   let row = stack(Space::Sm, Align::Start, true, false)?;
+   let row = stack(Gap::Small, Align::Start, true, false)?;
    for (at, file) in kept.files.iter().enumerate() {
       let slot = u32::try_from(at).unwrap_or(u32::MAX);
       if slot >= FILE_SLOTS {
          break;
       }
       if !images::shows_as_image(file) {
-         kit::add(
+         build::add(
             &row,
             button(
                slot_tag(index, 2 + FILE_SLOTS + slot),
                &format!("📎 {}", file.name),
-               ButtonStyle::Ghost,
+               ButtonLook::Bare,
             ),
          );
          continue;
@@ -279,13 +293,16 @@ fn attachments_node(
          Some(source) => {
             let (width, height) = images::fit(file, THUMB_WIDTH, THUMB_HEIGHT);
             let thumb = images::thumb_source(file, width, height).unwrap_or_else(|| source.clone());
-            kit::add(
+            build::add(
                &row,
-               Node::create(slot_tag(index, 2 + slot), &Component::Image(Image {
-                  url: thumb,
-                  width,
-                  height,
-               }))
+               Node::new(
+                  slot_tag(index, 2 + slot),
+                  &Part::Picture(Picture {
+                     url: thumb,
+                     width,
+                     height,
+                  }),
+               )
                .ok(),
             );
             if open.contains(&(kept.id, at)) {
@@ -293,13 +310,9 @@ fn attachments_node(
             }
          },
          None => {
-            kit::add(
+            build::add(
                &row,
-               Node::create(
-                  0,
-                  &kit::line("🚫 image gone", TextStyle::Label, None),
-               )
-               .ok(),
+               Node::new(0, &build::words("🚫 image gone", Lettering::Label, None)).ok(),
             );
          },
       }
@@ -308,26 +321,26 @@ fn attachments_node(
 }
 
 fn entry_node(kept: &Kept, index: u32, vault: &Vault) -> Option<Node> {
-   let card = kit::card(None, None)?;
-   let line = stack(Space::Md, Align::Start, false, false)?;
-   kit::add(
+   let card = build::card(None, None)?;
+   let line = stack(Gap::Medium, Align::Start, false, false)?;
+   build::add(
       &line,
       image(&avatar_url(kept.author, kept.avatar.as_deref()), 36, 36),
    );
-   let body = stack(Space::Xs, Align::Stretch, false, true)?;
-   let meta = stack(Space::Sm, Align::Center, true, false)?;
-   kit::add(&meta, kit::text(&kept.name, TextStyle::Heading));
+   let body = stack(Gap::Tiny, Align::Stretch, false, true)?;
+   let meta = stack(Gap::Small, Align::Middle, true, false)?;
+   build::add(&meta, build::text(&kept.name, Lettering::Title));
    if kept.deleted {
-      kit::add(&meta, kit::badge("DELETED", RED));
+      build::add(&meta, build::badge("DELETED", RED));
    } else {
-      kit::add(&meta, kit::badge("EDITED", GOLD));
+      build::add(&meta, build::badge("EDITED", GOLD));
    }
-   kit::add(&meta, kit::text(&label(kept), TextStyle::Label));
-   kit::add(&meta, kit::text("·", TextStyle::Label));
-   kit::add(&meta, kit::text(&when(kept.at), TextStyle::Label));
+   build::add(&meta, build::text(&label(kept), Lettering::Label));
+   build::add(&meta, build::text("·", Lettering::Label));
+   build::add(&meta, build::text(&when(kept.at), Lettering::Label));
    let expanded = vault.open_edits.contains(&kept.id);
    if !kept.edits.is_empty() {
-      kit::add(
+      build::add(
          &meta,
          button(
             slot_tag(index, 0),
@@ -336,29 +349,29 @@ fn entry_node(kept: &Kept, index: u32, vault: &Vault) -> Option<Node> {
                kept.edits.len(),
                if expanded { "▴" } else { "▾" }
             ),
-            ButtonStyle::Ghost,
+            ButtonLook::Bare,
          ),
       );
    }
-   body.insert(&meta, None);
+   body.put(&meta, None);
    if !kept.text.is_empty() {
-      kit::add(&body, kit::text(&kept.text, TextStyle::Body));
+      build::add(&body, build::text(&kept.text, Lettering::Normal));
    }
    if expanded && !kept.edits.is_empty() {
-      kit::add(&body, edits_node(kept));
+      build::add(&body, edits_node(kept));
    }
    if !kept.stickers.is_empty() {
-      kit::add(
+      build::add(
          &body,
-         kit::text(
+         build::text(
             &format!("Sticker: {}", kept.stickers.join(", ")),
-            TextStyle::Label,
+            Lettering::Label,
          ),
       );
    }
    if !kept.files.is_empty() {
       let mut large = Vec::new();
-      kit::add(
+      build::add(
          &body,
          attachments_node(kept, index, &vault.open_images, &mut large),
       );
@@ -367,32 +380,39 @@ fn entry_node(kept: &Kept, index: u32, vault: &Vault) -> Option<Node> {
             continue;
          };
          let (width, height) = images::fit(file, 640, 480);
-         kit::add(&body, image(&source, width, height));
-         let bar = stack(Space::Md, Align::Center, true, false)?;
-         kit::add(&bar, kit::text(&file.name, TextStyle::Label));
+         build::add(&body, image(&source, width, height));
+         let bar = stack(Gap::Medium, Align::Middle, true, false)?;
+         build::add(&bar, build::text(&file.name, Lettering::Label));
          let slot = u32::try_from(at).unwrap_or(0);
-         kit::add(
+         build::add(
             &bar,
             button(
                slot_tag(index, 2 + FILE_SLOTS + slot),
                "Open original ↗",
-               ButtonStyle::Ghost,
+               ButtonLook::Bare,
             ),
          );
-         kit::add(&bar, button(slot_tag(index, 2 + slot), "Close", ButtonStyle::Ghost));
-         body.insert(&bar, None);
+         build::add(
+            &bar,
+            button(slot_tag(index, 2 + slot), "Close", ButtonLook::Bare),
+         );
+         body.put(&bar, None);
       }
    }
-   line.insert(&body, None);
-   kit::add(
+   line.put(&body, None);
+   build::add(
       &line,
-      Node::create(
+      Node::new(
          slot_tag(index, 1),
-         &kit::look("Remove from vault", ButtonStyle::Icon, Some(Icon::Svg(REMOVE_ICON.to_owned()))),
+         &build::face(
+            "Remove from vault",
+            ButtonLook::Symbol,
+            Some(Icon::Drawn(REMOVE_ICON.to_owned())),
+         ),
       )
       .ok(),
    );
-   card.insert(&line, None);
+   card.put(&line, None);
    Some(card)
 }
 
@@ -410,10 +430,10 @@ fn saving_text(dms: bool, servers: usize) -> String {
    }
 }
 
-fn saving_line() -> Component {
-   kit::line(
+fn saving_line() -> Part {
+   build::words(
       &saving_text(tracks_dms(), tracked_servers().len()),
-      TextStyle::Muted,
+      Lettering::Quiet,
       None,
    )
 }
@@ -421,20 +441,20 @@ fn saving_line() -> Component {
 pub fn sync_saving() {
    VAULT.with_borrow(|vault| {
       if let Some(vault) = vault {
-         let _ = vault.saving.update(&saving_line());
+         let _ = vault.saving.change(&saving_line());
       }
    });
 }
 
 fn empty_node(text: &str) -> Option<Node> {
-   let column = stack(Space::Sm, Align::Center, false, true)?;
-   kit::add(&column, kit::text("🗑️", TextStyle::Heading));
-   kit::add(&column, kit::text(text, TextStyle::Muted));
+   let column = stack(Gap::Small, Align::Middle, false, true)?;
+   build::add(&column, build::text("🗑️", Lettering::Title));
+   build::add(&column, build::text(text, Lettering::Quiet));
    Some(column)
 }
 
 fn build_list(vault: &mut Vault) -> Option<Node> {
-   let list = stack(Space::Sm, Align::Stretch, false, true)?;
+   let list = stack(Gap::Small, Align::Stretch, false, true)?;
    let query = vault.query.trim().to_lowercase();
    let (found, total) = with_vault(|entries| {
       let found = entries
@@ -451,10 +471,10 @@ fn build_list(vault: &mut Vault) -> Option<Node> {
    }
    let _ = vault
       .counter
-      .update(&kit::line(&summary, TextStyle::Muted, None));
+      .change(&build::words(&summary, Lettering::Quiet, None));
    sync_clear(vault, count > 0);
    if found.is_empty() {
-      kit::add(
+      build::add(
          &list,
          empty_node(if total == 0 {
             "No deleted messages captured yet."
@@ -465,16 +485,16 @@ fn build_list(vault: &mut Vault) -> Option<Node> {
    }
    vault.shown.clear();
    for (index, kept) in (0u32..).zip(found.iter().take(vault.limit)) {
-      kit::add(&list, entry_node(kept, index, vault));
+      build::add(&list, entry_node(kept, index, vault));
       vault.shown.push(kept.id);
    }
    if found.len() > vault.limit {
-      kit::add(
+      build::add(
          &list,
          button(
             MORE,
             &format!("Show more · {} / {}", vault.limit, found.len()),
-            ButtonStyle::Secondary,
+            ButtonLook::Second,
          ),
       );
    }
@@ -484,14 +504,14 @@ fn build_list(vault: &mut Vault) -> Option<Node> {
 fn sync_clear(vault: &mut Vault, wanted: bool) {
    match (wanted, vault.clear.is_some()) {
       (true, false) => {
-         if let Some(node) = button(CLEAR_IMAGES, "Clear images", ButtonStyle::Secondary) {
-            vault.footer.insert(&node, Some(&vault.export));
+         if let Some(node) = button(CLEAR_IMAGES, "Clear images", ButtonLook::Second) {
+            vault.footer.put(&node, Some(&vault.export));
             vault.clear = Some(node);
          }
       },
       (false, true) => {
          if let Some(node) = vault.clear.take() {
-            vault.footer.remove(&node);
+            vault.footer.take(&node);
          }
       },
       _ => {},
@@ -507,57 +527,63 @@ pub fn redraw() {
          return;
       };
       if let Some(old) = vault.list.take() {
-         vault.holder.remove(&old);
+         vault.holder.take(&old);
       }
-      vault.holder.insert(&list, None);
+      vault.holder.put(&list, None);
       vault.list = Some(list);
    });
 }
 
 fn chip(index: u32, label: &str, active: bool) -> Option<Node> {
-   Node::create(CHIPS + index, &button_look(label, ButtonStyle::Pill, active)).ok()
+   Node::new(CHIPS + index, &button_look(label, ButtonLook::Pill, active)).ok()
 }
 
-pub fn open_vault(place: &Place) {
+pub fn open_vault(place: &Spot) {
    VAULT.set(None);
    let total = with_vault(|vault| vault.len());
    let opened = (|| {
-      let root = Node::create(PAGE_ROOT, &Component::Column(Stack {
-         gap:   Space::Md,
-         align: Align::Stretch,
-         wrap:  false,
-      }))
+      let root = Node::new(
+         PAGE_ROOT,
+         &Part::Column(Stack {
+            gap:   Gap::Medium,
+            align: Align::Stretch,
+            wraps: false,
+         }),
+      )
       .ok()?;
-      kit::add(
+      build::add(
          &root,
-         kit::search(
+         build::search(
             SEARCH,
             "",
             "Search text, name, or paste a user / channel ID…",
          ),
       );
-      let chip_row = stack(Space::Sm, Align::Center, true, false)?;
+      let chip_row = stack(Gap::Small, Align::Middle, true, false)?;
       let mut chips = Vec::new();
       for (index, (scope, label)) in (0u32..).zip(SCOPES) {
          let node = chip(index, label, scope == Scope::All)?;
-         chip_row.insert(&node, None);
+         chip_row.put(&node, None);
          chips.push(node);
       }
-      root.insert(&chip_row, None);
-      let saving_row = stack(Space::Sm, Align::Center, true, false)?;
-      let saving = Node::create(0, &saving_line()).ok()?;
-      saving_row.insert(&saving, None);
-      kit::add(&saving_row, button(SERVERS, "Choose servers", ButtonStyle::Pill));
-      root.insert(&saving_row, None);
-      let holder = kit::scroll()?;
-      root.insert(&holder, None);
-      let counter = kit::text("", TextStyle::Muted)?;
-      root.insert(&counter, None);
-      let footer = stack(Space::Sm, Align::Center, false, false)?;
-      let export = button(EXPORT, "Export", ButtonStyle::Secondary)?;
-      footer.insert(&export, None);
-      kit::add(&footer, button(WIPE, "Wipe all", ButtonStyle::Danger));
-      let mounted = open_dialog(
+      root.put(&chip_row, None);
+      let saving_row = stack(Gap::Small, Align::Middle, true, false)?;
+      let saving = Node::new(0, &saving_line()).ok()?;
+      saving_row.put(&saving, None);
+      build::add(
+         &saving_row,
+         button(SERVERS, "Choose servers", ButtonLook::Pill),
+      );
+      root.put(&saving_row, None);
+      let holder = build::scroll()?;
+      root.put(&holder, None);
+      let counter = build::text("", Lettering::Quiet)?;
+      root.put(&counter, None);
+      let footer = stack(Gap::Small, Align::Middle, false, false)?;
+      let export = button(EXPORT, "Export", ButtonLook::Second)?;
+      footer.put(&export, None);
+      build::add(&footer, button(WIPE, "Wipe all", ButtonLook::Danger));
+      let mounted = screen::open_dialog(
          &Dialog {
             title:    "Message Vault".to_owned(),
             subtitle: Some(format!("{total} captured")),
@@ -586,45 +612,32 @@ pub fn open_vault(place: &Place) {
          open_images: HashSet::new(),
       };
       let list = build_list(&mut vault)?;
-      vault.holder.insert(&list, None);
+      vault.holder.put(&list, None);
       vault.list = Some(list);
       Some(vault)
    })();
    match opened {
       Some(vault) => {
          VAULT.set(Some(vault));
-         crate::velacord::plugin::host::defer(crate::HOOK_LABELS, 0);
+         app::later(crate::HOOK_LABELS, 0);
       },
-      None => toast("Couldn't open the message vault"),
+      None => screen::toast("Couldn't open the message vault"),
    }
 }
 
 pub async fn confirm(text: &str) -> bool {
-   let picked = choose(
-      None,
-      Some(text.to_owned()),
-      vec![
-         Choice {
-            label:  "OK".to_owned(),
-            icon:   None,
-            danger: true,
-         },
-         Choice {
-            label:  "Cancel".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-      ],
-   )
-   .await;
+   let picked = screen::ask(None, Some(text.to_owned()), screen::risky_or_cancel("OK")).await;
    picked == Some(0)
 }
 
 fn export() {
    let messages = with_vault(|vault| vault.to_json());
-   let json = format!(r#"{{"version":3,"exportedAt":{},"messages":{messages}}}"#, now());
-   copy(&json);
-   toast("Copied the vault as JSON");
+   let json = format!(
+      r#"{{"version":3,"exportedAt":{},"messages":{messages}}}"#,
+      app::clock()
+   );
+   screen::copy(&json);
+   screen::toast("Copied the vault as JSON");
 }
 
 fn change(work: impl FnOnce(&mut Vault)) {
@@ -644,7 +657,7 @@ fn set_scope(index: u32) {
       vault.scope = scope;
       vault.limit = PAGE;
       for ((_, label), (node, (each, _))) in SCOPES.iter().zip(vault.chips.iter().zip(SCOPES)) {
-         let _ = node.update(&button_look(label, ButtonStyle::Pill, each == scope));
+         let _ = node.change(&button_look(label, ButtonLook::Pill, each == scope));
       }
    });
 }
@@ -688,9 +701,9 @@ fn row_action(tag: u32) {
                .map(|file| file.url.clone())
          });
          if let Some(url) = url
-            && open_url(&url).is_err()
+            && screen::open_link(&url).is_err()
          {
-            toast("Couldn't open that link");
+            screen::toast("Couldn't open that link");
          }
       },
    }
@@ -714,41 +727,41 @@ fn icon_url(server: &Server) -> Option<String> {
    ))
 }
 
-fn picker_header(tracked: usize, total: usize) -> Component {
-   kit::line(
+fn picker_header(tracked: usize, total: usize) -> Part {
+   build::words(
       &format!("Tracked servers · {tracked}/{total}"),
-      TextStyle::Heading,
+      Lettering::Title,
       None,
    )
 }
 
-fn server_toggle(server: &Server, on: bool) -> Component {
-   Component::Toggle(Toggle {
+fn server_toggle(server: &Server, on: bool) -> Part {
+   Part::Toggle(Check {
       label: server.name.clone(),
       on,
    })
 }
 
 fn build_picker_list(picker: &mut Picker) -> Option<Node> {
-   let list = stack(Space::Xs, Align::Stretch, false, true)?;
+   let list = stack(Gap::Tiny, Align::Stretch, false, true)?;
    let query = picker.query.trim().to_lowercase();
    picker.shown.clear();
    for (index, server) in picker.servers.iter().enumerate() {
       if !query.is_empty() && !server.name.to_lowercase().contains(&query) {
          continue;
       }
-      let row = stack(Space::Md, Align::Center, false, false)?;
+      let row = stack(Gap::Medium, Align::Middle, false, false)?;
       match icon_url(server) {
-         Some(url) => kit::add(&row, image(&url, 28, 28)),
-         None => kit::add(&row, kit::text(&acronym(&server.name), TextStyle::Label)),
+         Some(url) => build::add(&row, image(&url, 28, 28)),
+         None => build::add(&row, build::text(&acronym(&server.name), Lettering::Label)),
       }
-      let toggle = Node::create(
+      let toggle = Node::new(
          PICK_ROWS + u32::try_from(index).unwrap_or(0),
          &server_toggle(server, picker.tracked.contains(&server.id)),
       )
       .ok()?;
-      row.insert(&toggle, None);
-      list.insert(&row, None);
+      row.put(&toggle, None);
+      list.put(&row, None);
       picker.shown.push((index, toggle));
    }
    if picker.shown.is_empty() {
@@ -757,7 +770,7 @@ fn build_picker_list(picker: &mut Picker) -> Option<Node> {
       } else {
          "No servers match."
       };
-      kit::add(&list, kit::text(empty, TextStyle::Muted));
+      build::add(&list, build::text(empty, Lettering::Quiet));
    }
    Some(list)
 }
@@ -769,14 +782,14 @@ fn redraw_picker() {
       };
       let _ = picker
          .header
-         .update(&picker_header(picker.tracked.len(), picker.servers.len()));
+         .change(&picker_header(picker.tracked.len(), picker.servers.len()));
       let Some(list) = build_picker_list(picker) else {
          return;
       };
       if let Some(old) = picker.list.take() {
-         picker.holder.remove(&old);
+         picker.holder.take(&old);
       }
-      picker.holder.insert(&list, None);
+      picker.holder.put(&list, None);
       picker.list = Some(list);
    });
 }
@@ -811,34 +824,40 @@ pub async fn open_servers() {
    let servers = servers().await;
    let tracked = tracked_servers();
    let opened = (|| {
-      let root = Node::create(PICK_ROOT, &Component::Column(Stack {
-         gap:   Space::Md,
-         align: Align::Stretch,
-         wrap:  false,
-      }))
+      let root = Node::new(
+         PICK_ROOT,
+         &Part::Column(Stack {
+            gap:   Gap::Medium,
+            align: Align::Stretch,
+            wraps: false,
+         }),
+      )
       .ok()?;
-      let head = stack(Space::Md, Align::Center, false, false)?;
-      let header = Node::create(0, &picker_header(tracked.len(), servers.len())).ok()?;
-      head.insert(&header, None);
-      kit::add(&head, button(PICK_ALL, "All", ButtonStyle::Pill));
-      kit::add(&head, button(PICK_NONE, "None", ButtonStyle::Pill));
-      root.insert(&head, None);
-      kit::add(
+      let head = stack(Gap::Medium, Align::Middle, false, false)?;
+      let header = Node::new(0, &picker_header(tracked.len(), servers.len())).ok()?;
+      head.put(&header, None);
+      build::add(&head, button(PICK_ALL, "All", ButtonLook::Pill));
+      build::add(&head, button(PICK_NONE, "None", ButtonLook::Pill));
+      root.put(&head, None);
+      build::add(
          &root,
-         kit::text(
+         build::text(
             "Deleted messages are only stored for the servers you switch on here. DMs have \
              their own switch in the plugin settings.",
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
-      kit::add(&root, kit::search(PICK_FILTER, "", "Filter servers…"));
-      let holder = Node::create(0, &Component::Scroll(crate::velacord::plugin::ui::Scroll {
-         max_height: Some(320),
-         columns:    1,
-      }))
+      build::add(&root, build::search(PICK_FILTER, "", "Filter servers…"));
+      let holder = Node::new(
+         0,
+         &Part::Scroll(Scroll {
+            tallest: Some(320),
+            columns: 1,
+         }),
+      )
       .ok()?;
-      root.insert(&holder, None);
-      let mounted = open_dialog(
+      root.put(&holder, None);
+      let mounted = screen::open_dialog(
          &Dialog {
             title:    "Message Vault".to_owned(),
             subtitle: Some("Tracked servers".to_owned()),
@@ -859,13 +878,13 @@ pub async fn open_servers() {
          tracked,
       };
       let list = build_picker_list(&mut picker)?;
-      picker.holder.insert(&list, None);
+      picker.holder.put(&list, None);
       picker.list = Some(list);
       Some(picker)
    })();
    match opened {
       Some(picker) => PICKER.set(Some(picker)),
-      None => toast("Couldn't open the server list"),
+      None => screen::toast("Couldn't open the server list"),
    }
 }
 
@@ -901,11 +920,11 @@ fn toggle_server(index: usize, on: bool) {
          picker.tracked.remove(&server.id);
       }
       if let Some((_, toggle)) = picker.shown.iter().find(|(shown, _)| *shown == index) {
-         let _ = toggle.update(&server_toggle(server, on));
+         let _ = toggle.change(&server_toggle(server, on));
       }
       let _ = picker
          .header
-         .update(&picker_header(picker.tracked.len(), picker.servers.len()));
+         .change(&picker_header(picker.tracked.len(), picker.servers.len()));
       Some(picker.tracked.clone())
    });
    if let Some(tracked) = tracked {
@@ -914,26 +933,26 @@ fn toggle_server(index: usize, on: bool) {
    }
 }
 
-pub async fn event(tag: u32, event: Event) {
+pub async fn event(tag: u32, event: Touch) {
    match (tag, event) {
-      (PAGE_ROOT, Event::Dismissed) => VAULT.set(None),
-      (PICK_ROOT, Event::Dismissed) => PICKER.set(None),
-      (SEARCH, Event::Input(text) | Event::Submit(text)) => {
+      (PAGE_ROOT, Touch::Closed) => VAULT.set(None),
+      (PICK_ROOT, Touch::Closed) => PICKER.set(None),
+      (SEARCH, Touch::Typed(text) | Touch::Entered(text)) => {
          change(|vault| {
             vault.query = text;
             vault.limit = PAGE;
          });
       },
-      (tag, Event::Press) if (CHIPS..CHIPS + 4).contains(&tag) => set_scope(tag - CHIPS),
-      (MORE, Event::Press) => change(|vault| vault.limit += PAGE),
-      (SERVERS, Event::Press) => open_servers().await,
-      (EXPORT, Event::Press) => export(),
-      (WIPE, Event::Press) => {
+      (tag, Touch::Pressed) if (CHIPS..CHIPS + 4).contains(&tag) => set_scope(tag - CHIPS),
+      (MORE, Touch::Pressed) => change(|vault| vault.limit += PAGE),
+      (SERVERS, Touch::Pressed) => open_servers().await,
+      (EXPORT, Touch::Pressed) => export(),
+      (WIPE, Touch::Pressed) => {
          if confirm("Really wipe every stored deleted message?").await {
             wipe_all();
          }
       },
-      (CLEAR_IMAGES, Event::Press) => {
+      (CLEAR_IMAGES, Touch::Pressed) => {
          if confirm(
             "Clear all locally cached images? Messages stay, but images whose Discord link has \
              already expired can no longer be shown.",
@@ -944,9 +963,9 @@ pub async fn event(tag: u32, event: Event) {
             redraw();
          }
       },
-      (PICK_ALL, Event::Press) => set_all(true),
-      (PICK_NONE, Event::Press) => set_all(false),
-      (PICK_FILTER, Event::Input(text) | Event::Submit(text)) => {
+      (PICK_ALL, Touch::Pressed) => set_all(true),
+      (PICK_NONE, Touch::Pressed) => set_all(false),
+      (PICK_FILTER, Touch::Typed(text) | Touch::Entered(text)) => {
          PICKER.with_borrow_mut(|picker| {
             if let Some(picker) = picker.as_mut() {
                picker.query = text;
@@ -954,10 +973,10 @@ pub async fn event(tag: u32, event: Event) {
          });
          redraw_picker();
       },
-      (tag, Event::Toggled(on)) if tag >= PICK_ROWS => {
+      (tag, Touch::Switched(on)) if tag >= PICK_ROWS => {
          toggle_server(usize::try_from(tag - PICK_ROWS).unwrap_or(usize::MAX), on);
       },
-      (tag, Event::Press) if (ROWS..PICK_ROWS).contains(&tag) => row_action(tag),
+      (tag, Touch::Pressed) if (ROWS..PICK_ROWS).contains(&tag) => row_action(tag),
       _ => {},
    }
 }
@@ -968,7 +987,10 @@ mod tests {
 
    #[test]
    fn the_vault_says_what_it_saves() {
-      assert_eq!(saving_text(true, 0), "Saving from your DMs only. No server is picked yet.");
+      assert_eq!(
+         saving_text(true, 0),
+         "Saving from your DMs only. No server is picked yet."
+      );
       assert_eq!(saving_text(true, 1), "Saving from your DMs and 1 server.");
       assert_eq!(saving_text(false, 4), "Saving from 4 servers. DMs are off.");
    }

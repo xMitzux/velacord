@@ -7,7 +7,7 @@ use phoenix_hook::image::Image;
 use phoenix_runtime::gateway;
 use phoenix_sigs::locate::settings::{
    self,
-   DeleteIds,
+   DeleteShape,
 };
 
 use crate::{
@@ -18,7 +18,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -29,9 +29,9 @@ type Arguments = [u64; ARGUMENTS];
 type Delete = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
 
 static DELETES: [Original<Delete>; MOST_DELETES] = [const { Original::new() }; MOST_DELETES];
-static IDS: OnceLock<DeleteIds> = OnceLock::new();
+static IDS: OnceLock<DeleteShape> = OnceLock::new();
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let Some(handler) = gateway::original_handler("MESSAGE_DELETE") else {
       log::warn!(
          "desktop accessories: MESSAGE_DELETE handler not found, skipping optimistic delete hook"
@@ -82,49 +82,49 @@ unsafe fn hook(
    original: &Original<Delete>,
    at: usize,
    detour: Delete,
-   ids: DeleteIds,
+   ids: DeleteShape,
 ) -> bool {
    const WHAT: &str = "desktop accessories: optimistic delete hook failed";
 
    #[cfg(arm64_desktop)]
-   if matches!(ids, DeleteIds::Args { sret: true, .. }) {
+   if matches!(ids, DeleteShape::Args { sret: true, .. }) {
       return unsafe { original.at_full_builder(image, at, detour, WHAT) };
    }
    unsafe { original.at_entry(image, at, detour, WHAT) }
 }
 
-fn fits(ids: DeleteIds) -> bool {
+fn fits(ids: DeleteShape) -> bool {
    match ids {
-      DeleteIds::Args {
+      DeleteShape::Args {
          channel, message, ..
       } => usize::from(channel.max(message)) < ARGUMENTS,
-      DeleteIds::Array | DeleteIds::NoMessage => true,
+      DeleteShape::Array | DeleteShape::NoMessage => true,
    }
 }
 
-unsafe fn ids_in(ids: DeleteIds, arguments: &Arguments) -> Option<[u64; 2]> {
+unsafe fn ids_in(ids: DeleteShape, arguments: &Arguments) -> Option<[u64; 2]> {
    let id_at = |address: u64| {
       let id = address as *const u64;
       let id = (!id.is_null()).then(|| unsafe { id.read_unaligned() });
       id.filter(|&id| id != 0)
    };
    let [channel, message] = match ids {
-      DeleteIds::Array => {
+      DeleteShape::Array => {
          let both = arguments[1] as *const [u64; 2];
          (!both.is_null()).then(|| unsafe { both.read_unaligned() })?
       },
-      DeleteIds::Args {
+      DeleteShape::Args {
          channel, message, ..
       } => [channel, message].map(|at| arguments[usize::from(at)]),
-      DeleteIds::NoMessage => return None,
+      DeleteShape::NoMessage => return None,
    };
    Some([id_at(channel)?, id_at(message)?])
 }
 
-fn without_message(ids: DeleteIds, mut arguments: Arguments) -> Option<Arguments> {
+fn without_message(ids: DeleteShape, mut arguments: Arguments) -> Option<Arguments> {
    static NO_MESSAGE: u64 = u64::MAX;
 
-   let DeleteIds::Args {
+   let DeleteShape::Args {
       message,
       sret: true,
       ..
@@ -166,8 +166,8 @@ unsafe extern "C" fn delete<const N: usize>(
 mod tests {
    use super::*;
 
-   const fn arguments(channel: u8, message: u8, sret: bool) -> DeleteIds {
-      DeleteIds::Args {
+   const fn arguments(channel: u8, message: u8, sret: bool) -> DeleteShape {
+      DeleteShape::Args {
          channel,
          message,
          sret,
@@ -188,13 +188,13 @@ mod tests {
       assert_eq!(read(arguments(2, 8, false), &given), Some([7, 8]));
       assert_eq!(read(arguments(8, 2, true), &given), Some([8, 7]));
       assert_eq!(read(arguments(2, 3, false), &given), None);
-      assert_eq!(read(DeleteIds::Array, &given), None);
-      assert_eq!(read(DeleteIds::NoMessage, &given), None);
+      assert_eq!(read(DeleteShape::Array, &given), None);
+      assert_eq!(read(DeleteShape::NoMessage, &given), None);
       given[3] = address(&none);
       assert_eq!(read(arguments(2, 3, false), &given), None);
       let both = [address(&channel), address(&message)];
       given[1] = address(&both);
-      assert_eq!(read(DeleteIds::Array, &given), Some([7, 8]));
+      assert_eq!(read(DeleteShape::Array, &given), Some([7, 8]));
    }
 
    #[test]
@@ -205,13 +205,13 @@ mod tests {
       assert_eq!(changed[..4], given[..4]);
       assert_eq!(changed[5..], given[5..]);
       assert_eq!(without_message(arguments(2, 4, false), given), None);
-      assert_eq!(without_message(DeleteIds::Array, given), None);
+      assert_eq!(without_message(DeleteShape::Array, given), None);
    }
 
    #[test]
    fn ids_behind_the_last_argument_are_refused() {
       assert!(fits(arguments(8, 0, false)));
       assert!(!fits(arguments(0, 9, false)));
-      assert!(fits(DeleteIds::Array));
+      assert!(fits(DeleteShape::Array));
    }
 }

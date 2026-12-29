@@ -1,28 +1,19 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
+use velacord_sdk::{
+   app,
    commands::{
-      Choice,
-      ChoiceValue,
+      self,
+      Call,
       Command,
-      CommandOption,
-      CommandShape,
-      Invocation,
-      OptionKind,
-      OptionValue,
-      Outcome,
-      declare_command,
+      Field,
+      Form,
+      Given,
+      Literal,
+      Offered,
+      Takes,
    },
-   log::{
-      Level,
-      write,
-   },
-   types::Place,
-   ui::{
-      copy,
-      insert_composer,
-      toast,
-   },
+   screen,
 };
 
 const LONGEST_INPUT: usize = 1000;
@@ -63,8 +54,8 @@ const STYLES: [(Style, &str, &str); 13] = [
 ];
 
 const SMALL_CAPS: [char; 26] = [
-   'ᴀ', 'ʙ', 'ᴄ', 'ᴅ', 'ᴇ', 'ꜰ', 'ɢ', 'ʜ', 'ɪ', 'ᴊ', 'ᴋ', 'ʟ', 'ᴍ', 'ɴ', 'ᴏ', 'ᴘ', 'ǫ', 'ʀ', 'ꜱ', 'ᴛ',
-   'ᴜ', 'ᴠ', 'ᴡ', 'x', 'ʏ', 'ᴢ',
+   'ᴀ', 'ʙ', 'ᴄ', 'ᴅ', 'ᴇ', 'ꜰ', 'ɢ', 'ʜ', 'ɪ', 'ᴊ', 'ᴋ', 'ʟ', 'ᴍ', 'ɴ', 'ᴏ', 'ᴘ', 'ǫ', 'ʀ', 'ꜱ',
+   'ᴛ', 'ᴜ', 'ᴠ', 'ᴡ', 'x', 'ʏ', 'ᴢ',
 ];
 
 const SCRIPT_GAPS: [(char, char); 11] = [
@@ -101,7 +92,13 @@ fn offset(base: u32, index: u32) -> Option<char> {
    char::from_u32(base + index)
 }
 
-fn alphabet(letter: char, upper: u32, lower: u32, digits: Option<u32>, gaps: &[(char, char)]) -> Option<char> {
+fn alphabet(
+   letter: char,
+   upper: u32,
+   lower: u32,
+   digits: Option<u32>,
+   gaps: &[(char, char)],
+) -> Option<char> {
    if let Some((_, special)) = gaps.iter().find(|(plain, _)| *plain == letter) {
       return Some(*special);
    }
@@ -184,7 +181,11 @@ fn restyle(text: &str, style: Style) -> String {
             .collect()
       },
       Style::Strikethrough | Style::Underline => {
-         let mark = if style == Style::Strikethrough { STRIKE } else { UNDERLINE };
+         let mark = if style == Style::Strikethrough {
+            STRIKE
+         } else {
+            UNDERLINE
+         };
          let mut out = String::with_capacity(text.len() * 3);
          for letter in text.chars() {
             out.push(letter);
@@ -194,40 +195,45 @@ fn restyle(text: &str, style: Style) -> String {
          }
          out
       },
-      _ => text.chars().map(|letter| styled_char(letter, style).unwrap_or(letter)).collect(),
+      _ => {
+         text
+            .chars()
+            .map(|letter| styled_char(letter, style).unwrap_or(letter))
+            .collect()
+      },
    }
 }
 
-fn text_of(invocation: &Invocation, name: &str) -> Option<String> {
-   invocation.arguments.iter().find_map(|argument| {
-      match &argument.value {
-         OptionValue::Text(text) if argument.name == name => Some(text.clone()),
+fn text_of(invocation: &Call, name: &str) -> Option<String> {
+   invocation.given.iter().find_map(|argument| {
+      match &argument.1 {
+         Given::Text(text) if argument.0 == name => Some(text.clone()),
          _ => None,
       }
    })
 }
 
-fn shape() -> CommandShape {
-   CommandShape::Options(vec![
-      CommandOption {
+fn shape() -> Form {
+   Form::Fields(vec![
+      Field {
          name: "text".to_owned(),
-         description: "The text to restyle".to_owned(),
-         kind: OptionKind::Text,
-         required: true,
-         max_length: Some(LONGEST_INPUT as u32),
+         about: "The text to restyle".to_owned(),
+         takes: Takes::Text,
+         needed: true,
+         longest: Some(LONGEST_INPUT as u32),
          ..Default::default()
       },
-      CommandOption {
+      Field {
          name: "style".to_owned(),
-         description: "How the text should look".to_owned(),
-         kind: OptionKind::Text,
-         required: true,
-         choices: STYLES
+         about: "How the text should look".to_owned(),
+         takes: Takes::Text,
+         needed: true,
+         offers: STYLES
             .iter()
             .map(|(_, value, label)| {
-               Choice {
+               Offered {
                   name:  (*label).to_owned(),
-                  value: ChoiceValue::Text((*value).to_owned()),
+                  value: Literal::Text((*value).to_owned()),
                }
             })
             .collect(),
@@ -239,39 +245,44 @@ fn shape() -> CommandShape {
 struct TextStyler;
 
 #[velacord_sdk::plugin(
-   grants: [],
    description: "Turns text into bold, italic, small capitals and other letter styles with /style, ready to send anywhere",
    version: "1.0.0",
    author: "Velacord",
 )]
 impl Plugin for TextStyler {
-   async fn init() -> Result<(), String> {
-      let command = declare_command(0, "style", "Restyle text with bold, italic, small capitals and more", None, &shape())
-         .map_err(|err| format!("no /style: {err:?}"))?;
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
+         0u32,
+         "style",
+         "Restyle text with bold, italic, small capitals and more",
+         None,
+         &shape(),
+      )
+      .map_err(|err| format!("no /style: {err:?}"))?;
       COMMAND.set(Some(command));
       Ok(())
    }
 
-   async fn invoked(_tag: u32, invocation: Invocation, _place: Place) -> Outcome {
+   async fn run(_tag: u32, invocation: Call) -> commands::Answer {
       let Some(text) = text_of(&invocation, "text").filter(|text| !text.trim().is_empty()) else {
-         toast("Type the text you want to restyle");
-         return Outcome::None;
+         screen::toast("Type the text you want to restyle");
+         return commands::Answer::Nothing;
       };
       let picked = text_of(&invocation, "style").unwrap_or_default();
       let Some((style, _, label)) = STYLES.iter().find(|(_, value, _)| *value == picked) else {
-         toast("Pick a style from the list");
-         return Outcome::None;
+         screen::toast("Pick a style from the list");
+         return commands::Answer::Nothing;
       };
       let text: String = text.chars().take(LONGEST_INPUT).collect();
       let styled = restyle(&text, *style);
-      match insert_composer(&styled) {
-         Ok(()) => toast(&format!("{label} text is in the message box")),
+      match screen::write(&styled) {
+         Ok(()) => screen::toast(&format!("{label} text is in the message box")),
          Err(err) => {
-            write(Level::Info, &format!("text-styler: insert: {}", err.name()));
-            copy(&styled);
-            toast(&format!("{label} text copied"));
+            app::note(&format!("text-styler: insert: {}", err.name()));
+            screen::copy(&styled);
+            screen::toast(&format!("{label} text copied"));
          },
       }
-      Outcome::None
+      commands::Answer::Nothing
    }
 }

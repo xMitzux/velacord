@@ -9,30 +9,24 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::defer,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::find_message,
-   ui::{
-      Decorator,
-      Piece,
-      Rendered,
-      decorate,
-   },
-};
 use velacord_sdk::{
-   Decoration,
-   Event,
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+   },
+   past,
 };
 
 const PLUGIN: &str = "old-reply-marks";
@@ -43,13 +37,13 @@ const REPLY: u64 = 19;
 const HOUR_MS: u64 = 3_600_000;
 const AMBER: u32 = 0xFFF0_B232;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "hours",
       title = "Mark replies to messages older than",
-      description = "In hours. 24 marks replies to anything from before yesterday",
-      default = 24.0
+      about = "In hours. 24 marks replies to anything from before yesterday",
+      usual = 24.0
    )]
    hours: f64,
 }
@@ -60,34 +54,38 @@ struct State {
    order:     VecDeque<u64>,
    pending:   HashSet<u64>,
    least_ms:  u64,
-   decorator: Option<Decorator>,
-   hooks:     Vec<Subscription>,
+   decorator: Option<Marker>,
+   hooks:     Vec<Listener>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-fn id_of(value: Option<Value>) -> Option<u64> {
+fn id_of(value: Option<Tree>) -> Option<u64> {
    let value = value?;
-   value.unsigned().or_else(|| value.text()?.parse().ok())
+   value.as_id().or_else(|| value.as_text()?.parse().ok())
 }
 
 fn apply(options: &Options) {
    STATE.with_borrow_mut(|state| {
       state.least_ms = (options.hours.clamp(1.0, 24.0 * 365.0) * HOUR_MS as f64) as u64;
       if let Some(decorator) = &state.decorator {
-         decorator.invalidate(None);
+         decorator.refresh(None);
       }
    });
 }
 
-fn gap_of(message: &Value) -> Option<u64> {
-   if message.get("type").and_then(|kind| kind.unsigned()) != Some(REPLY) {
+fn gap_of(message: &Tree) -> Option<u64> {
+   if message.id("type") != Some(REPLY) {
       return None;
    }
-   let id = id_of(message.get("id"))?;
-   let target = id_of(message.get("message_reference").and_then(|reference| reference.get("message_id")))?;
+   let id = id_of(message.at("id"))?;
+   let target = id_of(
+      message
+         .at("message_reference")
+         .and_then(|reference| reference.at("message_id")),
+   )?;
    let sent = clock::snowflake_ms(id);
    let original = clock::snowflake_ms(target);
    sent.checked_sub(original)
@@ -108,7 +106,7 @@ fn remember(id: u64, gap: Option<u64>) {
       if before != Some(gap)
          && let Some(decorator) = &state.decorator
       {
-         decorator.invalidate(Some(id));
+         decorator.refresh(Some(id));
       }
    });
 }
@@ -116,25 +114,21 @@ fn remember(id: u64, gap: Option<u64>) {
 struct OldReplyMarks;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    description: "Marks replies to old messages with how much earlier the original was sent, so you know an answer isn't about today",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for OldReplyMarks {
-   async fn init() -> Result<(), String> {
-      let decorator = decorate(HEADER, Decoration::MessageHeader.name(), 2).map_err(|err| err.name().to_owned())?;
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let hooks = match subscribe(CREATED, Event::MessageCreate.name(), all) {
+   async fn start() -> Result<(), String> {
+      let decorator =
+         marks::add(HEADER, Place::MessageHeader, 2).map_err(|err| err.name().to_owned())?;
+      let all = Only::ALL;
+      let hooks = match events::listen(CREATED, Event::MessageCreate, all) {
          Ok(hook) => vec![hook],
          Err(err) => {
-            write(Level::Info, &format!("{PLUGIN}: no new messages: {err:?}"));
+            app::note(&format!("{PLUGIN}: no new messages: {err:?}"));
             Vec::new()
          },
       };
@@ -146,39 +140,43 @@ impl Plugin for OldReplyMarks {
       Ok(())
    }
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
-      STATE.with_borrow_mut(|state| match state.gaps.get(&id) {
-         Some(Some(gap)) if *gap >= state.least_ms => Some(Rendered {
-            pieces: vec![Piece {
-               text:  format!("reply to a message sent {} earlier", clock::span(*gap)),
-               color: Some(AMBER),
-               icons: Vec::new(),
-            }],
-            tint:   None,
-         }),
-         Some(_) => None,
-         None => {
-            if state.pending.insert(id) {
-               defer(HEADER, id);
-            }
-            None
-         },
+   fn draw(_tag: u32, id: u64) -> Option<Drawing> {
+      STATE.with_borrow_mut(|state| {
+         match state.gaps.get(&id) {
+            Some(Some(gap)) if *gap >= state.least_ms => {
+               Some(Drawing {
+                  pieces: vec![Piece {
+                     text:    format!("reply to a message sent {} earlier", clock::span(*gap)),
+                     color:   Some(AMBER),
+                     symbols: Vec::new(),
+                  }],
+                  wash:   None,
+               })
+            },
+            Some(_) => None,
+            None => {
+               if state.pending.insert(id) {
+                  app::later(HEADER, id);
+               }
+               None
+            },
+         }
       })
    }
 
-   async fn deferred(_tag: u32, id: u64) {
-      let gap = find_message(id).await.and_then(|message| gap_of(&message.json()));
+   async fn later(_tag: u32, id: u64) {
+      let gap = past::message(id).await.and_then(|message| gap_of(&message));
       remember(id, gap);
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let json = payload.json();
-      if let Some(id) = id_of(json.get("id")) {
+   async fn heard(_tag: u32, payload: &Heard) {
+      let json = payload;
+      if let Some(id) = id_of(json.at("id")) {
          remember(id, gap_of(&json));
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       apply(&options);
    }
 }

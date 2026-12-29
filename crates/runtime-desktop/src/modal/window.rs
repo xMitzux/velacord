@@ -38,8 +38,8 @@ use super::{
    },
    redraw::draw_next_frame,
    spec::{
-      ModalSection,
-      PageModalSpec,
+      DialogSection,
+      PageDialogSpec,
    },
    stage::{
       self,
@@ -55,12 +55,12 @@ use super::{
 use crate::{
    gpui::{
       BtnSize,
-      BtnVariant,
+      ButtonKind,
+      ClosureTable,
       Handler,
-      RawAnyElement,
       RawButton,
       RawDiv,
-      RcFnVtbl,
+      RawElement,
       chrome::Ui,
       style::{
          ALIGN_CENTER,
@@ -87,7 +87,7 @@ enum WayOut {
    Close,
 }
 
-fn way_out(spec: &PageModalSpec) -> Option<WayOut> {
+fn way_out(spec: &PageDialogSpec) -> Option<WayOut> {
    match spec.dialog() {
       None if spec.footer().any(|button| button.primary) => Some(WayOut::Cancel),
       None => Some(WayOut::Close),
@@ -156,7 +156,7 @@ impl Canvas {
       &self,
       id: &str,
       label: &str,
-      variant: BtnVariant,
+      variant: ButtonKind,
       action: Action,
    ) -> RawButton {
       let on_click = self.handler(&CLICKED, action);
@@ -166,12 +166,12 @@ impl Canvas {
          .button(id, label, (variant, BtnSize::Medium), on_click)
    }
 
-   fn page<'a>(&self, spec: &'a PageModalSpec) -> Dialog<'a> {
+   fn page<'a>(&self, spec: &'a PageDialogSpec) -> Dialog<'a> {
       let frame = spec.dialog();
       let has_way_out = |way| way_out(spec) == Some(way);
       let close = |label| {
          let id = "velacord-modal-close";
-         self.footer_button(id, label, BtnVariant::Secondary, Action::close())
+         self.footer_button(id, label, ButtonKind::Secondary, Action::close())
       };
       let own = spec.footer().enumerate().map(|(at, button)| {
          let id = format!("velacord-page-footer-{at}");
@@ -192,9 +192,9 @@ impl Canvas {
       }
    }
 
-   fn choice<'a>(&self, spec: &'a PageModalSpec) -> Dialog<'a> {
-      let is_text = |section: &ModalSection| matches!(section, ModalSection::Text { .. });
-      let is_buttons = |section: &&ModalSection| matches!(section, ModalSection::Buttons { .. });
+   fn choice<'a>(&self, spec: &'a PageDialogSpec) -> Dialog<'a> {
+      let is_text = |section: &DialogSection| matches!(section, DialogSection::Text { .. });
+      let is_buttons = |section: &&DialogSection| matches!(section, DialogSection::Buttons { .. });
       if !spec.sections.iter().any(is_text) {
          return Dialog {
             title:    &spec.title,
@@ -206,7 +206,7 @@ impl Canvas {
       }
       let mut footer = Vec::new();
       for section in &spec.sections {
-         if let ModalSection::Buttons { buttons, .. } = section {
+         if let DialogSection::Buttons { buttons, .. } = section {
             for (at, button) in buttons.iter().enumerate().rev() {
                let mut button = button.clone();
                button.primary = at == 0;
@@ -239,7 +239,7 @@ impl Canvas {
       let cancel = self.footer_button(
          "velacord-url-cancel",
          "Cancel",
-         BtnVariant::Secondary,
+         ButtonKind::Secondary,
          Action::close(),
       );
       let submit = (!matches!(form.status, Status::Working(_))).then(|| {
@@ -247,7 +247,7 @@ impl Canvas {
          self.footer_button(
             "velacord-url-install",
             form.button,
-            BtnVariant::Primary,
+            ButtonKind::Primary,
             action,
          )
       });
@@ -271,7 +271,7 @@ impl Canvas {
       self.ui.stack(4.0).styled(full).holding(field)
    }
 
-   fn card(&self, window: RawAnyElement, progress: f32) -> Option<RawDiv> {
+   fn card(&self, window: RawElement, progress: f32) -> Option<RawDiv> {
       let id = format!("velacord-window-{}", self.number);
       let card = self.windows.identified(self.div(), &id).styled(|s| {
          s.set(s.at.display, DISPLAY_FLEX);
@@ -302,8 +302,8 @@ impl Canvas {
 }
 
 pub fn draw(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
-   static SCRIM: RcFnVtbl = listener::<Scrim>();
-   static CARD: RcFnVtbl = listener::<Card>();
+   static SCRIM: ClosureTable = listener::<Scrim>();
+   static CARD: ClosureTable = listener::<Card>();
    let (windows, kit) = WINDOWS.get().zip(toolkit())?;
    let Frame {
       content,
@@ -345,28 +345,28 @@ mod tests {
    use std::sync::Arc;
 
    use super::*;
-   use crate::modal::ModalButton;
+   use crate::modal::DialogButton;
 
-   fn spec(size: Option<DialogSize>, footer: &[bool]) -> PageModalSpec {
+   fn spec(size: Option<DialogSize>, footer: &[bool]) -> PageDialogSpec {
       let dialog = size.map(|size| {
-         ModalSection::Dialog {
+         DialogSection::Dialog {
             size,
             subtitle: None,
          }
       });
       let buttons = footer.iter().map(|&primary| {
-         ModalButton {
+         DialogButton {
             label: "Go".to_owned(),
             primary,
             danger: false,
             on_press: Arc::new(|| ()),
          }
       });
-      PageModalSpec {
+      PageDialogSpec {
          title:    "Title".to_owned(),
          sections: dialog
             .into_iter()
-            .chain([ModalSection::Footer(buttons.collect())])
+            .chain([DialogSection::Footer(buttons.collect())])
             .collect(),
       }
    }

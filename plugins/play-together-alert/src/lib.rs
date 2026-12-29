@@ -10,23 +10,19 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   app,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::now,
-   log::{
-      Level,
-      write,
+   options,
+   screen::{
+      self,
+      Note,
    },
-   settings::{
-      Value as SettingValue,
-      define,
-   },
-   ui::notify,
 };
 
 const HOOK_PRESENCE: u32 = 1;
@@ -40,7 +36,7 @@ struct Options {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
+   hooks:   Vec<Listener>,
    options: Option<Options>,
    alerted: HashMap<String, u64>,
    armed:   HashSet<String>,
@@ -80,11 +76,15 @@ fn players() -> HashMap<String, Vec<u64>> {
 
 async fn check(quiet: bool) {
    let options = options();
-   let at = now();
+   let at = app::clock();
    let games = players();
    let mut due = Vec::new();
    STATE.with_borrow_mut(|state| {
-      state.armed.retain(|game| games.get(game).is_some_and(|list| list.len() * 2 >= options.threshold));
+      state.armed.retain(|game| {
+         games
+            .get(game)
+            .is_some_and(|list| list.len() * 2 >= options.threshold)
+      });
       for (game, list) in &games {
          if list.len() < options.threshold || options.ignored.contains(&game.to_lowercase()) {
             continue;
@@ -96,7 +96,11 @@ async fn check(quiet: bool) {
             state.alerted.insert(game.clone(), at);
             continue;
          }
-         if state.alerted.get(game).is_some_and(|last| at.saturating_sub(*last) < COOLDOWN_MS) {
+         if state
+            .alerted
+            .get(game)
+            .is_some_and(|last| at.saturating_sub(*last) < COOLDOWN_MS)
+         {
             continue;
          }
          state.alerted.insert(game.clone(), at);
@@ -117,45 +121,49 @@ async fn check(quiet: bool) {
       } else {
          names.join("")
       };
-      notify(
+      screen::notify(&Note::new(
          &format!("{} friends are playing {game}", list.len()),
-         Some(&format!("{who} are playing {game} right now. A good moment to join them.")),
-         false,
-      );
+         &format!("{who} are playing {game} right now. A good moment to join them."),
+      ));
    }
 }
 
 struct PlayTogetherAlert;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Tells you when several of your friends are playing the same game at the same time, so you can join in",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for PlayTogetherAlert {
-   async fn init() -> Result<(), String> {
-      define(&[
+   async fn start() -> Result<(), String> {
+      options::show(&[
          opts::picker(
             "threshold",
             "Tell me when this many play",
             "How many friends need to play the same game at once",
-            &[("2", "2 friends"), ("3", "3 friends"), ("4", "4 friends"), ("5", "5 friends")],
+            &[
+               ("2", "2 friends"),
+               ("3", "3 friends"),
+               ("4", "4 friends"),
+               ("5", "5 friends"),
+            ],
             "3",
          ),
-         opts::text("ignored", "Ignore these games", "Game names separated by commas", ""),
+         opts::text(
+            "ignored",
+            "Ignore these games",
+            "Game names separated by commas",
+            "",
+         ),
       ]);
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for event in presence::EVENTS {
-         match subscribe(HOOK_PRESENCE, event, all) {
+         match events::listen(HOOK_PRESENCE, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("{event} is not followed: {err:?}")),
+            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
          }
       }
       if hooks.is_empty() {
@@ -169,18 +177,20 @@ impl Plugin for PlayTogetherAlert {
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let seen = presence::handle(&payload.event(), &payload.json());
+   async fn heard(_tag: u32, payload: &Heard) {
+      let seen = presence::handle(&payload.name.clone(), payload);
       if seen.is_empty() {
          return;
       }
       let quiet = !presence::seeded()
          || seen.iter().all(|seen| seen.seeding)
-         || seen.iter().all(|seen| seen.started().iter().all(|act| !act.fresh()));
+         || seen
+            .iter()
+            .all(|seen| seen.started().iter().all(|act| !act.fresh()));
       check(quiet).await;
    }
 
-   async fn setting_changed(_key: String, _value: SettingValue) {
+   async fn changed(_key: String, _value: options::Value) {
       STATE.with_borrow_mut(|state| {
          state.options = Some(load_options());
          state.armed.clear();

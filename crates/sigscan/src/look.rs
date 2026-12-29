@@ -15,7 +15,7 @@ use phoenix_hook::{
    x86,
 };
 use phoenix_sigs::index::{
-   Index,
+   CodeMap,
    Isa,
    Native,
    Op,
@@ -183,7 +183,7 @@ impl Look<'_> {
    }
 }
 
-pub fn ops(ix: &Index<'_>, at: usize, count: usize) {
+pub fn ops(ix: &CodeMap<'_>, at: usize, count: usize) {
    let end = ix.function(at).map_or(at + 4 * count, |func| func.end);
    for step in op::decode(ix.image, ix.isa, at, end).iter().take(count) {
       println!("{:#x}  {:?}", step.at, step.op);
@@ -200,7 +200,7 @@ fn text_at(image: &Image<'_>, at: usize) -> String {
       .collect()
 }
 
-pub fn flat(ix: &Index<'_>, from: usize, end: Option<usize>) -> misstep::Result<()> {
+pub fn flat(ix: &CodeMap<'_>, from: usize, end: Option<usize>) -> misstep::Result<()> {
    const USUAL: usize = 0x400;
    if ix.isa != Isa::Aarch64 {
       return Err(Report::msg("flat only reads ARM code"));
@@ -233,7 +233,7 @@ pub fn flat(ix: &Index<'_>, from: usize, end: Option<usize>) -> misstep::Result<
    Ok(())
 }
 
-pub fn explain(ix: &Index<'_>, addr: usize) -> misstep::Result<()> {
+pub fn explain(ix: &CodeMap<'_>, addr: usize) -> misstep::Result<()> {
    const CALLERS: usize = 8;
    const SHORTEST: usize = 4;
    let func = ix.function(addr).context("no function is there")?;
@@ -283,7 +283,7 @@ pub fn explain(ix: &Index<'_>, addr: usize) -> misstep::Result<()> {
    Ok(())
 }
 
-pub fn source(ix: &Index<'_>, ending: &str) {
+pub fn source(ix: &CodeMap<'_>, ending: &str) {
    for func in ix.source(ending) {
       let calls: Vec<String> = func
          .calls()

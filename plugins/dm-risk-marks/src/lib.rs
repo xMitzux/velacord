@@ -7,36 +7,27 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      now,
-   },
-   json::Value,
    lists::{
-      Mark,
-      Marked,
-      Rules,
-      SideList,
-      abilities,
-      rules_for,
+      self,
+      Label,
+      RuleSet,
+      Which,
    },
-   log::{
-      Level,
-      write,
-   },
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
 };
-use velacord_sdk::Event;
 
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const DAY_MS: u64 = 86_400_000;
@@ -62,14 +53,14 @@ const HARMLESS_HOSTS: [&str; 8] = [
    "://media.giphy.com/",
 ];
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
 enum Young {
-   #[choice(value = "7", label = "7 days")]
+   #[offer(value = "7", label = "7 days")]
    Week,
    #[default]
-   #[choice(value = "30", label = "30 days")]
+   #[offer(value = "30", label = "30 days")]
    Month,
-   #[choice(value = "90", label = "90 days")]
+   #[offer(value = "90", label = "90 days")]
    Quarter,
 }
 
@@ -83,13 +74,13 @@ impl Young {
    }
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "young",
       title = "Count an account as new when younger than",
-      description = "People who are not your friends get a warning while their account is this new",
-      default = Young::Month
+      about = "People who are not your friends get a warning while their account is this new",
+      usual = Young::Month
    )]
    young: Young,
 }
@@ -116,9 +107,9 @@ struct State {
    ignored: HashSet<u64>,
    sent:    HashMap<u64, Sent>,
    young:   u64,
-   rules:   Option<Rules>,
+   rules:   Option<RuleSet>,
    shown:   Vec<(u64, String)>,
-   hooks:   Vec<Subscription>,
+   hooks:   Vec<Listener>,
 }
 
 thread_local! {
@@ -128,8 +119,8 @@ thread_local! {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Integer(number) => Some(number.to_string()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
       _ => None,
    }
 }
@@ -138,11 +129,11 @@ fn cell_id(cell: Option<&Cell>) -> Option<u64> {
    cell_text(cell)?.trim().parse().ok()
 }
 
-fn id_of(value: &Value) -> Option<u64> {
+fn id_of(value: &Tree) -> Option<u64> {
    value
-      .text()
+      .as_text()
       .and_then(|text| text.trim().parse().ok())
-      .or_else(|| value.unsigned())
+      .or_else(|| value.as_id())
 }
 
 fn sent_in(content: &str) -> Option<Sent> {
@@ -164,7 +155,7 @@ fn sent_in(content: &str) -> Option<Sent> {
 async fn direct_messages() -> HashMap<u64, u64> {
    let query = "SELECT substr(k, 22), json_extract(CAST(v AS TEXT), '$.recipient_ids[0]') FROM \
                 channels WHERE k LIKE ? AND json_extract(CAST(v AS TEXT), '$.type') = 1";
-   match sql(query.to_owned(), vec![DM_KEYS.to_owned()]).await {
+   match past::ask(query.to_owned(), vec![DM_KEYS.to_owned()]).await {
       Ok(rows) => {
          rows
             .rows
@@ -173,7 +164,7 @@ async fn direct_messages() -> HashMap<u64, u64> {
             .collect()
       },
       Err(err) => {
-         write(Level::Warn, &format!("reading direct messages: {err}"));
+         app::warn(&format!("reading direct messages: {err}"));
          HashMap::new()
       },
    }
@@ -182,7 +173,7 @@ async fn direct_messages() -> HashMap<u64, u64> {
 async fn known_people() -> HashSet<u64> {
    let query = "SELECT k, json_extract(CAST(v AS TEXT), '$.user_id'), \
                 json_extract(CAST(v AS TEXT), '$.type') FROM relationships";
-   match sql(query.to_owned(), Vec::new()).await {
+   match past::ask(query.to_owned(), Vec::new()).await {
       Ok(rows) => {
          rows
             .rows
@@ -192,7 +183,7 @@ async fn known_people() -> HashSet<u64> {
             .collect()
       },
       Err(err) => {
-         write(Level::Warn, &format!("reading friends: {err}"));
+         app::warn(&format!("reading friends: {err}"));
          HashSet::new()
       },
    }
@@ -202,9 +193,9 @@ async fn official_or_bots() -> HashSet<u64> {
    let query = "SELECT k FROM users WHERE json_extract(CAST(v AS TEXT), '$.system') = 1 OR \
                 json_extract(CAST(v AS TEXT), '$.bot') = 1";
    let mut found = OFFICIAL_ACCOUNTS.into_iter().collect::<HashSet<_>>();
-   match sql(query.to_owned(), Vec::new()).await {
+   match past::ask(query.to_owned(), Vec::new()).await {
       Ok(rows) => found.extend(rows.rows.iter().filter_map(|row| cell_id(row.first()))),
-      Err(err) => write(Level::Warn, &format!("reading official accounts: {err}")),
+      Err(err) => app::warn(&format!("reading official accounts: {err}")),
    }
    found
 }
@@ -216,10 +207,10 @@ async fn links_sent(people: &HashMap<u64, u64>) -> HashMap<u64, Sent> {
                 json_extract(CAST(v AS TEXT), '$.type') = 1) AND (json_extract(CAST(v AS TEXT), \
                 '$.content') LIKE '%://%' OR json_extract(CAST(v AS TEXT), '$.content') LIKE \
                 '%discord.gg/%' OR json_extract(CAST(v AS TEXT), '$.content') LIKE '%discord.me/%')";
-   let rows = match sql(query.to_owned(), vec![DM_KEYS.to_owned()]).await {
+   let rows = match past::ask(query.to_owned(), vec![DM_KEYS.to_owned()]).await {
       Ok(rows) => rows,
       Err(err) => {
-         write(Level::Warn, &format!("reading links in direct messages: {err}"));
+         app::warn(&format!("reading links in direct messages: {err}"));
          return HashMap::new();
       },
    };
@@ -232,7 +223,10 @@ async fn links_sent(people: &HashMap<u64, u64>) -> HashMap<u64, Sent> {
          continue;
       }
       if let Some(kind) = sent_in(&cell_text(row.get(2)).unwrap_or_default()) {
-         let best = sent.get(&author).copied().map_or(kind, |before: Sent| before.max(kind));
+         let best = sent
+            .get(&author)
+            .copied()
+            .map_or(kind, |before: Sent| before.max(kind));
          sent.insert(author, best);
       }
    }
@@ -255,8 +249,8 @@ fn warning(new_account: bool, sent: Option<Sent>) -> Option<String> {
 }
 
 fn publish() {
-   let at = now();
-   let me = current_user();
+   let at = app::clock();
+   let me = app::me();
    STATE.with_borrow_mut(|state| {
       let Some(rules) = state.rules.as_ref() else {
          return;
@@ -281,18 +275,16 @@ fn publish() {
       let marks = wanted
          .iter()
          .map(|(user, text)| {
-            Marked {
-               id:   *user,
-               mark: Mark {
-                  text:  text.clone(),
-                  color: Some(AMBER),
-               },
+            Label {
+               about: *user,
+               text:  text.clone(),
+               color: Some(AMBER),
             }
          })
          .collect::<Vec<_>>();
-      match rules.mark(&marks) {
+      match rules.label(&marks) {
          Ok(()) => state.shown = wanted,
-         Err(err) => write(Level::Warn, &format!("showing DM warnings: {}", err.name())),
+         Err(err) => app::warn(&format!("showing DM warnings: {}", err.name())),
       }
    });
 }
@@ -311,14 +303,14 @@ async fn reload() {
    publish();
 }
 
-async fn arrived(payload: &Payload) {
+async fn arrived(payload: &Heard) {
    if payload.guild().is_some() {
       return;
    }
    let (Some(channel), Some(author)) = (payload.channel(), payload.author()) else {
       return;
    };
-   if Some(author) == current_user() {
+   if Some(author) == app::me() {
       return;
    }
    let partner = STATE.with_borrow(|state| state.people.get(&channel).copied());
@@ -339,19 +331,22 @@ async fn arrived(payload: &Payload) {
    }
    if let Some(kind) = sent_in(&payload.content().unwrap_or_default()) {
       STATE.with_borrow_mut(|state| {
-         let best = state.sent.get(&author).map_or(kind, |before| (*before).max(kind));
+         let best = state
+            .sent
+            .get(&author)
+            .map_or(kind, |before| (*before).max(kind));
          state.sent.insert(author, best);
       });
    }
    publish();
 }
 
-fn relation(payload: &Payload, removed: bool) {
-   let json = payload.json();
-   let Some(user) = json.get("id").as_ref().and_then(id_of) else {
+fn relation(payload: &Heard, removed: bool) {
+   let json = payload;
+   let Some(user) = json.at("id").as_ref().and_then(id_of) else {
       return;
    };
-   let kind = json.get("type").and_then(|kind| kind.unsigned());
+   let kind = json.id("type");
    let known = !removed && matches!(kind, Some(FRIEND | OUTGOING_REQUEST));
    STATE.with_borrow_mut(|state| {
       if known {
@@ -367,8 +362,7 @@ struct DmRiskMarks;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Warns you in the DM list about people who are not your friends and have a brand new account or sent you a link",
    version: "1.0.0",
@@ -376,17 +370,13 @@ struct DmRiskMarks;
    enabled: false,
 )]
 impl Plugin for DmRiskMarks {
-   async fn init() -> Result<(), String> {
-      if !abilities(SideList::DirectMessages).mark {
-         write(Level::Info, "this Discord build cannot label the DM list");
+   async fn start() -> Result<(), String> {
+      if !lists::powers(Which::Chats).mark {
+         app::note("this Discord build cannot label the DM list");
          return Ok(());
       }
-      let list_rules = rules_for(SideList::DirectMessages).map_err(|err| err.name().to_owned())?;
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let list_rules = lists::rules(Which::Chats).map_err(|err| err.name().to_owned())?;
+      let all = Only::ALL;
       let hooks = [
          (Hook::Ready, Event::Ready),
          (Hook::Created, Event::MessageCreate),
@@ -396,8 +386,8 @@ impl Plugin for DmRiskMarks {
       ]
       .into_iter()
       .filter_map(|(hook, event)| {
-         subscribe(hook.into(), event.name(), all)
-            .inspect_err(|err| write(Level::Warn, &format!("no {} events: {err:?}", event.name())))
+         events::listen(hook, event, all)
+            .inspect_err(|err| app::warn(&format!("no {} events: {err:?}", event.name())))
             .ok()
       })
       .collect();
@@ -412,12 +402,12 @@ impl Plugin for DmRiskMarks {
       Ok(())
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| state.young = options.young.days());
       publish();
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       match tag {
          Hook::Ready => reload().await,
          Hook::Created => arrived(payload).await,
@@ -426,4 +416,3 @@ impl Plugin for DmRiskMarks {
       }
    }
 }
-

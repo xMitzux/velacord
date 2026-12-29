@@ -10,14 +10,44 @@ use super::{
 };
 
 const INSPECTABLE: &[&str] = &[
-   "exe", "scr", "com", "pif", "cpl", "dll", "msi", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js",
-   "jse", "wsf", "wsh", "hta", "py", "pyw", "reg", "url", "scf", "inf", "lnk", "jar", "asar", "chm",
-   "xll",
+   "exe", "scr", "com", "pif", "cpl", "dll", "msi", "bat", "cmd", "ps1", "psm1", "vbs", "vbe",
+   "js", "jse", "wsf", "wsh", "hta", "py", "pyw", "reg", "url", "scf", "inf", "lnk", "jar", "asar",
+   "chm", "xll",
 ];
 const PROGRAMS: &[&str] = &[
-   "exe", "scr", "bat", "cmd", "com", "msi", "msix", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh",
-   "hta", "lnk", "pif", "reg", "cpl", "jar", "dll", "scf", "url", "inf", "application", "gadget",
-   "msc", "apk", "chm", "xll", "appx", "appxbundle", "msixbundle",
+   "exe",
+   "scr",
+   "bat",
+   "cmd",
+   "com",
+   "msi",
+   "msix",
+   "ps1",
+   "vbs",
+   "vbe",
+   "js",
+   "jse",
+   "wsf",
+   "wsh",
+   "hta",
+   "lnk",
+   "pif",
+   "reg",
+   "cpl",
+   "jar",
+   "dll",
+   "scf",
+   "url",
+   "inf",
+   "application",
+   "gadget",
+   "msc",
+   "apk",
+   "chm",
+   "xll",
+   "appx",
+   "appxbundle",
+   "msixbundle",
 ];
 const ARCHIVES: &[&str] = &[
    "zip", "rar", "7z", "tar", "gz", "tgz", "cab", "iso", "img", "vhd", "vhdx",
@@ -56,7 +86,10 @@ pub fn is_archive(name: &str) -> bool {
 }
 
 pub fn is_inspectable(name: &str) -> bool {
-   ext_in(name, INSPECTABLE) || ext_in(name, DOCUMENTS) || MS_LINK.test(name) || CODE_FILES.test(name)
+   ext_in(name, INSPECTABLE)
+      || ext_in(name, DOCUMENTS)
+      || MS_LINK.test(name)
+      || CODE_FILES.test(name)
 }
 
 pub fn is_quiet_when_clean(name: &str) -> bool {
@@ -172,7 +205,11 @@ fn list(entries: &[&Entry]) -> String {
 
 pub fn assess(listing: &Listing) -> ArchiveAssessment {
    let mut findings = Vec::new();
-   let files = listing.entries.iter().filter(|entry| !entry.dir).collect::<Vec<_>>();
+   let files = listing
+      .entries
+      .iter()
+      .filter(|entry| !entry.dir)
+      .collect::<Vec<_>>();
    let mut level = FileLevel::Ok;
    let mut raise = |to: FileLevel| level = level.max(to);
    let finding = |level, text: String| FileFinding { level, text };
@@ -218,14 +255,19 @@ pub fn assess(listing: &Listing) -> ArchiveAssessment {
    let programs = files
       .iter()
       .copied()
-      .filter(|entry| is_program(&entry.name) && !web_scripts.iter().any(|w| std::ptr::eq(*w, *entry)))
+      .filter(|entry| {
+         is_program(&entry.name) && !web_scripts.iter().any(|w| std::ptr::eq(*w, *entry))
+      })
       .collect::<Vec<_>>();
 
    if !disguised.is_empty() {
       raise(FileLevel::Danger);
       findings.push(finding(
          NoteLevel::Danger,
-         format!("Disguised as a picture or document but really a program: {}", list(&disguised)),
+         format!(
+            "Disguised as a picture or document but really a program: {}",
+            list(&disguised)
+         ),
       ));
    }
 
@@ -245,11 +287,17 @@ pub fn assess(listing: &Listing) -> ArchiveAssessment {
       ));
    }
 
-   let encrypted = files.iter().copied().filter(|entry| entry.encrypted).collect::<Vec<_>>();
+   let encrypted = files
+      .iter()
+      .copied()
+      .filter(|entry| entry.encrypted)
+      .collect::<Vec<_>>();
    if !encrypted.is_empty() {
-      let has_program = encrypted
-         .iter()
-         .any(|entry| programs.iter().any(|program| std::ptr::eq(*program, *entry)));
+      let has_program = encrypted.iter().any(|entry| {
+         programs
+            .iter()
+            .any(|program| std::ptr::eq(*program, *entry))
+      });
       raise(if has_program {
          FileLevel::Danger
       } else {
@@ -266,7 +314,11 @@ pub fn assess(listing: &Listing) -> ArchiveAssessment {
       ));
    }
 
-   let nested = files.iter().copied().filter(|entry| is_archive(&entry.name)).collect::<Vec<_>>();
+   let nested = files
+      .iter()
+      .copied()
+      .filter(|entry| is_archive(&entry.name))
+      .collect::<Vec<_>>();
    if !nested.is_empty() {
       raise(FileLevel::Warn);
       findings.push(finding(

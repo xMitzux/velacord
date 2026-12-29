@@ -3,27 +3,21 @@ use std::{
    collections::HashSet,
 };
 
-use exports::velacord::plugin::rewrite_handler::Verdict;
-use velacord::plugin::{
-   entities::MessageFlags,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   app,
+   data::mark,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::current_user,
-   log::{
-      Level,
-      write,
-   },
-   rewrite::intercept,
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
 };
-use velacord_sdk::Event;
 
 const FRIEND: u64 = 1;
 const DM: u64 = 1;
@@ -31,21 +25,21 @@ const GROUP_DM: u64 = 3;
 const MESSAGES: u32 = 1;
 const FRIENDS: u32 = 2;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "groups",
       title = "Also group chats",
-      description = "Messages from people who aren't your friends in group chats stay quiet too",
-      default = true
+      about = "Messages from people who aren't your friends in group chats stay quiet too",
+      usual = true
    )]
    groups:  bool,
-   #[setting(
+   #[option(
       key = "allowed",
       title = "People who still notify you",
-      description = "People who aren't your friends but whose messages should still notify you",
-      default = "",
-      ids = "users"
+      about = "People who aren't your friends but whose messages should still notify you",
+      usual = "",
+      ids = "people"
    )]
    allowed: String,
 }
@@ -73,7 +67,7 @@ struct State {
    options: Option<Cached>,
    friends: HashSet<u64>,
    loaded:  bool,
-   hooks:   Vec<Subscription>,
+   hooks:   Vec<Listener>,
 }
 
 thread_local! {
@@ -83,14 +77,14 @@ thread_local! {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
 }
 
 async fn load_friends() {
-   let rows = match sql(
+   let rows = match past::ask(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.type') FROM relationships".to_owned(),
       Vec::new(),
    )
@@ -98,7 +92,7 @@ async fn load_friends() {
    {
       Ok(rows) => rows,
       Err(err) => {
-         write(Level::Warn, &format!("stranger-silence: reading friends: {err}"));
+         app::warn(&format!("stranger-silence: reading friends: {err}"));
          return;
       },
    };
@@ -114,21 +108,21 @@ async fn load_friends() {
    });
 }
 
-fn silence(payload: &Payload) -> bool {
+fn silence(payload: &Heard) -> bool {
    if payload.guild().is_some() {
       return false;
    }
    let Some(author) = payload.author() else {
       return false;
    };
-   if Some(author) == current_user() {
+   if Some(author) == app::me() {
       return false;
    }
-   let sender = payload.message().and_then(|message| message.author());
-   if sender.is_some_and(|sender| sender.bot()) {
+   let sender = payload.message().and_then(|message| message.at("author"));
+   if sender.is_some_and(|sender| sender.truth("bot").unwrap_or(false)) {
       return false;
    }
-   let kind = payload.json().get("channel_type").and_then(|kind| kind.unsigned());
+   let kind = payload.id("channel_type");
    STATE.with_borrow(|state| {
       let Some(options) = state.options.as_ref() else {
          return false;
@@ -138,32 +132,30 @@ fn silence(payload: &Payload) -> bool {
          Some(GROUP_DM) => options.groups,
          _ => false,
       };
-      place_ok && state.loaded && !state.friends.contains(&author) && !options.allowed.contains(&author)
+      place_ok
+         && state.loaded
+         && !state.friends.contains(&author)
+         && !options.allowed.contains(&author)
    })
 }
 
 struct StrangerSilence;
 
 #[velacord_sdk::plugin(
-   grants: [rewrite],
-   settings: Options,
+   options: Options,
    description: "Stops direct messages from people who aren't your friends from sending you notifications, while the messages still arrive",
    version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for StrangerSilence {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let mut hooks = vec![intercept(MESSAGES, Event::MessageCreate.name(), all)?];
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
+      let mut hooks = vec![events::listen_first(MESSAGES, Event::MessageCreate, all)?];
       for event in ["RELATIONSHIP_ADD", "RELATIONSHIP_REMOVE"] {
-         match subscribe(FRIENDS, event, all) {
+         match events::listen(FRIENDS, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("stranger-silence: no {event}: {err:?}")),
+            Err(err) => app::note(&format!("stranger-silence: no {event}: {err:?}")),
          }
       }
       STATE.with_borrow_mut(|state| {
@@ -174,36 +166,41 @@ impl Plugin for StrangerSilence {
       Ok(())
    }
 
-   fn rewrite(tag: u32, payload: &Payload) -> Verdict {
-      if tag == MESSAGES && silence(payload) && let Some(message) = payload.message() {
-         if let Err(err) = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS) {
-            write(Level::Warn, &format!("stranger-silence: making a message quiet: {err:?}"));
+   fn passes(tag: u32, payload: &Heard) -> bool {
+      if tag == MESSAGES
+         && silence(payload)
+         && let Some(message) = payload.message()
+      {
+         if let Err(err) = message.set_marks(message.marks() | mark::SILENT) {
+            app::warn(&format!(
+               "stranger-silence: making a message quiet: {err:?}"
+            ));
          }
       }
-      Verdict::Keep
+      true
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let json = payload.json();
-      let Some(user) = json.get("id").and_then(|id| id.unsigned()) else {
+   async fn heard(_tag: u32, payload: &Heard) {
+      let json = payload;
+      let Some(user) = json.id("id") else {
          return;
       };
-      let friend = payload.event() == "RELATIONSHIP_ADD" && json.get("type").and_then(|kind| kind.unsigned()) == Some(FRIEND);
+      let friend = payload.name.clone() == "RELATIONSHIP_ADD" && json.id("type") == Some(FRIEND);
       STATE.with_borrow_mut(|state| {
          if friend {
             state.friends.insert(user);
-         } else if payload.event() == "RELATIONSHIP_REMOVE" {
+         } else if payload.name.clone() == "RELATIONSHIP_REMOVE" {
             state.friends.remove(&user);
          }
       });
    }
 
-   async fn account_switched(_user: u64) {
+   async fn account(_user: u64) {
       STATE.with_borrow_mut(|state| state.loaded = false);
       load_friends().await;
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| state.options = Some(options.into()));
    }
 }

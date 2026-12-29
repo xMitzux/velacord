@@ -1,3 +1,4 @@
+use velacord_sdk::ToJson as _;
 mod clock;
 
 use std::{
@@ -11,45 +12,30 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Tree,
+   app,
+   data,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   settings::{
-      Kind,
-      Spec,
-      Value as SettingValue,
-      define,
-   },
-   storage,
-   ui::{
-      Choice,
-      Decorator,
+   marks::{
+      self,
+      Drawing,
+      Marker,
       Piece,
-      Rendered,
-      add_profile_section,
-      choose,
-      toast,
    },
+   options::{
+      self,
+      Control,
+      OptionRow,
+   },
+   screen,
+   store,
 };
-use velacord_sdk::Event as GatewayEvent;
 
 const SEEN_KEY: &str = "seen";
 const PEOPLE_LIMIT: usize = 10_000;
@@ -64,8 +50,8 @@ const SECTION: u32 = 4;
 struct State {
    online:  HashMap<u64, bool>,
    seen:    HashMap<u64, u64>,
-   _hooks:  Vec<Subscription>,
-   section: Option<Decorator>,
+   _hooks:  Vec<Listener>,
+   section: Option<Marker>,
 }
 
 thread_local! {
@@ -74,8 +60,7 @@ thread_local! {
 }
 
 fn load_seen() -> HashMap<u64, u64> {
-   storage::get(SEEN_KEY)
-      .and_then(|text| BTreeMap::<String, u64>::parse(&text))
+   store::load::<BTreeMap<String, u64>>(SEEN_KEY)
       .unwrap_or_default()
       .into_iter()
       .filter_map(|(id, at)| Some((id.parse().ok()?, at)))
@@ -84,7 +69,7 @@ fn load_seen() -> HashMap<u64, u64> {
 
 fn save_soon() {
    if !SAVING.replace(true) {
-      defer(HOOK_SAVE, 0);
+      app::later(HOOK_SAVE, 0);
    }
 }
 
@@ -103,26 +88,26 @@ fn save_now() {
          .collect::<BTreeMap<_, _>>()
          .to_json()
    });
-   if let Err(err) = storage::set(SEEN_KEY, &json) {
-      write(Level::Warn, &format!("last-seen: saving failed: {}", err.name()));
+   if let Err(err) = store::write(SEEN_KEY, &json) {
+      app::warn(&format!("last-seen: saving failed: {}", err.name()));
    }
 }
 
 fn define_settings() {
-   define(&[Spec {
-      key:         "forget".to_owned(),
-      title:       "Forget all last seen times".to_owned(),
-      description: Some("Deletes every last seen time saved on this device".to_owned()),
-      kind:        Kind::Button(None),
+   options::show(&[OptionRow {
+      key:     "forget".to_owned(),
+      title:   "Forget all last seen times".to_owned(),
+      about:   Some("Deletes every last seen time saved on this device".to_owned()),
+      control: Control::Button(None),
    }]);
 }
 
-fn id_of(value: Option<Value>) -> Option<u64> {
-   value?.unsigned()
+fn id_of(value: Option<Tree>) -> Option<u64> {
+   value?.as_id()
 }
 
-fn presence_user(presence: &Value) -> Option<u64> {
-   id_of(presence.get("user_id")).or_else(|| id_of(presence.get("user")?.get("id")))
+fn presence_user(presence: &Tree) -> Option<u64> {
+   id_of(presence.at("user_id")).or_else(|| id_of(presence.at("user")?.at("id")))
 }
 
 fn is_online(status: &str) -> bool {
@@ -132,13 +117,13 @@ fn is_online(status: &str) -> bool {
 fn invalidate(user: u64) {
    STATE.with_borrow(|state| {
       if let Some(section) = state.section.as_ref() {
-         section.invalidate(Some(user));
+         section.refresh(Some(user));
       }
    });
 }
 
 fn observe(user: u64, status: &str) {
-   if Some(user) == current_user() {
+   if Some(user) == app::me() {
       return;
    }
    let online = is_online(status);
@@ -146,7 +131,7 @@ fn observe(user: u64, status: &str) {
       let before = state.online.insert(user, online);
       let went_offline = before == Some(true) && !online;
       if went_offline {
-         state.seen.insert(user, now());
+         state.seen.insert(user, app::clock());
       }
       (went_offline, online && before != Some(true))
    });
@@ -158,11 +143,11 @@ fn observe(user: u64, status: &str) {
    }
 }
 
-fn seed(presence: &Value) {
-   let (Some(user), Some(status)) = (presence_user(presence), presence.get("status").and_then(|status| status.text())) else {
+fn seed(presence: &Tree) {
+   let (Some(user), Some(status)) = (presence_user(presence), presence.text("status")) else {
       return;
    };
-   if Some(user) == current_user() {
+   if Some(user) == app::me() {
       return;
    }
    STATE.with_borrow_mut(|state| {
@@ -170,24 +155,27 @@ fn seed(presence: &Value) {
    });
 }
 
-fn seed_all(json: &Value) {
-   match json.kind() {
-      JsonKind::Array => {
+fn seed_all(json: &Tree) {
+   match json.sort() {
+      data::Kind::List => {
          for presence in json.items() {
             seed(&presence);
          }
       },
-      JsonKind::Object => {
-         if let Some(presences) = json.get("presences").filter(|list| list.kind() == JsonKind::Array) {
+      data::Kind::Object => {
+         if let Some(presences) = json
+            .at("presences")
+            .filter(|list| list.sort() == data::Kind::List)
+         {
             seed_all(&presences);
          }
-         let Some(merged) = json.get("merged_presences") else {
+         let Some(merged) = json.at("merged_presences") else {
             return;
          };
-         if let Some(friends) = merged.get("friends") {
+         if let Some(friends) = merged.at("friends") {
             seed_all(&friends);
          }
-         if let Some(guilds) = merged.get("guilds") {
+         if let Some(guilds) = merged.at("guilds") {
             for guild in guilds.items() {
                seed_all(&guild);
             }
@@ -207,41 +195,29 @@ fn section_text(user: u64) -> Option<String> {
 }
 
 async fn forget_all() {
-   let picked = choose(
+   let picked = screen::ask(
       Some("Forget all last seen times?".to_owned()),
       Some("This deletes every last seen time saved on this device.".to_owned()),
-      vec![
-         Choice {
-            label:  "Forget".to_owned(),
-            icon:   None,
-            danger: true,
-         },
-         Choice {
-            label:  "Cancel".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-      ],
+      screen::risky_or_cancel("Forget"),
    )
    .await;
    if picked != Some(0) {
-      toast("Nothing was deleted");
+      screen::toast("Nothing was deleted");
       return;
    }
    STATE.with_borrow_mut(|state| state.seen.clear());
-   storage::delete(SEEN_KEY);
+   store::forget(SEEN_KEY);
    STATE.with_borrow(|state| {
       if let Some(section) = state.section.as_ref() {
-         section.invalidate(None);
+         section.refresh(None);
       }
    });
-   toast("All last seen times deleted");
+   screen::toast("All last seen times deleted");
 }
 
 struct LastSeen;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Shows on someone's profile when they were last online, learned while Discord is open",
    version: "1.0.2",
    author: "Velacord",
@@ -249,28 +225,24 @@ struct LastSeen;
    enabled: false,
 )]
 impl Plugin for LastSeen {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       define_settings();
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for (tag, event) in [
          (HOOK_UPDATE, "PRESENCE_UPDATE"),
          (HOOK_SEED, "PRESENCES_REPLACE"),
-         (HOOK_SEED, GatewayEvent::ReadySupplemental.name()),
+         (HOOK_SEED, events::Event::ReadySupplemental.name()),
       ] {
-         match subscribe(tag, event, all) {
+         match events::listen(tag, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("last-seen: no {event}: {err:?}")),
+            Err(err) => app::note(&format!("last-seen: no {event}: {err:?}")),
          }
       }
       if hooks.is_empty() {
          return Err("no presence events in this build".to_owned());
       }
-      let section = add_profile_section(SECTION, "Last seen", 62)
+      let section = marks::add_section(SECTION, "Last seen", 62)
          .map_err(|err| format!("no profile section: {}", err.name()))?;
       let seen = load_seen();
       STATE.with_borrow_mut(|state| {
@@ -281,8 +253,8 @@ impl Plugin for LastSeen {
       Ok(())
    }
 
-   async fn gateway_event(tag: u32, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: u32, payload: &Heard) {
+      let json = payload;
       if tag == HOOK_SEED {
          seed_all(&json);
          return;
@@ -290,37 +262,37 @@ impl Plugin for LastSeen {
       let Some(user) = presence_user(&json) else {
          return;
       };
-      let Some(status) = json.get("status").and_then(|status| status.text()) else {
+      let Some(status) = json.text("status") else {
          return;
       };
       observe(user, &status);
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag == HOOK_SAVE {
-         sleep(SAVE_DELAY_MS).await;
+         app::sleep(SAVE_DELAY_MS).await;
          SAVING.set(false);
          save_now();
       }
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == "forget" {
          forget_all().await;
       }
    }
 
-   async fn setting_changed(_key: String, _value: SettingValue) {}
+   async fn changed(_key: String, _value: options::Value) {}
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
+   fn draw(_tag: u32, id: u64) -> Option<Drawing> {
       let text = section_text(id)?;
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
             text,
             color: None,
-            icons: Vec::new(),
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 }

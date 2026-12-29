@@ -1,30 +1,30 @@
 [package]
-name              = "phoenix-runtime-desktop"
-description       = "phoenix on Desktop Phoenix: GPUI settings and accessories, the HTTP transport hooks and the tray"
-edition.workspace = true
-license.workspace = true
+name = "phoenix-runtime-desktop"
+description = "phoenix on Desktop Phoenix: GPUI settings and accessories, the HTTP transport hooks and the tray"
 version.workspace = true
+license.workspace = true
+edition.workspace = true
 
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
-base64             = { workspace = true }
-crc32fast          = { workspace = true }
-image              = { workspace = true }
-log                = { workspace = true }
-phoenix-hook       = { workspace = true }
-phoenix-runtime    = { features = [ "sqlite" ], workspace = true }
-phoenix-sigs       = { workspace = true }
-phoenix-themes     = { workspace = true }
-phoenix-ui-desktop = { workspace = true }
-serde              = { workspace = true }
-serde_json         = { workspace = true }
+phoenix-hook.workspace = true
+phoenix-runtime = { workspace = true, features = ["sqlite"] }
+phoenix-sigs.workspace = true
+phoenix-themes.workspace = true
+phoenix-ui-desktop.workspace = true
+base64.workspace = true
+crc32fast.workspace = true
+image.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 brotli-decompressor = "5"
-sha2                = { default-features = false, version = "0.11" }
-tar                 = { default-features = false, version = "0.4" }
+sha2 = { version = "0.11", default-features = false }
+tar = { version = "0.4", default-features = false }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-libc = { workspace = true }
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

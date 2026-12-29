@@ -1,11 +1,8 @@
+lib.crate-type = ["cdylib"]
+dependencies.velacord-sdk.workspace = true
+
 [package]
-name              = "server-list-indicators"
-version           = "1.0.3"
-edition.workspace = true
+name = "server-list-indicators"
+version = "1.0.3"
 publish.workspace = true
-
-[lib]
-crate-type = [ "cdylib" ]
-
-[dependencies]
-velacord-sdk = { workspace = true }
+edition.workspace = true

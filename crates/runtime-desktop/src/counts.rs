@@ -24,7 +24,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
       PENDING_COUNTS,
    },
    switches::Flag,
@@ -99,7 +99,7 @@ fn place(found: Found<usize>, hook: impl FnOnce(usize) -> bool) {
    }
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = match PENDING_COUNTS.get(ix) {
       Ok(found) => found,
       Err(err) => return log::warn!("{WHAT}: {err}, the counts stay"),
@@ -170,19 +170,19 @@ pub fn hide(hidden: impl IntoIterator<Item = Count>) {
 unsafe extern "C" fn named_badge<const N: usize>(
    out: *mut u8,
    name: *const u8,
-   name_len: usize,
+   name_span: usize,
    number: u32,
    cx: usize,
    window: usize,
 ) -> *mut u8 {
    let build = NAMED_BADGE[N].function();
-   let which = match unsafe { slice::from_raw_parts(name, name_len) } {
+   let which = match unsafe { slice::from_raw_parts(name, name_span) } {
       FRIENDS_BADGE => Some(FRIENDS),
       MESSAGE_REQUESTS_BADGE => Some(REQUESTS),
       _ => None,
    };
    let number = which.map_or(number, |which| shown(which, number));
-   unsafe { build(out, name, name_len, number, cx, window) }
+   unsafe { build(out, name, name_span, number, cx, window) }
 }
 
 unsafe extern "C" fn row_badge<const COUNT: usize>(

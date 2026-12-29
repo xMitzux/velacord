@@ -1,5 +1,5 @@
 use super::{
-   Index,
+   CodeMap,
    Isa,
    Op,
    Step,
@@ -9,7 +9,7 @@ use super::{
 
 const LONGEST: usize = 12;
 
-impl Index<'_> {
+impl CodeMap<'_> {
    pub(super) fn stub(&self, target: usize) -> Option<Vec<Step>> {
       self.outlined(target, LONGEST)
    }
@@ -29,8 +29,7 @@ impl Index<'_> {
          return None;
       }
       let mut steps = op::decode(self.image, self.isa, target, callee.end);
-      let goes =
-         |step: &Step| matches!(step.op, Op::Jump(_) | Op::Ret | Op::Call(_) | Op::Branch(_));
+      let goes = |step: &Step| matches!(step.op, Op::Jump(_) | Op::Ret | Op::Call(_) | Op::Fork(_));
       steps.truncate(steps.iter().position(goes)? + 1);
       let tail = match steps.last()?.op {
          Op::Jump(tail) => Some(tail),
@@ -67,8 +66,8 @@ impl Index<'_> {
 
 const fn is_plain(step: &Step) -> bool {
    let moves_stack =
-      matches!(step.op, Op::Other) && step.writes == 0 && matches!(step.writeback, Some((31, _)));
-   !flow::calls(step) && !step.op.is_branch() && (step.writeback.is_none() || moves_stack)
+      matches!(step.op, Op::Other) && step.writes == 0 && matches!(step.moved_base, Some((31, _)));
+   !flow::calls(step) && !step.op.is_branch() && (step.moved_base.is_none() || moves_stack)
 }
 
 fn borrows_frame(steps: &[Step]) -> bool {

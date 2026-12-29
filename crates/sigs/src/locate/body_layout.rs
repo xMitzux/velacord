@@ -3,14 +3,14 @@ use std::collections::BTreeSet;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Op,
       Step,
       Value,
    },
    locate::{
-      channel::ChannelSidebar,
+      channel::ChannelColumn,
       gpui_layout::StyleOffsets,
    },
 };
@@ -31,8 +31,8 @@ pub struct BodyLayout {
 }
 
 pub fn body_layout(
-   ix: &Index<'_>,
-   sidebar: &ChannelSidebar,
+   ix: &CodeMap<'_>,
+   sidebar: &ChannelColumn,
    style: &StyleOffsets,
 ) -> Found<BodyLayout> {
    let mut rows = ix
@@ -43,12 +43,10 @@ pub fn body_layout(
       .filter(|func| func.calls().contains(&sidebar.rail))
       .map(|func| func.start)
       .collect::<Vec<_>>();
-   rows.sort_unstable();
-   rows.dedup();
+   crate::distinct(&mut rows);
    let func = crate::one("app body row", &rows)?;
    let mut callees = ix.func(func)?.calls();
-   callees.sort_unstable();
-   callees.dedup();
+   crate::distinct(&mut callees);
    let callees = callees
       .into_iter()
       .filter_map(|callee| ix.func(callee).ok())
@@ -77,48 +75,56 @@ pub fn body_layout(
 }
 
 fn styled(steps: &[Step], display: isize) -> Option<usize> {
-   let set = steps.iter().any(|step| {
-      matches!(step.op, Op::Store { offset, size: 1, .. } if offset == display)
-   });
+   let set = steps
+      .iter()
+      .any(|step| matches!(step.op, Op::Store { disp, size: 1, .. } if disp == display));
    if !set {
       return None;
    }
    steps.iter().find_map(|step| {
       match step.op {
-         Op::Load { offset, size: 8, .. } if (0x20..0x200).contains(&offset) => {
-            usize::try_from(offset).ok()
+         Op::Load { disp, size: 8, .. } if (0x20..0x200).contains(&disp) => {
+            usize::try_from(disp).ok()
          },
          _ => None,
       }
    })
 }
 
-fn pushed(ix: &Index<'_>, steps: &[Step]) -> Option<(usize, usize)> {
+fn pushed(ix: &CodeMap<'_>, steps: &[Step]) -> Option<(usize, usize)> {
    let node = ix.isa.arg(0)?;
    let (at, held, room) = steps.iter().take(16).enumerate().find_map(|(at, step)| {
       match step.op {
-         Op::Load { reg, base, offset, size: 8 } if base == node && offset >= 0x40 => Some((at, reg, offset)),
+         Op::Load {
+            reg,
+            base,
+            disp,
+            size: 8,
+         } if base == node && disp >= 0x40 => Some((at, reg, disp)),
          _ => None,
       }
    })?;
-   let spilled = steps[at + 1..].iter().take(SPILL_REACH).any(|step| {
-      matches!(step.op, Op::Cmp { reg, value: SPILLED } if reg == held)
-   });
+   let spilled = steps[at + 1..]
+      .iter()
+      .take(SPILL_REACH)
+      .any(|step| matches!(step.op, Op::Cmp { reg, value: SPILLED } if reg == held));
    if !spilled {
       return None;
    }
    let start = room - 0x20;
    let reads = |want: isize| {
       steps.iter().any(|step| {
-         matches!(step.op, Op::Load { offset, size: 8, .. } if offset == want)
-            || matches!(step.op, Op::Offset { offset, .. } if offset == want)
+         matches!(step.op, Op::Load { disp, size: 8, .. } if disp == want)
+            || matches!(step.op, Op::Offset { disp, .. } if disp == want)
       })
    };
    let grows = steps.iter().any(|step| {
-      matches!(step.op, Op::Store { value: Value::Reg(_), size: 8, .. })
+      matches!(step.op, Op::Store {
+         value: Value::Reg(_),
+         size: 8,
+         ..
+      })
    });
-   (grows && reads(start) && reads(start + 8) && reads(room)).then_some((
-      usize::try_from(start).ok()?,
-      usize::try_from(room).ok()?,
-   ))
+   (grows && reads(start) && reads(start + 8) && reads(room))
+      .then_some((usize::try_from(start).ok()?, usize::try_from(room).ok()?))
 }

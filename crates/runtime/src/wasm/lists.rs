@@ -4,26 +4,28 @@ use crate::{
    lists::{
       self,
       DmHeading,
-      DmLayout as Layout,
+      DmLayout,
       HeadingAction,
       ListMark,
-      RuleError,
       SideList,
    },
    wasm::{
       Guest,
-      bindings::velacord::plugin::lists::{
-         DmLayout,
-         HeadingAction as WitAction,
+      bindings::velacord::api::lists::{
+         GroupWish,
          Host,
-         HostDmList,
-         HostRules,
-         ListAbilities,
-         ListError,
-         Marked,
-         SideList as WitList,
+         HostChatList,
+         HostRuleSet,
+         Label,
+         PowerSet,
+         Sorting,
+         Which,
       },
       next_id,
+      trouble::{
+         Trouble,
+         platform,
+      },
    },
 };
 
@@ -32,46 +34,44 @@ pub struct Rules {
    list:  SideList,
 }
 
-pub struct DmList;
+pub struct ChatList;
 
-impl Drop for DmList {
+impl Drop for ChatList {
    fn drop(&mut self) {
       if let Some(platform) = crate::platform() {
          platform.watch_dm_menus(false);
-         if let Err(err) = platform.set_dm_layout(Layout::default()) {
+         if let Err(err) = platform.set_dm_layout(DmLayout::default()) {
             log::warn!("dm list: clearing the layout: {err:?}");
          }
       }
    }
 }
 
-pub const fn heading_action(action: HeadingAction) -> WitAction {
+#[must_use]
+pub const fn wish(action: HeadingAction) -> GroupWish {
    match action {
-      HeadingAction::Rename => WitAction::Rename,
-      HeadingAction::ChangeColor => WitAction::ChangeColor,
-      HeadingAction::MoveUp => WitAction::MoveUp,
-      HeadingAction::MoveDown => WitAction::MoveDown,
-      HeadingAction::Delete => WitAction::Delete,
+      HeadingAction::Rename => GroupWish::Rename,
+      HeadingAction::ChangeColor => GroupWish::Recolor,
+      HeadingAction::MoveUp => GroupWish::Up,
+      HeadingAction::MoveDown => GroupWish::Down,
+      HeadingAction::Delete => GroupWish::Remove,
    }
 }
 
-fn layout(given: DmLayout) -> Layout {
-   Layout {
-      hidden:   given.hidden,
-      order:    given.order,
-      headings: given
-         .headings
-         .into_iter()
-         .map(|heading| {
-            DmHeading {
-               id:        heading.id,
-               at:        heading.at as usize,
-               title:     heading.title,
-               color:     heading.color,
-               collapsed: heading.collapsed,
-            }
-         })
-         .collect(),
+fn layout(sorting: Sorting) -> DmLayout {
+   let headings = sorting.groups.into_iter().map(|group| {
+      DmHeading {
+         id:        group.key,
+         at:        group.before as usize,
+         title:     group.title,
+         color:     group.color,
+         collapsed: group.closed,
+      }
+   });
+   DmLayout {
+      headings: headings.collect(),
+      hidden:   sorting.hidden,
+      order:    sorting.order,
    }
 }
 
@@ -81,12 +81,12 @@ impl Drop for Rules {
    }
 }
 
-const fn side_list(list: WitList) -> SideList {
-   match list {
-      WitList::Servers => SideList::Servers,
-      WitList::DirectMessages => SideList::DirectMessages,
-      WitList::Channels => SideList::Channels,
-      WitList::Members => SideList::Members,
+const fn side_list(which: Which) -> SideList {
+   match which {
+      Which::Servers => SideList::Servers,
+      Which::Chats => SideList::DirectMessages,
+      Which::Channels => SideList::Channels,
+      Which::Members => SideList::Members,
    }
 }
 
@@ -96,81 +96,62 @@ fn abilities_of(list: SideList) -> lists::Abilities {
    })
 }
 
-const fn refused(err: &RuleError) -> ListError {
-   match err {
-      RuleError::TooMany => ListError::TooMany,
-   }
-}
-
 impl Host for Guest {
-   fn abilities(&mut self, list: WitList) -> ListAbilities {
-      let found = abilities_of(side_list(list));
-      ListAbilities {
+   fn powers(&mut self, which: Which) -> PowerSet {
+      let found = abilities_of(side_list(which));
+      PowerSet {
+         mark: found.mark,
          hide: found.hide,
          pin:  found.pin,
-         mark: found.mark,
       }
    }
 
-   fn rules_for(&mut self, list: WitList) -> Result<Resource<Rules>, ListError> {
-      if crate::platform().is_none() {
-         return Err(ListError::NotOnThisPlatform);
-      }
-      let list = side_list(list);
+   fn rules(&mut self, which: Which) -> Result<Resource<Rules>, Trouble> {
+      platform()?;
+      let list = side_list(which);
       let found = abilities_of(list);
       if !(found.hide || found.pin || found.mark || found.fade) {
-         return Err(ListError::NotInThisBuild);
+         return Err(Trouble::OtherBuild);
       }
-      self
-         .table
-         .push(Rules {
-            owner: next_id(),
-            list,
-         })
-         .map_err(|_| ListError::NotOnThisPlatform)
+      self.keep(Rules {
+         owner: next_id(),
+         list,
+      })
    }
 
-   fn dm_list_for(&mut self) -> Result<Resource<DmList>, ListError> {
-      let platform = crate::platform().ok_or(ListError::NotOnThisPlatform)?;
+   fn chats(&mut self) -> Result<Resource<ChatList>, Trouble> {
+      let platform = platform()?;
       if !platform.dm_layouts() {
-         return Err(ListError::NotInThisBuild);
+         return Err(Trouble::OtherBuild);
       }
-      let list = self
-         .table
-         .push(DmList)
-         .map_err(|_| ListError::NotOnThisPlatform)?;
+      let list = self.keep(ChatList)?;
       platform.watch_dm_menus(true);
       Ok(list)
    }
 }
 
-impl HostDmList for Guest {
-   fn set(&mut self, list: Resource<DmList>, given: DmLayout) -> Result<(), ListError> {
-      self
-         .table
-         .get(&list)
-         .map_err(|_| ListError::NotOnThisPlatform)?;
-      let platform = crate::platform().ok_or(ListError::NotOnThisPlatform)?;
-      platform
-         .set_dm_layout(layout(given))
-         .map_err(|err| refused(&err))
+impl HostChatList for Guest {
+   fn sort(&mut self, list: Resource<ChatList>, sorting: Sorting) -> Result<(), Trouble> {
+      self.table.get(&list).map_err(|_| Trouble::Failed)?;
+      platform()?.set_dm_layout(layout(sorting))?;
+      Ok(())
    }
 
-   fn clear(&mut self, list: Resource<DmList>) {
+   fn menu_open_on(&mut self, list: Resource<ChatList>) -> Option<u64> {
+      self.table.get(&list).ok()?;
+      crate::platform()?.dm_menu_channel()
+   }
+
+   fn reset(&mut self, list: Resource<ChatList>) {
       if self.table.get(&list).is_ok()
          && let Some(platform) = crate::platform()
-         && let Err(err) = platform.set_dm_layout(Layout::default())
+         && let Err(err) = platform.set_dm_layout(DmLayout::default())
       {
          log::warn!("dm list: clearing the layout: {err:?}");
       }
    }
 
-   fn menu_channel(&mut self, list: Resource<DmList>) -> Option<u64> {
-      self.table.get(&list).ok()?;
-      crate::platform()?.dm_menu_channel()
-   }
-
-   fn drop(&mut self, list: Resource<DmList>) -> wasmtime::Result<()> {
+   fn drop(&mut self, list: Resource<ChatList>) -> wasmtime::Result<()> {
       self.table.delete(list)?;
       Ok(())
    }
@@ -181,55 +162,54 @@ impl Guest {
       &self,
       rules: &Resource<Rules>,
       allowed: impl FnOnce(lists::Abilities) -> bool,
-   ) -> Result<(u64, SideList), ListError> {
-      let rules = self
-         .table
-         .get(rules)
-         .map_err(|_| ListError::NotOnThisPlatform)?;
+   ) -> Result<(u64, SideList), Trouble> {
+      let rules = self.table.get(rules).map_err(|_| Trouble::Failed)?;
       if allowed(abilities_of(rules.list)) {
          Ok((rules.owner, rules.list))
       } else {
-         Err(ListError::NotInThisBuild)
+         Err(Trouble::OtherBuild)
       }
    }
 }
 
-impl HostRules for Guest {
-   fn hide(&mut self, rules: Resource<Rules>, ids: Vec<u64>) -> Result<(), ListError> {
-      let (owner, list) = self.rule(&rules, |can| can.hide || ids.is_empty())?;
-      lists::hide(owner, list, &ids).map_err(|err| refused(&err))
-   }
-
-   fn pin(&mut self, rules: Resource<Rules>, ids: Vec<u64>) -> Result<(), ListError> {
-      let (owner, list) = self.rule(&rules, |can| can.pin || ids.is_empty())?;
-      lists::pin(owner, list, &ids).map_err(|err| refused(&err))
-   }
-
-   fn mark(&mut self, rules: Resource<Rules>, marks: Vec<Marked>) -> Result<(), ListError> {
-      let (owner, list) = self.rule(&rules, |can| can.mark || marks.is_empty())?;
-      let marks = marks
-         .into_iter()
-         .map(|marked| {
-            (marked.id, ListMark {
-               text:  marked.mark.text,
-               color: marked.mark.color,
-            })
+impl HostRuleSet for Guest {
+   fn label(&mut self, rules: Resource<Rules>, labels: Vec<Label>) -> Result<(), Trouble> {
+      let (owner, list) = self.rule(&rules, |can| can.mark || labels.is_empty())?;
+      let marks = labels.into_iter().map(|label| {
+         (label.about, ListMark {
+            text:  label.text,
+            color: label.color,
          })
-         .collect();
-      lists::mark(owner, list, marks).map_err(|err| refused(&err))
+      });
+      lists::mark(owner, list, marks.collect())?;
+      Ok(())
    }
 
-   fn fade(&mut self, rules: Resource<Rules>, ids: Vec<u64>) -> Result<(), ListError> {
+   fn pin(&mut self, rules: Resource<Rules>, ids: Vec<u64>) -> Result<(), Trouble> {
+      let (owner, list) = self.rule(&rules, |can| can.pin || ids.is_empty())?;
+      lists::pin(owner, list, &ids)?;
+      Ok(())
+   }
+
+   fn hide(&mut self, rules: Resource<Rules>, ids: Vec<u64>) -> Result<(), Trouble> {
+      let (owner, list) = self.rule(&rules, |can| can.hide || ids.is_empty())?;
+      lists::hide(owner, list, &ids)?;
+      Ok(())
+   }
+
+   fn fade(&mut self, rules: Resource<Rules>, ids: Vec<u64>) -> Result<(), Trouble> {
       let (owner, list) = self.rule(&rules, |can| can.fade || ids.is_empty())?;
-      lists::fade(owner, list, &ids).map_err(|err| refused(&err))
+      lists::fade(owner, list, &ids)?;
+      Ok(())
    }
 
-   fn hide_buttons(&mut self, rules: Resource<Rules>, ids: Vec<u64>) -> Result<(), ListError> {
+   fn without_buttons(&mut self, rules: Resource<Rules>, ids: Vec<u64>) -> Result<(), Trouble> {
       let (owner, list) = self.rule(&rules, |can| can.fade || ids.is_empty())?;
-      lists::hide_buttons(owner, list, &ids).map_err(|err| refused(&err))
+      lists::hide_buttons(owner, list, &ids)?;
+      Ok(())
    }
 
-   fn clear(&mut self, rules: Resource<Rules>) {
+   fn reset(&mut self, rules: Resource<Rules>) {
       if let Ok(rules) = self.table.get(&rules) {
          lists::clear(rules.owner, rules.list);
       }

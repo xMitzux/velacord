@@ -18,13 +18,13 @@ use std::{
 
 use phoenix_themes::{
    Picked,
-   ThemeConfig,
+   ThemeChoice,
    ThemeSpec,
-   load_active_spec,
-   load_config,
-   read_contained_theme,
-   save_config,
-   valid_theme_file,
+   active_spec,
+   is_theme_file,
+   load_choice,
+   read_theme,
+   save_choice,
 };
 
 use super::{
@@ -55,7 +55,7 @@ struct Stamp {
 
 impl Stamp {
    fn of(folder: &Path, file: &str) -> Option<Self> {
-      if !valid_theme_file(file) {
+      if !is_theme_file(file) {
          return None;
       }
       let path = fs::canonicalize(folder.join(file)).ok()?;
@@ -78,7 +78,7 @@ pub struct Watched {
 
 impl Watched {
    fn new(folder: PathBuf, file: &str, shown: Option<Stamp>) -> Option<Self> {
-      valid_theme_file(file).then(|| {
+      is_theme_file(file).then(|| {
          Self {
             folder,
             file: file.to_owned(),
@@ -101,13 +101,13 @@ struct Choice {
 }
 
 impl Choice {
-   fn saved(home: &Path, config: &ThemeConfig) -> Self {
+   fn saved(home: &Path, config: &ThemeChoice) -> Self {
       let folder = home.join("themes");
       let shown = config
          .active
          .as_deref()
          .map(|file| (file, Stamp::of(&folder, file)));
-      let look = load_active_spec(&folder, config).and_then(|spec| Look::of(&spec));
+      let look = active_spec(&folder, config).and_then(|spec| Look::of(&spec));
       Self {
          look,
          file: shown.and_then(|(file, stamp)| Watched::new(folder, file, stamp)),
@@ -129,7 +129,7 @@ impl State {
 
 fn read(folder: &Path, file: &str) -> Result<(ThemeSpec, Option<Stamp>), String> {
    let stamp = Stamp::of(folder, file);
-   let text = read_contained_theme(folder, file)?;
+   let text = read_theme(folder, file)?;
    if Stamp::of(folder, file) != stamp {
       Err(format!("theme {file} changed while reading"))
    } else if text.trim().is_empty() {
@@ -139,7 +139,7 @@ fn read(folder: &Path, file: &str) -> Result<(ThemeSpec, Option<Stamp>), String>
    }
 }
 
-fn with_quick_css(spec: ThemeSpec, config: &ThemeConfig) -> ThemeSpec {
+fn with_quick_css(spec: ThemeSpec, config: &ThemeChoice) -> ThemeSpec {
    let css = config.quick_css.as_str();
    if css.trim().is_empty() {
       spec
@@ -153,21 +153,21 @@ fn save() -> Result<(), String> {
    let _turn = locked(&ONE_AT_A_TIME);
    let (home, config) = snapshot();
    home.map_or(Ok(()), |home| {
-      save_config(&home.join(CONFIG), &config).map_err(|err| format!("saving {CONFIG}: {err}"))
+      save_choice(&home.join(CONFIG), &config).map_err(|err| format!("saving {CONFIG}: {err}"))
    })
 }
 
-fn snapshot() -> (Option<PathBuf>, ThemeConfig) {
+fn snapshot() -> (Option<PathBuf>, ThemeChoice) {
    let state = locked(&STATE);
    (state.home.clone(), state.config.clone())
 }
 
-fn same_theme(now: &ThemeConfig, then: &ThemeConfig) -> bool {
+fn same_theme(now: &ThemeChoice, then: &ThemeChoice) -> bool {
    let same_picks = |file: &String| now.settings.get(file) == then.settings.get(file);
    now.active == then.active && then.active.as_ref().is_none_or(same_picks)
 }
 
-pub fn show_saved(shown: bool) -> bool {
+pub fn reload_choice(shown: bool) -> bool {
    HIDDEN.turn(!shown)
 }
 
@@ -176,7 +176,7 @@ pub fn saved_shown() -> bool {
 }
 
 pub fn load_persisted(home: &Path) {
-   let config = load_config(&home.join(CONFIG));
+   let config = load_choice(&home.join(CONFIG));
    let mut choice = Choice::default();
    if saved_shown() {
       choice = Choice::saved(home, &config);
@@ -195,7 +195,7 @@ pub fn load_persisted(home: &Path) {
    }
 }
 
-pub fn restore_persisted() {
+pub fn restore_choice() {
    let (home, config) = snapshot();
    let choice = home
       .filter(|_| saved_shown())
@@ -429,10 +429,10 @@ mod tests {
    #[test]
    fn only_a_change_of_the_shown_theme_counts() {
       let config = |active: Option<&str>, file: &str, speed: u8| {
-         ThemeConfig {
+         ThemeChoice {
             active: active.map(str::to_owned),
             settings: [(file.to_owned(), [("speed".to_owned(), json!(speed))].into())].into(),
-            ..ThemeConfig::default()
+            ..ThemeChoice::default()
          }
       };
       let shown = Some("a.theme.css");

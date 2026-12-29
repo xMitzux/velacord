@@ -10,12 +10,12 @@ macro_rules! refusals {
 
 refusals! {
    AudioRefusal { Unreadable, Busy, Failed }
-   CommandRefusal { Taken }
+   CommandDenied { Taken }
    NavigationRefusal { TooFast, Failed }
    PresenceRefusal { NoRichPresence, BadApplication, Refused, Failed }
    RecordingRefusal { Busy, NothingYet, Failed }
    ShareRefusal { NotReady, Gone, Failed }
-   UiRefusal { NotFoundInThisBuild, Failed }
+   Denied { NotFoundInThisBuild, Failed }
    VoiceRefusal { NotReady, Failed }
 }
 

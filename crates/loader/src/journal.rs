@@ -7,7 +7,7 @@ use log::{
    Metadata,
    Record,
 };
-use phoenix_runtime::console::Tee;
+use phoenix_runtime::console::Twofold;
 
 const SHOWN: LevelFilter = LevelFilter::Info;
 
@@ -28,7 +28,7 @@ impl Log for Journal {
 }
 
 pub fn open() {
-   if log::set_logger(&Tee(Journal)).is_ok() {
+   if log::set_logger(&Twofold(Journal)).is_ok() {
       log::set_max_level(SHOWN);
    }
    #[cfg(target_vendor = "apple")]

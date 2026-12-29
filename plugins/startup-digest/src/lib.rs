@@ -1,49 +1,41 @@
 mod cache;
 mod clock;
-mod kit;
 mod opts;
 mod page;
-
 use std::cell::{
    Cell as Flag,
    RefCell,
 };
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   ui_handler::Event,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   Tree,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      register,
+      Form,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-      sleep,
+   options,
+   screen::{
+      self,
+      Note,
    },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   navigation::open_channel,
-   settings::define,
-   types::Place,
-   ui::{
-      ButtonStyle,
+   travel,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      notify,
-      toast,
+      Touch,
    },
 };
 
@@ -71,7 +63,7 @@ struct Unread {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
+   hooks:   Vec<Listener>,
    command: Option<Command>,
    shown:   Vec<(u64, Option<u64>)>,
 }
@@ -94,13 +86,18 @@ async fn chat_label(channel: u64, info: &cache::ChannelInfo) -> String {
          let partner = cache::cell_text(row.first())
             .or_else(|| cache::cell_text(row.get(1)))
             .and_then(|id| id.parse::<u64>().ok())
-            .filter(|id| Some(*id) != current_user());
+            .filter(|id| Some(*id) != app::me());
          match partner {
             Some(partner) => format!("DM with {}", cache::user_name(partner).await),
             None => "A direct message".to_owned(),
          }
       },
-      Some(cache::GROUP_DM) => info.name.clone().unwrap_or_else(|| "A group chat".to_owned()),
+      Some(cache::GROUP_DM) => {
+         info
+            .name
+            .clone()
+            .unwrap_or_else(|| "A group chat".to_owned())
+      },
       _ => cache::place_label(channel, info.guild).await,
    }
 }
@@ -114,13 +111,15 @@ async fn unread() -> Vec<Unread> {
    .await;
    let mut found = Vec::new();
    for row in rows {
-      let Some(channel) = cache::cell_text(row.first()).and_then(|key| key.rsplit(':').next()?.parse::<u64>().ok()) else {
+      let Some(channel) =
+         cache::cell_text(row.first()).and_then(|key| key.rsplit(':').next()?.parse::<u64>().ok())
+      else {
          continue;
       };
-      let Some(state) = cache::cell_text(row.get(1)).and_then(|text| Value::parse(&text)) else {
+      let Some(state) = cache::cell_text(row.get(1)).and_then(|text| Tree::parse(&text)) else {
          continue;
       };
-      let mentions = state.get("mention_count").and_then(|count| count.unsigned()).unwrap_or(0);
+      let mentions = state.id("mention_count").unwrap_or(0);
       if mentions == 0 {
          continue;
       }
@@ -157,47 +156,65 @@ async fn digest() {
    if list.len() > NAMED {
       parts.push(format!("{} more", list.len() - NAMED));
    }
-   notify(
+   screen::notify(&Note::new(
       &format!(
          "While you were away: {} in {}",
          cache::plural(total, "unread mention", "unread mentions"),
          cache::plural(list.len() as u64, "chat", "chats")
       ),
-      Some(&format!("{}. Use /unread to go through them.", parts.join(", "))),
-      false,
-   );
+      &format!("{}. Use /unread to go through them.", parts.join(", ")),
+   ));
 }
 
 async fn build() -> Option<Node> {
-   let column = kit::column(0, Space::Md)?;
+   let column = build::column(0, Gap::Medium)?;
    let list = unread().await;
    let total = list.iter().map(|unread| unread.mentions).sum::<u64>();
-   let tiles = kit::row(0, Space::Sm)?;
-   kit::add(&tiles, kit::stat("Unread mentions", &total.to_string(), None, Some(VIOLET)));
-   kit::add(&tiles, kit::stat("Chats", &list.len().to_string(), None, Some(BLUE)));
-   column.insert(&tiles, None);
-   kit::add(&column, kit::button(RELOAD, "Refresh", ButtonStyle::Ghost));
+   let tiles = build::row(0, Gap::Small)?;
+   build::add(
+      &tiles,
+      build::stat("Unread mentions", &total.to_string(), None, Some(VIOLET)),
+   );
+   build::add(
+      &tiles,
+      build::stat("Chats", &list.len().to_string(), None, Some(BLUE)),
+   );
+   column.put(&tiles, None);
+   build::add(&column, build::button(RELOAD, "Refresh", ButtonLook::Bare));
    if list.is_empty() {
-      kit::add(&column, kit::text("No unread mentions. You are all caught up.", TextStyle::Muted));
+      build::add(
+         &column,
+         build::text(
+            "No unread mentions. You are all caught up.",
+            Lettering::Quiet,
+         ),
+      );
    }
    let mut shown = Vec::new();
    for (index, unread) in (0u32..).zip(list.iter().take(SHOWN)) {
-      let line = kit::row(0, Space::Sm)?;
-      kit::add(
+      let line = build::row(0, Gap::Small)?;
+      build::add(
          &line,
-         kit::text(
-            &format!("{} \u{b7} {}", unread.label, cache::plural(unread.mentions, "mention", "mentions")),
-            TextStyle::Body,
+         build::text(
+            &format!(
+               "{} \u{b7} {}",
+               unread.label,
+               cache::plural(unread.mentions, "mention", "mentions")
+            ),
+            Lettering::Normal,
          ),
       );
-      kit::add(&line, kit::button(ROWS + index, "Open", ButtonStyle::Ghost));
-      column.insert(&line, None);
+      build::add(&line, build::button(ROWS + index, "Open", ButtonLook::Bare));
+      column.put(&line, None);
       shown.push((unread.channel, unread.guild));
    }
    STATE.with_borrow_mut(|state| state.shown = shown);
-   kit::add(
+   build::add(
       &column,
-      kit::text("Counts come from Discord's own unread markers, the same ones behind the red badges.", TextStyle::Muted),
+      build::text(
+         "Counts come from Discord's own unread markers, the same ones behind the red badges.",
+         Lettering::Quiet,
+      ),
    );
    Some(column)
 }
@@ -211,80 +228,85 @@ async fn open() {
 struct StartupDigest;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, navigation],
    description: "When Discord starts, tells you how many mentions you missed and where, and lists them with /unread so you can go through them one by one",
    version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for StartupDigest {
-   async fn init() -> Result<(), String> {
-      define(&[opts::button("open", "Show unread mentions", "Lists every chat with unread mentions")]);
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      options::show(&[opts::button(
+         "open",
+         "Show unread mentions",
+         "Lists every chat with unread mentions",
+      )]);
+      let all = Only::ALL;
       let mut hooks = Vec::new();
-      match subscribe(HOOK_READY, "READY", all) {
+      match events::listen(HOOK_READY, "READY", all) {
          Ok(hook) => hooks.push(hook),
-         Err(err) => write(Level::Info, &format!("READY is not followed: {err:?}")),
+         Err(err) => app::note(&format!("READY is not followed: {err:?}")),
       }
-      let command = register(COMMAND, "unread", "See where you have unread mentions", None)
-         .inspect_err(|err| write(Level::Info, &format!("no /unread: {err:?}")))
-         .ok();
+      let command = commands::add(
+         COMMAND,
+         "unread",
+         "See where you have unread mentions",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("no /unread: {err:?}")))
+      .ok();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.command = command;
       });
-      defer(HOOK_START, 0);
+      app::later(HOOK_START, 0);
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, _payload: &Payload) {
+   async fn heard(_tag: u32, _payload: &Heard) {
       READY.set(true);
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag == HOOK_START {
          for _ in 0..WAIT_STEPS {
             if READY.get() {
                break;
             }
-            sleep(WAIT_STEP_MS).await;
+            app::sleep(WAIT_STEP_MS).await;
          }
          if !READY.get() {
             return;
          }
-         sleep(SETTLE_MS).await;
+         app::sleep(SETTLE_MS).await;
          digest().await;
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open().await;
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == "open" {
          open().await;
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => page::close(),
-         (RELOAD, Event::Press) => {
+         (PAGE_ROOT, Touch::Closed) => page::close(),
+         (RELOAD, Touch::Pressed) => {
             page::fill(build().await);
-            toast("Updated");
+            screen::toast("Updated");
          },
-         (tag, Event::Press) if tag >= ROWS => {
+         (tag, Touch::Pressed) if tag >= ROWS => {
             let picked = STATE.with_borrow(|state| state.shown.get((tag - ROWS) as usize).copied());
             if let Some((channel, guild)) = picked
-               && open_channel(guild, channel).is_err()
+               && travel::to_channel(guild, channel).is_err()
             {
-               toast("Couldn't open that chat");
+               screen::toast("Couldn't open that chat");
             }
          },
          _ => {},

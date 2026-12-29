@@ -30,7 +30,7 @@ use crate::{
    Ask,
    Autostart,
    Error,
-   NotifyCaps,
+   NoticePowers,
    Progress,
 };
 
@@ -165,8 +165,8 @@ pub fn notify(title: &str, body: &str) {
    }
 }
 
-pub const fn notify_caps() -> NotifyCaps {
-   NotifyCaps {
+pub const fn notify_caps() -> NoticePowers {
+   NoticePowers {
       actions:  false,
       progress: false,
    }

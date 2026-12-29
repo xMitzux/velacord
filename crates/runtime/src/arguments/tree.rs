@@ -1,5 +1,5 @@
 use super::{
-   Parameter,
+   ArgumentRule,
    Subcommand,
    SubcommandKind,
 };
@@ -7,7 +7,7 @@ use super::{
 #[derive(Clone, Debug, PartialEq)]
 pub struct Leaf {
    pub path:        Vec<String>,
-   pub parameters:  Vec<Parameter>,
+   pub parameters:  Vec<ArgumentRule>,
    pub description: String,
 }
 
@@ -19,7 +19,7 @@ impl Leaf {
 }
 
 impl Subcommand {
-   fn leaf(&self, parameters: &[Parameter]) -> Leaf {
+   fn leaf(&self, parameters: &[ArgumentRule]) -> Leaf {
       Leaf {
          path:        vec![self.name.clone()],
          parameters:  parameters.to_vec(),
@@ -89,11 +89,11 @@ pub(super) fn pick_one<S: AsRef<str>>(names: impl Iterator<Item = S>) -> String 
 }
 
 #[must_use]
-pub fn parameters_at(
-   parameters: &[Parameter],
+pub fn rules_at(
+   parameters: &[ArgumentRule],
    subcommands: &[Subcommand],
    path: &[String],
-) -> Option<Vec<Parameter>> {
+) -> Option<Vec<ArgumentRule>> {
    match (subcommands, path) {
       ([], []) => Some(parameters.to_vec()),
       ([], _) => None,

@@ -42,7 +42,9 @@ static AUTO_MACRO: LazyLock<Pattern> = LazyLock::new(|| {
    )
 });
 static HIDDEN_PROGRAM: LazyLock<Pattern> = LazyLock::new(|| {
-   Pattern::caseless(r"\b[\w ()-]{1,60}\.(?:exe|scr|bat|cmd|hta|vbs|vbe|js|jse|ps1|lnk|wsf|msi|dll|cpl|chm)\b")
+   Pattern::caseless(
+      r"\b[\w ()-]{1,60}\.(?:exe|scr|bat|cmd|hta|vbs|vbe|js|jse|ps1|lnk|wsf|msi|dll|cpl|chm)\b",
+   )
 });
 
 const MACROS_AUTO: &str = "contains macros that start by themselves when the document opens";
@@ -134,9 +136,10 @@ pub fn check_pdf(raw: &str) -> Vec<Hit> {
       hits.push(hit(1, "contains JavaScript (common in fillable forms)"));
    }
    if PDF_EMBEDDED.test(&text)
-      && PDF_FILE_NAME.all(&text, 1).into_iter().any(|name| {
-         HIDDEN_PROGRAM.test(name) && !HARMLESS_ATTACHMENT.test(name.trim())
-      })
+      && PDF_FILE_NAME
+         .all(&text, 1)
+         .into_iter()
+         .any(|name| HIDDEN_PROGRAM.test(name) && !HARMLESS_ATTACHMENT.test(name.trim()))
    {
       hits.push(hit(3, "has a program hidden inside"));
    }
@@ -210,10 +213,7 @@ pub fn check_html(text: &str, svg: bool) -> Vec<Hit> {
 
 pub fn check_one_note(strings: &str) -> Vec<Hit> {
    if HIDDEN_PROGRAM.test(strings) {
-      vec![hit(
-         3,
-         "has a program or script hidden inside the notebook",
-      )]
+      vec![hit(3, "has a program or script hidden inside the notebook")]
    } else {
       Vec::new()
    }
@@ -221,9 +221,8 @@ pub fn check_one_note(strings: &str) -> Vec<Hit> {
 
 static IQY_WEB: LazyLock<Pattern> = LazyLock::new(|| Pattern::caseless(r"^\s*WEB\b"));
 static IQY_TARGET: LazyLock<Pattern> = LazyLock::new(|| Pattern::caseless(r"https?:|\\\\"));
-static SLK_EXEC: LazyLock<Pattern> = LazyLock::new(|| {
-   Pattern::with_flags(r"(?:^|;)E(?:EXEC|CALL)\b|=\s*(?:EXEC|CALL)\s*\(", "im")
-});
+static SLK_EXEC: LazyLock<Pattern> =
+   LazyLock::new(|| Pattern::with_flags(r"(?:^|;)E(?:EXEC|CALL)\b|=\s*(?:EXEC|CALL)\s*\(", "im"));
 
 pub fn check_excel_query(text: &str, ext: &str) -> Vec<Hit> {
    if ext == "iqy" && IQY_WEB.test(text) && IQY_TARGET.test(text) {
@@ -315,7 +314,10 @@ pub fn check_extension_manifest(text: &str) -> Vec<Hit> {
    if !risky.is_empty() {
       hits.push(Hit {
          weight: 2,
-         text:   format!("a browser extension with risky rights ({})", risky.join(", ")),
+         text:   format!(
+            "a browser extension with risky rights ({})",
+            risky.join(", ")
+         ),
       });
    }
    if hits.is_empty() && everywhere {
@@ -361,7 +363,11 @@ pub fn extract_strings(bytes: &[u8], max: usize) -> String {
          end += 2;
       }
       if (end - at) / 2 >= MIN_STRING {
-         let text = bytes[at..end].iter().step_by(2).map(|&byte| char::from(byte)).collect::<String>();
+         let text = bytes[at..end]
+            .iter()
+            .step_by(2)
+            .map(|&byte| char::from(byte))
+            .collect::<String>();
          length += text.len() + 1;
          parts.push(text);
       }

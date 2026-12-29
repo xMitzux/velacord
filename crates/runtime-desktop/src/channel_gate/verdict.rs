@@ -1,8 +1,8 @@
 use phoenix_runtime::update::Channel;
 
 use crate::discord_pins::{
-   Pin,
-   Pins,
+   BuildList,
+   PinnedBuild,
    parts,
 };
 
@@ -41,16 +41,16 @@ impl Updater {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
    Switch,
-   SwitchUntested { pin: String },
-   SwitchStaged { pin: String },
-   Download(Pin),
-   Refuse(String),
+   AskSwitch { pin: String },
+   SwitchReady { pin: String },
+   Download(PinnedBuild),
+   Reject(String),
 }
 
-pub fn decide(
+pub fn judge(
    target: Channel,
    installed: Option<&str>,
-   pins: Result<&Pins, &str>,
+   pins: Result<&BuildList, &str>,
    updater: Updater,
    is_staged: impl Fn(&str) -> bool,
 ) -> Verdict {
@@ -59,19 +59,19 @@ pub fn decide(
       Channel::Stable => to_stable(installed.as_deref(), pins.ok()),
       Channel::Prerelease => {
          let verdict = to_prerelease(installed.as_deref(), pins, updater, is_staged);
-         verdict.unwrap_or_else(Verdict::Refuse)
+         verdict.unwrap_or_else(Verdict::Reject)
       },
    }
 }
 
-fn to_stable(installed: Option<&[u32]>, pins: Option<&Pins>) -> Verdict {
+fn to_stable(installed: Option<&[u32]>, pins: Option<&BuildList>) -> Verdict {
    let pin = pins.and_then(|pins| pins.pin.as_ref());
    let older = pin.filter(|pin| {
       let versions = installed.zip(parts(&pin.version));
       versions.is_some_and(|(installed, tested)| *installed > *tested)
    });
    older.map_or(Verdict::Switch, |pin| {
-      Verdict::SwitchUntested {
+      Verdict::AskSwitch {
          pin: pin.version.clone(),
       }
    })
@@ -79,7 +79,7 @@ fn to_stable(installed: Option<&[u32]>, pins: Option<&Pins>) -> Verdict {
 
 fn to_prerelease(
    installed: Option<&[u32]>,
-   pins: Result<&Pins, &str>,
+   pins: Result<&BuildList, &str>,
    updater: Updater,
    is_staged: impl Fn(&str) -> bool,
 ) -> Result<Verdict, String> {
@@ -105,7 +105,7 @@ fn to_prerelease(
    match updater {
       _ if *installed >= *needed => Ok(Verdict::Switch),
       Updater::Velacord if is_staged(version) => {
-         Ok(Verdict::SwitchStaged {
+         Ok(Verdict::SwitchReady {
             pin: version.clone(),
          })
       },
@@ -122,22 +122,26 @@ pub mod tests {
    const NEW: &str = "2.0.100825";
    const NEWER: &str = "2.0.100900";
 
-   pub fn pins(version: &str) -> Pins {
-      let pin = Pin {
+   pub fn pins(version: &str) -> BuildList {
+      let pin = PinnedBuild {
          version:  version.into(),
          url:      "https://example.org".into(),
          sha256:   "0".into(),
          size:     230 << 20,
          previous: None,
       };
-      Pins {
+      BuildList {
          pin:       Some(pin),
          supported: None,
       }
    }
 
-   fn prerelease(installed: Option<&str>, pins: Result<&Pins, &str>, updater: Updater) -> Verdict {
-      decide(Channel::Prerelease, installed, pins, updater, |_| false)
+   fn prerelease(
+      installed: Option<&str>,
+      pins: Result<&BuildList, &str>,
+      updater: Updater,
+   ) -> Verdict {
+      judge(Channel::Prerelease, installed, pins, updater, |_| false)
    }
 
    #[test]
@@ -146,14 +150,14 @@ pub mod tests {
       let on = |installed| prerelease(Some(installed), Ok(&pins), Updater::Velacord);
       assert_eq!(on(OLD), Verdict::Download(pins.pin.clone().unwrap()));
       assert_eq!([NEW, NEWER].map(on), [Verdict::Switch, Verdict::Switch]);
-      let staged = decide(
+      let staged = judge(
          Channel::Prerelease,
          Some(OLD),
          Ok(&pins),
          Updater::Velacord,
          |version| version == NEW,
       );
-      assert_eq!(staged, Verdict::SwitchStaged { pin: NEW.into() });
+      assert_eq!(staged, Verdict::SwitchReady { pin: NEW.into() });
    }
 
    #[test]
@@ -161,7 +165,7 @@ pub mod tests {
       let pins = pins(NEW);
       let why = |installed, pins, updater| {
          match prerelease(installed, pins, updater) {
-            Verdict::Refuse(why) => why,
+            Verdict::Reject(why) => why,
             other => panic!("{other:?}"),
          }
       };
@@ -184,7 +188,7 @@ pub mod tests {
       for updater in [Updater::Discord, Updater::Unmanaged] {
          assert_eq!(prerelease(Some(NEW), Ok(&pins), updater), Verdict::Switch);
       }
-      let none = Pins::default();
+      let none = BuildList::default();
       assert_eq!(
          prerelease(Some(OLD), Ok(&none), Updater::Velacord),
          Verdict::Switch
@@ -195,11 +199,11 @@ pub mod tests {
    fn stable_is_always_possible() {
       let pins = pins(OLD);
       let on = |installed, pins| {
-         decide(Channel::Stable, installed, pins, Updater::Velacord, |_| {
+         judge(Channel::Stable, installed, pins, Updater::Velacord, |_| {
             false
          })
       };
-      assert_eq!(on(Some(NEW), Ok(&pins)), Verdict::SwitchUntested {
+      assert_eq!(on(Some(NEW), Ok(&pins)), Verdict::AskSwitch {
          pin: OLD.into(),
       });
       for installed in [Some(OLD), Some("0.1.0.2383"), Some("2.0.x"), None] {

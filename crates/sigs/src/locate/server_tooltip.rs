@@ -1,7 +1,7 @@
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Reg,
       Step,
       flow,
@@ -18,7 +18,7 @@ pub struct Tooltip {
    pub guild:  isize,
 }
 
-pub fn tooltip(ix: &Index<'_>) -> Found<Tooltip> {
+pub fn tooltip(ix: &CodeMap<'_>) -> Found<Tooltip> {
    let site = ix.text_uses(PENDING_KEY.as_bytes()).single(PENDING_KEY)?;
    let render = ix
       .function(site)
@@ -35,11 +35,11 @@ pub fn tooltip(ix: &Index<'_>) -> Found<Tooltip> {
          at += 1;
          if let Some((reg, field)) = step.op.load()
             && field.size == 8
-            && field.offset > 0
+            && field.disp > 0
             && holds_self(field.base)
             && is_passed_on(ix, &steps[at..], reg)
          {
-            fields.push(field.offset);
+            fields.push(field.disp);
          }
       },
    );
@@ -51,7 +51,7 @@ pub fn tooltip(ix: &Index<'_>) -> Found<Tooltip> {
    })
 }
 
-fn is_passed_on(ix: &Index<'_>, steps: &[Step], value: Reg) -> bool {
+fn is_passed_on(ix: &CodeMap<'_>, steps: &[Step], value: Reg) -> bool {
    let mut passed = false;
    flow::follow(ix.isa, steps, value, |step, holds| {
       let as_argument = || (1..4).filter_map(|index| ix.isa.arg(index)).any(holds);

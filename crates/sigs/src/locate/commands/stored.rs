@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use crate::index::{
+   CodeMap,
    Func,
-   Index,
    Op,
    Place,
    Reg,
@@ -41,7 +41,7 @@ impl Tracked {
       }
    }
 
-   fn advance(&mut self, ix: &Index<'_>, step: &Step) {
+   fn advance(&mut self, ix: &CodeMap<'_>, step: &Step) {
       const VECTOR: u8 = 16;
       let loaded = match step.op {
          Op::VecGlobal {
@@ -52,11 +52,11 @@ impl Tracked {
          Op::VecLoad {
             reg,
             base,
-            offset,
+            disp,
             size: VECTOR,
          } => {
             let from = match self.regs[usize::from(base)] {
-               Some(Known::Address(at)) => at.checked_add_signed(offset),
+               Some(Known::Address(at)) => at.checked_add_signed(disp),
                _ => None,
             };
             Some((reg, from))
@@ -80,7 +80,7 @@ impl Tracked {
    }
 }
 
-pub(super) fn constants(ix: &Index<'_>, steps: &[Step]) -> Vec<Constant> {
+pub(super) fn constants(ix: &CodeMap<'_>, steps: &[Step]) -> Vec<Constant> {
    let mut tracked = Tracked {
       regs:    [None; 32],
       vectors: [None; 32],
@@ -94,12 +94,12 @@ pub(super) fn constants(ix: &Index<'_>, steps: &[Step]) -> Vec<Constant> {
       if let Op::VecStore {
          value,
          base,
-         offset,
+         disp,
          size: 16,
       } = step.op
          && let Some([first, second]) = tracked.vectors[usize::from(value)]
       {
-         let place = Place::word(base, offset);
+         let place = Place::word(base, disp);
          found.extend(
             [(place, first), (place.next(), second)]
                .map(|(place, value)| Constant { at, place, value }),
@@ -122,7 +122,7 @@ pub(super) fn ever_copies(steps: &[Step], entry: Reg) -> RegSet {
    copies
 }
 
-pub(super) fn factor(ix: &Index<'_>, step: &Step) -> Option<u64> {
+pub(super) fn factor(ix: &CodeMap<'_>, step: &Step) -> Option<u64> {
    use iced_x86::Mnemonic;
 
    use crate::index::Native;
@@ -133,7 +133,7 @@ pub(super) fn factor(ix: &Index<'_>, step: &Step) -> Option<u64> {
    step.op.constant().map(|(_, value)| value)
 }
 
-pub(super) fn factors(ix: &Index<'_>, func: &Func<'_>) -> HashSet<u64> {
+pub(super) fn factors(ix: &CodeMap<'_>, func: &Func<'_>) -> HashSet<u64> {
    let steps = func.flat_steps();
    steps.iter().filter_map(|step| factor(ix, step)).collect()
 }

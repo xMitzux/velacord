@@ -30,8 +30,8 @@ use crate::{
    },
    gpui::{
       self,
-      RawAnyElement,
-      RcFnVtbl,
+      ClosureTable,
+      RawElement,
       RcInner,
       Scratch,
    },
@@ -45,17 +45,17 @@ type NewFn = unsafe extern "C" fn() -> usize;
 type ComponentFn = unsafe extern "C" fn(
    element: *mut u8,
    id: *const u8,
-   id_len: usize,
+   id_length: usize,
    data: *mut RcInner,
-   draw: *const RcFnVtbl,
+   draw: *const ClosureTable,
    otherwise: usize,
 ) -> *mut u8;
 type AddFn = unsafe extern "C" fn(node: usize, child: *mut u8) -> usize;
 
 static COVER: Original<CoverFn> = Original::new();
-static DRAW: RcFnVtbl = RcFnVtbl {
+static DRAW: ClosureTable = ClosureTable {
    drop_in_place: forget as *const c_void,
-   ..RcFnVtbl::for_u64(drawn as *const c_void)
+   ..ClosureTable::for_u64(drawn as *const c_void)
 };
 
 pub unsafe fn install(image: &Image<'static>, found: &FavoriteMedia) {
@@ -154,11 +154,11 @@ unsafe extern "C" fn forget(data: *mut *mut Preview) {
 }
 
 unsafe extern "C" fn drawn(
-   out: *mut RawAnyElement,
+   out: *mut RawElement,
    data: *const *const Preview,
    _window: usize,
    app: usize,
-) -> *mut RawAnyElement {
+) -> *mut RawElement {
    let preview = unsafe { &*data.read() };
    let star = found_and_on().and_then(|found| {
       let favorite = preview.favorite.lent(&found.gif);

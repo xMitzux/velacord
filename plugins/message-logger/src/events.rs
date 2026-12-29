@@ -1,6 +1,18 @@
 use std::collections::HashSet;
 
-use velacord_sdk::Event;
+use velacord_sdk::{
+   Message,
+   Tree,
+   app::{
+      self,
+   },
+   data::mark,
+   events::{
+      self,
+      Event,
+      Heard,
+   },
+};
 
 use crate::{
    DELETED,
@@ -9,10 +21,8 @@ use crate::{
    Hook,
    Options,
    STATE,
-   cache::{
-      self,
-      Home,
-   },
+   cache,
+   cache::Home,
    copies,
    excluded,
    excluded_entry,
@@ -26,27 +36,6 @@ use crate::{
    read_account,
    redraw,
    save,
-   velacord::plugin::{
-      entities::{
-         Message,
-         MessageFlags,
-      },
-      gateway::Payload,
-      host::{
-         current_user,
-         defer,
-         now,
-         running_on,
-         sleep,
-      },
-      json::Value,
-      log::{
-         Level,
-         write,
-      },
-      rewrite::enqueue,
-      types::Platform,
-   },
    versions::written_at,
 };
 
@@ -54,34 +43,34 @@ const RESTORE_WAIT_MS: u32 = 300;
 
 struct Told {
    id:      u64,
-   channel: Option<u64>,
-   guild:   Option<u64>,
    author:  Option<u64>,
    bot:     Option<bool>,
+   guild:   Option<u64>,
+   channel: Option<u64>,
    content: Option<String>,
    files:   Vec<File>,
 }
 
 impl Told {
    fn read(message: &Message) -> Option<Self> {
-      if message.flags().contains(MessageFlags::EPHEMERAL) {
+      if message.marked(mark::ONLY_YOU) {
          return None;
       }
-      let author = message.author();
+      let author = message.at("author");
       Some(Self {
-         id:      message.id()?,
+         id:      message.id("id")?,
          channel: message.channel(),
          guild:   message.guild(),
-         author:  author.as_ref().and_then(|author| author.id()),
-         bot:     author.map(|author| author.bot()),
+         author:  author.as_ref().and_then(|author| author.id("id")),
+         bot:     author.map(|author| author.truth("bot").unwrap_or(false)),
          content: message.content(),
          files:   message
-            .attachments()
+            .list("attachments")
             .iter()
             .filter_map(|file| {
                Some(File {
-                  id:       file.id()?,
-                  filename: file.filename().unwrap_or_default(),
+                  id:       file.id("id")?,
+                  filename: file.text("filename").unwrap_or_default(),
                   gone:     None,
                })
             })
@@ -94,13 +83,18 @@ impl Told {
       self.guild = self.guild.or(known.guild);
       self.author = self.author.or(known.author);
       if self.bot != Some(true) {
-         self.bot = if known.bot == Some(true) { known.bot } else { self.bot.or(known.bot) };
+         self.bot = if known.bot == Some(true) {
+            known.bot
+         } else {
+            self.bot.or(known.bot)
+         };
       }
    }
 
    fn is_skipped(&self, options: &Options, account: Option<u64>) -> bool {
       let mine = account.is_none() || self.author.is_none() || self.author == account;
-      (options.ignore_self && mine) || excluded(options, self.author, self.channel, self.guild, self.bot)
+      (options.ignore_self && mine)
+         || excluded(options, self.bot, self.author, self.channel, self.guild)
    }
 }
 
@@ -139,15 +133,21 @@ pub fn remember(message: &Message, options: &Options) -> bool {
    if told.is_skipped(options, account()) {
       return false;
    }
-   let json = message.json();
+   let json = message;
    let copy = copies::of(&json, None);
    let before = before.unwrap_or_default();
    if let Some(old) = &before.message
-      && !copy.as_ref().is_some_and(|copy| copies::is_newer(id, copy, old))
+      && !copy
+         .as_ref()
+         .is_some_and(|copy| copies::is_newer(id, copy, old))
    {
       return false;
    }
-   let files = if copies::hides_media(&json) && !before.files.is_empty() { before.files } else { told.files };
+   let files = if copies::hides_media(&json) && !before.files.is_empty() {
+      before.files
+   } else {
+      told.files
+   };
    let entry = Entry {
       content: told.content.unwrap_or(before.content),
       files,
@@ -181,14 +181,16 @@ fn names_of_new(missing: &[File]) -> Option<String> {
    (!names.is_empty()).then(|| names.join(", "))
 }
 
-fn put_back(message: &Value, missing: &[File], copy: Option<&str>) {
+fn put_back(message: &Tree, missing: &[File], copy: Option<&str>) {
    if missing.is_empty() {
       return;
    }
    let ids = missing.iter().map(|file| file.id).collect::<Vec<_>>();
-   let files = copy.map(|copy| copies::files_in(copy, &ids)).unwrap_or_default();
+   let files = copy
+      .map(|copy| copies::files_in(copy, &ids))
+      .unwrap_or_default();
    if files.is_empty() || !copies::add_files(message, &files) {
-      write(Level::Warn, "a removed file could not be put back into its message");
+      app::warn("a removed file could not be put back into its message");
    }
 }
 
@@ -216,7 +218,7 @@ pub fn edited(message: &Message) {
    let changes_before = entry.changes.len();
    let mut added = false;
    if entry.is_known() || old_copy.is_some() {
-      let at = now();
+      let at = app::clock();
       if old_text != entry.content {
          entry.note(Change {
             text: old_text,
@@ -226,11 +228,11 @@ pub fn edited(message: &Message) {
          });
          added = true;
       }
-      if !copies::hides_media(&message.json()) {
+      if !copies::hides_media(message) {
          let missing = missing_files(&entry.files, &told.files);
          entry.files = told.files;
          if options.keep_attachments {
-            put_back(&message.json(), &missing, old_copy.as_deref());
+            put_back(message, &missing, old_copy.as_deref());
             if let Some(names) = names_of_new(&missing) {
                entry.note(Change {
                   text: names,
@@ -252,7 +254,7 @@ pub fn edited(message: &Message) {
       entry.files = told.files;
    }
    let has_changes = changes_before > 0 || added;
-   entry.message = copies::of(&message.json(), old_copy.as_deref()).or(old_copy);
+   entry.message = copies::of(message, old_copy.as_deref()).or(old_copy);
    entry.channel = told.channel;
    entry.guild = told.guild;
    entry.author = told.author;
@@ -277,9 +279,9 @@ fn mark(id: u64, channel: Option<u64>, guild: Option<u64>, options: &Options) ->
    if excluded_entry(options, &entry, account()) {
       return false;
    }
-   entry.deleted_at = entry.deleted_at.or_else(|| Some(now()));
+   entry.deleted_at = entry.deleted_at.or_else(|| Some(app::clock()));
    if entry.message.is_none() || entry.author.is_none() {
-      defer(Hook::Fill.into(), id);
+      app::later(Hook::Fill, id);
    }
    let edited = !entry.changes.is_empty();
    keep(id, entry);
@@ -287,9 +289,9 @@ fn mark(id: u64, channel: Option<u64>, guild: Option<u64>, options: &Options) ->
    true
 }
 
-pub fn deleted(payload: &Payload) -> bool {
+pub fn deleted(payload: &Heard) -> bool {
    read_account();
-   let Some(id) = payload.id() else {
+   let Some(id) = payload.id("id") else {
       return false;
    };
    let kept = mark(id, payload.channel(), payload.guild(), &Options::load());
@@ -299,18 +301,21 @@ pub fn deleted(payload: &Payload) -> bool {
    kept
 }
 
-pub fn deleted_many(payload: &Payload) -> bool {
+pub fn deleted_many(payload: &Heard) -> bool {
    read_account();
-   let json = payload.json();
-   let Some(ids) = json.get("ids").map(|ids| ids.items()) else {
+   let json = payload;
+   let Some(ids) = json.at("ids").map(|ids| ids.items()) else {
       return false;
    };
    let options = Options::load();
    let (channel, guild) = (payload.channel(), payload.guild());
    let others = ids
       .iter()
-      .filter(|id| !id.unsigned().is_some_and(|id| mark(id, channel, guild, &options)))
-      .map(Value::to_text)
+      .filter(|id| {
+         !id.as_id()
+            .is_some_and(|id| mark(id, channel, guild, &options))
+      })
+      .map(|it| it.json(false))
       .collect::<Vec<_>>();
    if others.len() == ids.len() {
       return false;
@@ -319,8 +324,8 @@ pub fn deleted_many(payload: &Payload) -> bool {
    if others.is_empty() {
       return true;
    }
-   if !json.set("ids", &format!("[{}]", others.join(","))) {
-      write(Level::Warn, "deleted messages could not be taken out of the event, they are only in the logs");
+   if !json.change("ids", &format!("[{}]", others.join(","))) {
+      app::warn("deleted messages could not be taken out of the event, they are only in the logs");
    }
    false
 }
@@ -333,12 +338,13 @@ pub async fn fill(id: u64, channel: Option<u64>) -> bool {
    let Some(found) = cache::message(id, channel).await else {
       return false;
    };
-   let (Some(copy), Some(about)) = (copies::of(&found, None), copies::about(&found.to_text())) else {
+   let (Some(copy), Some(about)) = (copies::of(&found, None), copies::about(&found.json(false)))
+   else {
       return false;
    };
    let channel = channel
       .or_else(|| known(id)?.channel)
-      .or_else(|| found.get("channel_id")?.unsigned());
+      .or_else(|| found.id("channel_id"));
    let guild = match (known(id).and_then(|entry| entry.guild), channel) {
       (Some(guild), _) => Some(guild),
       (None, Some(channel)) => cache::home_of(channel).await.server(),
@@ -351,15 +357,18 @@ pub async fn fill(id: u64, channel: Option<u64>) -> bool {
    if before.as_ref().is_some_and(|entry| entry.message.is_some()) {
       return true;
    }
-   let files = found.get(copies::FILES).map(|files| files.items()).unwrap_or_default();
+   let files = found
+      .at(copies::FILES)
+      .map(|files| files.items())
+      .unwrap_or_default();
    let entry = Entry {
-      content: found.get("content").and_then(|text| text.text()).unwrap_or_default(),
+      content: found.text("content").unwrap_or_default(),
       files: files
          .iter()
          .filter_map(|file| {
             Some(File {
-               id:       file.get("id")?.unsigned()?,
-               filename: file.get("filename")?.text()?,
+               id:       file.id("id")?,
+               filename: file.text("filename")?,
                gone:     None,
             })
          })
@@ -392,8 +401,7 @@ fn settle(id: u64, found: bool) {
       return;
    };
    let options = Options::load();
-   let phone = matches!(running_on(), Platform::Android | Platform::Ios);
-   if excluded_entry(&options, &entry, account()) || (!found && (phone || options.ignore_self)) {
+   if excluded_entry(&options, &entry, account()) || (!found && options.ignore_self) {
       forget(id);
    } else {
       redraw_message(id, !entry.changes.is_empty());
@@ -451,12 +459,12 @@ pub async fn confirm_delete(channel: u64, id: u64, status: u16) {
       }
       return;
    }
-   entry.deleted_at = entry.deleted_at.or_else(|| Some(now()));
+   entry.deleted_at = entry.deleted_at.or_else(|| Some(app::clock()));
    let edited = !entry.changes.is_empty();
    keep(id, entry);
    redraw_message(id, edited);
    save();
-   defer(Hook::Restore.into(), id);
+   app::later(Hook::Restore, id);
 }
 
 fn take_back(id: u64) {
@@ -471,27 +479,36 @@ fn take_back(id: u64) {
 
 pub async fn restore(id: u64) {
    let owner = account();
-   sleep(RESTORE_WAIT_MS).await;
+   app::sleep(RESTORE_WAIT_MS).await;
    let options = Options::load();
    let entry = known(id).filter(|entry| {
       options.keep_deleted
          && account() == owner
-         && current_user() == owner
+         && app::me() == owner
          && entry.deleted_at.is_some()
          && !excluded_entry(&options, entry, owner)
    });
-   let Some(copy) = entry.and_then(|entry| Value::parse(&entry.message?)) else {
+   let Some(copy) = entry.and_then(|entry| Tree::parse(&entry.message?)) else {
       return;
    };
-   copy.set("nonce", "null");
-   if let Err(err) = enqueue(Event::MessageCreate.name(), &copy.to_text()) {
-      write(Level::Warn, &format!("a deleted message could not be shown again: {}", err.name()));
+   copy.change("nonce", "null");
+   if let Err(err) = events::feed(Event::MessageCreate, &copy.json(false)) {
+      app::warn(&format!(
+         "a deleted message could not be shown again: {}",
+         err.name()
+      ));
    }
 }
 
 fn delete_event(id: u64, entry: &Entry) -> Option<String> {
-   let guild = entry.guild.map(|guild| format!(",\"guild_id\":\"{guild}\"")).unwrap_or_default();
-   Some(format!("{{\"id\":\"{id}\",\"channel_id\":\"{}\"{guild}}}", entry.channel?))
+   let guild = entry
+      .guild
+      .map(|guild| format!(",\"guild_id\":\"{guild}\""))
+      .unwrap_or_default();
+   Some(format!(
+      "{{\"id\":\"{id}\",\"channel_id\":\"{}\"{guild}}}",
+      entry.channel?
+   ))
 }
 
 pub fn forget(id: u64) -> bool {
@@ -510,8 +527,13 @@ pub fn forget(id: u64) -> bool {
    }
    STATE.with_borrow_mut(|state| state.seen.remove(&id));
    let gone = delete_event(id, &entry).is_some_and(|event| {
-      enqueue(Event::MessageDelete.name(), &event)
-         .inspect_err(|err| write(Level::Info, &format!("a deleted message stays until the chat loads again: {}", err.name())))
+      events::feed(Event::MessageDelete, &event)
+         .inspect_err(|err| {
+            app::note(&format!(
+               "a deleted message stays until the chat loads again: {}",
+               err.name()
+            ))
+         })
          .is_ok()
    });
    if !gone {
@@ -545,9 +567,13 @@ mod tests {
 
    #[test]
    fn a_removed_file_is_named_only_once() {
-      let missing = missing_files(&[file(1, false), file(2, false), file(3, false)], &[file(2, false)]);
+      let missing = missing_files(&[file(1, false), file(2, false), file(3, false)], &[file(
+         2, false,
+      )]);
       assert_eq!(names_of_new(&missing).as_deref(), Some("1.png, 3.png"));
-      let again = missing_files(&[file(2, false), file(1, true), file(3, true)], &[file(2, false)]);
+      let again = missing_files(&[file(2, false), file(1, true), file(3, true)], &[file(
+         2, false,
+      )]);
       assert_eq!((again.len(), names_of_new(&again)), (2, None));
       let one_more = missing_files(&[file(2, false), file(1, true)], &[]);
       assert_eq!(names_of_new(&one_more).as_deref(), Some("2.png"));
@@ -558,9 +584,15 @@ mod tests {
       let mut entry = Entry::default();
       assert_eq!(delete_event(1, &entry), None);
       entry.channel = Some(2);
-      assert_eq!(delete_event(1, &entry).as_deref(), Some(r#"{"id":"1","channel_id":"2"}"#));
+      assert_eq!(
+         delete_event(1, &entry).as_deref(),
+         Some(r#"{"id":"1","channel_id":"2"}"#)
+      );
       entry.guild = Some(3);
-      assert_eq!(delete_event(1, &entry).as_deref(), Some(r#"{"id":"1","channel_id":"2","guild_id":"3"}"#));
+      assert_eq!(
+         delete_event(1, &entry).as_deref(),
+         Some(r#"{"id":"1","channel_id":"2","guild_id":"3"}"#)
+      );
    }
 
    #[test]
@@ -581,7 +613,10 @@ mod tests {
          bot: Some(true),
          ..Entry::default()
       });
-      assert_eq!((told.channel, told.guild, told.author, told.bot), (Some(2), Some(3), Some(4), Some(true)));
+      assert_eq!(
+         (told.channel, told.guild, told.author, told.bot),
+         (Some(2), Some(3), Some(4), Some(true))
+      );
       told.bot = Some(false);
       told.fill_from(&Entry {
          bot: Some(true),

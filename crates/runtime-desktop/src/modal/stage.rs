@@ -25,7 +25,7 @@ use super::{
    redraw::refresh_overlays,
    spec::{
       OnPress,
-      PageModalSpec,
+      PageDialogSpec,
    },
 };
 use crate::switches::{
@@ -36,14 +36,14 @@ use crate::switches::{
 #[derive(Clone)]
 pub struct Page {
    id:       u64,
-   pub spec: PageModalSpec,
+   pub spec: PageDialogSpec,
    on_close: Option<OnPress>,
 }
 
 #[derive(Clone)]
 pub enum Content {
    Page(Page),
-   Choice(PageModalSpec, Arc<Choice>),
+   Choice(PageDialogSpec, Arc<Choice>),
    Form(Form),
 }
 
@@ -281,18 +281,18 @@ pub fn show_status(status: Status) {
    });
 }
 
-pub fn open_page(spec: PageModalSpec) -> u64 {
+pub fn open_page(spec: PageDialogSpec) -> u64 {
    open_page_closing(spec, None)
 }
 
-pub fn open_page_closing(spec: PageModalSpec, on_close: Option<OnPress>) -> u64 {
+pub fn open_page_closing(spec: PageDialogSpec, on_close: Option<OnPress>) -> u64 {
    static NEXT: AtomicU64 = AtomicU64::new(1);
    let id = NEXT.fetch_add(1, Ordering::Relaxed);
    show_alone(Content::Page(Page { id, spec, on_close }));
    id
 }
 
-pub fn replace_page(id: u64, spec: PageModalSpec) -> bool {
+pub fn replace_page(id: u64, spec: PageDialogSpec) -> bool {
    change_shown(|stage| {
       let Some(page) = stage.page(id) else {
          return false;
@@ -312,8 +312,8 @@ mod tests {
 
    use super::*;
 
-   fn spec(title: &str) -> PageModalSpec {
-      PageModalSpec {
+   fn spec(title: &str) -> PageDialogSpec {
+      PageDialogSpec {
          title:    title.to_owned(),
          sections: Vec::new(),
       }

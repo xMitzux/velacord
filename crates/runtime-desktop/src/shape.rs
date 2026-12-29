@@ -1,7 +1,7 @@
 use crate::gpui::{
    self,
-   RawAnyElement,
    RawDiv,
+   RawElement,
    Style,
 };
 
@@ -26,6 +26,6 @@ pub fn holding(div: RawDiv, children: impl IntoIterator<Item = RawDiv>) -> RawDi
    children.into_iter().fold(div, gpui::push_div)
 }
 
-pub fn around(mut div: RawDiv, mut element: RawAnyElement) -> Option<RawDiv> {
+pub fn around(mut div: RawDiv, mut element: RawElement) -> Option<RawDiv> {
    gpui::push_any(&mut div, &mut element).then_some(div)
 }

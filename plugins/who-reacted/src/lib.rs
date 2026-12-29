@@ -7,34 +7,27 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   discord::get,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Tree,
+   app,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      defer,
-      sleep,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::find_message,
-   ui::{
-      Decorator,
-      Glyph,
-      GlyphArt,
+   marks::{
+      self,
+      Art,
+      Drawing,
+      Marker,
       Piece,
-      Rendered,
-      decorate,
+      Place,
+      Symbol,
    },
+   past,
+   rest,
 };
-use velacord_sdk::Decoration;
 
 const MOST_KINDS: usize = 10;
 const MOST_FACES: usize = 5;
@@ -74,8 +67,8 @@ struct Line {
 
 #[derive(Default)]
 struct State {
-   hooks:     Vec<Subscription>,
-   decorator: Option<Decorator>,
+   hooks:     Vec<Listener>,
+   decorator: Option<Marker>,
    in_pill:   bool,
    shown:     HashMap<u64, Vec<Line>>,
    queued:    HashSet<u64>,
@@ -93,48 +86,57 @@ fn encode(text: &str) -> String {
       if letter.is_ascii_alphanumeric() || "-_.~:".contains(letter) {
          path.push(letter);
       } else {
-         path.extend(letter.to_string().bytes().map(|byte| format!("%{byte:02X}")));
+         path.extend(
+            letter
+               .to_string()
+               .bytes()
+               .map(|byte| format!("%{byte:02X}")),
+         );
       }
    }
    path
 }
 
-fn snowflake(value: Option<Value>) -> Option<u64> {
+fn snowflake(value: Option<Tree>) -> Option<u64> {
    let value = value?;
-   value.text().and_then(|text| text.parse().ok()).or_else(|| value.unsigned())
+   value
+      .as_text()
+      .and_then(|text| text.parse().ok())
+      .or_else(|| value.as_id())
 }
 
-fn kinds(json: &Value) -> Vec<Kind> {
-   json.get("reactions")
-      .map(|list| list.items())
-      .unwrap_or_default()
+fn kinds(json: &Tree) -> Vec<Kind> {
+   json
+      .list("reactions")
       .iter()
       .filter_map(|reaction| {
-         let emoji = reaction.get("emoji")?;
-         let name = emoji.get("name").and_then(|name| name.text()).unwrap_or_default();
-         let animated = emoji.get("animated").and_then(|flag| flag.boolean()).unwrap_or(false);
-         let (key, image) = match snowflake(emoji.get("id")) {
+         let emoji = reaction.at("emoji")?;
+         let name = emoji.text("name").unwrap_or_default();
+         let animated = emoji.truth("animated").unwrap_or(false);
+         let (key, image) = match snowflake(emoji.at("id")) {
             Some(id) => {
                let ending = if animated { "gif" } else { "webp" };
                (
                   format!("{name}:{id}"),
-                  Some(format!("https://cdn.discordapp.com/emojis/{id}.{ending}?size={EMOJI_SIZE}")),
+                  Some(format!(
+                     "https://cdn.discordapp.com/emojis/{id}.{ending}?size={EMOJI_SIZE}"
+                  )),
                )
             },
             None if !name.is_empty() => (name.clone(), None),
             None => return None,
          };
-         let details = reaction.get("count_details");
+         let details = reaction.at("count_details");
          let normal = details
             .as_ref()
-            .and_then(|details| details.get("normal"))
-            .and_then(|count| count.unsigned());
+            .and_then(|details| details.at("normal"))
+            .and_then(|count| count.as_id());
          let burst = details
             .as_ref()
-            .and_then(|details| details.get("burst"))
-            .and_then(|count| count.unsigned())
+            .and_then(|details| details.at("burst"))
+            .and_then(|count| count.as_id())
             .unwrap_or(0);
-         let count = normal.unwrap_or_else(|| reaction.get("count").and_then(|count| count.unsigned()).unwrap_or(0));
+         let count = normal.unwrap_or_else(|| reaction.id("count").unwrap_or(0));
          Some(Kind {
             key,
             name,
@@ -146,11 +148,18 @@ fn kinds(json: &Value) -> Vec<Kind> {
       .collect()
 }
 
-fn avatar(user: &Value) -> Option<String> {
-   let id = snowflake(user.get("id"))?;
-   Some(match user.get("avatar").and_then(|hash| hash.text()) {
-      Some(hash) => format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size={AVATAR_SIZE}"),
-      None => format!("https://cdn.discordapp.com/embed/avatars/{}.png", (id >> 22) % 6),
+fn avatar(user: &Tree) -> Option<String> {
+   let id = snowflake(user.at("id"))?;
+   Some(match user.text("avatar") {
+      Some(hash) => {
+         format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size={AVATAR_SIZE}")
+      },
+      None => {
+         format!(
+            "https://cdn.discordapp.com/embed/avatars/{}.png",
+            (id >> 22) % 6
+         )
+      },
    })
 }
 
@@ -160,10 +169,12 @@ async fn faces(channel: u64, message: u64, kind: &Kind) -> Option<Vec<String>> {
       encode(&kind.key),
       u8::from(kind.burst)
    );
-   match get(path).await {
+   match rest::get(path).await {
       Ok(response) if response.status == 200 => {
          Some(
-            Value::parse(&response.body)
+            response
+               .body
+               .tree()
                .map(|list| list.items())
                .unwrap_or_default()
                .iter()
@@ -172,22 +183,24 @@ async fn faces(channel: u64, message: u64, kind: &Kind) -> Option<Vec<String>> {
          )
       },
       Ok(response) => {
-         write(Level::Info, &format!("who-reacted: Discord answered {}", response.status));
+         app::note(&format!(
+            "who-reacted: Discord answered {}",
+            response.status
+         ));
          None
       },
       Err(err) => {
-         write(Level::Info, &format!("who-reacted: {err:?}"));
+         app::note(&format!("who-reacted: {err:?}"));
          None
       },
    }
 }
 
 async fn load(message: u64) {
-   let Some(found) = find_message(message).await else {
+   let Some(found) = past::message(message).await else {
       return;
    };
-   let json = found.json();
-   let list = kinds(&json);
+   let list = kinds(&found);
    let mut lines = Vec::new();
    if !list.is_empty()
       && list.len() <= MOST_KINDS
@@ -198,14 +211,16 @@ async fn load(message: u64) {
             continue;
          }
          let Some(people) = faces(channel, message, kind).await else {
-            sleep(GAP_MS).await;
+            app::sleep(GAP_MS).await;
             continue;
          };
-         sleep(GAP_MS).await;
+         app::sleep(GAP_MS).await;
          if people.is_empty() {
             continue;
          }
-         let total = kind.count.max(u64::try_from(people.len()).unwrap_or(u64::MAX));
+         let total = kind
+            .count
+            .max(u64::try_from(people.len()).unwrap_or(u64::MAX));
          let shown = people.into_iter().take(MOST_FACES).collect::<Vec<_>>();
          lines.push(Line {
             key:   kind.key.clone(),
@@ -223,20 +238,20 @@ async fn load(message: u64) {
       state.shown.insert(message, lines);
       state.queued.remove(&message);
       if let Some(decorator) = &state.decorator {
-         decorator.invalidate(Some(message));
+         decorator.refresh(Some(message));
       }
    });
 }
 
-fn picture(url: &str) -> Glyph {
-   Glyph {
-      art:   GlyphArt::Svg(BLANK.to_owned()),
+fn picture(url: &str) -> Symbol {
+   Symbol {
+      art:   Art::Still(BLANK.to_owned()),
       color: None,
-      uri:   Some(url.to_owned()),
+      link:  Some(url.to_owned()),
    }
 }
 
-fn drawn(lines: &[Line]) -> Option<Rendered> {
+fn drawn(lines: &[Line]) -> Option<Drawing> {
    if lines.is_empty() {
       return None;
    }
@@ -247,52 +262,49 @@ fn drawn(lines: &[Line]) -> Option<Rendered> {
          Some(url) => {
             if !gap.is_empty() {
                pieces.push(Piece {
-                  text:  gap.to_owned(),
-                  color: None,
-                  icons: Vec::new(),
+                  text:    gap.to_owned(),
+                  color:   None,
+                  symbols: Vec::new(),
                });
             }
             pieces.push(Piece {
-               text:  String::new(),
-               color: None,
-               icons: vec![picture(url)],
+               text:    String::new(),
+               color:   None,
+               symbols: vec![picture(url)],
             });
          },
          None => {
             pieces.push(Piece {
-               text:  format!("{gap}{}", line.name),
-               color: None,
-               icons: Vec::new(),
+               text:    format!("{gap}{}", line.name),
+               color:   None,
+               symbols: Vec::new(),
             });
          },
       }
       pieces.push(Piece {
-         text:  String::new(),
-         color: None,
-         icons: line.faces.iter().map(|url| picture(url)).collect(),
+         text:    String::new(),
+         color:   None,
+         symbols: line.faces.iter().map(|url| picture(url)).collect(),
       });
       if line.more > 0 {
          pieces.push(Piece {
-            text:  format!("+{}", line.more),
-            color: Some(MUTED),
-            icons: Vec::new(),
+            text:    format!("+{}", line.more),
+            color:   Some(MUTED),
+            symbols: Vec::new(),
          });
       }
    }
-   Some(Rendered {
-      pieces,
-      tint: None,
-   })
+   Some(Drawing { pieces, wash: None })
 }
 
-fn in_pills(lines: &[Line]) -> Option<Rendered> {
+fn in_pills(lines: &[Line]) -> Option<Drawing> {
    let pieces = lines
       .iter()
       .map(|line| {
          Piece {
-            text:  line.key.clone(),
-            color: None,
-            icons: line
+            text:    line.key.clone(),
+            color:   None,
+            symbols: line
                .faces
                .iter()
                .take(PILL_FACES)
@@ -301,7 +313,7 @@ fn in_pills(lines: &[Line]) -> Option<Rendered> {
          }
       })
       .collect::<Vec<_>>();
-   (!pieces.is_empty()).then_some(Rendered { pieces, tint: None })
+   (!pieces.is_empty()).then_some(Drawing { pieces, wash: None })
 }
 
 fn forget(message: u64) {
@@ -309,7 +321,7 @@ fn forget(message: u64) {
       if state.shown.remove(&message).is_some()
          && let Some(decorator) = &state.decorator
       {
-         decorator.invalidate(Some(message));
+         decorator.refresh(Some(message));
       }
    });
 }
@@ -317,7 +329,6 @@ fn forget(message: u64) {
 struct WhoReacted;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read],
    tags: Hook,
    description: "Shows the avatars of the people who reacted, right inside each reaction",
    version: "1.0.2",
@@ -325,12 +336,8 @@ struct WhoReacted;
    enabled: false,
 )]
 impl Plugin for WhoReacted {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for event in [
          "MESSAGE_REACTION_ADD",
@@ -338,22 +345,21 @@ impl Plugin for WhoReacted {
          "MESSAGE_REACTION_REMOVE_ALL",
          "MESSAGE_REACTION_REMOVE_EMOJI",
       ] {
-         match subscribe(Hook::Changed.into(), event, all) {
+         match events::listen(Hook::Changed, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Info, &format!("who-reacted: {event} is not tracked: {err:?}")),
+            Err(err) => app::note(&format!("who-reacted: {event} is not tracked: {err:?}")),
          }
       }
-      let (decorator, in_pill) =
-         match decorate(Hook::Row.into(), Decoration::ReactionFaces.name(), 0) {
-            Ok(decorator) => (decorator, true),
-            Err(_) => {
-               (
-                  decorate(Hook::Row.into(), Decoration::MessageContent.name(), 0)
-                     .map_err(|err| err.name().to_owned())?,
-                  false,
-               )
-            },
-         };
+      let (decorator, in_pill) = match marks::add(Hook::Row, Place::ReactionFaces, 0) {
+         Ok(decorator) => (decorator, true),
+         Err(_) => {
+            (
+               marks::add(Hook::Row, Place::MessageContent, 0)
+                  .map_err(|err| err.name().to_owned())?,
+               false,
+            )
+         },
+      };
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.decorator = Some(decorator);
@@ -362,7 +368,7 @@ impl Plugin for WhoReacted {
       Ok(())
    }
 
-   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+   fn draw(_tag: Hook, id: u64) -> Option<Drawing> {
       STATE.with_borrow_mut(|state| {
          if let Some(lines) = state.shown.get(&id) {
             return if state.in_pill {
@@ -375,14 +381,14 @@ impl Plugin for WhoReacted {
             state.waiting.push_back(id);
             if !state.working {
                state.working = true;
-               defer(Hook::Load.into(), 0);
+               app::later(Hook::Load, 0);
             }
          }
          None
       })
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       if tag != Hook::Load {
          return;
       }
@@ -397,8 +403,8 @@ impl Plugin for WhoReacted {
       }
    }
 
-   async fn gateway_event(_tag: Hook, payload: &Payload) {
-      if let Some(message) = snowflake(payload.json().get("message_id")) {
+   async fn heard(_tag: Hook, payload: &Heard) {
+      if let Some(message) = snowflake(payload.at("message_id")) {
          forget(message);
       }
    }

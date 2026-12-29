@@ -6,13 +6,10 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_runtime::{
-   Surfaces,
-   native,
-};
+use phoenix_runtime::Surfaces;
 use phoenix_sigs::locate::mana_theme::{
-   SceneDraw,
    SceneLayers,
+   ScenePaint,
 };
 
 use super::{
@@ -34,7 +31,7 @@ use crate::{
    host::Parts,
    layout,
    located::{
-      LazyIndex,
+      LazyMap,
       SCENE_DRAW,
    },
    mana_theme::{
@@ -93,18 +90,14 @@ const MOST_SHAPES: usize = 1 << 16;
 const MOST_LAYERS: usize = 1 << 8;
 const DEEPEST: usize = 4;
 
-static SCENE: OnceLock<SceneDraw> = OnceLock::new();
+static SCENE: OnceLock<ScenePaint> = OnceLock::new();
 static DRAW: Original<abi::DrawFn> = Original::new();
 
 thread_local! {
    static OUTER: Cell<usize> = const { Cell::new(0) };
 }
 
-pub fn draw_hooked() -> bool {
-   DRAW.is_hooked()
-}
-
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = match SCENE_DRAW.get(ix) {
       Ok(found) => *SCENE.get_or_init(|| found),
       Err(err) => return log::warn!("desktop themes: {err}, corners and surfaces stay usual"),
@@ -218,7 +211,7 @@ impl Wishes {
       (!nothing).then_some(wishes)
    }
 
-   unsafe fn apply(&self, scene: usize, found: &SceneDraw, edits: &mut Edits) {
+   unsafe fn apply(&self, scene: usize, found: &ScenePaint, edits: &mut Edits) {
       unsafe {
          self.color(scene, found, edits);
          self.round(scene, found, edits);
@@ -231,7 +224,7 @@ impl Wishes {
       }
    }
 
-   unsafe fn round(&self, scene: usize, found: &SceneDraw, edits: &mut Edits) {
+   unsafe fn round(&self, scene: usize, found: &ScenePaint, edits: &mut Edits) {
       if let Some(scale) = self.scale {
          unsafe {
             round(scene, Some(found.quads), &QUAD, scale, edits);
@@ -241,7 +234,7 @@ impl Wishes {
       }
    }
 
-   unsafe fn color(&self, scene: usize, found: &SceneDraw, edits: &mut Edits) {
+   unsafe fn color(&self, scene: usize, found: &ScenePaint, edits: &mut Edits) {
       const FLAT: f32 = 6.0;
       if self.surfaces.is_none() && self.over.is_none() && self.pictures.is_empty() {
          return;
@@ -267,7 +260,7 @@ impl Wishes {
       }
    }
 
-   unsafe fn accent(&self, layer: usize, found: &SceneDraw, edits: &mut Edits) {
+   unsafe fn accent(&self, layer: usize, found: &ScenePaint, edits: &mut Edits) {
       let accent = self.over.and_then(|over| over.accent);
       if accent.is_some()
          && let Some(quads) = unsafe { shapes(layer, found.quads, &QUAD) }
@@ -279,7 +272,7 @@ impl Wishes {
    }
 }
 
-unsafe fn shadows(scene: usize, found: &SceneDraw, most_blur: f32) -> Vec<[f32; 4]> {
+unsafe fn shadows(scene: usize, found: &ScenePaint, most_blur: f32) -> Vec<[f32; 4]> {
    let shapes = found
       .shadows
       .and_then(|at| unsafe { shapes(scene, at, &SHADOW) });
@@ -335,24 +328,8 @@ impl Drop for Pass {
    }
 }
 
-struct Native(usize);
-
-impl Native {
-   fn drawing(renderer: usize) -> Self {
-      native::draw(renderer, true);
-      Self(renderer)
-   }
-}
-
-impl Drop for Native {
-   fn drop(&mut self) {
-      native::draw(self.0, false);
-   }
-}
-
-unsafe fn drawing<T>(renderer: usize, scene: usize, draw: impl FnOnce() -> T) -> T {
+unsafe fn drawing<T>(scene: usize, draw: impl FnOnce() -> T) -> T {
    let _pass = unsafe { Pass::over(scene) };
-   let _native = Native::drawing(renderer);
    draw()
 }
 
@@ -370,7 +347,7 @@ mod abi {
    pub static ENTRY: Original<DrawFn> = Original::new();
 
    pub unsafe extern "C" fn draw(renderer: usize, scene: usize, c: usize, d: usize) -> usize {
-      unsafe { drawing(renderer, scene, || DRAW.function()(renderer, scene, c, d)) }
+      unsafe { drawing(scene, || DRAW.function()(renderer, scene, c, d)) }
    }
 
    pub unsafe extern "C" fn enter(renderer: usize, scene: usize, c: usize, d: usize) -> usize {
@@ -399,11 +376,7 @@ mod abi {
       e: usize,
       f: usize,
    ) -> Drawn {
-      unsafe {
-         drawing(renderer, scene, || {
-            DRAW.function()(renderer, scene, c, d, e, f)
-         })
-      }
+      unsafe { drawing(scene, || DRAW.function()(renderer, scene, c, d, e, f)) }
    }
 }
 
@@ -417,7 +390,7 @@ mod abi {
    pub type DrawFn = unsafe extern "C" fn(usize, usize);
 
    pub unsafe extern "C" fn draw(renderer: usize, scene: usize) {
-      unsafe { drawing(renderer, scene, || DRAW.function()(renderer, scene)) }
+      unsafe { drawing(scene, || DRAW.function()(renderer, scene)) }
    }
 }
 
@@ -572,16 +545,17 @@ mod tests {
 
    #[test]
    fn the_strips_of_an_outline_stay_at_its_edge() {
+      let (left, top, wide) = (189.0, 277.0, 680.0);
       let usual = pieces(
-         [189.0, 277.0, 680.0, 340.0],
+         [left, top, wide, 340.0],
          &[
             (112, [0.65, 0.046_296_295, 0.576_470_6, 0.121_568_63]),
             (144, [1.0; 4]),
          ],
          [
-            [189.0, 277.0, 680.0, 3.161_316],
-            [189.0, 613.838_7, 680.0, 3.161_316],
-            [189.0, 280.161_3, 8.080_658, 333.677_37],
+            [left, top, wide, 3.161_316],
+            [left, 613.838_7, wide, 3.161_316],
+            [left, 280.161_3, 8.080_658, 333.677_37],
             [860.919_4, 280.161_3, 8.080_566, 333.677_37],
          ]
          .map(|mask| Piece { mask, radius: 12.0 }),

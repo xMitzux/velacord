@@ -14,7 +14,7 @@ use super::flow::{
 };
 use crate::{
    Found,
-   index::Index,
+   index::CodeMap,
    pick::Pick,
 };
 
@@ -40,7 +40,7 @@ impl GifFields {
    }
 }
 
-pub fn tile_fields(ix: &Index<'_>, render: usize) -> Found<GifFields> {
+pub fn tile_fields(ix: &CodeMap<'_>, render: usize) -> Found<GifFields> {
    let abi = Abi::of(ix.isa)?;
    let body = Body::at(ix, abi, render).ok_or("GIF tile render is unreadable")?;
    let sources = body
@@ -56,7 +56,7 @@ pub fn tile_fields(ix: &Index<'_>, render: usize) -> Found<GifFields> {
    fields.agreed("GIF tile source")
 }
 
-pub fn clones_strings(ix: &Index<'_>, clone: usize, fields: [usize; 3]) -> Found<bool> {
+pub fn clones_strings(ix: &CodeMap<'_>, clone: usize, fields: [usize; 3]) -> Found<bool> {
    let abi = Abi::of(ix.isa)?;
    let Some(body) = Body::at(ix, abi, clone) else {
       return Ok(false);
@@ -77,7 +77,7 @@ pub fn clones_strings(ix: &Index<'_>, clone: usize, fields: [usize; 3]) -> Found
    Ok(clones.len() == 1)
 }
 
-fn source_fields(ix: &Index<'_>, abi: Abi, func: usize) -> Option<GifFields> {
+fn source_fields(ix: &CodeMap<'_>, abi: Abi, func: usize) -> Option<GifFields> {
    let body = Body::at(ix, abi, func)?;
    if body.code.first()?.ip() != func as u64 {
       return None;
@@ -94,7 +94,7 @@ fn source_fields(ix: &Index<'_>, abi: Abi, func: usize) -> Option<GifFields> {
       Some(Val::Field(ITEM, src + 8)),
       Some(Val::Field(ITEM, src + 16)),
    ];
-   if first.ints().get(..2)? != pair || second.ints().get(..2)? != pair {
+   if first.wholes().get(..2)? != pair || second.wholes().get(..2)? != pair {
       return None;
    }
    let item = body

@@ -7,34 +7,34 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   entities::Message,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::defer,
-   json::Value,
-   stores::find_message,
-   types::Icon,
-   ui::{
-      Action,
-      Choice,
-      Decorator,
-      MessageAction,
-      Piece,
-      Rendered,
-      add_message_action,
-      copy,
-      decorate,
-      toast,
-   },
-};
 use velacord_sdk::{
-   Decoration,
-   Event,
+   Icon,
+   Message,
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+   },
+   menus::{
+      self,
+      Choice,
+      Entry,
+      Menu,
+      Row,
+   },
+   past,
+   screen,
 };
 
 const KEPT: usize = 2048;
@@ -42,13 +42,13 @@ const MUTED: u32 = 0xFF94_9BA4;
 const SHOW_FULL: u32 = 0;
 const COPY_TEXT: u32 = 1;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "shortLength",
       title = "Characters to show",
-      description = "How much of the description shows before you open the rest from the message menu, from 50 to 2000",
-      default = 200.0
+      about = "How much of the description shows before you open the rest from the message menu, from 50 to 2000",
+      usual = 200.0
    )]
    short_length: f64,
 }
@@ -66,32 +66,30 @@ struct State {
    order:     VecDeque<u64>,
    pending:   HashSet<u64>,
    expanded:  HashSet<u64>,
-   decorator: Option<Decorator>,
-   updates:   Option<Subscription>,
-   action:    Option<Action>,
+   decorator: Option<Marker>,
+   updates:   Option<Listener>,
+   action:    Option<Entry>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-fn is_youtube(embed: &Value) -> bool {
-   let provider = embed
-      .get("provider")
-      .and_then(|provider| provider.get("name"))
-      .and_then(|name| name.text())
-      .unwrap_or_default();
-   let url = embed.get("url").and_then(|url| url.text()).unwrap_or_default();
-   provider.eq_ignore_ascii_case("youtube") || url.contains("youtube.com/") || url.contains("youtu.be/")
+fn is_youtube(embed: &Tree) -> bool {
+   let provider = embed.text("provider/name").unwrap_or_default();
+   let url = embed.text("url").unwrap_or_default();
+   provider.eq_ignore_ascii_case("youtube")
+      || url.contains("youtube.com/")
+      || url.contains("youtu.be/")
 }
 
-fn description_in(message: &Value) -> Option<String> {
+fn description_in(message: &Tree) -> Option<String> {
    message
-      .get("embeds")?
+      .at("embeds")?
       .items()
       .iter()
       .filter(|embed| is_youtube(embed))
-      .find_map(|embed| embed.get("description").and_then(|text| text.text()))
+      .find_map(|embed| embed.text("description"))
       .map(|text| text.trim().to_owned())
       .filter(|text| !text.is_empty())
 }
@@ -109,7 +107,7 @@ fn remember(id: u64, description: Option<String>) {
          }
       }
       if let Some(decorator) = state.decorator.as_ref() {
-         decorator.invalidate(Some(id));
+         decorator.refresh(Some(id));
       }
    });
 }
@@ -118,9 +116,18 @@ fn shortened(text: &str, expanded: bool) -> String {
    if expanded {
       return text.to_owned();
    }
-   #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to a small range")]
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "clamped to a small range"
+   )]
    let limit = Options::load().short_length.clamp(50.0, 2000.0) as usize;
-   let flat = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join(" · ");
+   let flat = text
+      .lines()
+      .map(str::trim)
+      .filter(|line| !line.is_empty())
+      .collect::<Vec<_>>()
+      .join(" · ");
    if flat.chars().count() <= limit {
       return flat;
    }
@@ -129,14 +136,13 @@ fn shortened(text: &str, expanded: bool) -> String {
 }
 
 fn description_of(message: &Message) -> Option<String> {
-   description_in(&message.json())
+   description_in(message)
 }
 
 struct YoutubeDescription;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Shows the description of YouTube videos under their link preview, with the full text a click away",
    version: "1.0.1",
@@ -144,24 +150,20 @@ struct YoutubeDescription;
    enabled: false,
 )]
 impl Plugin for YoutubeDescription {
-   async fn init() -> Result<(), String> {
-      let decorator = decorate(Hook::Note.into(), Decoration::MessageContent.name(), 5)
-         .map_err(|err| err.name().to_owned())?;
-      let updates = subscribe(Hook::Updated.into(), Event::MessageUpdate.name(), Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      })
-      .map_err(|err| format!("no message updates: {err:?}"))?;
-      let action = add_message_action(Hook::Menu.into(), &MessageAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let decorator =
+         marks::add(Hook::Note, Place::MessageContent, 5).map_err(|err| err.name().to_owned())?;
+      let updates = events::listen(Hook::Updated, Event::MessageUpdate, Only::ALL)
+         .map_err(|err| format!("no message updates: {err:?}"))?;
+      let action = menus::add(Hook::Menu, Menu::Message, &Row {
+         face:       Choice {
             label:  "Video description".to_owned(),
-            icon:   Some(Icon::Mana("YoutubeNeutral".to_owned())),
+            icon:   Some(Icon::Named("YoutubeNeutral".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    vec![
+         order:      0,
+         asks_first: true,
+         children:   vec![
             Choice {
                label:  "Show or shorten the full description".to_owned(),
                icon:   None,
@@ -183,28 +185,28 @@ impl Plugin for YoutubeDescription {
       Ok(())
    }
 
-   async fn gateway_event(_tag: Hook, payload: &Payload) {
-      let json = payload.json();
-      if json.get("embeds").is_none() {
+   async fn heard(_tag: Hook, payload: &Heard) {
+      let json = payload;
+      if json.at("embeds").is_none() {
          return;
       }
-      if let Some(id) = payload.id() {
+      if let Some(id) = payload.id("id") {
          remember(id, description_in(&json));
       }
    }
 
-   fn action_visible(_tag: Hook, message: &Message) -> bool {
+   fn message_fits(_tag: Hook, message: &Message) -> bool {
       description_of(message).is_some()
    }
 
-   async fn message_action(_tag: Hook, child: Option<u32>, message: &Message) {
-      let (Some(id), Some(description)) = (message.id(), description_of(message)) else {
-         toast("This message has no YouTube description");
+   async fn message_chosen(_tag: Hook, child: Option<u32>, message: &Message) {
+      let (Some(id), Some(description)) = (message.id("id"), description_of(message)) else {
+         screen::toast("This message has no YouTube description");
          return;
       };
       if child == Some(COPY_TEXT) {
-         copy(&description);
-         toast("Video description copied");
+         screen::copy(&description);
+         screen::toast("Video description copied");
          return;
       }
       if child.is_some() && child != Some(SHOW_FULL) {
@@ -220,40 +222,42 @@ impl Plugin for YoutubeDescription {
       });
       remember(id, Some(description));
       if now_expanded {
-         toast("Showing the full description");
+         screen::toast("Showing the full description");
       } else {
-         toast("Showing a short description");
+         screen::toast("Showing a short description");
       }
    }
 
-   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+   fn draw(_tag: Hook, id: u64) -> Option<Drawing> {
       let known = STATE.with_borrow(|state| state.found.get(&id).cloned());
       let Some(description) = known else {
          if STATE.with_borrow_mut(|state| state.pending.insert(id)) {
-            defer(Hook::Note.into(), id);
+            app::later(Hook::Note, id);
          }
          return None;
       };
       let expanded = STATE.with_borrow(|state| state.expanded.contains(&id));
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
-            text:  shortened(&description?, expanded),
-            color: Some(MUTED),
-            icons: Vec::new(),
+            text:    shortened(&description?, expanded),
+            color:   Some(MUTED),
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn deferred(_tag: Hook, id: u64) {
-      let description = find_message(id).await.and_then(|message| description_of(&message));
+   async fn later(_tag: Hook, id: u64) {
+      let description = past::message(id)
+         .await
+         .and_then(|message| description_of(&message));
       remember(id, description);
    }
 
-   async fn setting_changed(_key: OptionsKey, _options: Options) {
+   async fn changed(_key: OptionsKey, _options: Options) {
       STATE.with_borrow(|state| {
          if let Some(decorator) = state.decorator.as_ref() {
-            decorator.invalidate(None);
+            decorator.refresh(None);
          }
       });
    }

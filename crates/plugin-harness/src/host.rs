@@ -163,6 +163,19 @@ mod tests {
    }
 
    #[test]
+   fn every_call_is_noted_under_the_name_of_its_method() {
+      let client = include_str!("client.rs").split("\n   fn ").skip(1);
+      let asks = client.filter(|method| method.contains("ask(") || method.contains("ask::<"));
+      let mut seen = 0;
+      for method in asks {
+         let name = method.split('(').next().unwrap();
+         assert!(method.contains(&format!("\"{name}\"")), "{name}");
+         seen += 1;
+      }
+      assert!(seen > 30, "{seen}");
+   }
+
+   #[test]
    fn conditions_are_read_for_the_host_asked_about() {
       let windows_only = "all(windows, x86_desktop)";
       assert_eq!(Host::ALL.map(|host| meets(host, windows_only)), [

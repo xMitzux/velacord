@@ -10,36 +10,24 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   discord::{
-      Interceptor,
+use velacord_sdk::{
+   Tree,
+   Trouble,
+   app,
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
+   },
+   rest::{
+      self,
+      Endpoint,
       Method,
       Request,
-      RequestError,
       Route,
-      get,
-      observe,
    },
-   entities::Body,
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::Value,
-   ui::{
-      Decorator,
-      Piece,
-      Rendered,
-      current_place,
-      decorate,
-      toast,
-   },
-};
-use velacord_sdk::{
-   Api,
-   Decoration,
+   screen,
 };
 
 const FRESH_MS: u64 = 24 * 60 * 60_000;
@@ -59,35 +47,35 @@ enum Hook {
    Worker,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Format {
-   #[choice(value = "lowercase", label = "Lowercase")]
+   #[offer(value = "lowercase", label = "Lowercase")]
    Lowercase,
-   #[choice(value = "asWritten", label = "As written")]
+   #[offer(value = "asWritten", label = "As written")]
    AsWritten,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "lookUp",
       title = "Look up pronouns",
-      description = "Load the profile of people in chat to find their pronouns. When off, only profiles you open are used.",
-      default = true
+      about = "Load the profile of people in chat to find their pronouns. When off, only profiles you open are used.",
+      usual = true
    )]
    look_up:  bool,
-   #[setting(
+   #[option(
       key = "showOwn",
       title = "Show my own pronouns",
-      description = "Also show pronouns next to your own name",
-      default = true
+      about = "Also show pronouns next to your own name",
+      usual = true
    )]
    show_own: bool,
-   #[setting(
+   #[option(
       key = "format",
       title = "Pronoun format",
-      description = "Show pronouns in lowercase or the way the person wrote them",
-      default = Format::Lowercase
+      about = "Show pronouns in lowercase or the way the person wrote them",
+      usual = Format::Lowercase
    )]
    format:   Format,
 }
@@ -100,8 +88,8 @@ struct Known {
 }
 
 thread_local! {
-   static HEADER: RefCell<Option<Decorator>> = const { RefCell::new(None) };
-   static WATCH: RefCell<Option<Interceptor>> = const { RefCell::new(None) };
+   static HEADER: RefCell<Option<Marker>> = const { RefCell::new(None) };
+   static WATCH: RefCell<Option<rest::Watch>> = const { RefCell::new(None) };
    static KNOWN: RefCell<HashMap<Place, Known>> = RefCell::new(HashMap::new());
    static BOTS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
    static QUEUED: RefCell<VecDeque<Place>> = const { RefCell::new(VecDeque::new()) };
@@ -117,7 +105,7 @@ fn remember(place: Place, pronouns: &str, keep_for: u64) {
       }
       known.insert(place, Known {
          pronouns: pronouns.trim().to_owned(),
-         until:    now().saturating_add(keep_for),
+         until:    app::clock().saturating_add(keep_for),
       });
    });
 }
@@ -125,24 +113,24 @@ fn remember(place: Place, pronouns: &str, keep_for: u64) {
 fn redraw(user: u64) {
    HEADER.with_borrow(|header| {
       if let Some(header) = header {
-         header.invalidate(Some(user));
+         header.refresh(Some(user));
       }
    });
 }
 
-fn text_at(profile: &Value, section: &str) -> Option<String> {
+fn text_at(profile: &Tree, section: &str) -> Option<String> {
    profile
-      .get(section)?
-      .get("pronouns")?
-      .text()
+      .field(section)?
+      .at("pronouns")?
+      .as_text()
       .map(|pronouns| pronouns.trim().to_owned())
       .filter(|pronouns| !pronouns.is_empty())
 }
 
-fn learn_profile(guild: u64, profile: &Value) -> Option<u64> {
-   let account = profile.get("user")?;
-   let user = account.get("id")?.unsigned()?;
-   if account.get("bot").and_then(|bot| bot.boolean()) == Some(true) {
+fn learn_profile(guild: u64, profile: &Tree) -> Option<u64> {
+   let account = profile.at("user")?;
+   let user = account.id("id")?;
+   if account.truth("bot") == Some(true) {
       BOTS.with_borrow_mut(|bots| bots.insert(user));
       return Some(user);
    }
@@ -156,7 +144,7 @@ fn learn_profile(guild: u64, profile: &Value) -> Option<u64> {
 }
 
 fn shown(place: Place) -> Option<String> {
-   let at = now();
+   let at = app::clock();
    KNOWN.with_borrow(|known| {
       let fresh = |key: &Place| known.get(key).filter(|entry| entry.until > at);
       fresh(&place)
@@ -166,7 +154,7 @@ fn shown(place: Place) -> Option<String> {
 }
 
 fn needs_look_up(place: Place) -> bool {
-   let at = now();
+   let at = app::clock();
    KNOWN.with_borrow(|known| known.get(&place).is_none_or(|entry| entry.until <= at))
 }
 
@@ -184,14 +172,17 @@ fn queue(place: Place) {
       queued.push_back(place);
    });
    if !WORKING.replace(true) {
-      defer(Hook::Worker.into(), 0);
+      app::later(Hook::Worker, 0);
    }
 }
 
 fn until_next() -> u64 {
-   let at = now();
+   let at = app::clock();
    ASKED.with_borrow_mut(|asked| {
-      while asked.front().is_some_and(|first| at.saturating_sub(*first) >= HOUR_MS) {
+      while asked
+         .front()
+         .is_some_and(|first| at.saturating_sub(*first) >= HOUR_MS)
+      {
          asked.pop_front();
       }
       match asked.front() {
@@ -213,9 +204,12 @@ fn profile_path((guild, user): Place) -> String {
 }
 
 async fn look_up(place: Place) -> Option<u32> {
-   match get(profile_path(place)).await {
+   match rest::get(profile_path(place)).await {
       Ok(response) if response.status == 200 => {
-         let learned = Value::parse(&response.body).and_then(|profile| learn_profile(place.0, &profile));
+         let learned = response
+            .body
+            .tree()
+            .and_then(|profile| learn_profile(place.0, &profile));
          if learned.is_none() {
             remember(place, "", RETRY_MS);
          }
@@ -223,18 +217,24 @@ async fn look_up(place: Place) -> Option<u32> {
          None
       },
       Ok(response) if response.status == 429 => {
-         let wait = Value::parse(&response.body)
-            .and_then(|limit| limit.get("retry_after"))
-            .and_then(|after| after.number())
+         let wait = response
+            .body
+            .tree()
+            .and_then(|limit| limit.at("retry_after"))
+            .and_then(|after| after.as_number())
             .unwrap_or(5.0);
-         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped")]
+         #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped"
+         )]
          Some((wait.clamp(1.0, 120.0) * 1000.0) as u32)
       },
-      Ok(_) | Err(RequestError::BadPath | RequestError::Network) => {
+      Err(Trouble::NotReady) => Some(10_000),
+      Ok(_) | Err(_) => {
          remember(place, "", RETRY_MS);
          None
       },
-      Err(RequestError::NoSessionYet) => Some(10_000),
    }
 }
 
@@ -252,7 +252,7 @@ async fn work() {
       }
       let wait = until_next();
       if wait > 0 {
-         sleep(wait.min(60_000) as u32).await;
+         app::sleep(wait.min(60_000) as u32).await;
          continue;
       }
       let Some(place) = QUEUED.with_borrow_mut(VecDeque::pop_back) else {
@@ -267,10 +267,10 @@ async fn work() {
       let retry = look_up(place).await;
       if let Some(wait) = retry {
          QUEUED.with_borrow_mut(|queued| queued.push_back(place));
-         sleep(wait).await;
+         app::sleep(wait).await;
       } else {
          WAITING.with_borrow_mut(|waiting| waiting.remove(&place));
-         sleep(PAUSE_MS).await;
+         app::sleep(PAUSE_MS).await;
       }
    }
 }
@@ -296,9 +296,8 @@ fn formatted(pronouns: &str, format: Format) -> String {
 struct UserMessagesPronouns;
 
 #[velacord_sdk::plugin(
-   settings: Options,
+   options: Options,
    tags: Hook,
-   grants: [discord_read],
    description: "Shows people's pronouns next to their name in chat, not only on their profile. In a server it shows the pronouns they set for that server",
    warning: "Asks Discord for the profile of people whose messages you see, at most 40 an hour, to read their pronouns. Nothing is saved, it is forgotten when Discord closes. Turn off Look up pronouns to stop this",
    version: "1.1.1",
@@ -306,18 +305,18 @@ struct UserMessagesPronouns;
    enabled: false,
 )]
 impl Plugin for UserMessagesPronouns {
-   async fn init() -> Result<(), String> {
-      let header = decorate(Hook::Header.into(), Decoration::AuthorName.name(), 0)
+   async fn start() -> Result<(), String> {
+      let header = marks::add(Hook::Header, marks::Place::AuthorName, 0)
          .map_err(|err| err.name().to_owned())?;
       HEADER.set(Some(header));
-      WATCH.set(Some(observe(Hook::Profiles.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Api::Profile.into(),
-      })));
+      WATCH.set(Some(rest::follow(
+         Hook::Profiles,
+         &Route::to(Endpoint::Profile).only(Method::Get),
+      )));
       Ok(())
    }
 
-   fn render(tag: Hook, id: u64) -> Option<Rendered> {
+   fn draw(tag: Hook, id: u64) -> Option<Drawing> {
       if tag != Hook::Header {
          return None;
       }
@@ -325,10 +324,10 @@ impl Plugin for UserMessagesPronouns {
          return None;
       }
       let options = Options::load();
-      if !options.show_own && current_user() == Some(id) {
+      if !options.show_own && app::me() == Some(id) {
          return None;
       }
-      let place = (current_place().guild.unwrap_or(NO_SERVER), id);
+      let place = (screen::here().guild.unwrap_or(NO_SERVER), id);
       if options.look_up && needs_look_up(place) {
          queue(place);
       }
@@ -336,39 +335,42 @@ impl Plugin for UserMessagesPronouns {
       if pronouns.is_empty() {
          return None;
       }
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
-            text:  formatted(&pronouns, options.format),
-            color: Some(MUTED),
-            icons: Vec::new(),
+            text:    formatted(&pronouns, options.format),
+            color:   Some(MUTED),
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       if tag == Hook::Worker {
          work().await;
       }
    }
 
-   async fn discord_response(_tag: Hook, request: Request, status: u16, body: &Body) {
+   async fn answered(_tag: Hook, request: Request, status: u16, body: &Tree) {
       if status != 200 {
          return;
       }
       let guild = server_of(&request);
-      if let Some(user) = body.json().and_then(|profile| learn_profile(guild, &profile)) {
+      if let Some(user) = body
+         .at("")
+         .and_then(|profile| learn_profile(guild, &profile))
+      {
          redraw(user);
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, _options: Options) {
+   async fn changed(_key: OptionsKey, _options: Options) {
       HEADER.with_borrow(|header| {
          if let Some(header) = header {
-            header.invalidate(None);
+            header.refresh(None);
          }
       });
-      toast("Saved");
+      screen::toast("Saved");
    }
 }
 

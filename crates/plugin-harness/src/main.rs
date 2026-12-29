@@ -31,7 +31,7 @@ use misstep::{
    bail,
    report,
 };
-use phoenix_runtime::PluginState;
+use phoenix_runtime::PluginStatus;
 use plugin_harness::{
    Host,
    Live,
@@ -147,15 +147,12 @@ fn probe(address: &str, check: impl FnOnce(Shell<'_>) -> Result<Report>) -> Resu
    Ok(tell(&check(shell)?))
 }
 
-fn tell(report: &Report) -> ExitCode {
-   for note in &report.notes {
-      println!("note  {note}");
-   }
-   for failure in &report.failures {
-      println!("FAIL  {failure}");
-   }
-   println!("{} failed", report.failures.len());
-   code(report.failures.is_empty())
+fn tell(Report { failures, notes }: &Report) -> ExitCode {
+   let notes = notes.iter().map(|note| ("note", note));
+   let lines = notes.chain(failures.iter().map(|failure| ("FAIL", failure)));
+   lines.for_each(|(kind, line)| println!("{kind}  {line}"));
+   println!("{} failed", failures.len());
+   code(failures.is_empty())
 }
 
 fn plugins_in(folder: &Path) -> Result<Vec<String>> {
@@ -248,10 +245,10 @@ fn calls() -> Vec<&'static str> {
 
 fn on_off_on(session: &Session) -> Result<std::result::Result<&'static str, String>> {
    match session.state()? {
-      PluginState::On => {},
-      PluginState::Unsupported { .. } => return Ok(Ok("unsupported")),
-      PluginState::Off => return Ok(Err("it stayed off".to_owned())),
-      PluginState::Failed(reason) => return Ok(Err(reason)),
+      PluginStatus::On => {},
+      PluginStatus::Unsupported { .. } => return Ok(Ok("unsupported")),
+      PluginStatus::Off => return Ok(Err("it stayed off".to_owned())),
+      PluginStatus::Failed(reason) => return Ok(Err(reason)),
    }
    let first = calls();
 
@@ -263,14 +260,15 @@ fn on_off_on(session: &Session) -> Result<std::result::Result<&'static str, Stri
    let before = calls().len();
 
    session.turn(true)?;
-   if let PluginState::Failed(reason) = session.state()? {
+   if let PluginStatus::Failed(reason) = session.state()? {
       return Ok(Err(format!("turned on again: {reason}")));
    }
    let again = calls().split_off(before);
-   if again != first {
-      return Ok(Err(format!(
+   Ok(if again == first {
+      Ok("on")
+   } else {
+      Err(format!(
          "turned on again, it called {again:?} where its first start called {first:?}"
-      )));
-   }
-   Ok(Ok("on"))
+      ))
+   })
 }

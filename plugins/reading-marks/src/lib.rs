@@ -1,51 +1,52 @@
 mod clock;
-mod kit;
 mod names;
-
 use std::{
    cell::RefCell,
    collections::BTreeMap,
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Tree,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      Outcome,
-      register,
+      Form,
    },
-   entities::Message,
-   host::now,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   navigation::open_message,
-   storage,
-   types::{
-      Icon,
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
       Place,
    },
-   ui::{
-      Action,
-      ButtonStyle,
+   menus::{
+      self,
       Choice,
-      Decorator,
-      MessageAction,
-      Mounted,
-      Node,
-      Piece,
-      Rendered,
-      Space,
-      TextStyle,
-      add_message_action,
-      decorate,
-      open_page,
-      toast,
+      Entry,
+      Menu,
+      Row,
    },
+   screen::{
+      self,
+      Shown,
+   },
+   store,
+   travel,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
+      Node,
+      Touch,
+   },
+   wording,
 };
-use velacord_sdk::Decoration;
 
 const PLUGIN: &str = "reading-marks";
 const KEY: &str = "marks";
@@ -71,10 +72,10 @@ struct Mark {
 #[derive(Default)]
 struct State {
    marks:     BTreeMap<u64, Mark>,
-   action:    Option<Action>,
+   action:    Option<Entry>,
    commands:  Vec<Command>,
-   decorator: Option<Decorator>,
-   page:      Option<(Mounted, Node)>,
+   decorator: Option<Marker>,
+   page:      Option<(Shown, Node)>,
    shown:     Vec<u64>,
 }
 
@@ -97,26 +98,31 @@ fn quoted(text: &str) -> String {
    out + rest + "\""
 }
 
-fn id_of(value: Option<Value>) -> Option<u64> {
+fn id_of(value: Option<Tree>) -> Option<u64> {
    let value = value?;
-   value.unsigned().or_else(|| value.text()?.parse().ok())
+   value.as_id().or_else(|| value.as_text()?.parse().ok())
 }
 
 fn load() -> BTreeMap<u64, Mark> {
-   let Some(saved) = storage::get(KEY).and_then(|text| Value::parse(&text)) else {
+   let Some(saved) = store::load::<Tree>(KEY) else {
       return BTreeMap::new();
    };
    saved
       .entries()
       .into_iter()
       .filter_map(|(channel, mark)| {
-         let text = |key: &str| mark.get(key).and_then(|value| value.text()).unwrap_or_default();
+         let text = |key: &str| {
+            mark
+               .field(key)
+               .and_then(|value| value.as_text())
+               .unwrap_or_default()
+         };
          Some((channel.parse().ok()?, Mark {
-            message: id_of(mark.get("message"))?,
-            guild:   id_of(mark.get("guild")).filter(|guild| *guild != 0),
+            message: id_of(mark.at("message"))?,
+            guild:   id_of(mark.at("guild")).filter(|guild| *guild != 0),
             author:  text("author"),
             excerpt: text("excerpt"),
-            set:     id_of(mark.get("set")).unwrap_or(0),
+            set:     id_of(mark.at("set")).unwrap_or(0),
          }))
       })
       .collect()
@@ -137,10 +143,10 @@ fn save(marks: &BTreeMap<u64, Mark>) -> bool {
       })
       .collect::<Vec<_>>()
       .join(",");
-   match storage::set(KEY, &format!("{{{body}}}")) {
+   match store::write(KEY, &format!("{{{body}}}")) {
       Ok(()) => true,
       Err(err) => {
-         write(Level::Warn, &format!("{PLUGIN}: saving: {err:?}"));
+         app::warn(&format!("{PLUGIN}: saving: {err:?}"));
          false
       },
    }
@@ -148,64 +154,71 @@ fn save(marks: &BTreeMap<u64, Mark>) -> bool {
 
 fn author_of(message: &Message) -> String {
    message
-      .json()
-      .get("author")
+      .at("author")
       .and_then(|author| {
          ["global_name", "username"]
             .iter()
-            .find_map(|key| author.get(key)?.text().filter(|name| !name.is_empty()))
+            .find_map(|key| author.field(key)?.as_text().filter(|name| !name.is_empty()))
       })
       .unwrap_or_else(|| "Someone".to_owned())
 }
 
 fn set_mark(message: &Message) {
-   let (Some(id), Some(channel)) = (message.id(), message.channel()) else {
-      toast("This message can't be marked yet");
+   let (Some(id), Some(channel)) = (message.id("id"), message.channel()) else {
+      screen::toast("This message can't be marked yet");
       return;
    };
    let mark = Mark {
       message: id,
       guild:   message.guild(),
       author:  author_of(message),
-      excerpt: kit::clip(&message.content().unwrap_or_default(), 140),
-      set:     now(),
+      excerpt: wording::clip(&message.content().unwrap_or_default(), 140),
+      set:     app::clock(),
    };
    let outcome = STATE.with_borrow_mut(|state| {
       let replaced = state.marks.insert(channel, mark);
       if state.marks.len() > MOST_MARKS
-         && let Some(oldest) = state.marks.iter().min_by_key(|(_, mark)| mark.set).map(|(channel, _)| *channel)
+         && let Some(oldest) = state
+            .marks
+            .iter()
+            .min_by_key(|(_, mark)| mark.set)
+            .map(|(channel, _)| *channel)
       {
          state.marks.remove(&oldest);
       }
       let saved = save(&state.marks);
       if let Some(decorator) = &state.decorator {
          if let Some(old) = &replaced {
-            decorator.invalidate(Some(old.message));
+            decorator.refresh(Some(old.message));
          }
-         decorator.invalidate(Some(id));
+         decorator.refresh(Some(id));
       }
       (saved, replaced.is_some())
    });
    match outcome {
-      (false, _) => toast("Couldn't save your reading mark"),
-      (true, true) => toast("Reading mark moved here"),
-      (true, false) => toast("Reading mark set. Use /resume to come back to it"),
+      (false, _) => screen::toast("Couldn't save your reading mark"),
+      (true, true) => screen::toast("Reading mark moved here"),
+      (true, false) => screen::toast("Reading mark set. Use /resume to come back to it"),
    }
 }
 
 fn jump_to(channel: u64, mark: &Mark) {
-   if open_message(mark.guild, channel, mark.message).is_err() {
-      toast("Couldn't jump to your reading mark");
+   if travel::to_message(mark.guild, channel, mark.message).is_err() {
+      screen::toast("Couldn't jump to your reading mark");
    }
 }
 
 async fn open_list() {
    let marks = STATE.with_borrow_mut(|state| {
       state.page = None;
-      state.marks.iter().map(|(channel, mark)| (*channel, mark.clone())).collect::<Vec<_>>()
+      state
+         .marks
+         .iter()
+         .map(|(channel, mark)| (*channel, mark.clone()))
+         .collect::<Vec<_>>()
    });
    if marks.is_empty() {
-      toast("No reading marks yet. Use Set reading mark here on a message");
+      screen::toast("No reading marks yet. Use Set reading mark here on a message");
       return;
    }
    let mut sorted = marks;
@@ -213,43 +226,72 @@ async fn open_list() {
    let mut places = Vec::new();
    for (channel, mark) in &sorted {
       places.push(match mark.guild {
-         Some(_) => names::channel_name(PLUGIN, *channel).await.unwrap_or_else(|| "a channel".to_owned()),
+         Some(_) => {
+            names::channel_name(PLUGIN, *channel)
+               .await
+               .unwrap_or_else(|| "a channel".to_owned())
+         },
          None => "a direct message".to_owned(),
       });
    }
    let built = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      let body = kit::scroll()?;
-      let card = kit::card(Some(&kit::count(sorted.len(), "reading mark", "reading marks")), None)?;
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      let body = build::scroll()?;
+      let card = build::card(
+         Some(&wording::count(
+            sorted.len(),
+            "reading mark",
+            "reading marks",
+         )),
+         None,
+      )?;
       for (index, (_, mark)) in sorted.iter().enumerate() {
          let offset = u32::try_from(index).ok()?;
-         let row = kit::row(0, Space::Sm)?;
-         let words = kit::column(0, Space::Xs)?;
-         kit::add(&words, kit::text(&places[index], TextStyle::Label));
-         let excerpt = if mark.excerpt.is_empty() { "(no text)".to_owned() } else { mark.excerpt.clone() };
-         kit::add(&words, kit::text(&format!("{}: {excerpt}", mark.author), TextStyle::Body));
-         kit::add(&words, kit::text(&format!("set {}", clock::short(mark.set)), TextStyle::Muted));
-         row.insert(&words, None);
-         kit::add(&row, kit::button(JUMP_BASE + offset, "Go to mark", ButtonStyle::Primary));
-         kit::add(&row, kit::icon_button(REMOVE_BASE + offset, "Remove mark", "Trash"));
-         card.insert(&row, None);
+         let row = build::row(0, Gap::Small)?;
+         let words = build::column(0, Gap::Tiny)?;
+         build::add(&words, build::text(&places[index], Lettering::Label));
+         let excerpt = if mark.excerpt.is_empty() {
+            "(no text)".to_owned()
+         } else {
+            mark.excerpt.clone()
+         };
+         build::add(
+            &words,
+            build::text(&format!("{}: {excerpt}", mark.author), Lettering::Normal),
+         );
+         build::add(
+            &words,
+            build::text(&format!("set {}", clock::short(mark.set)), Lettering::Quiet),
+         );
+         row.put(&words, None);
+         build::add(
+            &row,
+            build::button(JUMP_BASE + offset, "Go to mark", ButtonLook::Main),
+         );
+         build::add(
+            &row,
+            build::symbol(REMOVE_BASE + offset, "Remove mark", "Trash"),
+         );
+         card.put(&row, None);
       }
-      body.insert(&card, None);
-      root.insert(&body, None);
+      body.put(&card, None);
+      root.put(&body, None);
       Some(root)
    })();
    let Some(root) = built else {
-      toast("Your reading marks could not be opened");
+      screen::toast("Your reading marks could not be opened");
       return;
    };
-   match open_page("Reading marks", &root) {
-      Ok(mounted) => STATE.with_borrow_mut(|state| {
-         state.shown = sorted.iter().map(|(channel, _)| *channel).collect();
-         state.page = Some((mounted, root));
-      }),
+   match screen::open_page("Reading marks", &root) {
+      Ok(mounted) => {
+         STATE.with_borrow_mut(|state| {
+            state.shown = sorted.iter().map(|(channel, _)| *channel).collect();
+            state.page = Some((mounted, root));
+         })
+      },
       Err(err) => {
-         write(Level::Warn, &format!("{PLUGIN}: page: {}", err.name()));
-         toast("Your reading marks could not be opened");
+         app::warn(&format!("{PLUGIN}: page: {}", err.name()));
+         screen::toast("Your reading marks could not be opened");
       },
    }
 }
@@ -264,7 +306,6 @@ fn picked(tag: u32, base: u32) -> Option<(u64, Mark)> {
 struct ReadingMarks;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, navigation],
    description: "Lets you set a reading mark in any chat and jump back to it later with /resume, so you can read long chats over several days",
    warning: "Saves up to 300 marks on this PC, each with the sender's name and the first 140 characters of the message",
    version: "1.0.3",
@@ -272,17 +313,17 @@ struct ReadingMarks;
    enabled: false,
 )]
 impl Plugin for ReadingMarks {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let marks = load();
-      let action = add_message_action(ACTION, &MessageAction {
-         row:         Choice {
+      let action = menus::add(ACTION, Menu::Message, &Row {
+         face:       Choice {
             label:  "Set reading mark here".to_owned(),
-            icon:   Some(Icon::Mana("Flag".to_owned())),
+            icon:   Some(Icon::Named("Flag".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: false,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: false,
+         children:   Vec::new(),
       })
       .map_err(|err| err.name().to_owned())?;
       let mut commands = Vec::new();
@@ -290,13 +331,13 @@ impl Plugin for ReadingMarks {
          (RESUME, "resume", "Jump to your reading mark in this chat"),
          (LIST, "readingmarks", "List your reading marks in all chats"),
       ] {
-         match register(tag, name, about, None) {
+         match commands::add(tag, name, about, None, &Form::Words) {
             Ok(command) => commands.push(command),
-            Err(err) => write(Level::Info, &format!("{PLUGIN}: no /{name}: {}", err.name())),
+            Err(err) => app::note(&format!("{PLUGIN}: no /{name}: {}", err.name())),
          }
       }
-      let decorator = decorate(HEADER, Decoration::MessageHeader.name(), 6)
-         .inspect_err(|err| write(Level::Info, &format!("{PLUGIN}: no header mark: {}", err.name())))
+      let decorator = marks::add(HEADER, Place::MessageHeader, 6)
+         .inspect_err(|err| app::note(&format!("{PLUGIN}: no header mark: {}", err.name())))
          .ok();
       STATE.with_borrow_mut(|state| {
          state.marks = marks;
@@ -307,66 +348,80 @@ impl Plugin for ReadingMarks {
       Ok(())
    }
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
+   fn draw(_tag: u32, id: u64) -> Option<Drawing> {
       STATE.with_borrow(|state| {
-         state.marks.values().any(|mark| mark.message == id).then(|| Rendered {
-            pieces: vec![Piece {
-               text:  "your reading mark".to_owned(),
-               color: Some(VIOLET),
-               icons: Vec::new(),
-            }],
-            tint:   None,
-         })
+         state
+            .marks
+            .values()
+            .any(|mark| mark.message == id)
+            .then(|| {
+               Drawing {
+                  pieces: vec![Piece {
+                     text:    "your reading mark".to_owned(),
+                     color:   Some(VIOLET),
+                     symbols: Vec::new(),
+                  }],
+                  wash:   None,
+               }
+            })
       })
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       set_mark(message);
    }
 
-   async fn command(tag: u32, _args: String, place: Place) -> Outcome {
+   async fn run(tag: u32, Call { spot: place, .. }: Call) -> commands::Answer {
       if tag == LIST {
          open_list().await;
-         return Outcome::None;
+         return commands::Answer::Nothing;
       }
       let Some(channel) = place.channel else {
-         toast("Open a channel or chat first");
-         return Outcome::None;
+         screen::toast("Open a channel or chat first");
+         return commands::Answer::Nothing;
       };
       match STATE.with_borrow(|state| state.marks.get(&channel).cloned()) {
          Some(mark) => jump_to(channel, &mark),
-         None => toast("No reading mark in this chat yet. Use Set reading mark here on a message"),
+         None => {
+            screen::toast(
+               "No reading mark in this chat yet. Use Set reading mark here on a message",
+            )
+         },
       }
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => STATE.with_borrow_mut(|state| state.page = None),
-         (tag, Event::Press) if tag >= REMOVE_BASE => match picked(tag, REMOVE_BASE) {
-            Some((channel, mark)) => {
-               let left = STATE.with_borrow_mut(|state| {
-                  state.marks.remove(&channel);
-                  if !save(&state.marks) {
-                     toast("Couldn't save the change");
+         (PAGE_ROOT, Touch::Closed) => STATE.with_borrow_mut(|state| state.page = None),
+         (tag, Touch::Pressed) if tag >= REMOVE_BASE => {
+            match picked(tag, REMOVE_BASE) {
+               Some((channel, mark)) => {
+                  let left = STATE.with_borrow_mut(|state| {
+                     state.marks.remove(&channel);
+                     if !save(&state.marks) {
+                        screen::toast("Couldn't save the change");
+                     }
+                     if let Some(decorator) = &state.decorator {
+                        decorator.refresh(Some(mark.message));
+                     }
+                     state.marks.len()
+                  });
+                  screen::toast("Reading mark removed");
+                  if left == 0 {
+                     STATE.with_borrow_mut(|state| state.page = None);
+                  } else {
+                     open_list().await;
                   }
-                  if let Some(decorator) = &state.decorator {
-                     decorator.invalidate(Some(mark.message));
-                  }
-                  state.marks.len()
-               });
-               toast("Reading mark removed");
-               if left == 0 {
-                  STATE.with_borrow_mut(|state| state.page = None);
-               } else {
-                  open_list().await;
-               }
-            },
-            None => toast("That mark is no longer listed"),
+               },
+               None => screen::toast("That mark is no longer listed"),
+            }
          },
-         (tag, Event::Press) if tag >= JUMP_BASE => match picked(tag, JUMP_BASE) {
-            Some((channel, mark)) => jump_to(channel, &mark),
-            None => toast("That mark is no longer listed"),
+         (tag, Touch::Pressed) if tag >= JUMP_BASE => {
+            match picked(tag, JUMP_BASE) {
+               Some((channel, mark)) => jump_to(channel, &mark),
+               None => screen::toast("That mark is no longer listed"),
+            }
          },
          _ => {},
       }

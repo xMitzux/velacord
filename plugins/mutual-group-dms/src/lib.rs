@@ -6,27 +6,19 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   host::{
-      current_user,
-      defer,
-      now,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::{
-      Cell,
-      Rows,
-      sql,
-   },
-   ui::{
-      Decorator,
+use velacord_sdk::{
+   Tree,
+   app,
+   marks::{
+      self,
+      Drawing,
+      Marker,
       Piece,
-      Rendered,
-      add_profile_section,
+   },
+   past::{
+      self,
+      Cell,
+      Table,
    },
 };
 
@@ -35,19 +27,19 @@ const SHOWN_NAMES: usize = 4;
 const REMEMBERED: usize = 500;
 
 thread_local! {
-   static SECTION: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static SECTION: RefCell<Option<Marker>> = const { RefCell::new(None) };
    static FOUND: RefCell<HashMap<u64, (Vec<String>, u64)>> = RefCell::new(HashMap::new());
    static LOOKING: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
 }
 
-fn cell_text(rows: &Rows, row: &[Cell], column: &str) -> Option<String> {
+fn cell_text(rows: &Table, row: &[Cell], column: &str) -> Option<String> {
    let index = rows.columns.iter().position(|name| name == column)?;
    match row.get(index)? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Integer(number) => Some(number.to_string()),
-      Cell::Real(number) => Some(number.to_string()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Null => None,
+      Cell::Whole(number) => Some(number.to_string()),
+      Cell::Number(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Nothing => None,
    }
 }
 
@@ -64,14 +56,17 @@ async fn user_names(ids: &[u64]) -> HashMap<u64, String> {
       "SELECT k, json_extract(CAST(v AS TEXT), '$.global_name') AS shown, \
        json_extract(CAST(v AS TEXT), '$.username') AS username FROM users WHERE k IN ({marks})"
    );
-   let Ok(rows) = sql(query, ids.iter().map(|id| padded(*id)).collect()).await else {
+   let Ok(rows) = past::ask(query, ids.iter().map(|id| padded(*id)).collect()).await else {
       return HashMap::new();
    };
    rows
       .rows
       .iter()
       .filter_map(|row| {
-         let id = cell_text(&rows, row, "k")?.trim_start_matches('0').parse().ok()?;
+         let id = cell_text(&rows, row, "k")?
+            .trim_start_matches('0')
+            .parse()
+            .ok()?;
          let name = cell_text(&rows, row, "shown")
             .filter(|name| !name.is_empty())
             .or_else(|| cell_text(&rows, row, "username"))?;
@@ -81,7 +76,7 @@ async fn user_names(ids: &[u64]) -> HashMap<u64, String> {
 }
 
 async fn mutual_groups(user: u64) -> Result<Vec<String>, String> {
-   let rows = sql(
+   let rows = past::ask(
       "SELECT json_extract(CAST(v AS TEXT), '$.name') AS name, \
        json_extract(CAST(v AS TEXT), '$.recipient_ids') AS people FROM channels \
        WHERE json_extract(CAST(v AS TEXT), '$.type') = 3"
@@ -89,12 +84,18 @@ async fn mutual_groups(user: u64) -> Result<Vec<String>, String> {
       Vec::new(),
    )
    .await?;
-   let me = current_user();
+   let me = app::me();
    let mut groups = Vec::new();
    for row in &rows.rows {
       let people = cell_text(&rows, row, "people")
-         .and_then(|text| Value::parse(&text))
-         .map(|list| list.items().iter().filter_map(Value::unsigned).collect::<Vec<_>>())
+         .and_then(|text| Tree::parse(&text))
+         .map(|list| {
+            list
+               .items()
+               .iter()
+               .filter_map(Tree::as_id)
+               .collect::<Vec<_>>()
+         })
          .unwrap_or_default();
       if !people.contains(&user) {
          continue;
@@ -118,7 +119,12 @@ async fn mutual_groups(user: u64) -> Result<Vec<String>, String> {
             let members = people
                .iter()
                .filter(|id| Some(**id) != me)
-               .map(|id| names.get(id).cloned().unwrap_or_else(|| "someone".to_owned()))
+               .map(|id| {
+                  names
+                     .get(id)
+                     .cloned()
+                     .unwrap_or_else(|| "someone".to_owned())
+               })
                .collect::<Vec<_>>();
             if members.is_empty() {
                "Unnamed group".to_owned()
@@ -155,49 +161,48 @@ fn summary(groups: &[String]) -> String {
 struct MutualGroupDms;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Shows the group chats you share with someone on their profile",
    version: "1.0.0",
    author: "Velacord",
 )]
 impl Plugin for MutualGroupDms {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let section =
-         add_profile_section(0, "Mutual group chats", 0).map_err(|err| err.name().to_owned())?;
+         marks::add_section(0u32, "Mutual group chats", 0).map_err(|err| err.name().to_owned())?;
       SECTION.set(Some(section));
       Ok(())
    }
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
-      if current_user() == Some(id) {
+   fn draw(_tag: u32, id: u64) -> Option<Drawing> {
+      if app::me() == Some(id) {
          return None;
       }
       let known = FOUND.with_borrow(|found| found.get(&id).cloned());
       let stale = known
          .as_ref()
-         .is_none_or(|(_, at)| now().saturating_sub(*at) > FRESH_MS);
+         .is_none_or(|(_, at)| app::clock().saturating_sub(*at) > FRESH_MS);
       if stale && LOOKING.with_borrow_mut(|looking| looking.insert(id)) {
-         defer(0, id);
+         app::later(0u32, id);
       }
       let (groups, _) = known?;
       if groups.is_empty() {
          return None;
       }
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
-            text:  summary(&groups),
-            color: None,
-            icons: Vec::new(),
+            text:    summary(&groups),
+            color:   None,
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn deferred(_tag: u32, id: u64) {
+   async fn later(_tag: u32, id: u64) {
       let groups = match mutual_groups(id).await {
          Ok(groups) => groups,
          Err(err) => {
-            write(Level::Warn, &format!("mutual-group-dms: {err}"));
+            app::warn(&format!("mutual-group-dms: {err}"));
             Vec::new()
          },
       };
@@ -205,12 +210,12 @@ impl Plugin for MutualGroupDms {
          if found.len() >= REMEMBERED {
             found.clear();
          }
-         found.insert(id, (groups, now()));
+         found.insert(id, (groups, app::clock()));
       });
       LOOKING.with_borrow_mut(|looking| looking.remove(&id));
       SECTION.with_borrow(|section| {
          if let Some(section) = section {
-            section.invalidate(Some(id));
+            section.refresh(Some(id));
          }
       });
    }

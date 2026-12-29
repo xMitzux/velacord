@@ -22,9 +22,9 @@ static HELD: Mutex<Vec<(u64, ShortcutSpec)>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Modifiers {
+   pub alt:   bool,
    pub ctrl:  bool,
    pub shift: bool,
-   pub alt:   bool,
 }
 
 impl Modifiers {

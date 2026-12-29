@@ -1,11 +1,8 @@
+lib.crate-type = ["cdylib"]
+dependencies.velacord-sdk.workspace = true
+
 [package]
-name              = "show-me-your-name"
-version           = "0.2.2"
-edition.workspace = true
+name = "show-me-your-name"
+version = "0.2.2"
 publish.workspace = true
-
-[lib]
-crate-type = [ "cdylib" ]
-
-[dependencies]
-velacord-sdk = { workspace = true }
+edition.workspace = true

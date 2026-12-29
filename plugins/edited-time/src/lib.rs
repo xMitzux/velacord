@@ -9,30 +9,24 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::defer,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::find_message,
-   ui::{
-      Decorator,
-      Piece,
-      Rendered,
-      decorate,
-   },
-};
 use velacord_sdk::{
-   Decoration,
-   Event,
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+   },
+   past,
 };
 
 const PLUGIN: &str = "edited-time";
@@ -41,20 +35,20 @@ const UPDATED: u32 = 2;
 const KEPT: usize = 8192;
 const MUTED: u32 = 0xFF94_9BA4;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "skipMinutes",
       title = "Skip quick fixes",
-      description = "Don't mark edits made within this many minutes of sending. 0 marks every edit",
-      default = 0.0
+      about = "Don't mark edits made within this many minutes of sending. 0 marks every edit",
+      usual = 0.0
    )]
    skip_minutes: f64,
-   #[setting(
+   #[option(
       key = "showGap",
       title = "Say how much later",
-      description = "Adds how long after sending the edit happened, like 2 hours later",
-      default = false
+      about = "Adds how long after sending the edit happened, like 2 hours later",
+      usual = false
    )]
    show_gap:     bool,
 }
@@ -66,8 +60,8 @@ struct State {
    pending:   HashSet<u64>,
    skip_ms:   u64,
    show_gap:  bool,
-   decorator: Option<Decorator>,
-   hooks:     Vec<Subscription>,
+   decorator: Option<Marker>,
+   hooks:     Vec<Listener>,
 }
 
 thread_local! {
@@ -79,18 +73,18 @@ fn apply(options: &Options) {
       state.skip_ms = (options.skip_minutes.clamp(0.0, 1440.0) * 60_000.0) as u64;
       state.show_gap = options.show_gap;
       if let Some(decorator) = &state.decorator {
-         decorator.invalidate(None);
+         decorator.refresh(None);
       }
    });
 }
 
-fn id_of(value: Option<Value>) -> Option<u64> {
+fn id_of(value: Option<Tree>) -> Option<u64> {
    let value = value?;
-   value.unsigned().or_else(|| value.text()?.parse().ok())
+   value.as_id().or_else(|| value.as_text()?.parse().ok())
 }
 
-fn edited_at(message: &Value) -> Option<u64> {
-   let text = message.get("edited_timestamp")?.text()?;
+fn edited_at(message: &Tree) -> Option<u64> {
+   let text = message.text("edited_timestamp")?;
    clock::iso_ms(&text)
 }
 
@@ -109,7 +103,7 @@ fn remember(id: u64, edited: Option<u64>) {
       if before != Some(edited)
          && let Some(decorator) = &state.decorator
       {
-         decorator.invalidate(Some(id));
+         decorator.refresh(Some(id));
       }
    });
 }
@@ -131,25 +125,21 @@ fn label(id: u64, edited: u64, show_gap: bool) -> String {
 struct EditedTime;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    description: "Shows when a message was edited, like edited 14:32, next to the author's name",
    version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for EditedTime {
-   async fn init() -> Result<(), String> {
-      let decorator = decorate(HEADER, Decoration::MessageHeader.name(), 5).map_err(|err| err.name().to_owned())?;
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let hooks = match subscribe(UPDATED, Event::MessageUpdate.name(), all) {
+   async fn start() -> Result<(), String> {
+      let decorator =
+         marks::add(HEADER, Place::MessageHeader, 5).map_err(|err| err.name().to_owned())?;
+      let all = Only::ALL;
+      let hooks = match events::listen(UPDATED, Event::MessageUpdate, all) {
          Ok(hook) => vec![hook],
          Err(err) => {
-            write(Level::Info, &format!("{PLUGIN}: no message updates: {err:?}"));
+            app::note(&format!("{PLUGIN}: no message updates: {err:?}"));
             Vec::new()
          },
       };
@@ -161,26 +151,26 @@ impl Plugin for EditedTime {
       Ok(())
    }
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
+   fn draw(_tag: u32, id: u64) -> Option<Drawing> {
       STATE.with_borrow_mut(|state| {
          match state.edited.get(&id) {
             Some(Some(edited)) => {
                if edited.saturating_sub(clock::snowflake_ms(id)) < state.skip_ms {
                   return None;
                }
-               Some(Rendered {
+               Some(Drawing {
                   pieces: vec![Piece {
-                     text:  label(id, *edited, state.show_gap),
-                     color: Some(MUTED),
-                     icons: Vec::new(),
+                     text:    label(id, *edited, state.show_gap),
+                     color:   Some(MUTED),
+                     symbols: Vec::new(),
                   }],
-                  tint:   None,
+                  wash:   None,
                })
             },
             Some(None) => None,
             None => {
                if state.pending.insert(id) {
-                  defer(HEADER, id);
+                  app::later(HEADER, id);
                }
                None
             },
@@ -188,21 +178,23 @@ impl Plugin for EditedTime {
       })
    }
 
-   async fn deferred(_tag: u32, id: u64) {
-      let edited = find_message(id).await.and_then(|message| edited_at(&message.json()));
+   async fn later(_tag: u32, id: u64) {
+      let edited = past::message(id)
+         .await
+         .and_then(|message| edited_at(&message));
       remember(id, edited);
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let json = payload.json();
-      if let Some(id) = id_of(json.get("id"))
+   async fn heard(_tag: u32, payload: &Heard) {
+      let json = payload;
+      if let Some(id) = id_of(json.at("id"))
          && let Some(edited) = edited_at(&json)
       {
          remember(id, Some(edited));
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       apply(&options);
    }
 }

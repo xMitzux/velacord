@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use crate::wasm::{
-   bindings::velacord::plugin::types::Place,
+   bindings::velacord::api::base::Spot,
    lock,
 };
 
@@ -13,19 +13,19 @@ struct Seen {
 
 static LAST: Mutex<Option<Seen>> = Mutex::new(None);
 
-pub(crate) fn here() -> Place {
+pub(crate) fn here() -> Spot {
    let shown = crate::platform()
       .map(crate::Platform::here)
       .unwrap_or_default();
    let id = |text: Option<String>| text?.parse().ok();
-   Place {
+   Spot {
       channel: id(shown.channel),
       guild:   id(shown.guild),
    }
 }
 
-pub(crate) fn of(channel: Option<u64>) -> Place {
-   Place {
+pub(crate) fn of(channel: Option<u64>) -> Spot {
+   Spot {
       channel,
       guild: channel.and_then(guild_of),
    }

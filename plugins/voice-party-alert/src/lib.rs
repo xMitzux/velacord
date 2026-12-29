@@ -10,27 +10,22 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   app,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      now,
-   },
-   log::{
-      Level,
-      write,
-   },
-   settings::{
+   options::{
+      self,
       IdKind,
-      Value as SettingValue,
-      define,
    },
-   ui::notify,
+   screen::{
+      self,
+      Note,
+   },
 };
 
 const HOOK_VOICE: u32 = 1;
@@ -46,11 +41,11 @@ struct Options {
 
 #[derive(Default)]
 struct State {
-   hooks:    Vec<Subscription>,
-   options:  Option<Options>,
-   friends:  HashSet<u64>,
-   alerted:  HashMap<u64, u64>,
-   learned:  HashSet<u64>,
+   hooks:   Vec<Listener>,
+   options: Option<Options>,
+   friends: HashSet<u64>,
+   alerted: HashMap<u64, u64>,
+   learned: HashSet<u64>,
 }
 
 thread_local! {
@@ -74,10 +69,10 @@ async fn check(channel: u64, guild: u64, seeding: bool) {
    if !options.servers.contains(&guild) {
       return;
    }
-   let me = current_user();
+   let me = app::me();
    let inside = voice::in_channel(channel);
    let count = inside.len();
-   let at = now();
+   let at = app::clock();
    let fire = STATE.with_borrow_mut(|state| {
       let first_look = state.learned.insert(channel);
       if count * 2 < options.threshold {
@@ -91,7 +86,11 @@ async fn check(channel: u64, guild: u64, seeding: bool) {
          state.alerted.insert(channel, at);
          return false;
       }
-      if state.alerted.get(&channel).is_some_and(|last| at.saturating_sub(*last) < COOLDOWN_MS) {
+      if state
+         .alerted
+         .get(&channel)
+         .is_some_and(|last| at.saturating_sub(*last) < COOLDOWN_MS)
+      {
          return false;
       }
       if inside.iter().any(|(user, _)| Some(*user) == me) {
@@ -119,27 +118,35 @@ async fn check(channel: u64, guild: u64, seeding: bool) {
       who.push_str(&format!(" and {more} more"));
    }
    let place = cache::place_label(channel, Some(guild)).await;
-   notify(&format!("{count} people are hanging out in voice"), Some(&format!("{place}: {who}")), false);
+   screen::notify(&Note::new(
+      &format!("{count} people are hanging out in voice"),
+      &format!("{place}: {who}"),
+   ));
 }
 
 struct VoicePartyAlert;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Tells you when a voice channel in a server you pick fills up, so you can join while the group is together",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for VoicePartyAlert {
-   async fn init() -> Result<(), String> {
-      define(&[
+   async fn start() -> Result<(), String> {
+      options::show(&[
          opts::text("servers", "Servers", "The servers to watch", ""),
          opts::picker(
             "threshold",
             "Tell me at",
             "How many people need to be in one voice channel",
-            &[("3", "3 people"), ("4", "4 people"), ("5", "5 people"), ("8", "8 people"), ("12", "12 people")],
+            &[
+               ("3", "3 people"),
+               ("4", "4 people"),
+               ("5", "5 people"),
+               ("8", "8 people"),
+               ("12", "12 people"),
+            ],
             "5",
          ),
          opts::switch(
@@ -150,16 +157,12 @@ impl Plugin for VoicePartyAlert {
          ),
       ]);
       opts::id_lists(&[("servers", IdKind::Servers)]);
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for event in voice::EVENTS {
-         match subscribe(HOOK_VOICE, event, all) {
+         match events::listen(HOOK_VOICE, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("{event} is not followed: {err:?}")),
+            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
          }
       }
       if hooks.is_empty() {
@@ -174,19 +177,23 @@ impl Plugin for VoicePartyAlert {
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let changes = voice::handle(&payload.event(), &payload.json());
+   async fn heard(_tag: u32, payload: &Heard) {
+      let changes = voice::handle(&payload.name.clone(), payload);
       let mut touched = Vec::new();
       for change in &changes {
          if let Some(after) = change.after
             && let Some(guild) = after.guild
-            && !touched.iter().any(|(channel, _, _)| *channel == after.channel)
+            && !touched
+               .iter()
+               .any(|(channel, _, _)| *channel == after.channel)
          {
             touched.push((after.channel, guild, change.seeding));
          }
          if let Some(before) = change.before
             && let Some(guild) = before.guild
-            && !touched.iter().any(|(channel, _, _)| *channel == before.channel)
+            && !touched
+               .iter()
+               .any(|(channel, _, _)| *channel == before.channel)
          {
             touched.push((before.channel, guild, change.seeding));
          }
@@ -196,7 +203,7 @@ impl Plugin for VoicePartyAlert {
       }
    }
 
-   async fn setting_changed(_key: String, _value: SettingValue) {
+   async fn changed(_key: String, _value: options::Value) {
       STATE.with_borrow_mut(|state| {
          state.options = Some(load_options());
          state.learned.clear();

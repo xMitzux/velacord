@@ -3,43 +3,37 @@ use std::cell::{
    RefCell,
 };
 
-use velacord::plugin::{
-   audio::{
-      AudioError,
-      Voice,
-      speak,
-      stop,
-   },
+use velacord_sdk::{
+   Icon,
+   Message,
+   Trouble,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      Outcome,
-      register,
+      Form,
    },
-   entities::Message,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::current_user,
-   log::{
-      Level,
-      write,
-   },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
+   menus::{
+      self,
       Choice,
-      MessageAction,
-      add_message_action,
-      toast,
+      Entry,
+      Menu,
+      Row,
+   },
+   screen,
+   sound::{
+      self,
+      Speaker,
    },
 };
-use velacord_sdk::Event;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
@@ -48,45 +42,45 @@ enum Hook {
    Hush,
 }
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "dms",
       title = "Read new direct messages aloud",
-      description = "Speaks every direct message you get as it arrives",
-      default = false
+      about = "Speaks every direct message you get as it arrives",
+      usual = false
    )]
    dms:      bool,
-   #[setting(
+   #[option(
       key = "mentions",
       title = "Read mentions aloud",
-      description = "Speaks server messages that mention you",
-      default = false
+      about = "Speaks server messages that mention you",
+      usual = false
    )]
    mentions: bool,
-   #[setting(key = "names", title = "Say who wrote it", default = true)]
+   #[option(key = "names", title = "Say who wrote it", usual = true)]
    names:    bool,
-   #[setting(
+   #[option(
       key = "volume",
       title = "Voice volume",
-      description = "From 0 to 100",
-      default = 80.0
+      about = "From 0 to 100",
+      usual = 80.0
    )]
    volume:   f64,
-   #[setting(
+   #[option(
       key = "speed",
       title = "Speaking speed",
-      description = "From -10 (slow) to 10 (fast)",
-      default = 0.0
+      about = "From -10 (slow) to 10 (fast)",
+      usual = 0.0
    )]
    speed:    f64,
 }
 
 thread_local! {
    static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    static WARNED: Flag<bool> = const { Flag::new(false) };
 }
 
@@ -153,21 +147,19 @@ fn speakable(content: &str) -> String {
 
 fn author_name(message: &Message) -> String {
    message
-      .json()
-      .get("author")
+      .at("author")
       .and_then(|author| {
          author
-            .get("global_name")
-            .and_then(|name| name.text())
+            .text("global_name")
             .filter(|name| !name.trim().is_empty())
-            .or_else(|| author.get("username").and_then(|name| name.text()))
+            .or_else(|| author.text("username"))
       })
       .unwrap_or_else(|| "Someone".to_owned())
 }
 
 fn line_for(message: &Message, options: &Options) -> Option<String> {
    let text = speakable(&message.content().unwrap_or_default());
-   let attached = !message.attachments().is_empty();
+   let attached = !message.list("attachments").is_empty();
    let body = match (text.is_empty(), attached) {
       (false, _) => text,
       (true, true) => "sent a file".to_owned(),
@@ -181,21 +173,21 @@ fn line_for(message: &Message, options: &Options) -> Option<String> {
 }
 
 async fn say(text: &str, options: &Options, asked: bool) {
-   let voice = Voice {
-      volume: volume(options),
-      rate:   rate(options),
+   let voice = Speaker {
+      loud: volume(options),
+      pace: rate(options),
    };
-   match speak(text.to_owned(), voice).await {
+   match sound::say(text.to_owned(), voice).await {
       Ok(()) => {},
-      Err(AudioError::Busy) => {
+      Err(Trouble::Busy) => {
          if asked {
-            toast("Still reading, try again in a moment");
+            screen::toast("Still reading, try again in a moment");
          }
       },
       Err(err) => {
-         write(Level::Warn, &format!("read-aloud: speak: {}", err.name()));
+         app::warn(&format!("read-aloud: speak: {}", err.name()));
          if asked || !WARNED.replace(true) {
-            toast("Couldn't read this aloud on this computer");
+            screen::toast("Couldn't read this aloud on this computer");
          }
       },
    }
@@ -207,15 +199,12 @@ fn mentions_me(message: &Message, me: u64) -> bool {
    let content = message.content().unwrap_or_default();
    content.contains(&tag)
       || content.contains(&nick)
-      || message.json().get("mentions").is_some_and(|list| {
-         list
-            .items()
-            .iter()
-            .any(|user| user.get("id").and_then(|id| id.unsigned()) == Some(me))
-      })
+      || message
+         .at("mentions")
+         .is_some_and(|list| list.items().iter().any(|user| user.id("id") == Some(me)))
 }
 
-async fn incoming(payload: &Payload) {
+async fn incoming(payload: &Heard) {
    let options = options();
    if !options.dms && !options.mentions {
       return;
@@ -223,17 +212,20 @@ async fn incoming(payload: &Payload) {
    let Some(message) = payload.message() else {
       return;
    };
-   let Some(me) = current_user() else {
+   let Some(me) = app::me() else {
       return;
    };
-   let author = message.author();
-   if author.as_ref().and_then(|author| author.id()) == Some(me)
-      || author.as_ref().is_some_and(|author| author.bot())
+   let author = message.at("author");
+   if author.as_ref().and_then(|author| author.id("id")) == Some(me)
+      || author
+         .as_ref()
+         .is_some_and(|author| author.truth("bot").unwrap_or(false))
    {
       return;
    }
    let direct = message.guild().is_none() && payload.guild().is_none();
-   let wanted = (direct && options.dms) || (!direct && options.mentions && mentions_me(&message, me));
+   let wanted =
+      (direct && options.dms) || (!direct && options.mentions && mentions_me(&message, me));
    if !wanted {
       return;
    }
@@ -246,66 +238,74 @@ struct ReadAloud;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, audio],
-   settings: Options,
+   options: Options,
    description: "Reads messages aloud with your computer's voice, on request or as they arrive",
    version: "1.0.0",
    author: "Velacord",
    platform: "desktop",
 )]
 impl Plugin for ReadAloud {
-   async fn init() -> Result<(), String> {
-      let action = add_message_action(Hook::ReadThis.into(), &MessageAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let action = menus::add(Hook::ReadThis, Menu::Message, &Row {
+         face:       Choice {
             label:  "Read aloud".to_owned(),
-            icon:   Some(Icon::Mana("ChatSpeak".to_owned())),
+            icon:   Some(Icon::Named("ChatSpeak".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       })?;
       ACTION.set(Some(action));
-      match register(Hook::Hush.into(), "stop-reading", "Stop reading messages aloud", None) {
+      match commands::add(
+         Hook::Hush,
+         "stop-reading",
+         "Stop reading messages aloud",
+         None,
+         &Form::Words,
+      ) {
          Ok(command) => COMMAND.set(Some(command)),
-         Err(err) => write(Level::Info, &format!("read-aloud: no stop command: {}", err.name())),
+         Err(err) => app::note(&format!("read-aloud: no stop command: {}", err.name())),
       }
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      match subscribe(Hook::Incoming.into(), Event::MessageCreate.name(), all) {
+      let all = Only::ALL;
+      match events::listen(Hook::Incoming, Event::MessageCreate, all) {
          Ok(hook) => HOOKS.set(vec![hook]),
-         Err(err) => write(Level::Info, &format!("read-aloud: new messages not followed: {}", err.name())),
+         Err(err) => {
+            app::note(&format!(
+               "read-aloud: new messages not followed: {}",
+               err.name()
+            ))
+         },
       }
       Ok(())
    }
 
-   fn action_visible(_tag: Hook, message: &Message) -> bool {
-      message.content().is_some_and(|text| !text.trim().is_empty())
-         || !message.attachments().is_empty()
+   fn message_fits(_tag: Hook, message: &Message) -> bool {
+      message
+         .content()
+         .is_some_and(|text| !text.trim().is_empty())
+         || !message.list("attachments").is_empty()
    }
 
-   async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: Hook, _child: Option<u32>, message: &Message) {
       let options = options();
       match line_for(message, &options) {
          Some(line) => say(&line, &options, true).await,
-         None => toast("There's nothing to read in this message"),
+         None => screen::toast("There's nothing to read in this message"),
       }
    }
 
-   async fn command(_tag: Hook, _args: String, _place: Place) -> Outcome {
-      stop();
-      toast("Stopped reading");
-      Outcome::None
+   async fn run(_tag: Hook, _call: Call) -> commands::Answer {
+      sound::hush();
+      screen::toast("Stopped reading");
+      commands::Answer::Nothing
    }
 
-   async fn gateway_event(_tag: Hook, payload: &Payload) {
+   async fn heard(_tag: Hook, payload: &Heard) {
       incoming(payload).await;
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       OPTIONS.set(Some(options));
    }
 }

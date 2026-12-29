@@ -1,0 +1,95 @@
+package velacord:api@1.0.0;
+
+interface data {
+   use base.{id, trouble};
+
+   enum kind { nothing, truth, number, text, %list, object }
+   enum sweep { remove, empty }
+
+   record packed {
+      bytes: list<u8>,
+      trees: list<tree>,
+   }
+
+   resource tree {
+      parse: static func(json: string) -> option<tree>;
+      kind: func(path: string) -> option<kind>;
+      at: func(path: string) -> option<tree>;
+      field: func(name: string) -> option<tree>;
+      %list: func(path: string) -> list<tree>;
+      fields: func(path: string) -> list<tuple<string, tree>>;
+      text: func(path: string) -> option<string>;
+      id: func(path: string) -> option<id>;
+      ids: func(path: string) -> list<id>;
+      whole: func(path: string) -> option<s64>;
+      number: func(path: string) -> option<f64>;
+      truth: func(path: string) -> option<bool>;
+      pull: func(shape: string) -> option<packed>;
+      messages: func() -> list<tree>;
+      json: func(pretty: bool) -> string;
+      copy: func() -> option<tree>;
+      put: func(path: string, json: string) -> result<_, trouble>;
+      put-text: func(path: string, text: string) -> result<_, trouble>;
+      cut: func(path: string) -> result<bool, trouble>;
+      sweep: func(names: list<string>, how: sweep, sparing: option<id>) -> bool;
+   }
+
+   pull: func(json: string, shape: string) -> option<packed>;
+}
+
+interface store {
+   use base.{trouble};
+   use data.{packed};
+
+   read: func(key: string) -> option<string>;
+   pull: func(key: string, shape: string) -> option<packed>;
+   write: func(key: string, json: string) -> result<_, trouble>;
+   forget: func(key: string);
+   keys: func() -> list<string>;
+
+   save-file: func(name: string, bytes: list<u8>) -> result<_, trouble>;
+   open-file: func(name: string) -> option<list<u8>>;
+   delete-file: func(name: string);
+   files: func() -> list<string>;
+}
+
+interface pattern {
+   flags mode { every, any-case, by-line, dot-is-all, unicode }
+
+   record span {
+      start: u32,
+      end: u32,
+   }
+
+   record hit {
+      whole: span,
+      groups: list<option<span>>,
+   }
+
+   resource matcher {
+      new: static func(pattern: string, mode: mode) -> result<matcher, string>;
+      hits: func(text: string) -> list<hit>;
+      swap: func(text: string, by: string) -> string;
+   }
+}
+
+interface past {
+   use base.{id};
+   use data.{tree};
+
+   variant cell {
+      nothing,
+      whole(s64),
+      number(f64),
+      text(string),
+      bytes(list<u8>),
+   }
+
+   record table {
+      columns: list<string>,
+      rows: list<list<cell>>,
+   }
+
+   ask: async func(sql: string, values: list<string>) -> result<table, string>;
+   message: async func(id: id) -> option<tree>;
+}

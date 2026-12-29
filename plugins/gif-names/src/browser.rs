@@ -1,5 +1,23 @@
 use std::collections::HashMap;
 
+use velacord_sdk::{
+   Trouble,
+   screen::{
+      self,
+      Dialog,
+      DialogSize,
+      Shown,
+   },
+   view::{
+      Align,
+      ButtonLook,
+      Gap,
+      InputLook,
+      Lettering,
+      Node,
+   },
+};
+
 use crate::{
    library::{
       Library,
@@ -14,19 +32,6 @@ use crate::{
       row,
       scroll,
       text,
-   },
-   velacord::plugin::ui::{
-      Align,
-      ButtonStyle,
-      Dialog,
-      DialogSize,
-      InputStyle,
-      Mounted,
-      Node,
-      Space,
-      TextStyle,
-      UiError,
-      open_dialog,
    },
 };
 
@@ -54,7 +59,7 @@ const TASKS: [(Task, &str); 4] = [
 ];
 
 pub struct Browser {
-   _mounted:   Mounted,
+   _mounted:   Shown,
    _root:      Node,
    scroll:     Node,
    list:       Node,
@@ -70,9 +75,9 @@ struct Rows {
 }
 
 impl Rows {
-   fn of(library: &Library, search: &str, first_tag: u32) -> Result<Self, UiError> {
+   fn of(library: &Library, search: &str, first_tag: u32) -> Result<Self, Trouble> {
       let mut rows = Self {
-         list:     column(PLAIN, Space::Md, Align::Stretch)?,
+         list:     column(PLAIN, Gap::Medium, Align::Stretch)?,
          buttons:  HashMap::new(),
          next_tag: first_tag,
       };
@@ -82,12 +87,15 @@ impl Rows {
       } else if found.is_empty() {
          Some("No name matches your search".to_owned())
       } else if found.len() > MOST_ROWS {
-         Some(format!("The first {MOST_ROWS} of {} GIFs. Search to see the others", found.len()))
+         Some(format!(
+            "The first {MOST_ROWS} of {} GIFs. Search to see the others",
+            found.len()
+         ))
       } else {
          None
       };
       if let Some(line) = line {
-         rows.list.insert(&text(&line, TextStyle::Muted)?, None);
+         rows.list.put(&text(&line, Lettering::Quiet)?, None);
       }
       for gif in found.into_iter().take(MOST_ROWS) {
          rows.add(&gif)?;
@@ -95,36 +103,42 @@ impl Rows {
       Ok(rows)
    }
 
-   fn add(&mut self, gif: &NamedGif) -> Result<(), UiError> {
-      let entry = row(Space::Md)?;
+   fn add(&mut self, gif: &NamedGif) -> Result<(), Trouble> {
+      let entry = row(Gap::Medium)?;
       if let Some(preview) = picture(gif, PICTURE_WIDTH, PICTURE_HEIGHT)? {
-         entry.insert(&preview, None);
+         entry.put(&preview, None);
       }
-      let details = column(PLAIN, Space::Xs, Align::Start)?;
-      details.insert(&text(&format!(":{}:", gif.name), TextStyle::Body)?, None);
-      let actions = row(Space::Xs)?;
+      let details = column(PLAIN, Gap::Tiny, Align::Start)?;
+      details.put(&text(&format!(":{}:", gif.name), Lettering::Normal)?, None);
+      let actions = row(Gap::Tiny)?;
       for (task, label) in TASKS {
-         let style = ButtonStyle::Ghost;
-         actions.insert(&Node::create(self.next_tag, &button(label, style, false))?, None);
+         let style = ButtonLook::Bare;
+         actions.put(
+            &Node::new(self.next_tag, &button(label, style, false))?,
+            None,
+         );
          self.buttons.insert(self.next_tag, (task, gif.clone()));
          self.next_tag += 1;
       }
-      details.insert(&actions, None);
-      entry.insert(&details, None);
-      self.list.insert(&entry, None);
+      details.put(&actions, None);
+      entry.put(&details, None);
+      self.list.put(&entry, None);
       Ok(())
    }
 }
 
 impl Browser {
-   pub fn open(library: &Library, search: String) -> Result<Self, UiError> {
-      let root = column(WINDOW, Space::Md, Align::Stretch)?;
-      root.insert(&field(SEARCH, &search, "Search your names", InputStyle::Search)?, None);
+   pub fn open(library: &Library, search: String) -> Result<Self, Trouble> {
+      let root = column(WINDOW, Gap::Medium, Align::Stretch)?;
+      root.put(
+         &field(SEARCH, &search, "Search your names", InputLook::Search)?,
+         None,
+      );
       let scroll = scroll(LIST_HEIGHT)?;
       let rows = Rows::of(library, &search, FIRST_ROW_BUTTON)?;
-      scroll.insert(&rows.list, None);
-      root.insert(&scroll, None);
-      let mounted = open_dialog(
+      scroll.put(&rows.list, None);
+      root.put(&scroll, None);
+      let mounted = screen::open_dialog(
          &Dialog {
             title:    "GIF library".to_owned(),
             subtitle: Some("Write a name in a message to send its GIF".to_owned()),
@@ -144,10 +158,10 @@ impl Browser {
       })
    }
 
-   pub fn refresh(&mut self, library: &Library) -> Result<(), UiError> {
+   pub fn refresh(&mut self, library: &Library) -> Result<(), Trouble> {
       let rows = Rows::of(library, &self.search, self.next_tag)?;
-      self.scroll.insert(&rows.list, Some(&self.list));
-      self.scroll.remove(&self.list);
+      self.scroll.put(&rows.list, Some(&self.list));
+      self.scroll.take(&self.list);
       self.list = rows.list;
       self.buttons = rows.buttons;
       self.next_tag = rows.next_tag;

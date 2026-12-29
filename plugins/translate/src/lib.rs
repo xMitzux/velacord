@@ -12,40 +12,39 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   entities::Message,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   log::{
-      Level,
-      write,
-   },
-   types::Icon,
-   ui::{
-      Action,
-      Choice,
-      Decorator,
-      MessageAction,
-      Piece,
-      Rendered,
-      add_message_action,
-      decorate,
-   },
-};
 use velacord_sdk::{
-   Decoration,
-   Event,
+   Icon,
+   Message,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+   },
+   menus::{
+      self,
+      Choice,
+      Entry,
+      Menu,
+      Row,
+   },
 };
 
 const MOST_NOTES: usize = 2000;
 const DEFAULT_TARGET: &str = "en";
 const WORKING: &str = "Translating...";
 const FAILED: &str = "Couldn't translate this message right now. Try again later.";
-const BAD_TOKEN: &str = "Kagi didn't accept your session token. Check it in the settings of Translate.";
+const BAD_TOKEN: &str =
+   "Kagi didn't accept your session token. Check it in the settings of Translate.";
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
@@ -54,44 +53,47 @@ enum Hook {
    Listed,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Service {
-   #[choice(value = "google", label = "Google Translate")]
+   #[offer(value = "google", label = "Google Translate")]
    Google,
-   #[choice(value = "kagi", label = "Kagi, standard quality")]
+   #[offer(value = "kagi", label = "Kagi, standard quality")]
    Kagi,
-   #[choice(value = "kagi-best", label = "Kagi, best quality (about 10x the usage)")]
+   #[offer(
+      label = "Kagi, best quality (about 10x the usage)",
+      value = "kagi-best"
+   )]
    KagiBest,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "channels",
       title = "Channels to translate",
-      description = "New messages in these channels are translated without a click. Put in channel IDs with commas between them",
-      default = ""
+      about = "New messages in these channels are translated without a click. Put in channel IDs with commas between them",
+      usual = ""
    )]
    channels:   String,
-   #[setting(
+   #[option(
       key = "target",
       title = "Target language",
-      description = "The language you want to read, as a short code like en, de or fr",
-      default = "en"
+      about = "The language you want to read, as a short code like en, de or fr",
+      usual = "en"
    )]
    target:     String,
-   #[setting(
+   #[option(
       key = "service",
       title = "Service",
-      description = "Who translates. Kagi needs an account and the session token below",
-      default = Service::Google
+      about = "Who translates. Kagi needs an account and the session token below",
+      usual = Service::Google
    )]
    service:    Service,
-   #[setting(
+   #[option(
       key = "kagiToken",
       title = "Kagi session token",
-      description = "Copy the Session Link in kagi.com/settings/user_details and put its token here",
-      default = "",
+      about = "Copy the Session Link in kagi.com/settings/user_details and put its token here",
+      usual = "",
       secret
    )]
    kagi_token: String,
@@ -126,9 +128,9 @@ struct State {
    notes:     HashMap<u64, String>,
    order:     VecDeque<u64>,
    busy:      HashSet<u64>,
-   row:       Option<Action>,
-   decorator: Option<Decorator>,
-   listed:    Vec<Subscription>,
+   row:       Option<Entry>,
+   decorator: Option<Marker>,
+   listed:    Vec<Listener>,
 }
 
 impl State {
@@ -142,7 +144,7 @@ impl State {
          self.notes.remove(&oldest);
       }
       if let Some(decorator) = &self.decorator {
-         decorator.invalidate(Some(message));
+         decorator.refresh(Some(message));
       }
    }
 }
@@ -181,7 +183,7 @@ fn same_language(left: &str, right: &str) -> bool {
 
 async fn ask_google(text: &str, target: &str) -> Result<Translated, &'static str> {
    google::translate(text, target).await.map_err(|reason| {
-      write(Level::Warn, &format!("translate: {reason}"));
+      app::warn(&format!("translate: {reason}"));
       FAILED
    })
 }
@@ -195,19 +197,19 @@ async fn ask_service(text: &str, options: &Options) -> Result<Translated, &'stat
    match kagi::translate(text, options.target(), &options.kagi_token, quality).await {
       Ok(translated) => Ok(translated),
       Err(kagi::Problem::NoToken) => {
-         write(Level::Info, "translate: there is no Kagi session token, Google translates instead");
+         app::note("translate: there is no Kagi session token, Google translates instead");
          ask_google(text, options.target()).await
       },
       Err(kagi::Problem::LimitReached) => {
-         write(Level::Info, "translate: the Kagi limit is reached, Google translates instead");
+         app::note("translate: the Kagi limit is reached, Google translates instead");
          ask_google(text, options.target()).await
       },
       Err(kagi::Problem::TokenRefused) => {
-         write(Level::Warn, "translate: Kagi refused the session token");
+         app::warn("translate: Kagi refused the session token");
          Err(BAD_TOKEN)
       },
       Err(kagi::Problem::Failed(reason)) => {
-         write(Level::Warn, &format!("translate: {reason}"));
+         app::warn(&format!("translate: {reason}"));
          Err(FAILED)
       },
    }
@@ -239,15 +241,14 @@ fn listen(options: &Options) {
       .collect::<BTreeSet<_>>();
    let mut listed = Vec::new();
    for channel in channels {
-      let only_here = Filter {
-         channel: Some(channel),
-         guild:   None,
-         author:  None,
-      };
-      match subscribe(Hook::Listed.into(), Event::MessageCreate.name(), only_here) {
+      let only_here = Only::in_channel(channel);
+      match events::listen(Hook::Listed, Event::MessageCreate, only_here) {
          Ok(subscription) => listed.push(subscription),
          Err(err) => {
-            write(Level::Warn, &format!("translate: new messages in {channel} are not translated: {}", err.name()));
+            app::warn(&format!(
+               "translate: new messages in {channel} are not translated: {}",
+               err.name()
+            ));
          },
       }
    }
@@ -257,26 +258,25 @@ fn listen(options: &Options) {
 struct Translate;
 
 #[velacord_sdk::plugin(
-   settings: Options,
+   options: Options,
    tags: Hook,
-   grants: [gateway, http],
    description: "Shows a translation under a message, when you ask for it in the message menu or for every new message in channels you list",
    warning: "Sends the text of a message to Google or Kagi when you translate it. In channels you list, every new message is sent by itself, yours too. If Kagi has no token or its limit is reached, the text goes to Google. Google is asked with a key that is built into the plugin, not with your Google account",
    version: "0.3.5",
    author: "Velacord",
 )]
 impl Plugin for Translate {
-   async fn init() -> Result<(), String> {
-      let decorator = decorate(Hook::Note.into(), Decoration::MessageContent.name(), 0)?;
-      let row = add_message_action(Hook::Row.into(), &MessageAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let decorator = marks::add(Hook::Note, Place::MessageContent, 0)?;
+      let row = menus::add(Hook::Row, Menu::Message, &Row {
+         face:       Choice {
             label:  "Translate".to_owned(),
-            icon:   Some(Icon::Mana("Language".to_owned())),
+            icon:   Some(Icon::Named("Language".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       })?;
       STATE.with_borrow_mut(|state| {
          state.decorator = Some(decorator);
@@ -286,12 +286,12 @@ impl Plugin for Translate {
       Ok(())
    }
 
-   fn action_visible(_tag: Hook, message: &Message) -> bool {
+   fn message_fits(_tag: Hook, message: &Message) -> bool {
       text_of(message).is_some()
    }
 
-   async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
-      let (Some(id), Some(text)) = (message.id(), text_of(message)) else {
+   async fn message_chosen(_tag: Hook, _child: Option<u32>, message: &Message) {
+      let (Some(id), Some(text)) = (message.id("id"), text_of(message)) else {
          return;
       };
       if !start(id) {
@@ -306,11 +306,11 @@ impl Plugin for Translate {
       finish(id);
    }
 
-   async fn gateway_event(_tag: Hook, payload: &Payload) {
+   async fn heard(_tag: Hook, payload: &Heard) {
       let Some(message) = payload.message() else {
          return;
       };
-      let (Some(id), Some(text)) = (message.id(), text_of(&message)) else {
+      let (Some(id), Some(text)) = (message.id("id"), text_of(&message)) else {
          return;
       };
       let known = STATE.with_borrow(|state| state.notes.contains_key(&id));
@@ -323,19 +323,19 @@ impl Plugin for Translate {
       finish(id);
    }
 
-   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+   fn draw(_tag: Hook, id: u64) -> Option<Drawing> {
       let text = STATE.with_borrow(|state| state.notes.get(&id).cloned())?;
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
             text,
             color: None,
-            icons: Vec::new(),
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn setting_changed(key: OptionsKey, options: Options) {
+   async fn changed(key: OptionsKey, options: Options) {
       if key == OptionsKey::Channels {
          listen(&options);
       }

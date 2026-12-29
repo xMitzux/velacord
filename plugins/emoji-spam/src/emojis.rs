@@ -43,7 +43,8 @@ fn custom_emoji(text: &str) -> Option<(String, usize)> {
       .strip_prefix("a:")
       .or_else(|| inside.strip_prefix(':'))?;
    let (name, id) = named.split_once(':')?;
-   let is_valid = !name.is_empty() && !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
+   let is_valid =
+      !name.is_empty() && !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
    is_valid.then(|| (named.to_owned(), end + 1))
 }
 
@@ -54,7 +55,9 @@ fn standard_emoji(text: &str) -> &str {
       letters.next_if(|(_, letter)| is_flag_letter(*letter));
    }
    let mut joined = false;
-   while let Some((_, letter)) = letters.next_if(|(_, letter)| joined || belongs_to_previous(*letter)) {
+   while let Some((_, letter)) =
+      letters.next_if(|(_, letter)| joined || belongs_to_previous(*letter))
+   {
       joined = letter == JOINER;
    }
    let end = letters.peek().map_or(text.len(), |(at, _)| *at);
@@ -69,8 +72,16 @@ pub fn split(text: &str) -> Vec<String> {
          custom_emoji(rest).unwrap_or_else(|| (String::new(), 1))
       } else {
          let found = standard_emoji(rest);
-         let is_emoji = !found.starts_with(|letter: char| letter.is_ascii()) || found.ends_with(KEYCAP);
-         (if is_emoji { found.to_owned() } else { String::new() }, found.len())
+         let is_emoji =
+            !found.starts_with(|letter: char| letter.is_ascii()) || found.ends_with(KEYCAP);
+         (
+            if is_emoji {
+               found.to_owned()
+            } else {
+               String::new()
+            },
+            found.len(),
+         )
       };
       if !emoji.is_empty() && !emojis.contains(&emoji) {
          emojis.push(emoji);

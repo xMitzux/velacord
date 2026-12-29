@@ -46,8 +46,8 @@ const KEYS: [&str; 10] = [
    clippy::struct_excessive_bools,
    reason = "each one is a line of launcher.conf"
 )]
-pub struct LauncherConfig {
-   pub onboarded:          bool,
+pub struct StarterConfig {
+   pub welcomed:           bool,
    pub auto_start:         bool,
    pub start_minimized:    bool,
    pub auto_update:        bool,
@@ -59,11 +59,11 @@ pub struct LauncherConfig {
    pub channel:            Channel,
 }
 
-impl Default for LauncherConfig {
+impl Default for StarterConfig {
    fn default() -> Self {
       let (on, off) = (true, false);
       Self {
-         onboarded:          off,
+         welcomed:           off,
          auto_start:         on,
          start_minimized:    off,
          auto_update:        on,
@@ -106,10 +106,10 @@ impl Display for Entry<'_> {
    }
 }
 
-impl LauncherConfig {
+impl StarterConfig {
    fn entry(&mut self, key: &str) -> Option<Entry<'_>> {
       Some(match key {
-         "onboarded" => Entry::Switch(&mut self.onboarded),
+         "onboarded" => Entry::Switch(&mut self.welcomed),
          "auto_start" => Entry::Switch(&mut self.auto_start),
          "start_minimized" => Entry::Switch(&mut self.start_minimized),
          "auto_update" => Entry::Switch(&mut self.auto_update),
@@ -154,10 +154,10 @@ impl LauncherConfig {
    }
 }
 
-pub fn read(home: &Path) -> io::Result<LauncherConfig> {
+pub fn read(home: &Path) -> io::Result<StarterConfig> {
    match fs::read_to_string(home.join(FILE)) {
-      Ok(text) => Ok(LauncherConfig::parse(&text)),
-      Err(err) if err.kind() == ErrorKind::NotFound => Ok(LauncherConfig::default()),
+      Ok(text) => Ok(StarterConfig::parse(&text)),
+      Err(err) if err.kind() == ErrorKind::NotFound => Ok(StarterConfig::default()),
       Err(err) => Err(err),
    }
 }
@@ -168,27 +168,27 @@ static KEPT: Mutex<Kept> = Mutex::new(Kept {
 });
 
 struct Kept {
-   config:     Option<LauncherConfig>,
+   config:     Option<StarterConfig>,
    unreadable: bool,
 }
 
 impl Kept {
-   fn config(&mut self, home: Option<&Path>) -> LauncherConfig {
+   fn config(&mut self, home: Option<&Path>) -> StarterConfig {
       match (self.config, home) {
          (Some(config), _) => config,
-         (None, None) => LauncherConfig::default(),
+         (None, None) => StarterConfig::default(),
          (None, Some(home)) => {
             let config = read(home).unwrap_or_else(|err| {
                log::warn!("{FILE} could not be read: {err}");
                self.unreadable = true;
-               LauncherConfig::default()
+               StarterConfig::default()
             });
             *self.config.insert(config)
          },
       }
    }
 
-   fn change(&mut self, home: Option<&Path>, change: impl FnOnce(&mut LauncherConfig)) {
+   fn change(&mut self, home: Option<&Path>, change: impl FnOnce(&mut StarterConfig)) {
       let mut config = self.config(home);
       change(&mut config);
       self.config = Some(config);
@@ -199,11 +199,11 @@ fn home() -> Option<PathBuf> {
    phoenix_runtime::state().map(|state| state.home.clone())
 }
 
-pub fn load() -> LauncherConfig {
+pub fn load() -> StarterConfig {
    locked(&KEPT).config(home().as_deref())
 }
 
-pub fn update(change: impl FnOnce(&mut LauncherConfig)) {
+pub fn update(change: impl FnOnce(&mut StarterConfig)) {
    locked(&KEPT).change(home().as_deref(), change);
 }
 
@@ -218,7 +218,8 @@ fn save() -> Result<(), String> {
    let file = home().ok_or("the runtime has not started")?.join(FILE);
    atomic_file::replace(&file, config.render().as_bytes())
       .map_err(|err| format!("{}: {err}", file.display()))?;
-   phoenix_ui_desktop::set_autostart(config.autostart()).map_err(|err| err.to_string())
+   let autostart = config.autostart();
+   phoenix_ui_desktop::set_autostart(autostart).map_err(|err| err.to_string())
 }
 
 pub fn save_channel(channel: Channel) -> Result<(), String> {
@@ -248,25 +249,34 @@ mod tests {
 
    use super::*;
 
-   fn usual(change: impl FnOnce(&mut LauncherConfig)) -> LauncherConfig {
-      let mut config = LauncherConfig::default();
+   fn usual(change: impl FnOnce(&mut StarterConfig)) -> StarterConfig {
+      let mut config = StarterConfig::default();
       change(&mut config);
       config
    }
 
    #[test]
    fn an_empty_file_means_the_usual_settings() {
-      let text = "onboarded=false\nauto_start=true\nstart_minimized=false\nauto_update=true\n\
-                  low_memory=true\nfront_frames=0\nbehind_frames=0\npatch_build_expiry=true\n\
-                  developer_mode=false\nchannel=stable\n";
-      assert_eq!(LauncherConfig::parse(""), LauncherConfig::default());
-      assert_eq!(LauncherConfig::default().render(), text);
+      let lines = [
+         "onboarded=false\n",
+         "auto_start=true\n",
+         "start_minimized=false\n",
+         "auto_update=true\n",
+         "low_memory=true\n",
+         "front_frames=0\n",
+         "behind_frames=0\n",
+         "patch_build_expiry=true\n",
+         "developer_mode=false\n",
+         "channel=stable\n",
+      ];
+      assert_eq!(StarterConfig::parse(""), StarterConfig::default());
+      assert_eq!(StarterConfig::default().render(), lines.concat());
    }
 
    #[test]
    fn every_setting_is_read_back() {
-      let config = LauncherConfig {
-         onboarded:          true,
+      let config = StarterConfig {
+         welcomed:           true,
          auto_start:         false,
          start_minimized:    true,
          auto_update:        false,
@@ -277,28 +287,28 @@ mod tests {
          developer_mode:     true,
          channel:            Channel::Prerelease,
       };
-      assert_eq!(LauncherConfig::parse(&config.render()), config);
+      assert_eq!(StarterConfig::parse(&config.render()), config);
    }
 
    #[test]
    fn lines_that_make_no_sense_change_nothing() {
       let text = "# comment\r\nauto_update = false\r\nonboarded=yes\nother=true\nauto_start\n";
       let config = usual(|config| config.auto_update = false);
-      assert_eq!(LauncherConfig::parse(text), config);
+      assert_eq!(StarterConfig::parse(text), config);
       let config = usual(|config| config.behind_frames = 30);
       let text = "front_frames=1\nbehind_frames = 30\nchannel=nightly\n";
-      assert_eq!(LauncherConfig::parse(text), config);
+      assert_eq!(StarterConfig::parse(text), config);
       let config = usual(|config| config.channel = Channel::Prerelease);
-      assert_eq!(LauncherConfig::parse("channel = prerelease\r\n"), config);
+      assert_eq!(StarterConfig::parse("channel = prerelease\r\n"), config);
    }
 
    #[test]
    fn the_start_with_windows_follows_both_switches() {
       let start = |auto_start, start_minimized| {
-         let config = LauncherConfig {
+         let config = StarterConfig {
             auto_start,
             start_minimized,
-            ..LauncherConfig::default()
+            ..StarterConfig::default()
          };
          config.autostart()
       };
@@ -311,26 +321,26 @@ mod tests {
    fn settings_asked_for_too_early_are_read_after_the_start() {
       let home = env::temp_dir().join(format!("velacord-conf-{}", process::id()));
       fs::create_dir_all(&home).unwrap();
-      let saved = usual(|config| config.onboarded = true);
+      let saved = usual(|config| config.welcomed = true);
       fs::write(home.join(FILE), saved.render()).unwrap();
       let mut kept = Kept {
          config:     None,
          unreadable: false,
       };
-      assert_eq!(kept.config(None), LauncherConfig::default());
+      assert_eq!(kept.config(None), StarterConfig::default());
       assert_eq!(kept.config(Some(&home)), saved);
       kept.change(None, |config| config.low_memory = false);
       let changed = kept.config(Some(&home));
-      assert!(changed.onboarded && !changed.low_memory);
+      assert!(changed.welcomed && !changed.low_memory);
 
       fs::remove_file(home.join(FILE)).unwrap();
-      assert_eq!(read(&home).unwrap(), LauncherConfig::default());
+      assert_eq!(read(&home).unwrap(), StarterConfig::default());
       fs::create_dir(home.join(FILE)).unwrap();
       let mut kept = Kept {
          config:     None,
          unreadable: false,
       };
-      assert_eq!(kept.config(Some(&home)), LauncherConfig::default());
+      assert_eq!(kept.config(Some(&home)), StarterConfig::default());
       assert!(kept.unreadable);
       fs::remove_dir_all(home).unwrap();
    }

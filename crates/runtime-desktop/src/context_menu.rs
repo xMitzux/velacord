@@ -29,7 +29,7 @@ pub use icons::{
 };
 pub use message::menu_message;
 
-use crate::located::LazyIndex;
+use crate::located::LazyMap;
 
 pub fn supports(menu: MenuTarget) -> bool {
    match menu {
@@ -44,7 +44,7 @@ pub fn supports(menu: MenuTarget) -> bool {
    }
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    icons::install(image);
    let is_known = crate::X86_CODE || cfg!(arm64_desktop);
    if is_known && opened::install(image, ix) && crate::X86_CODE {

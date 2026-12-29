@@ -1,11 +1,8 @@
+lib.crate-type = ["cdylib"]
+dependencies.velacord-sdk.workspace = true
+
 [package]
-name              = "disable-call-idle"
-version           = "0.2.1"
-edition.workspace = true
+name = "disable-call-idle"
+version = "0.2.1"
 publish.workspace = true
-
-[lib]
-crate-type = [ "cdylib" ]
-
-[dependencies]
-velacord-sdk = { workspace = true }
+edition.workspace = true

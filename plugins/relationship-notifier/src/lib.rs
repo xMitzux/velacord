@@ -11,51 +11,34 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::discord_write_handler::RequestVerdict;
-use velacord::plugin::{
-   discord::{
-      Endpoint,
-      Interceptor,
+use velacord_sdk::{
+   Tree,
+   Verdict,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   options::{
+      self,
+      OptionRow,
+      Switch,
+      Value,
+   },
+   rest::{
+      self,
       Method,
-      Pattern,
       Request,
       Route,
-      observe,
    },
-   discord_write::intercept_requests,
-   entities::Body,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   settings::{
+   screen::{
       self,
-      Kind as Control,
-      Spec,
-      SwitchSpec,
-   },
-   ui::{
       PictureShape,
-      copy,
-      notify,
-      notify_picture,
-      toast,
    },
 };
-use velacord_sdk::Event;
 
 use crate::{
    history::Note,
@@ -121,8 +104,8 @@ struct State {
    round:    u64,
    deeds:    Deeds<Loss>,
    waiting:  VecDeque<Loss>,
-   _events:  Vec<Subscription>,
-   _answers: Vec<Interceptor>,
+   _events:  Vec<Listener>,
+   _answers: Vec<rest::Watch>,
 }
 
 impl State {
@@ -130,7 +113,7 @@ impl State {
       if let Some(me) = self.me
          && self.trusted
       {
-         self.lists.save(me, now());
+         self.lists.save(me, app::clock());
       }
    }
 
@@ -175,10 +158,10 @@ impl State {
          id,
          entry,
       };
-      match self.deeds.hold(Target::new(kind, id), now(), loss) {
+      match self.deeds.hold(Target::new(kind, id), app::clock(), loss) {
          Some(loss) => {
             self.waiting.push_back(loss);
-            defer(Hook::Report.into(), 0);
+            app::later(Hook::Report, 0);
          },
          None => self.save(),
       }
@@ -217,104 +200,150 @@ fn with_state<T>(run: impl FnOnce(&mut State) -> T) -> Option<T> {
    STATE.with_borrow_mut(|state| state.as_mut().map(run))
 }
 
-fn number(json: &Value, key: &str) -> Option<u64> {
-   json.get(key)?.unsigned()
+fn number(json: &Tree, key: &str) -> Option<u64> {
+   json.field(key)?.as_id()
 }
 
-fn integer(json: &Value, key: &str) -> Option<i64> {
-   json.get(key)?.integer()
+fn integer(json: &Tree, key: &str) -> Option<i64> {
+   json.field(key)?.as_whole()
 }
 
-fn text(json: &Value, key: &str) -> Option<String> {
-   json.get(key)?.text()
+fn text(json: &Tree, key: &str) -> Option<String> {
+   json.field(key)?.as_text()
 }
 
 const fn switch_of(kind: Kind) -> &'static str {
    match kind {
+      Kind::Group => "groups",
+      Kind::Server => "servers",
       Kind::Friend => "friends",
       Kind::Request => "requests",
-      Kind::Server => "servers",
-      Kind::Group => "groups",
    }
 }
 
 fn is_on(key: &str) -> bool {
-   !matches!(settings::get(key), settings::Value::Switch(false))
+   !matches!(options::read(key), Value::Switch(false))
 }
 
 fn show_settings() {
-   let switch = |key: &str, title: &str, description: &str| Spec {
-      key:         key.to_owned(),
-      title:       title.to_owned(),
-      description: Some(description.to_owned()),
-      kind:        Control::Switch(SwitchSpec {
-         default: true,
-         holds:   None,
-      }),
+   let switch = |key: &str, title: &str, description: &str| {
+      OptionRow {
+         key:     key.to_owned(),
+         title:   title.to_owned(),
+         about:   Some(description.to_owned()),
+         control: options::Control::Switch(Switch {
+            on:    true,
+            holds: None,
+         }),
+      }
    };
-   let notes = current_user().map(history::load).unwrap_or_default();
+   let notes = app::me().map(history::load).unwrap_or_default();
    let title = if notes.is_empty() {
       "History".to_owned()
    } else {
       format!("History ({})", notes.len())
    };
    let mut rows = vec![
-      switch("friends", "Friends", "Someone is no longer on your friends list"),
-      switch("requests", "Friend requests", "Someone takes back a friend request they sent you"),
-      switch("servers", "Servers", "You were removed from a server, or it was deleted"),
+      switch(
+         "friends",
+         "Friends",
+         "Someone is no longer on your friends list",
+      ),
+      switch(
+         "requests",
+         "Friend requests",
+         "Someone takes back a friend request they sent you",
+      ),
+      switch(
+         "servers",
+         "Servers",
+         "You were removed from a server, or it was deleted",
+      ),
       switch("groups", "Groups", "You were removed from a group chat"),
-      switch(OFFLINE, "While Discord was closed", "Compares your lists with the last time when Discord starts"),
-      Spec {
+      switch(
+         OFFLINE,
+         "While Discord was closed",
+         "Compares your lists with the last time when Discord starts",
+      ),
+      OptionRow {
          key: CLEAR.to_owned(),
          title,
-         description: Some("The last 50 entries, newest first. Press here to clear the list".to_owned()),
-         kind: Control::Button(None),
+         about: Some("The last 50 entries, newest first. Press here to clear the list".to_owned()),
+         control: options::Control::Button(None),
       },
    ];
-   rows.extend(notes.iter().enumerate().map(|(place, note)| Spec {
-      key:         format!("{ENTRY}{place}"),
-      title:       note.name.clone(),
-      description: Some(note.describe()),
-      kind:        Control::Button(None),
+   rows.extend(notes.iter().enumerate().map(|(place, note)| {
+      OptionRow {
+         key:     format!("{ENTRY}{place}"),
+         title:   note.name.clone(),
+         about:   Some(note.describe()),
+         control: options::Control::Button(None),
+      }
    }));
-   settings::define(&rows);
+   options::show(&rows);
 }
 
 fn words(kind: Kind, name: &str, offline: bool) -> (&'static str, String) {
    let closed = "while Discord was closed";
    match (kind, offline) {
-      (Kind::Friend, false) => (
-         "A friend is gone",
-         format!("{name} is no longer on your friends list. They removed or blocked you, or you did it on another device."),
-      ),
-      (Kind::Friend, true) => (
-         "A friend is gone",
-         format!("{name} left your friends list {closed}. They removed or blocked you, or you did it on another device."),
-      ),
-      (Kind::Request, false) => (
-         "A friend request is gone",
-         format!("{name} took the request back, or you answered it on another device."),
-      ),
-      (Kind::Request, true) => (
-         "A friend request is gone",
-         format!("The request from {name} disappeared {closed}."),
-      ),
-      (Kind::Server, false) => (
-         "You are out of a server",
-         format!("{name}: you were kicked or banned, the server was deleted, or you left on another device."),
-      ),
-      (Kind::Server, true) => (
-         "You are out of a server",
-         format!("{name} is gone from your list {closed}. You were kicked or banned, it was deleted, or you left on another device."),
-      ),
-      (Kind::Group, false) => (
-         "You are out of a group",
-         format!("{name}: someone removed you, or you left on another device."),
-      ),
-      (Kind::Group, true) => (
-         "You are out of a group",
-         format!("{name} is gone from your list {closed}. Someone removed you, or you left on another device."),
-      ),
+      (Kind::Friend, false) => {
+         (
+            "A friend is gone",
+            format!(
+               "{name} is no longer on your friends list. They removed or blocked you, or you did it on another device."
+            ),
+         )
+      },
+      (Kind::Friend, true) => {
+         (
+            "A friend is gone",
+            format!(
+               "{name} left your friends list {closed}. They removed or blocked you, or you did it on another device."
+            ),
+         )
+      },
+      (Kind::Request, false) => {
+         (
+            "A friend request is gone",
+            format!("{name} took the request back, or you answered it on another device."),
+         )
+      },
+      (Kind::Request, true) => {
+         (
+            "A friend request is gone",
+            format!("The request from {name} disappeared {closed}."),
+         )
+      },
+      (Kind::Server, false) => {
+         (
+            "You are out of a server",
+            format!(
+               "{name}: you were kicked or banned, the server was deleted, or you left on another device."
+            ),
+         )
+      },
+      (Kind::Server, true) => {
+         (
+            "You are out of a server",
+            format!(
+               "{name} is gone from your list {closed}. You were kicked or banned, it was deleted, or you left on another device."
+            ),
+         )
+      },
+      (Kind::Group, false) => {
+         (
+            "You are out of a group",
+            format!("{name}: someone removed you, or you left on another device."),
+         )
+      },
+      (Kind::Group, true) => {
+         (
+            "You are out of a group",
+            format!(
+               "{name} is gone from your list {closed}. Someone removed you, or you left on another device."
+            ),
+         )
+      },
    }
 }
 
@@ -322,7 +351,7 @@ fn remember(losses: &[Loss], offline: bool) {
    for loss in losses {
       history::add(
          loss.me,
-         Note::new(loss.kind, &loss.entry.name, now(), offline),
+         Note::new(loss.kind, &loss.entry.name, app::clock(), offline),
       );
    }
    show_settings();
@@ -331,7 +360,7 @@ fn remember(losses: &[Loss], offline: bool) {
 fn announce(loss: &Loss, offline: bool) {
    let (title, body) = words(loss.kind, &loss.entry.name, offline);
    let Some(picture) = &loss.entry.picture else {
-      notify(title, Some(&body), true);
+      screen::notify(&screen::Note::new(title, &body).stay());
       return;
    };
    let shape = if loss.kind == Kind::Server {
@@ -339,7 +368,7 @@ fn announce(loss: &Loss, offline: bool) {
    } else {
       PictureShape::Circle
    };
-   notify_picture(title, Some(&body), true, picture, shape);
+   screen::notify(&screen::Note::new(title, &body).with(picture, shape).stay());
 }
 
 fn report(losses: Vec<Loss>, offline: bool) {
@@ -357,7 +386,7 @@ fn report(losses: Vec<Loss>, offline: bool) {
    let more = losses.len().saturating_sub(MOST_NOTICES);
    if more > 0 {
       let body = format!("{more} more are in the plugin's settings under History.");
-      notify("More is gone", Some(&body), true);
+      screen::notify(&screen::Note::new("More is gone", &body).stay());
    }
 }
 
@@ -373,21 +402,23 @@ async fn look(last: bool) {
    let mut lost = Vec::new();
    if !checked && let Some(saved) = Saved::load(me) {
       let missing = if is_on(OFFLINE) {
-         check::missing_since(&saved, &mut lists, me, now()).await
+         check::missing_since(&saved, &mut lists, me, app::clock()).await
       } else {
          Vec::new()
       };
-      lost.extend(missing.into_iter().map(|(kind, id, name)| Loss {
-         me,
-         kind,
-         id,
-         entry: Entry {
-            name,
-            picture: picture_of(kind, id),
-         },
+      lost.extend(missing.into_iter().map(|(kind, id, name)| {
+         Loss {
+            me,
+            kind,
+            id,
+            entry: Entry {
+               name,
+               picture: picture_of(kind, id),
+            },
+         }
       }));
    }
-   if current_user() != Some(me) {
+   if app::me() != Some(me) {
       return;
    }
    with_state(|state| {
@@ -421,12 +452,12 @@ fn look_soon() {
       state.round += 1;
       state.round
    }) {
-      defer(Hook::Look.into(), round);
+      app::later(Hook::Look, round);
    }
 }
 
-fn person_in(event: &Value, id: u64) -> Option<Entry> {
-   let user = event.get("user")?;
+fn person_in(event: &Tree, id: u64) -> Option<Entry> {
+   let user = event.at("user")?;
    Some(lists::person(
       id,
       text(&user, "global_name"),
@@ -435,7 +466,7 @@ fn person_in(event: &Value, id: u64) -> Option<Entry> {
    ))
 }
 
-fn person_added(state: &mut State, event: &Value) {
+fn person_added(state: &mut State, event: &Tree) {
    let (Some(id), Some(kind)) = (number(event, "id"), integer(event, "type")) else {
       return;
    };
@@ -463,7 +494,7 @@ fn person_added(state: &mut State, event: &Value) {
    }
 }
 
-fn person_removed(state: &mut State, event: &Value) {
+fn person_removed(state: &mut State, event: &Tree) {
    let Some(id) = number(event, "id") else {
       return;
    };
@@ -485,8 +516,8 @@ fn person_removed(state: &mut State, event: &Value) {
    }
 }
 
-fn server_in(event: &Value, id: u64) -> Entry {
-   let about = event.get("properties");
+fn server_in(event: &Tree, id: u64) -> Entry {
+   let about = event.at("properties");
    let find = |key: &str| {
       about
          .as_ref()
@@ -496,11 +527,9 @@ fn server_in(event: &Value, id: u64) -> Entry {
    lists::server(id, find("name"), find("icon"))
 }
 
-fn group_in(event: &Value, id: u64) -> Entry {
+fn group_in(event: &Tree, id: u64) -> Entry {
    let people = event
-      .get("recipients")
-      .map(|people| people.items())
-      .unwrap_or_default()
+      .list("recipients")
       .iter()
       .filter_map(|person| text(person, "global_name").or_else(|| text(person, "username")))
       .collect::<Vec<_>>()
@@ -508,7 +537,7 @@ fn group_in(event: &Value, id: u64) -> Entry {
    lists::group(id, text(event, "name"), text(event, "icon"), Some(people))
 }
 
-fn follow(state: &mut State, tag: Hook, event: &Value) {
+fn follow(state: &mut State, tag: Hook, event: &Tree) {
    match tag {
       Hook::PersonAdded => person_added(state, event),
       Hook::PersonRemoved => person_removed(state, event),
@@ -518,10 +547,7 @@ fn follow(state: &mut State, tag: Hook, event: &Value) {
          }
       },
       Hook::ServerGone => {
-         let unreachable = event
-            .get("unavailable")
-            .and_then(|unavailable| unavailable.boolean())
-            .unwrap_or(false);
+         let unreachable = event.truth("unavailable").unwrap_or(false);
          if let Some(id) = number(event, "id").filter(|_| !unreachable) {
             state.lose(Kind::Server, id, None);
          }
@@ -540,8 +566,10 @@ fn follow(state: &mut State, tag: Hook, event: &Value) {
          }
       },
       Hook::RecipientGone => {
-         let gone = event.get("user").and_then(|user| number(&user, "id"));
-         if let Some(id) = number(event, "channel_id").filter(|_| gone.is_some() && gone == state.me) {
+         let gone = event.at("user").and_then(|user| number(&user, "id"));
+         if let Some(id) =
+            number(event, "channel_id").filter(|_| gone.is_some() && gone == state.me)
+         {
             state.lose(Kind::Group, id, Some(lists::group(id, None, None, None)));
          }
       },
@@ -550,12 +578,8 @@ fn follow(state: &mut State, tag: Hook, event: &Value) {
 }
 
 fn routes() -> Vec<Route> {
-   let route = |method: Method, prefix: &str, suffix: Option<&str>| Route {
-      method:   Some(method),
-      endpoint: Endpoint::Path(Pattern {
-         prefix: prefix.to_owned(),
-         suffix: suffix.map(str::to_owned),
-      }),
+   let route = |method: Method, prefix: &str, suffix: Option<&str>| {
+      Route::to(rest::Target::under(prefix, suffix)).only(method)
    };
    vec![
       route(Method::Delete, "/users/@me/relationships/", None),
@@ -571,20 +595,18 @@ struct RelationshipNotifier;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, discord_read, discord_write],
    description: "Tells you when a friend, a friend request, a server or a group chat disappears from your account, and keeps a history",
    version: "1.1.3",
    author: "Velacord",
    warning: "Saves your friends, servers and groups on this PC to notice when one is gone, even after a restart",
-   min_velacord: "0.6.3",
 )]
 impl Plugin for RelationshipNotifier {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       show_settings();
       let mut answers = Vec::new();
       for route in routes() {
-         answers.push(intercept_requests(Hook::Deed.into(), &route));
-         answers.push(observe(Hook::Deed.into(), &route));
+         answers.push(rest::hold_requests(Hook::Deed, &route));
+         answers.push(rest::follow(Hook::Deed, &route));
       }
       STATE.set(Some(State {
          me:       None,
@@ -613,48 +635,44 @@ impl Plugin for RelationshipNotifier {
          (Hook::RecipientGone, RECIPIENT_GONE),
          (Hook::SignIn, Event::ReadySupplemental.name()),
       ] {
-         let everywhere = Filter {
-            channel: None,
-            guild:   None,
-            author:  None,
-         };
-         match subscribe(tag.into(), event, everywhere) {
+         let everywhere = Only::ALL;
+         match events::listen(tag, event, everywhere) {
             Ok(subscription) => {
                with_state(|state| state._events.push(subscription));
             },
             Err(err) => {
-               write(
-                  Level::Warn,
-                  &format!("{event} can't be read, some losses may be missed: {}", err.name()),
-               );
+               app::warn(&format!(
+                  "{event} can't be read, some losses may be missed: {}",
+                  err.name()
+               ));
             },
          }
       }
-      defer(Hook::Save.into(), 0);
+      app::later(Hook::Save, 0);
       Ok(())
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       if tag == Hook::SignIn {
          look_soon();
          return;
       }
-      let event = payload.json();
+      let event = payload;
       with_state(|state| {
-         if state.me.is_some() && state.me == current_user() {
+         if state.me.is_some() && state.me == app::me() {
             follow(state, tag, &event);
          }
       });
    }
 
-   fn discord_request(_tag: Hook, request: Request, _body: &Body) -> RequestVerdict {
+   fn asked(_tag: Hook, request: Request, _body: &Tree) -> Verdict {
       if let Some(target) = Target::of(&request) {
-         with_state(|state| state.deeds.add(target, now()));
+         with_state(|state| state.deeds.add(target, app::clock()));
       }
-      RequestVerdict::Keep
+      Verdict::Keep
    }
 
-   async fn discord_response(_tag: Hook, request: Request, status: u16, _body: &Body) {
+   async fn answered(_tag: Hook, request: Request, status: u16, _body: &Tree) {
       if status < 400 {
          return;
       }
@@ -665,11 +683,11 @@ impl Plugin for RelationshipNotifier {
       }
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       let current = || with_state(|state| state.round == id).unwrap_or(false);
       match tag {
          Hook::Report => {
-            sleep(SETTLE_MS).await;
+            app::sleep(SETTLE_MS).await;
             let lost = with_state(|state| {
                let loss = state.waiting.pop_front()?;
                state.save();
@@ -679,50 +697,52 @@ impl Plugin for RelationshipNotifier {
             report(lost.flatten().into_iter().collect(), false);
          },
          Hook::Look => {
-            sleep(FIRST_LOOK_MS).await;
+            app::sleep(FIRST_LOOK_MS).await;
             if !current() {
                return;
             }
             look(false).await;
-            sleep(SECOND_LOOK_MS).await;
+            app::sleep(SECOND_LOOK_MS).await;
             if current() {
                look(true).await;
             }
          },
-         Hook::Save => loop {
-            sleep(SAVE_EVERY_MS).await;
-            with_state(|state| state.save());
+         Hook::Save => {
+            loop {
+               app::sleep(SAVE_EVERY_MS).await;
+               with_state(|state| state.save());
+            }
          },
          _ => {},
       }
    }
 
-   async fn account_switched(_user: u64) {
+   async fn account(_user: u64) {
       with_state(State::forget_account);
       learn_names().await;
       look_soon();
    }
 
-   async fn stopping() {
+   async fn stop() {
       with_state(|state| state.save());
    }
 
-   async fn setting_pressed(key: String) {
-      let Some(me) = current_user() else {
+   async fn pressed(key: String) {
+      let Some(me) = app::me() else {
          return;
       };
       if key == CLEAR {
          history::clear(me);
          show_settings();
-         toast("History cleared");
+         screen::toast("History cleared");
          return;
       }
       let place = key
          .strip_prefix(ENTRY)
          .and_then(|place| place.parse::<usize>().ok());
       if let Some(note) = place.and_then(|place| history::load(me).into_iter().nth(place)) {
-         copy(&note.name);
-         toast("Name copied");
+         screen::copy(&note.name);
+         screen::toast("Name copied");
       }
    }
 }

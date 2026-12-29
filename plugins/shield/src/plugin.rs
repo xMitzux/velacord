@@ -10,6 +10,75 @@ use std::{
    },
 };
 
+use velacord_sdk::{
+   FromJson as _,
+   Icon,
+   Message,
+   Spot,
+   Tree,
+   Trouble,
+   Verdict,
+   app,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+   },
+   menus::{
+      self,
+      Choice,
+      Entry,
+      Menu,
+      Row,
+   },
+   options::{
+      self,
+      Control,
+      OptionRow,
+      Switch,
+   },
+   past::{
+      self,
+      Table,
+   },
+   rest,
+   screen::{
+      self,
+      Dialog,
+      DialogSize,
+      Shown,
+   },
+   store,
+   typing::{
+      self,
+      Moment,
+   },
+   view::{
+      self,
+      Align,
+      Badge,
+      Button,
+      ButtonLook,
+      Card,
+      Gap,
+      Lettering,
+      Node,
+      Stack,
+      Stat,
+      Touch,
+      Words,
+   },
+   web,
+};
+
 use crate::detect::{
    archive::{
       TAIL_BYTES,
@@ -99,90 +168,6 @@ use crate::detect::{
    },
    token::contains_own_token,
 };
-use exports::velacord::plugin::{
-   messages_handler::Verdict as SendVerdict,
-   ui_handler::Event,
-};
-use velacord::plugin::{
-   discord::get as discord_get,
-   entities::Message,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   http::{
-      Method as HttpMethod,
-      Request as HttpRequest,
-      fetch,
-   },
-   log::{
-      Level as LogLevel,
-      write,
-   },
-   messages::{
-      SendHook,
-      hook_send,
-   },
-   settings::{
-      self,
-      Kind,
-      Spec,
-      SwitchSpec,
-      Value as SettingValue,
-   },
-   storage,
-   stores::{
-      Cell as SqlCell,
-      Rows,
-      find_message,
-      sql,
-   },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      Align,
-      Badge,
-      Button,
-      ButtonStyle,
-      Card,
-      Choice,
-      Component,
-      Decorator,
-      Dialog,
-      DialogSize,
-      MessageAction,
-      Mounted,
-      Node,
-      Piece,
-      Rendered,
-      Space,
-      Stack,
-      Stat,
-      Text,
-      TextStyle,
-      UiError,
-      add_message_action,
-      decorate,
-      notify,
-      open_dialog,
-      toast,
-   },
-};
-use velacord_sdk::{
-   Decoration,
-   Event as GatewayEvent,
-};
 
 const CLYDE: u64 = 1_081_004_946_872_352_958;
 const RED: u32 = 0xED4245;
@@ -270,13 +255,6 @@ struct RawAttachment {
 }
 
 #[derive(velacord_sdk::FromJson)]
-struct RawComponent {
-   url:        Option<String>,
-   #[json(default)]
-   components: Vec<RawComponent>,
-}
-
-#[derive(velacord_sdk::FromJson)]
 struct RawMessage {
    id:          Option<u64>,
    channel_id:  Option<u64>,
@@ -285,18 +263,18 @@ struct RawMessage {
    content:     Option<String>,
    webhook_id:  Option<u64>,
    flags:       Option<u64>,
-   #[json(default)]
+   #[json(usual)]
    embeds:      Vec<RawEmbed>,
-   #[json(default)]
+   #[json(usual)]
    attachments: Vec<RawAttachment>,
-   #[json(default)]
-   components:  Vec<RawComponent>,
+   #[json(usual)]
+   components:  Vec<Tree>,
 }
 
 #[derive(velacord_sdk::FromJson)]
 struct RawRelationship {
    id:   Option<u64>,
-   #[json(rename = "type")]
+   #[json(name = "type")]
    kind: Option<u64>,
    user: Option<RawUser>,
 }
@@ -305,7 +283,7 @@ struct RawRelationship {
 struct RawInviteGuild {
    id:       Option<u64>,
    name:     Option<String>,
-   #[json(default)]
+   #[json(usual)]
    features: Vec<String>,
 }
 
@@ -360,23 +338,21 @@ impl Seen {
    }
 }
 
-fn collect_links(components: &[RawComponent], out: &mut Vec<String>) {
+fn collect_links(components: &[Tree], out: &mut Vec<String>) {
    for component in components {
-      if let Some(url) = &component.url {
-         out.push(url.clone());
-      }
-      collect_links(&component.components, out);
+      out.extend(component.text("url"));
+      collect_links(&component.list("components"), out);
    }
 }
 
 fn seen_from(message: &Message) -> Option<Seen> {
-   let raw = RawMessage::from_json(message.json())?;
+   let raw = RawMessage::from_tree(message)?;
    let author = raw.author?;
    let mut hidden_links = Vec::new();
    collect_links(&raw.components, &mut hidden_links);
    hidden_links.extend(raw.embeds.iter().filter_map(|embed| embed.url.clone()));
    Some(Seen {
-      id: raw.id.or_else(|| message.id())?,
+      id: raw.id.or_else(|| message.id("id"))?,
       guild: raw.guild_id.or_else(|| message.guild()),
       channel: raw.channel_id.or_else(|| message.channel()).unwrap_or(0),
       author_id: author.id.unwrap_or(0),
@@ -386,7 +362,8 @@ fn seen_from(message: &Message) -> Option<Seen> {
       system: author.system.unwrap_or(false),
       verified_bot: author.system.unwrap_or(false)
          || author.id == Some(CLYDE)
-         || author.bot.unwrap_or(false) && author.public_flags.unwrap_or(0) & VERIFIED_BOT_FLAG != 0,
+         || author.bot.unwrap_or(false)
+            && author.public_flags.unwrap_or(0) & VERIFIED_BOT_FLAG != 0,
       webhook: raw.webhook_id.is_some(),
       crosspost: raw.flags.unwrap_or(0) & CROSSPOST_FLAG != 0,
       ephemeral: raw.flags.unwrap_or(0) & EPHEMERAL_FLAG != 0,
@@ -530,16 +507,16 @@ struct InviteInfo {
 }
 
 struct Held {
-   _subscriptions: Vec<Subscription>,
-   _action:        Option<Action>,
-   _send:          SendHook,
+   _subscriptions: Vec<Listener>,
+   _action:        Option<Entry>,
+   _send:          typing::Watch,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
-   static DECORATORS: RefCell<Vec<Decorator>> = const { RefCell::new(Vec::new()) };
+   static DECORATORS: RefCell<Vec<Marker>> = const { RefCell::new(Vec::new()) };
    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
-   static DIALOG: RefCell<Option<(Mounted, Option<u64>)>> = const { RefCell::new(None) };
+   static DIALOG: RefCell<Option<(Shown, Option<u64>)>> = const { RefCell::new(None) };
    static DOWNLOADS: Cell<u32> = const { Cell::new(0) };
    static REFRESHING: Cell<bool> = const { Cell::new(false) };
 }
@@ -560,22 +537,22 @@ struct Options {
 }
 
 fn switch(key: &str, default: bool) -> bool {
-   match settings::get(key) {
-      SettingValue::Switch(on) => on,
+   match options::read(key) {
+      options::Value::Switch(on) => on,
       _ => default,
    }
 }
 
 fn text_setting(key: &str, default: &str) -> String {
-   match settings::get(key) {
-      SettingValue::Text(text) => text,
+   match options::read(key) {
+      options::Value::Text(text) => text,
       _ => default.to_owned(),
    }
 }
 
 fn number_setting(key: &str, default: f64) -> f64 {
-   match settings::get(key) {
-      SettingValue::Number(number) if number.is_finite() => number,
+   match options::read(key) {
+      options::Value::Number(number) if number.is_finite() => number,
       _ => default,
    }
 }
@@ -587,7 +564,9 @@ impl Options {
          notify_dms:       switch(NOTIFY_DMS, true),
          notify_servers:   switch(NOTIFY_SERVERS, false),
          token_guard:      switch(TOKEN_GUARD, true),
-         new_account_days: number_setting(NEW_ACCOUNT_DAYS, 30.0).clamp(0.0, 3650.0).round() as i64,
+         new_account_days: number_setting(NEW_ACCOUNT_DAYS, 30.0)
+            .clamp(0.0, 3650.0)
+            .round() as i64,
          invite_show_all:  switch(INVITE_SHOW_ALL, true),
          check_files:      switch(CHECK_FILES, true),
          scam_list:        switch(SCAM_LIST, true),
@@ -599,24 +578,24 @@ impl Options {
    }
 }
 
-fn spec(key: &str, title: &str, description: Option<&str>, kind: Kind) -> Spec {
-   Spec {
-      key: key.to_owned(),
-      title: title.to_owned(),
-      description: description.map(str::to_owned),
-      kind,
+fn spec(key: &str, title: &str, description: Option<&str>, kind: Control) -> OptionRow {
+   OptionRow {
+      key:     key.to_owned(),
+      title:   title.to_owned(),
+      about:   description.map(str::to_owned),
+      control: kind,
    }
 }
 
-fn on(default: bool) -> Kind {
-   Kind::Switch(SwitchSpec {
-      default,
+fn on(default: bool) -> Control {
+   Control::Switch(Switch {
+      on:    default,
       holds: None,
    })
 }
 
 fn define_settings() {
-   settings::define(&[
+   options::show(&[
       spec(
          SCAN_SERVERS,
          "Protect in servers too",
@@ -626,7 +605,9 @@ fn define_settings() {
       spec(
          NOTIFY_DMS,
          "Notify me about dangerous DMs",
-         Some("Notify me when someone sends me a dangerous file or a likely scam in DMs, even before I open the chat."),
+         Some(
+            "Notify me when someone sends me a dangerous file or a likely scam in DMs, even before I open the chat.",
+         ),
          on(true),
       ),
       spec(
@@ -638,14 +619,18 @@ fn define_settings() {
       spec(
          TOKEN_GUARD,
          "Stop me from sending my login token",
-         Some("Hold back a message that contains your own Discord login token, so nobody can trick you into sharing it."),
+         Some(
+            "Hold back a message that contains your own Discord login token, so nobody can trick you into sharing it.",
+         ),
          on(true),
       ),
       spec(
          NEW_ACCOUNT_DAYS,
          "New account age in days",
-         Some("Accounts younger than this many days count as new, which makes other warning signs stronger."),
-         Kind::Number(30.0),
+         Some(
+            "Accounts younger than this many days count as new, which makes other warning signs stronger.",
+         ),
+         Control::Number(30.0),
       ),
       spec(
          INVITE_SHOW_ALL,
@@ -656,13 +641,17 @@ fn define_settings() {
       spec(
          CHECK_FILES,
          "Look inside files",
-         Some("Read documents and ZIP files from chats to find hidden programs, macros and fake file types. Nothing is run or uploaded."),
+         Some(
+            "Read documents and ZIP files from chats to find hidden programs, macros and fake file types. Nothing is run or uploaded.",
+         ),
          on(true),
       ),
       spec(
          SCAM_LIST,
          "Use the scam site list",
-         Some("Warn about links to known scam and phishing sites. The list comes from phish.sinking.yachts, is refreshed every 12 hours and checked on your PC, so nobody learns which links you open."),
+         Some(
+            "Warn about links to known scam and phishing sites. The list comes from phish.sinking.yachts, is refreshed every 12 hours and checked on your PC, so nobody learns which links you open.",
+         ),
          on(true),
       ),
       spec(
@@ -674,36 +663,52 @@ fn define_settings() {
       spec(
          WARN_LOOKALIKES,
          "Warn about lookalike links",
-         Some("Warn about links that imitate Discord, Steam, Epic Games or Roblox (lookalike letters, typos, fake Nitro/gift domains), or whose text shows a different site than they open."),
+         Some(
+            "Warn about links that imitate Discord, Steam, Epic Games or Roblox (lookalike letters, typos, fake Nitro/gift domains), or whose text shows a different site than they open.",
+         ),
          on(true),
       ),
       spec(
          GRABBER_LIST,
          "IP-logger sites",
-         Some("Known IP-logger hosts. Comma-separated; an entry without a dot matches one whole part of the domain (grabify catches grabify.link, not notgrabify.org)."),
-         Kind::Text(DEFAULT_GRABBERS.to_owned()),
+         Some(
+            "Known IP-logger hosts. Comma-separated; an entry without a dot matches one whole part of the domain (grabify catches grabify.link, not notgrabify.org).",
+         ),
+         Control::Line(DEFAULT_GRABBERS.to_owned()),
       ),
       spec(
          TRUSTED_SITES,
          "Trusted sites",
-         Some("Trusted hosts that are never flagged as lookalikes. Comma-separated (subdomains match automatically)."),
-         Kind::Text(DEFAULT_TRUSTED.to_owned()),
+         Some(
+            "Trusted hosts that are never flagged as lookalikes. Comma-separated (subdomains match automatically).",
+         ),
+         Control::Line(DEFAULT_TRUSTED.to_owned()),
       ),
-      spec(OPEN_CENTER, "Open the protection center", Some("See what is active, what was checked and what was found."), Kind::Button(None)),
-      spec(UPDATE_LIST, "Update the scam list now", None, Kind::Button(None)),
+      spec(
+         OPEN_CENTER,
+         "Open the protection center",
+         Some("See what is active, what was checked and what was found."),
+         Control::Button(None),
+      ),
+      spec(
+         UPDATE_LIST,
+         "Update the scam list now",
+         None,
+         Control::Button(None),
+      ),
    ]);
 }
 
 fn log(text: &str) {
-   write(LogLevel::Warn, &format!("shield: {text}"));
+   app::warn(&format!("shield: {text}"));
 }
 
 fn me() -> u64 {
-   current_user().unwrap_or(0)
+   app::me().unwrap_or(0)
 }
 
 fn now_ms() -> i64 {
-   i64::try_from(now()).unwrap_or(i64::MAX)
+   i64::try_from(app::clock()).unwrap_or(i64::MAX)
 }
 
 fn created_at(id: u64) -> i64 {
@@ -718,19 +723,19 @@ fn plain_id(key: &str) -> Option<u64> {
    key.rsplit(':').next()?.trim().parse::<u64>().ok()
 }
 
-fn cell_text(rows: &Rows, column: &str, row: usize) -> Option<String> {
+fn cell_text(rows: &Table, column: &str, row: usize) -> Option<String> {
    let index = rows.columns.iter().position(|name| name == column)?;
    match rows.rows.get(row)?.get(index)? {
-      SqlCell::Text(text) => Some(text.clone()),
-      SqlCell::Integer(value) => Some(value.to_string()),
-      SqlCell::Real(value) => Some(format!("{value}")),
-      SqlCell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      SqlCell::Null => None,
+      past::Cell::Text(text) => Some(text.clone()),
+      past::Cell::Whole(value) => Some(value.to_string()),
+      past::Cell::Number(value) => Some(format!("{value}")),
+      past::Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      past::Cell::Nothing => None,
    }
 }
 
 async fn load_friends() -> Option<Friends> {
-   let relationships = sql(
+   let relationships = past::ask(
       format!(
          "SELECT {} AS id FROM relationships WHERE {} = 1",
          json_path("user_id"),
@@ -745,7 +750,7 @@ async fn load_friends() -> Option<Friends> {
       .collect::<HashSet<_>>();
    let mut names = HashMap::new();
    if !ids.is_empty() {
-      let users = sql(
+      let users = past::ask(
          format!(
             "SELECT k, {} AS username, {} AS global_name FROM users",
             json_path("username"),
@@ -764,7 +769,11 @@ async fn load_friends() -> Option<Friends> {
          }
          let username = cell_text(&users, "username", row).unwrap_or_default();
          let global = cell_text(&users, "global_name", row).unwrap_or_default();
-         let shown = if global.is_empty() { username.clone() } else { global.clone() };
+         let shown = if global.is_empty() {
+            username.clone()
+         } else {
+            global.clone()
+         };
          for name in [global, username] {
             let folded = fold_name(&name);
             if folded.chars().count() >= 3 {
@@ -774,14 +783,14 @@ async fn load_friends() -> Option<Friends> {
       }
    }
    Some(Friends {
-      loaded_at: now(),
+      loaded_at: app::clock(),
       ids,
       names,
    })
 }
 
 async fn load_servers() -> Option<Vec<Server>> {
-   let rows = sql(
+   let rows = past::ask(
       format!(
          "SELECT k, COALESCE({}, {}) AS name FROM guilds",
          json_path("properties.name"),
@@ -804,12 +813,14 @@ async fn load_servers() -> Option<Vec<Server>> {
 }
 
 async fn refresh_caches() {
-   let at = now();
-   let stale_friends = STATE.with_borrow(|state| at.saturating_sub(state.friends.loaded_at) > CACHE_TTL_MS);
+   let at = app::clock();
+   let stale_friends =
+      STATE.with_borrow(|state| at.saturating_sub(state.friends.loaded_at) > CACHE_TTL_MS);
    if stale_friends && let Some(friends) = load_friends().await {
       STATE.with_borrow_mut(|state| state.friends = friends);
    }
-   let stale_servers = STATE.with_borrow(|state| at.saturating_sub(state.servers_at) > CACHE_TTL_MS);
+   let stale_servers =
+      STATE.with_borrow(|state| at.saturating_sub(state.servers_at) > CACHE_TTL_MS);
    if stale_servers && let Some(servers) = load_servers().await {
       STATE.with_borrow_mut(|state| {
          state.servers = servers;
@@ -822,8 +833,11 @@ async fn place_of(channel: u64) -> Option<(Option<u64>, bool)> {
    if let Some(known) = STATE.with_borrow(|state| state.places.get(&channel).copied()) {
       return Some(known);
    }
-   let rows = sql(
-      format!("SELECT k, {} AS kind FROM channels WHERE k LIKE ? LIMIT 1", json_path("type")),
+   let rows = past::ask(
+      format!(
+         "SELECT k, {} AS kind FROM channels WHERE k LIKE ? LIMIT 1",
+         json_path("type")
+      ),
       vec![format!("%:{channel:020}")],
    )
    .await
@@ -840,7 +854,7 @@ async fn place_of(channel: u64) -> Option<(Option<u64>, bool)> {
 }
 
 async fn mutual_servers(user: u64) -> usize {
-   let Ok(rows) = sql(
+   let Ok(rows) = past::ask(
       "SELECT COUNT(*) AS n FROM members WHERE k LIKE ?".to_owned(),
       vec![format!("%:{user:020}")],
    )
@@ -853,7 +867,12 @@ async fn mutual_servers(user: u64) -> usize {
       .unwrap_or(0)
 }
 
-fn link_verdict(state: &State, options: &Options, url: &str, anchor: Option<&str>) -> Option<LinkVerdict> {
+fn link_verdict(
+   state: &State,
+   options: &Options,
+   url: &str,
+   anchor: Option<&str>,
+) -> Option<LinkVerdict> {
    let trusted = |host: &str| host_listed(host, &options.trusted);
    let scam = |host: &str| options.scam_list && state.scam_list.is_scam_host(host);
    let grabbers = if options.warn_grabbers {
@@ -877,15 +896,21 @@ fn link_finding(verdict: &LinkVerdict, hidden: bool) -> Finding {
       Severity::Medium
    };
    let text = match (hidden, verdict.level) {
-      (true, _) => format!(
-         "A button or preview links to {}: {}.",
-         verdict.host, verdict.reason
-      ),
-      (false, LinkLevel::Block) => format!("Dangerous link to {}: {}.", verdict.host, verdict.reason),
-      (false, LinkLevel::Warn) => format!(
-         "Possible phishing link to {}: {}.",
-         verdict.host, verdict.reason
-      ),
+      (true, _) => {
+         format!(
+            "A button or preview links to {}: {}.",
+            verdict.host, verdict.reason
+         )
+      },
+      (false, LinkLevel::Block) => {
+         format!("Dangerous link to {}: {}.", verdict.host, verdict.reason)
+      },
+      (false, LinkLevel::Warn) => {
+         format!(
+            "Possible phishing link to {}: {}.",
+            verdict.host, verdict.reason
+         )
+      },
    };
    let prefix = if hidden { "button" } else { "link" };
    Finding::new(&format!("{prefix}-{}", verdict.host), severity, text)
@@ -898,13 +923,18 @@ fn from_discord_itself(seen: &Seen) -> bool {
    seen.author_id < FIRST_REAL_ID || seen.ephemeral
 }
 
-fn scam_analysis(seen: &Seen, options: &Options, state: &State, is_group: bool) -> Option<Analysis> {
+fn scam_analysis(
+   seen: &Seen,
+   options: &Options,
+   state: &State,
+   is_group: bool,
+) -> Option<Analysis> {
    let is_dm = seen.guild.is_none();
    let input = ScanInput {
-      content:          seen.content.clone(),
-      attachments:      Vec::new(),
-      embeds:           seen.embeds.clone(),
-      author:           Author {
+      content: seen.content.clone(),
+      attachments: Vec::new(),
+      embeds: seen.embeds.clone(),
+      author: Author {
          username:     seen.username.clone(),
          display_name: seen.display_name.clone(),
          verified_bot: seen.verified_bot,
@@ -913,19 +943,24 @@ fn scam_analysis(seen: &Seen, options: &Options, state: &State, is_group: bool) 
       is_dm,
       is_group,
       author_is_friend: state.friends.ids.contains(&seen.author_id),
-      friend_names:     &state.friends.names,
-      now:              now_ms(),
+      friend_names: &state.friends.names,
+      now: now_ms(),
       new_account_days: options.new_account_days,
    };
    let base = analyze(&input);
    let mut extra = Vec::new();
 
-   if let Some(finding) = (!from_discord_itself(seen)).then(|| fake_bot(&BotAuthor {
-      username:     &seen.username,
-      display_name: &seen.display_name,
-      bot:          seen.bot,
-      verified_bot: seen.verified_bot,
-   })).flatten() {
+   if let Some(finding) = (!from_discord_itself(seen))
+      .then(|| {
+         fake_bot(&BotAuthor {
+            username:     &seen.username,
+            display_name: &seen.display_name,
+            bot:          seen.bot,
+            verified_bot: seen.verified_bot,
+         })
+      })
+      .flatten()
+   {
       extra.push(finding);
    }
    let hook_name = if seen.display_name.is_empty() {
@@ -972,13 +1007,23 @@ fn scam_analysis(seen: &Seen, options: &Options, state: &State, is_group: bool) 
    }
    let had_base = base.is_some();
    let mut findings: Vec<Finding> = Vec::new();
-   for finding in extra.into_iter().chain(base.map(|base| base.findings).unwrap_or_default()) {
+   for finding in extra
+      .into_iter()
+      .chain(base.map(|base| base.findings).unwrap_or_default())
+   {
       if !findings.iter().any(|known| known.id == finding.id) {
          findings.push(finding);
       }
    }
-   let high = findings.iter().any(|finding| finding.severity == Severity::High);
-   if !high && !had_base && !findings.iter().any(|finding| finding.severity == Severity::Medium) {
+   let high = findings
+      .iter()
+      .any(|finding| finding.severity == Severity::High);
+   if !high
+      && !had_base
+      && !findings
+         .iter()
+         .any(|finding| finding.severity == Severity::Medium)
+   {
       return None;
    }
    Some(Analysis {
@@ -1015,7 +1060,12 @@ fn name_notes(seen: &Seen) -> Vec<Note> {
       let text = if risk.severity == Severity::High {
          format!("{} {}", tone.icon(), risk.text)
       } else {
-         format!("{} {}: {}", tone.icon(), attachment.filename, lower_first(&risk.text))
+         format!(
+            "{} {}: {}",
+            tone.icon(),
+            attachment.filename,
+            lower_first(&risk.text)
+         )
       };
       notes.push(Note { tone, text });
    }
@@ -1030,14 +1080,14 @@ fn name_notes(seen: &Seen) -> Vec<Note> {
 
 async fn download(url: &str, range: Option<(u64, u64)>) -> Option<Vec<u8>> {
    while DOWNLOADS.get() >= PARALLEL_DOWNLOADS {
-      sleep(150).await;
+      app::sleep(150).await;
    }
    DOWNLOADS.set(DOWNLOADS.get() + 1);
    let headers = range
       .map(|(from, to)| vec![("Range".to_owned(), format!("bytes={from}-{to}"))])
       .unwrap_or_default();
-   let response = fetch(HttpRequest {
-      method: HttpMethod::Get,
+   let response = web::fetch(web::Request {
+      method: web::Method::Get,
       url: url.to_owned(),
       headers,
       body: None,
@@ -1112,13 +1162,16 @@ fn office_hits(bytes: &[u8]) -> Vec<Hit> {
    let Some((entries, _)) = list_zip(bytes) else {
       return Vec::new();
    };
-   let office = entries.iter().any(|entry| entry.entry.name == "[Content_Types].xml");
+   let office = entries
+      .iter()
+      .any(|entry| entry.entry.name == "[Content_Types].xml");
    let mut parts = Vec::new();
    let mut manifest = None;
    for entry in &entries {
       let name = entry.entry.name.to_lowercase();
       if name.ends_with("manifest.json") && manifest.is_none() {
-         manifest = read_entry(bytes, entry, MAX_PART).map(|data| String::from_utf8_lossy(&data).into_owned());
+         manifest = read_entry(bytes, entry, MAX_PART)
+            .map(|data| String::from_utf8_lossy(&data).into_owned());
          continue;
       }
       if !(name.ends_with("vbaproject.bin") || name.ends_with(".rels")) {
@@ -1135,7 +1188,9 @@ fn office_hits(bytes: &[u8]) -> Vec<Hit> {
          .collect::<Vec<_>>();
       return check_office_zip(&views);
    }
-   manifest.map(|text| check_extension_manifest(&text)).unwrap_or_default()
+   manifest
+      .map(|text| check_extension_manifest(&text))
+      .unwrap_or_default()
 }
 
 fn document_hits(name: &str, bytes: &[u8]) -> Vec<Hit> {
@@ -1144,8 +1199,12 @@ fn document_hits(name: &str, bytes: &[u8]) -> Vec<Hit> {
       return office_hits(bytes);
    }
    if bytes.starts_with(b"Cr24") {
-      let start = bytes.windows(4).position(|window| window == [0x50, 0x4b, 3, 4]);
-      return start.map(|at| office_hits(&bytes[at..])).unwrap_or_default();
+      let start = bytes
+         .windows(4)
+         .position(|window| window == [0x50, 0x4b, 3, 4]);
+      return start
+         .map(|at| office_hits(&bytes[at..]))
+         .unwrap_or_default();
    }
    if bytes.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]) {
       return check_office_old(&extract_strings(bytes, MAX_TEXT));
@@ -1207,7 +1266,11 @@ fn needs_spoof_check(attachment: &Attachment) -> bool {
 fn spoof_note(attachment: &Attachment, head: &[u8]) -> Option<Note> {
    let real = disguised_as(&attachment.filename, head)?;
    let ext = extension_of(&attachment.filename);
-   let what = if ["pdf", "txt", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt"].contains(&ext.as_str()) {
+   let what = if [
+      "pdf", "txt", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt",
+   ]
+   .contains(&ext.as_str())
+   {
       "document"
    } else {
       "picture or video"
@@ -1259,16 +1322,24 @@ async fn content_notes(seen: &Seen) -> Vec<Note> {
          continue;
       }
       let hits = document_hits(&attachment.filename, &bytes);
-      let reasons = hits.iter().map(|hit| hit.text.clone()).collect::<Vec<_>>().join(", ");
+      let reasons = hits
+         .iter()
+         .map(|hit| hit.text.clone())
+         .collect::<Vec<_>>()
+         .join(", ");
       match judge(&hits) {
-         Judgement::Danger => notes.push(Note {
-            tone: Tone::Danger,
-            text: format!("⛔ {}: signs of malware: {reasons}.", attachment.filename),
-         }),
-         Judgement::Warn => notes.push(Note {
-            tone: Tone::Warn,
-            text: format!("⚠️ {}: looks suspicious: {reasons}.", attachment.filename),
-         }),
+         Judgement::Danger => {
+            notes.push(Note {
+               tone: Tone::Danger,
+               text: format!("⛔ {}: signs of malware: {reasons}.", attachment.filename),
+            })
+         },
+         Judgement::Warn => {
+            notes.push(Note {
+               tone: Tone::Warn,
+               text: format!("⚠️ {}: looks suspicious: {reasons}.", attachment.filename),
+            })
+         },
          Judgement::Ok => {},
       }
    }
@@ -1279,12 +1350,15 @@ async fn invite_info(code: &str) -> Option<InviteInfo> {
    if let Some(known) = STATE.with_borrow(|state| state.invites.get(code).cloned()) {
       return known;
    }
-   let response = discord_get(format!("/invites/{code}?with_counts=true")).await.ok()?;
+   let response = rest::get(format!("/invites/{code}?with_counts=true"))
+      .await
+      .ok()?;
    if response.status == 429 || response.status >= 500 {
       return None;
    }
    let info = if response.status == 200 {
-      RawInvite::parse(&response.body)
+      response
+         .read::<RawInvite>()
          .and_then(|invite| invite.guild)
          .and_then(|guild| {
             Some(InviteInfo {
@@ -1333,7 +1407,12 @@ async fn invite_notes(seen: &Seen, options: &Options) -> Vec<Note> {
             "Copies the name of your server \"{copied}\", but is a different server. Scammers use this to fake \"please verify again\" links."
          ));
       }
-      lines.extend(assessment.findings.iter().map(|finding| finding.text.clone()));
+      lines.extend(
+         assessment
+            .findings
+            .iter()
+            .map(|finding| finding.text.clone()),
+      );
       let tone = match assessment.level {
          InviteLevel::High => Tone::Danger,
          InviteLevel::Medium => Tone::Warn,
@@ -1369,7 +1448,7 @@ async fn invite_notes(seen: &Seen, options: &Options) -> Vec<Note> {
 fn redraw(id: Option<u64>) {
    DECORATORS.with_borrow(|decorators| {
       for decorator in decorators {
-         decorator.invalidate(id);
+         decorator.refresh(id);
       }
    });
 }
@@ -1393,14 +1472,16 @@ fn store(id: u64, report: Report) {
 fn remember(text: String) {
    STATE.with_borrow_mut(|state| {
       state.recent.retain(|(_, known)| *known != text);
-      state.recent.push_front((now(), text));
+      state.recent.push_front((app::clock(), text));
       state.recent.truncate(MAX_RECENT);
    });
 }
 
 fn wanted(seen: &Seen, options: &Options) -> bool {
    let mine = me();
-   !seen.system && (mine == 0 || seen.author_id != mine) && (seen.guild.is_none() || options.scan_servers)
+   !seen.system
+      && (mine == 0 || seen.author_id != mine)
+      && (seen.guild.is_none() || options.scan_servers)
 }
 
 async fn scan(seen: &Seen, live: bool) {
@@ -1471,24 +1552,35 @@ fn notify_if_needed(seen: &Seen, report: &Report, options: &Options) {
       .scam
       .as_ref()
       .filter(|scam| scam.level == Level::High)
-      .and_then(|scam| scam.findings.iter().find(|finding| finding.severity == Severity::High));
+      .and_then(|scam| {
+         scam
+            .findings
+            .iter()
+            .find(|finding| finding.severity == Severity::High)
+      });
    let bad_invite = report.invites.iter().find(|note| note.tone == Tone::Danger);
    let (title, body) = if let Some(note) = dangerous_file {
-      (format!("⛔ {from} sent you a dangerous file"), note.text.trim_start_matches("⛔ ").to_owned())
+      (
+         format!("⛔ {from} sent you a dangerous file"),
+         note.text.trim_start_matches("⛔ ").to_owned(),
+      )
    } else if let Some(finding) = scam_high {
       (format!("⛔ Likely scam from {from}"), finding.text.clone())
    } else if let Some(note) = bad_invite {
-      (format!("⛔ Dangerous invite from {from}"), note.text.trim_start_matches("⛔ ").to_owned())
+      (
+         format!("⛔ Dangerous invite from {from}"),
+         note.text.trim_start_matches("⛔ ").to_owned(),
+      )
    } else {
       return;
    };
    STATE.with_borrow_mut(|state| {
       state.notified.insert(seen.id);
    });
-   notify(&title, Some(&body), false);
+   screen::notify(&screen::Note::new(&title, &body));
 }
 
-fn render_scam(report: &Report) -> Option<Rendered> {
+fn render_scam(report: &Report) -> Option<Drawing> {
    let scam = report.scam.as_ref()?;
    let high = scam.level == Level::High;
    let title = if high {
@@ -1502,40 +1594,44 @@ fn render_scam(report: &Report) -> Option<Rendered> {
       text.push_str(&finding.text);
    }
    let color = if high { RED } else { AMBER };
-   Some(Rendered {
+   Some(Drawing {
       pieces: vec![Piece {
          text,
          color: Some(OPAQUE | color),
-         icons: Vec::new(),
+         symbols: Vec::new(),
       }],
-      tint:   high.then_some(OPAQUE | RED),
+      wash:   high.then_some(OPAQUE | RED),
    })
 }
 
-fn render_notes(notes: &[Note]) -> Option<Rendered> {
+fn render_notes(notes: &[Note]) -> Option<Drawing> {
    let tone = worst(notes)?;
-   let text = notes.iter().map(|note| note.text.as_str()).collect::<Vec<_>>().join("\n");
-   Some(Rendered {
+   let text = notes
+      .iter()
+      .map(|note| note.text.as_str())
+      .collect::<Vec<_>>()
+      .join("\n");
+   Some(Drawing {
       pieces: vec![Piece {
          text,
          color: tone.color().map(|color| OPAQUE | color),
-         icons: Vec::new(),
+         symbols: Vec::new(),
       }],
-      tint:   None,
+      wash:   None,
    })
 }
 
 async fn refresh_scam_list(force: bool) -> Result<usize, String> {
    let fetched_at = STATE.with_borrow(|state| state.scam_list.fetched_at);
-   if !force && now().saturating_sub(fetched_at) < MAX_AGE_MS {
+   if !force && app::clock().saturating_sub(fetched_at) < MAX_AGE_MS {
       return Ok(STATE.with_borrow(|state| state.scam_list.len()));
    }
    if REFRESHING.get() {
       return Err("already updating".to_owned());
    }
    REFRESHING.set(true);
-   let response = fetch(HttpRequest {
-      method:  HttpMethod::Get,
+   let response = web::fetch(web::Request {
+      method:  web::Method::Get,
       url:     LIST_URL.to_owned(),
       headers: vec![("X-Identity".to_owned(), IDENTITY.to_owned())],
       body:    None,
@@ -1547,12 +1643,13 @@ async fn refresh_scam_list(force: bool) -> Result<usize, String> {
       return Err(format!("HTTP {}", response.status));
    }
    let body = String::from_utf8_lossy(&response.body);
-   let list = ScamList::from_list(&body, now()).ok_or_else(|| "unexpected response".to_owned())?;
+   let list =
+      ScamList::from_list(&body, app::clock()).ok_or_else(|| "unexpected response".to_owned())?;
    if list.len() < MIN_PLAUSIBLE {
       return Err(format!("only {} entries", list.len()));
    }
    let count = list.len();
-   if let Err(err) = storage::set(LIST_KEY, &list.to_json()) {
+   if let Err(err) = store::write(LIST_KEY, &list.to_json()) {
       log(&format!("saving the scam list: {err:?}"));
    }
    STATE.with_borrow_mut(|state| {
@@ -1564,7 +1661,7 @@ async fn refresh_scam_list(force: bool) -> Result<usize, String> {
 }
 
 async fn scam_list_loop() {
-   if let Some(saved) = storage::get(LIST_KEY).and_then(|text| ScamList::from_json(&text)) {
+   if let Some(saved) = store::read(LIST_KEY).and_then(|text| ScamList::from_json(&text)) {
       STATE.with_borrow_mut(|state| {
          if state.scam_list.is_empty() {
             state.scam_list = saved;
@@ -1578,112 +1675,136 @@ async fn scam_list_loop() {
       {
          log(&format!("scam list update failed: {err}"));
       }
-      sleep(CHECK_EVERY_MS).await;
+      app::sleep(CHECK_EVERY_MS).await;
    }
 }
 
 async fn update_list_now() {
    match refresh_scam_list(true).await {
-      Ok(_) => toast("Scam list updated"),
+      Ok(_) => screen::toast("Scam list updated"),
       Err(err) => {
          log(&format!("scam list update failed: {err}"));
-         toast("Update failed. Check your connection and try again.");
+         screen::toast("Update failed. Check your connection and try again.");
       },
    }
 }
 
-fn stack(gap: Space) -> Stack {
+fn stack(gap: Gap) -> Stack {
    Stack {
       gap,
       align: Align::Stretch,
-      wrap: false,
+      wraps: false,
    }
 }
 
-fn flow(gap: Space) -> Stack {
+fn flow(gap: Gap) -> Stack {
    Stack {
       gap,
-      align: Align::Center,
-      wrap: true,
+      align: Align::Middle,
+      wraps: true,
    }
 }
 
-fn line(root: &Node, value: String, style: TextStyle, color: Option<u32>) -> Result<(), UiError> {
-   let node = Node::create(Hook::Dialog.into(), &Component::Text(Text {
-      value,
-      style,
-      color,
-   }))?;
-   root.insert(&node, None);
+fn line(root: &Node, value: String, style: Lettering, color: Option<u32>) -> Result<(), Trouble> {
+   let node = Node::new(
+      Hook::Dialog.into(),
+      &view::Part::Words(Words {
+         text: value,
+         lettering: style,
+         color,
+      }),
+   )?;
+   root.put(&node, None);
    Ok(())
 }
 
-fn button(tag: Hook, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
-   Node::create(tag.into(), &Component::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      style,
-      active: false,
-      disabled: false,
-   }))
+fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
+   Node::new(
+      tag.into(),
+      &view::Part::Button(Button {
+         label:    label.to_owned(),
+         icon:     None,
+         look:     style,
+         active:   false,
+         disabled: false,
+      }),
+   )
 }
 
-fn card(root: &Node, title: Option<&str>, accent: Option<u32>) -> Result<Node, UiError> {
-   let made = Node::create_card(Hook::Dialog.into(), &Card {
-      title: title.map(str::to_owned),
-      accent,
-   })
+fn card(root: &Node, title: Option<&str>, accent: Option<u32>) -> Result<Node, Trouble> {
+   let made = Node::new(
+      Hook::Dialog.into(),
+      &view::Part::Card(Card {
+         title: title.map(str::to_owned),
+         edge:  accent,
+      }),
+   )
    .or_else(|_| {
-      let fallback = Node::create(Hook::Dialog.into(), &Component::Column(stack(Space::Sm)))?;
+      let fallback = Node::new(Hook::Dialog.into(), &view::Part::Column(stack(Gap::Small)))?;
       if let Some(title) = title {
-         line(&fallback, title.to_owned(), TextStyle::Heading, accent)?;
+         line(&fallback, title.to_owned(), Lettering::Title, accent)?;
       }
-      Ok::<Node, UiError>(fallback)
+      Ok::<Node, Trouble>(fallback)
    })?;
-   root.insert(&made, None);
+   root.put(&made, None);
    Ok(made)
 }
 
-fn stat(root: &Node, label: &str, value: String, hint: Option<String>, accent: Option<u32>) -> Result<(), UiError> {
-   match Node::create_stat(Hook::Dialog.into(), &Stat {
-      label: label.to_owned(),
-      value: value.clone(),
-      hint: hint.clone(),
-      accent,
-   }) {
-      Ok(tile) => root.insert(&tile, None),
+fn stat(
+   root: &Node,
+   label: &str,
+   value: String,
+   hint: Option<String>,
+   accent: Option<u32>,
+) -> Result<(), Trouble> {
+   match Node::new(
+      Hook::Dialog.into(),
+      &view::Part::Stat(Stat {
+         label: label.to_owned(),
+         value: value.clone(),
+         hint:  hint.clone(),
+         color: accent,
+      }),
+   ) {
+      Ok(tile) => root.put(&tile, None),
       Err(_) => {
-         let fallback = Node::create(Hook::Dialog.into(), &Component::Column(stack(Space::Xs)))?;
-         line(&fallback, label.to_owned(), TextStyle::Label, None)?;
-         line(&fallback, value, TextStyle::Heading, accent)?;
+         let fallback = Node::new(Hook::Dialog.into(), &view::Part::Column(stack(Gap::Tiny)))?;
+         line(&fallback, label.to_owned(), Lettering::Label, None)?;
+         line(&fallback, value, Lettering::Title, accent)?;
          if let Some(hint) = hint {
-            line(&fallback, hint, TextStyle::Muted, None)?;
+            line(&fallback, hint, Lettering::Quiet, None)?;
          }
-         root.insert(&fallback, None);
+         root.put(&fallback, None);
       },
    }
    Ok(())
 }
 
-fn badge(root: &Node, value: &str, color: u32) -> Result<(), UiError> {
-   let made = Node::create_badge(Hook::Dialog.into(), &Badge {
-      text:  value.to_owned(),
-      color: Some(color),
-   })
-   .or_else(|_| {
-      Node::create(Hook::Dialog.into(), &Component::Text(Text {
-         value: value.to_owned(),
-         style: TextStyle::Label,
+fn badge(root: &Node, value: &str, color: u32) -> Result<(), Trouble> {
+   let made = Node::new(
+      Hook::Dialog.into(),
+      &view::Part::Badge(Badge {
+         text:  value.to_owned(),
          color: Some(color),
-      }))
+      }),
+   )
+   .or_else(|_| {
+      Node::new(
+         Hook::Dialog.into(),
+         &view::Part::Words(Words {
+            text:      value.to_owned(),
+            lettering: Lettering::Label,
+            color:     Some(color),
+         }),
+      )
    })?;
-   root.insert(&made, None);
+   root.put(&made, None);
    Ok(())
 }
 
-fn divider(root: &Node) -> Result<(), UiError> {
-   let made = Node::create(Hook::Dialog.into(), &Component::Divider)?;
-   root.insert(&made, None);
+fn divider(root: &Node) -> Result<(), Trouble> {
+   let made = Node::new(Hook::Dialog.into(), &view::Part::Line)?;
+   root.put(&made, None);
    Ok(())
 }
 
@@ -1715,8 +1836,8 @@ fn tone_accent(notes: &[Note]) -> u32 {
    }
 }
 
-fn open_why(id: u64, report: &Report) -> Result<(), UiError> {
-   let root = Node::create(Hook::Dialog.into(), &Component::Column(stack(Space::Md)))?;
+fn open_why(id: u64, report: &Report) -> Result<(), Trouble> {
+   let root = Node::new(Hook::Dialog.into(), &view::Part::Column(stack(Gap::Medium)))?;
    if let Some(scam) = &report.scam {
       let (title, accent) = if scam.level == Level::High {
          ("Likely scam", RED)
@@ -1728,11 +1849,16 @@ fn open_why(id: u64, report: &Report) -> Result<(), UiError> {
          if index > 0 {
             divider(&section)?;
          }
-         let entry = Node::create(Hook::Dialog.into(), &Component::Row(flow(Space::Sm)))?;
+         let entry = Node::new(Hook::Dialog.into(), &view::Part::Row(flow(Gap::Small)))?;
          let (word, color) = severity_badge(finding.severity);
          badge(&entry, word, color)?;
-         line(&entry, finding.text.clone(), TextStyle::Body, severity_color(finding.severity))?;
-         section.insert(&entry, None);
+         line(
+            &entry,
+            finding.text.clone(),
+            Lettering::Normal,
+            severity_color(finding.severity),
+         )?;
+         section.put(&entry, None);
       }
    }
    for (title, notes) in [("Invites", &report.invites), ("Files", &report.files)] {
@@ -1744,15 +1870,23 @@ fn open_why(id: u64, report: &Report) -> Result<(), UiError> {
          if index > 0 {
             divider(&section)?;
          }
-         line(&section, note.text.trim_start().to_owned(), TextStyle::Body, note.tone.color())?;
+         line(
+            &section,
+            note.text.trim_start().to_owned(),
+            Lettering::Normal,
+            note.tone.color(),
+         )?;
       }
    }
    let tip = card(&root, Some("Stay safe"), Some(BLUE))?;
-   line(&tip, SAFETY_TIP.to_owned(), TextStyle::Muted, None)?;
-   let footer = Node::create(Hook::Dialog.into(), &Component::Row(stack(Space::Sm)))?;
-   footer.insert(&button(Hook::NotScam, "Not a scam", ButtonStyle::Secondary)?, None);
-   footer.insert(&button(Hook::Close, "Close", ButtonStyle::Primary)?, None);
-   let mounted = open_dialog(
+   line(&tip, SAFETY_TIP.to_owned(), Lettering::Quiet, None)?;
+   let footer = Node::new(Hook::Dialog.into(), &view::Part::Row(stack(Gap::Small)))?;
+   footer.put(
+      &button(Hook::NotScam, "Not a scam", ButtonLook::Second)?,
+      None,
+   );
+   footer.put(&button(Hook::Close, "Close", ButtonLook::Main)?, None);
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    "Why Shield flagged this".to_owned(),
          subtitle: Some(format!("Message from {}", report.author)),
@@ -1766,7 +1900,7 @@ fn open_why(id: u64, report: &Report) -> Result<(), UiError> {
 }
 
 fn age_of(at: u64) -> String {
-   let minutes = (now().saturating_sub(at) / 60_000).max(1);
+   let minutes = (app::clock().saturating_sub(at) / 60_000).max(1);
    if minutes < 60 {
       format!("{minutes} min ago")
    } else {
@@ -1775,19 +1909,25 @@ fn age_of(at: u64) -> String {
 }
 
 fn clock_of(at: u64) -> String {
-   let offset = i64::from(velacord::plugin::host::local_offset(at).unwrap_or(0));
+   let offset = i64::from(app::utc_offset(at).unwrap_or(0));
    let local = i64::try_from(at / 1000).unwrap_or(0).saturating_add(offset);
-   let today = i64::try_from(now() / 1000).unwrap_or(0).saturating_add(offset);
+   let today = i64::try_from(app::clock() / 1000)
+      .unwrap_or(0)
+      .saturating_add(offset);
    if local.div_euclid(86_400) == today.div_euclid(86_400) {
       let seconds = local.rem_euclid(86_400);
       format!("{:02}:{:02}", seconds / 3600, seconds / 60 % 60)
    } else {
       let ago = (today.div_euclid(86_400) - local.div_euclid(86_400)).max(1);
-      if ago == 1 { "yesterday".to_owned() } else { format!("{ago} days ago") }
+      if ago == 1 {
+         "yesterday".to_owned()
+      } else {
+         format!("{ago} days ago")
+      }
    }
 }
 
-fn open_center() -> Result<(), UiError> {
+fn open_center() -> Result<(), Trouble> {
    let (count, fetched_at, checked, warned, recent) = STATE.with_borrow(|state| {
       (
          state.scam_list.len(),
@@ -1798,8 +1938,12 @@ fn open_center() -> Result<(), UiError> {
       )
    });
    let options = Options::load();
-   let root = Node::create(Hook::Dialog.into(), &Component::Column(stack(Space::Md)))?;
-   let status = card(&root, Some("\u{1F6E1}\u{FE0F} Protection active"), Some(GREEN))?;
+   let root = Node::new(Hook::Dialog.into(), &view::Part::Column(stack(Gap::Medium)))?;
+   let status = card(
+      &root,
+      Some("\u{1F6E1}\u{FE0F} Protection active"),
+      Some(GREEN),
+   )?;
    line(
       &status,
       format!(
@@ -1811,7 +1955,7 @@ fn open_center() -> Result<(), UiError> {
             "In DMs only."
          }
       ),
-      TextStyle::Muted,
+      Lettering::Quiet,
       None,
    )?;
    line(
@@ -1821,13 +1965,22 @@ fn open_center() -> Result<(), UiError> {
       } else if count == 0 {
          "Scam list not loaded yet.".to_owned()
       } else {
-         format!("Scam list: {count} domains, updated {}.", age_of(fetched_at))
+         format!(
+            "Scam list: {count} domains, updated {}.",
+            age_of(fetched_at)
+         )
       },
-      TextStyle::Body,
+      Lettering::Normal,
       None,
    )?;
-   let tiles = Node::create(Hook::Dialog.into(), &Component::Row(flow(Space::Sm)))?;
-   stat(&tiles, "\u{1F4AC} Messages checked", checked.to_string(), None, None)?;
+   let tiles = Node::new(Hook::Dialog.into(), &view::Part::Row(flow(Gap::Small)))?;
+   stat(
+      &tiles,
+      "\u{1F4AC} Messages checked",
+      checked.to_string(),
+      None,
+      None,
+   )?;
    stat(
       &tiles,
       "\u{26D4} Threats found",
@@ -1835,30 +1988,44 @@ fn open_center() -> Result<(), UiError> {
       None,
       Some(if warned == 0 { GREEN } else { RED }),
    )?;
-   root.insert(&tiles, None);
-   line(&root, "Found".to_owned(), TextStyle::Heading, None)?;
+   root.put(&tiles, None);
+   line(&root, "Found".to_owned(), Lettering::Title, None)?;
    if recent.is_empty() {
-      line(&root, "Nothing dangerous found yet.".to_owned(), TextStyle::Muted, None)?;
+      line(
+         &root,
+         "Nothing dangerous found yet.".to_owned(),
+         Lettering::Quiet,
+         None,
+      )?;
    }
-   let list = Node::create(Hook::Dialog.into(), &Component::Column(stack(Space::Sm)))?;
+   let list = Node::new(Hook::Dialog.into(), &view::Part::Column(stack(Gap::Small)))?;
    for (at, entry) in recent {
-      let row = Node::create(Hook::Dialog.into(), &Component::Row(Stack {
-         gap:   Space::Md,
-         align: Align::Start,
-         wrap:  false,
-      }))?;
-      line(&row, clock_of(at), TextStyle::Muted, None)?;
-      line(&row, entry, TextStyle::Body, None)?;
-      list.insert(&row, None);
+      let row = Node::new(
+         Hook::Dialog.into(),
+         &view::Part::Row(Stack {
+            gap:   Gap::Medium,
+            align: Align::Start,
+            wraps: false,
+         }),
+      )?;
+      line(&row, clock_of(at), Lettering::Quiet, None)?;
+      line(&row, entry, Lettering::Normal, None)?;
+      list.put(&row, None);
    }
-   root.insert(&list, None);
-   let footer = Node::create(Hook::Dialog.into(), &Component::Row(stack(Space::Sm)))?;
+   root.put(&list, None);
+   let footer = Node::new(Hook::Dialog.into(), &view::Part::Row(stack(Gap::Small)))?;
    if checked > 0 || warned > 0 || STATE.with_borrow(|state| !state.recent.is_empty()) {
-      footer.insert(&button(Hook::ClearLog, "Clear log", ButtonStyle::Secondary)?, None);
+      footer.put(
+         &button(Hook::ClearLog, "Clear log", ButtonLook::Second)?,
+         None,
+      );
    }
-   footer.insert(&button(Hook::UpdateList, "Update now", ButtonStyle::Secondary)?, None);
-   footer.insert(&button(Hook::Close, "Close", ButtonStyle::Primary)?, None);
-   let mounted = open_dialog(
+   footer.put(
+      &button(Hook::UpdateList, "Update now", ButtonLook::Second)?,
+      None,
+   );
+   footer.put(&button(Hook::Close, "Close", ButtonLook::Main)?, None);
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    "Shield".to_owned(),
          subtitle: Some("Protection center".to_owned()),
@@ -1871,8 +2038,8 @@ fn open_center() -> Result<(), UiError> {
    Ok(())
 }
 
-async fn check_friend_request(payload: &Payload) {
-   let Some(relationship) = RawRelationship::from_json(payload.json()) else {
+async fn check_friend_request(payload: &Heard) {
+   let Some(relationship) = RawRelationship::from_tree(payload) else {
       return;
    };
    STATE.with_borrow_mut(|state| state.friends.loaded_at = 0);
@@ -1884,8 +2051,14 @@ async fn check_friend_request(payload: &Payload) {
       return;
    };
    refresh_caches().await;
-   let username = user.as_ref().and_then(|user| user.username.clone()).unwrap_or_default();
-   let display_name = user.as_ref().and_then(|user| user.global_name.clone()).unwrap_or_default();
+   let username = user
+      .as_ref()
+      .and_then(|user| user.username.clone())
+      .unwrap_or_default();
+   let display_name = user
+      .as_ref()
+      .and_then(|user| user.global_name.clone())
+      .unwrap_or_default();
    let mutual = mutual_servers(id).await;
    let findings = STATE.with_borrow(|state| {
       friend_request_risk(&FriendRequest {
@@ -1918,13 +2091,20 @@ async fn check_friend_request(payload: &Payload) {
    } else {
       "⚠️"
    };
-   let body = findings.iter().map(|finding| finding.text.as_str()).collect::<Vec<_>>().join(" ");
+   let body = findings
+      .iter()
+      .map(|finding| finding.text.as_str())
+      .collect::<Vec<_>>()
+      .join(" ");
    remember(format!("Friend request from {name}: {}", worst.text));
-   notify(&format!("{icon} Suspicious friend request from {name}"), Some(&body), false);
+   screen::notify(&screen::Note::new(
+      &format!("{icon} Suspicious friend request from {name}"),
+      &body,
+   ));
 }
 
-async fn on_message_create(payload: &Payload) {
-   let Some(seen) = payload.message().as_ref().and_then(seen_from) else {
+async fn on_message_create(payload: &Heard) {
+   let Some(seen) = payload.message().and_then(seen_from) else {
       return;
    };
    if !seen.bot {
@@ -1943,19 +2123,20 @@ async fn on_message_create(payload: &Payload) {
    scan(&seen, true).await;
 }
 
-async fn on_message_update(payload: &Payload) {
-   let Some(id) = payload.id() else {
+async fn on_message_update(payload: &Heard) {
+   let Some(id) = payload.id("id") else {
       return;
    };
    if !STATE.with_borrow(|state| state.reports.contains_key(&id)) {
       return;
    }
-   sleep(400).await;
-   let message = match find_message(id).await {
-      Some(message) => Some(message),
-      None => payload.message(),
-   };
-   if let Some(seen) = message.as_ref().and_then(seen_from) {
+   app::sleep(400).await;
+   let found = past::message(id).await;
+   if let Some(seen) = found
+      .as_ref()
+      .or_else(|| payload.message())
+      .and_then(seen_from)
+   {
       scan(&seen, false).await;
    }
 }
@@ -1964,67 +2145,62 @@ struct Shield;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, discord_read, http, messages],
    description: "Looks for warning signs in DMs and servers: disguised programs, macros and hidden programs in documents and ZIPs, IP loggers, scam sites, lookalike links, scam messages and fake invites. It does not scan for known viruses, so keep your own antivirus. Nothing is run or uploaded.",
    warning: "Downloads files from your chats by itself to check them, even in chats you haven't opened. They come from Discord. Also looks up invites at Discord and gets a list of scam sites from phish.sinking.yachts every 12 hours. Your messages, links and files are not sent there",
    version: "1.1.9",
    author: "Velacord",
 )]
 impl Plugin for Shield {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       define_settings();
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let subscriptions = vec![
-         subscribe(Hook::MessageCreate.into(), GatewayEvent::MessageCreate.name(), all)?,
-         subscribe(Hook::MessageUpdate.into(), GatewayEvent::MessageUpdate.name(), all)?,
-         subscribe(Hook::RelationshipAdd.into(), GatewayEvent::RelationshipAdd.name(), all)?,
-         subscribe(
-            Hook::RelationshipChange.into(),
-            GatewayEvent::RelationshipUpdate.name(),
+         events::listen(Hook::MessageCreate, events::Event::MessageCreate, all)?,
+         events::listen(Hook::MessageUpdate, events::Event::MessageUpdate, all)?,
+         events::listen(Hook::RelationshipAdd, events::Event::RelationshipAdd, all)?,
+         events::listen(
+            Hook::RelationshipChange,
+            events::Event::RelationshipUpdate,
             all,
          )?,
-         subscribe(
-            Hook::RelationshipChange.into(),
-            GatewayEvent::RelationshipRemove.name(),
+         events::listen(
+            Hook::RelationshipChange,
+            events::Event::RelationshipRemove,
             all,
          )?,
       ];
-      let content = Decoration::MessageContent.name();
+      let content = Place::MessageContent.name();
       let decorators = vec![
-         decorate(Hook::Scam.into(), content, 5)?,
-         decorate(Hook::Invites.into(), content, 4)?,
-         decorate(Hook::Files.into(), content, 3)?,
+         marks::add(Hook::Scam, content, 5)?,
+         marks::add(Hook::Invites, content, 4)?,
+         marks::add(Hook::Files, content, 3)?,
       ];
       DECORATORS.set(decorators);
-      let action = add_message_action(Hook::Why.into(), &MessageAction {
-         row:         Choice {
+      let action = menus::add(Hook::Why, Menu::Message, &Row {
+         face:       Choice {
             label:  "Why is this flagged?".to_owned(),
-            icon:   Some(Icon::Mana("Shield".to_owned())),
+            icon:   Some(Icon::Named("Shield".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       })
       .ok();
       HELD.set(Some(Held {
          _subscriptions: subscriptions,
          _action:        action,
-         _send:          hook_send(Hook::Send.into()),
+         _send:          typing::follow(Hook::Send, Moment::Send)?,
       }));
-      defer(Hook::ListLoop.into(), 0);
+      app::later(Hook::ListLoop, 0);
       Ok(())
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       match tag {
          Hook::ListLoop => scam_list_loop().await,
          Hook::Lookup => {
-            let seen = find_message(id).await.as_ref().and_then(seen_from);
+            let seen = past::message(id).await.as_ref().and_then(seen_from);
             match seen {
                Some(seen) => scan(&seen, false).await,
                None => store(id, Report::default()),
@@ -2034,7 +2210,7 @@ impl Plugin for Shield {
       }
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       match tag {
          Hook::MessageCreate => on_message_create(payload).await,
          Hook::MessageUpdate => on_message_update(payload).await,
@@ -2046,14 +2222,14 @@ impl Plugin for Shield {
       }
    }
 
-   fn render(tag: Hook, id: u64) -> Option<Rendered> {
+   fn draw(tag: Hook, id: u64) -> Option<Drawing> {
       let report = STATE.with_borrow_mut(|state| {
          if state.dismissed.contains(&id) {
             return None;
          }
          let report = state.reports.get(&id).cloned();
          if report.is_none() && state.asked.insert(id) {
-            defer(Hook::Lookup.into(), id);
+            app::later(Hook::Lookup, id);
          }
          report
       })?;
@@ -2065,8 +2241,8 @@ impl Plugin for Shield {
       }
    }
 
-   fn action_visible(_tag: Hook, message: &Message) -> bool {
-      let Some(id) = message.id() else {
+   fn message_fits(_tag: Hook, message: &Message) -> bool {
+      let Some(id) = message.id("id") else {
          return false;
       };
       STATE.with_borrow(|state| {
@@ -2074,9 +2250,9 @@ impl Plugin for Shield {
       })
    }
 
-   async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
-      let Some(id) = message.id() else {
-         toast("Couldn't read this message. Please try again.");
+   async fn message_chosen(_tag: Hook, _child: Option<u32>, message: &Message) {
+      let Some(id) = message.id("id") else {
+         screen::toast("Couldn't read this message. Please try again.");
          return;
       };
       if !STATE.with_borrow(|state| state.reports.contains_key(&id))
@@ -2085,26 +2261,26 @@ impl Plugin for Shield {
          scan(&seen, false).await;
       }
       let Some(report) = STATE.with_borrow(|state| state.reports.get(&id).cloned()) else {
-         toast("Shield hasn't checked this message yet. Please try again in a moment.");
+         screen::toast("Shield hasn't checked this message yet. Please try again in a moment.");
          return;
       };
       if !report.flagged() {
-         toast("Shield found nothing wrong with this message");
+         screen::toast("Shield found nothing wrong with this message");
          return;
       }
       DIALOG.take();
       if let Err(err) = open_why(id, &report) {
          log(&format!("opening the details: {}", err.name()));
-         toast("Couldn't open the details. Please try again.");
+         screen::toast("Couldn't open the details. Please try again.");
       }
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: Place) {
+   async fn touched(tag: Hook, event: Touch, _place: Spot) {
       match (tag, event) {
-         (Hook::Dialog, Event::Dismissed) | (Hook::Close, Event::Press) => {
+         (Hook::Dialog, Touch::Closed) | (Hook::Close, Touch::Pressed) => {
             DIALOG.take();
          },
-         (Hook::NotScam, Event::Press) => {
+         (Hook::NotScam, Touch::Pressed) => {
             let id = DIALOG.take().and_then(|(_, id)| id);
             if let Some(id) = id {
                STATE.with_borrow_mut(|state| {
@@ -2112,13 +2288,13 @@ impl Plugin for Shield {
                });
                redraw(Some(id));
             }
-            toast("Marked as not a scam");
+            screen::toast("Marked as not a scam");
          },
-         (Hook::UpdateList, Event::Press) => {
+         (Hook::UpdateList, Touch::Pressed) => {
             DIALOG.take();
             update_list_now().await;
          },
-         (Hook::ClearLog, Event::Press) => {
+         (Hook::ClearLog, Touch::Pressed) => {
             STATE.with_borrow_mut(|state| {
                state.checked = 0;
                state.warned = 0;
@@ -2133,7 +2309,7 @@ impl Plugin for Shield {
       }
    }
 
-   async fn account_switched(_user: u64) {
+   async fn account(_user: u64) {
       STATE.with_borrow_mut(|state| {
          state.forget_reports();
          state.friends = Friends::default();
@@ -2143,7 +2319,7 @@ impl Plugin for Shield {
       redraw(None);
    }
 
-   async fn setting_changed(key: String, _value: SettingValue) {
+   async fn changed(key: String, _value: options::Value) {
       if key == SCAM_LIST && Options::load().scam_list {
          update_list_now().await;
          return;
@@ -2152,28 +2328,28 @@ impl Plugin for Shield {
       redraw(None);
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == UPDATE_LIST {
          update_list_now().await;
       } else if key == OPEN_CENTER {
          DIALOG.take();
          if let Err(err) = open_center() {
             log(&format!("opening the protection center: {}", err.name()));
-            toast("Couldn't open the protection center. Please try again.");
+            screen::toast("Couldn't open the protection center. Please try again.");
          }
       }
    }
 
-   fn send(_tag: Hook, text: String, _place: Place) -> SendVerdict {
+   fn before_send(_tag: Hook, text: String, _place: Spot) -> Verdict {
       if !Options::load().token_guard {
-         return SendVerdict::Keep;
+         return Verdict::Keep;
       }
       let mine = me();
       if mine == 0 || !contains_own_token(&text, &mine.to_string()) {
-         return SendVerdict::Keep;
+         return Verdict::Keep;
       }
       remember("You tried to send your login token: Shield held the message back".to_owned());
-      toast("Message not sent: it contains your login token. Never share it with anyone.");
-      SendVerdict::Drop
+      screen::toast("Message not sent: it contains your login token. Never share it with anyone.");
+      Verdict::Drop
    }
 }

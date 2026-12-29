@@ -1,3 +1,23 @@
+use velacord_sdk::{
+   Trouble,
+   screen::{
+      self,
+      Dialog,
+      DialogSize,
+      Shown,
+   },
+   view::{
+      Align,
+      ButtonLook,
+      Gap,
+      InputLook,
+      Lettering,
+      Node,
+      Part,
+      Words,
+   },
+};
+
 use crate::{
    library::{
       Library,
@@ -16,21 +36,6 @@ use crate::{
       picture,
       text,
    },
-   velacord::plugin::ui::{
-      Align,
-      ButtonStyle,
-      Component,
-      Dialog,
-      DialogSize,
-      InputStyle,
-      Mounted,
-      Node,
-      Space,
-      Text,
-      TextStyle,
-      UiError,
-      open_dialog,
-   },
 };
 
 pub const WINDOW: u32 = 1;
@@ -41,7 +46,7 @@ const TALLEST_PICTURE: u32 = 180;
 const WARNING_COLOR: u32 = 0x00F2_5F5C;
 
 pub struct Naming {
-   _mounted:       Mounted,
+   _mounted:       Shown,
    _root:          Node,
    hint:           Node,
    save:           Node,
@@ -69,20 +74,24 @@ fn judge(typed: &str, old_name: Option<&str>, library: &Library) -> Verdict {
    }
 }
 
-fn hint(verdict: &Verdict) -> Component {
-   Component::Text(Text {
-      value: verdict.line.clone(),
-      style: TextStyle::Muted,
-      color: (!verdict.fits).then_some(WARNING_COLOR),
+fn hint(verdict: &Verdict) -> Part {
+   Part::Words(Words {
+      text:      verdict.line.clone(),
+      lettering: Lettering::Quiet,
+      color:     (!verdict.fits).then_some(WARNING_COLOR),
    })
 }
 
-fn save_button(verdict: &Verdict) -> Component {
-   button("Save", ButtonStyle::Primary, !verdict.fits)
+fn save_button(verdict: &Verdict) -> Part {
+   button("Save", ButtonLook::Main, !verdict.fits)
 }
 
 impl Naming {
-   pub fn open(gif: NamedGif, library: &Library, library_at: Option<String>) -> Result<Self, UiError> {
+   pub fn open(
+      gif: NamedGif,
+      library: &Library,
+      library_at: Option<String>,
+   ) -> Result<Self, Trouble> {
       let gif = if gif.name.is_empty() {
          library.with_link(&gif.url).cloned().unwrap_or(gif)
       } else {
@@ -92,22 +101,23 @@ impl Naming {
       let typed = old_name.clone().unwrap_or_else(|| suggested(&gif.url));
       let verdict = judge(&typed, old_name.as_deref(), library);
 
-      let root = column(WINDOW, Space::Md, Align::Stretch)?;
+      let root = column(WINDOW, Gap::Medium, Align::Stretch)?;
       if let Some(preview) = picture(&gif, WIDEST_PICTURE, TALLEST_PICTURE)? {
-         let middle = column(crate::parts::PLAIN, Space::None, Align::Center)?;
-         middle.insert(&preview, None);
-         root.insert(&middle, None);
+         let middle = column(crate::parts::PLAIN, Gap::None, Align::Middle)?;
+         middle.put(&preview, None);
+         root.put(&middle, None);
       }
-      root.insert(&text("Name", TextStyle::Label)?, None);
+      root.put(&text("Name", Lettering::Label)?, None);
       let placeholder = format!("Up to {LONGEST} letters, digits, _ or -");
-      root.insert(&field(NAME, &typed, &placeholder, InputStyle::Plain)?, None);
-      let hint = Node::create(crate::parts::PLAIN, &hint(&verdict))?;
-      root.insert(&hint, None);
-      let save = Node::create(SAVE, &save_button(&verdict))?;
-      let title = old_name
-         .as_ref()
-         .map_or_else(|| "Name this GIF".to_owned(), |name| format!("Rename :{name}:"));
-      let mounted = open_dialog(
+      root.put(&field(NAME, &typed, &placeholder, InputLook::Normal)?, None);
+      let hint = Node::new(crate::parts::PLAIN, &hint(&verdict))?;
+      root.put(&hint, None);
+      let save = Node::new(SAVE, &save_button(&verdict))?;
+      let title = old_name.as_ref().map_or_else(
+         || "Name this GIF".to_owned(),
+         |name| format!("Rename :{name}:"),
+      );
+      let mounted = screen::open_dialog(
          &Dialog {
             title,
             subtitle: None,
@@ -128,11 +138,11 @@ impl Naming {
       })
    }
 
-   pub fn type_name(&mut self, typed: String, library: &Library) -> Result<(), UiError> {
+   pub fn type_name(&mut self, typed: String, library: &Library) -> Result<(), Trouble> {
       let verdict = judge(&typed, self.old_name.as_deref(), library);
       self.typed = typed;
-      self.hint.update(&hint(&verdict))?;
-      self.save.update(&save_button(&verdict))
+      self.hint.change(&hint(&verdict))?;
+      self.save.change(&save_button(&verdict))
    }
 
    pub fn save(&self, library: &mut Library) -> Result<String, String> {

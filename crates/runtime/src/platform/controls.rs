@@ -6,7 +6,7 @@ use serde::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum IconSpec {
+pub enum IconChoice {
    Mana(String),
    Svg(String),
    Url(String),
@@ -24,7 +24,7 @@ pub enum ButtonStyle {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum MountSlot {
+pub enum ButtonSpot {
    AccountActions,
    ComposerActions,
    GifPicker,
@@ -33,8 +33,8 @@ pub enum MountSlot {
 }
 
 #[derive(Clone, Debug)]
-pub struct ButtonSpec {
-   pub icon:     Option<IconSpec>,
+pub struct ButtonParts {
+   pub icon:     Option<IconChoice>,
    pub label:    String,
    pub style:    ButtonStyle,
    pub menu:     Vec<MenuEntry>,
@@ -50,13 +50,13 @@ pub struct MenuEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChoiceSpec {
-   pub icon:   Option<IconSpec>,
+pub struct RowLook {
+   pub icon:   Option<IconChoice>,
    pub label:  String,
    pub danger: bool,
 }
 
-impl ChoiceSpec {
+impl RowLook {
    #[must_use]
    pub fn new(label: &str, danger: bool) -> Self {
       let label = label.to_owned();
@@ -80,7 +80,7 @@ pub struct PanelSpec {
 #[derive(Clone, Debug)]
 pub struct PanelButtonSpec {
    pub id:     u64,
-   pub icon:   Option<IconSpec>,
+   pub icon:   Option<IconChoice>,
    pub label:  String,
    pub active: bool,
 }

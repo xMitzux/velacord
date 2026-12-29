@@ -16,7 +16,6 @@ pub fn aliases() {
    alias("x86_desktop", intel && desktop);
    alias("arm64_desktop", arm && desktop);
    alias("inline_hooks", (intel || arm) && desktop);
-   alias("desktop_locators", intel || arm && desktop || system == "macos");
 }
 
 fn alias(name: &str, applies: bool) {

@@ -7,34 +7,25 @@ use std::{
    collections::HashSet,
 };
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   rewrite_handler::Verdict,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      register,
+      Form,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::current_user,
-   log::{
-      Level,
-      write,
-   },
-   rewrite::intercept,
-   settings::{
+   options::{
+      self,
       IdKind,
-      Value as SettingValue,
-      define,
    },
-   storage,
-   types::Place,
+   store,
 };
 
 const MESSAGES: u32 = 1;
@@ -52,7 +43,7 @@ struct Options {
 
 #[derive(Default)]
 struct State {
-   hooks:    Vec<Subscription>,
+   hooks:    Vec<Listener>,
    command:  Option<Command>,
    options:  Options,
    friends:  HashSet<u64>,
@@ -83,8 +74,8 @@ async fn load_friends() {
    }
 }
 
-fn should_silence(payload: &Payload) -> bool {
-   let Some(me) = current_user() else {
+fn should_silence(payload: &Heard) -> bool {
+   let Some(me) = app::me() else {
       return false;
    };
    let Some(author) = payload.author() else {
@@ -93,7 +84,7 @@ fn should_silence(payload: &Payload) -> bool {
    if author == me || notice::already_silent(payload) {
       return false;
    }
-   let json = payload.json();
+   let json = payload;
    STATE.with_borrow(|state| {
       if state.paused || !state.loaded || state.friends.contains(&author) {
          return false;
@@ -115,42 +106,58 @@ fn should_silence(payload: &Payload) -> bool {
 struct FriendsOnlyPings;
 
 #[velacord_sdk::plugin(
-   grants: [rewrite],
    description: "Only your friends can notify you: mentions, replies and messages from everyone else still arrive, just without a sound or popup, switched with /friendsonly",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for FriendsOnlyPings {
-   async fn init() -> Result<(), String> {
-      define(&[
+   async fn start() -> Result<(), String> {
+      options::show(&[
          opts::switch(
             "dms",
             "Also direct messages",
             "Direct messages and group chats from people who aren't your friends stay quiet too",
             true,
          ),
-         opts::switch("bots", "Let bots through", "Bots and webhooks can still notify you", false),
-         opts::text("people", "People who still notify you", "People who aren't your friends but may still notify you", ""),
-         opts::text("servers", "Servers that still notify you", "In these servers everyone can still notify you", ""),
+         opts::switch(
+            "bots",
+            "Let bots through",
+            "Bots and webhooks can still notify you",
+            false,
+         ),
+         opts::text(
+            "people",
+            "People who still notify you",
+            "People who aren't your friends but may still notify you",
+            "",
+         ),
+         opts::text(
+            "servers",
+            "Servers that still notify you",
+            "In these servers everyone can still notify you",
+            "",
+         ),
       ]);
-      opts::id_lists(&[("people", IdKind::Users), ("servers", IdKind::Servers)]);
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let mut hooks = vec![intercept(MESSAGES, "MESSAGE_CREATE", all)?];
+      opts::id_lists(&[("people", IdKind::People), ("servers", IdKind::Servers)]);
+      let all = Only::ALL;
+      let mut hooks = vec![events::listen_first(MESSAGES, "MESSAGE_CREATE", all)?];
       for event in ["RELATIONSHIP_ADD", "RELATIONSHIP_REMOVE"] {
-         match subscribe(FRIENDS, event, all) {
+         match events::listen(FRIENDS, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("no {event}: {err:?}")),
+            Err(err) => app::note(&format!("no {event}: {err:?}")),
          }
       }
-      let command = register(COMMAND, "friendsonly", "Pause or resume friends-only notifications", None)
-         .inspect_err(|err| write(Level::Info, &format!("no /friendsonly: {err:?}")))
-         .ok();
-      let paused = storage::get(PAUSED_KEY).is_some_and(|text| text == "true");
+      let command = commands::add(
+         COMMAND,
+         "friendsonly",
+         "Pause or resume friends-only notifications",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("no /friendsonly: {err:?}")))
+      .ok();
+      let paused = store::read(PAUSED_KEY).is_some_and(|text| text == "true");
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.command = command;
@@ -161,37 +168,37 @@ impl Plugin for FriendsOnlyPings {
       Ok(())
    }
 
-   fn rewrite(tag: u32, payload: &Payload) -> Verdict {
+   fn passes(tag: u32, payload: &Heard) -> bool {
       if tag == MESSAGES && should_silence(payload) && notice::silence(payload) {
-         let pinged = current_user().is_some_and(|me| notice::classify(&payload.json(), me).notifies());
+         let pinged = app::me().is_some_and(|me| notice::classify(payload, me).notifies());
          if pinged {
             STATE.with_borrow_mut(|state| state.silenced += 1);
          }
       }
-      Verdict::Keep
+      true
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(_tag: u32, payload: &Heard) {
+      let json = payload;
       let Some(user) = cache::id(&json, "id") else {
          return;
       };
-      let friend = json.get("type").and_then(|kind| kind.integer()) == Some(cache::FRIEND);
+      let friend = json.whole("type") == Some(cache::FRIEND);
       STATE.with_borrow_mut(|state| {
-         if payload.event() == "RELATIONSHIP_ADD" && friend {
+         if payload.name.clone() == "RELATIONSHIP_ADD" && friend {
             state.friends.insert(user);
-         } else if payload.event() == "RELATIONSHIP_REMOVE" {
+         } else if payload.name.clone() == "RELATIONSHIP_REMOVE" {
             state.friends.remove(&user);
          }
       });
    }
 
-   async fn account_switched(_user: u64) {
+   async fn account(_user: u64) {
       STATE.with_borrow_mut(|state| state.loaded = false);
       load_friends().await;
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       let (paused, silenced) = STATE.with_borrow_mut(|state| {
          state.paused = !state.paused;
          let silenced = state.silenced;
@@ -200,10 +207,10 @@ impl Plugin for FriendsOnlyPings {
          }
          (state.paused, silenced)
       });
-      if let Err(err) = storage::set(PAUSED_KEY, if paused { "true" } else { "false" }) {
-         write(Level::Warn, &format!("saving the pause: {}", err.name()));
+      if let Err(err) = store::write(PAUSED_KEY, if paused { "true" } else { "false" }) {
+         app::warn(&format!("saving the pause: {}", err.name()));
       }
-      Outcome::Reply(if paused {
+      commands::Answer::Reply(if paused {
          format!(
             "Friends-only notifications are paused, everyone can notify you again. {} stayed quiet while it was on.",
             cache::plural(silenced, "message", "messages")
@@ -213,7 +220,7 @@ impl Plugin for FriendsOnlyPings {
       })
    }
 
-   async fn setting_changed(_key: String, _value: SettingValue) {
+   async fn changed(_key: String, _value: options::Value) {
       STATE.with_borrow_mut(|state| state.options = load_options());
    }
 }

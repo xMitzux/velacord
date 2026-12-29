@@ -1,37 +1,36 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::current_user,
-   http::{
-      Method,
-      Request,
-      fetch,
+   screen::{
+      self,
+      Note,
    },
-   log::{
-      Level,
-      write,
-   },
-   ui::notify,
+   web,
 };
-use velacord_sdk::Event;
 
 const MOST_BYTES: u64 = 25 * 1024 * 1024;
 const MOST_UNPACKED: usize = 2 * 1024 * 1024;
 const MOST_STREAMS: usize = 40;
-const OFFICE: &[&str] = &["docx", "xlsx", "pptx", "docm", "xlsm", "pptm", "dotx", "odt", "ods", "odp"];
+const OFFICE: &[&str] = &[
+   "docx", "xlsx", "pptx", "docm", "xlsm", "pptm", "dotx", "odt", "ods", "odp",
+];
 
 thread_local! {
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Option<usize> {
-   Some(usize::from(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?)))
+   Some(usize::from(u16::from_le_bytes(
+      bytes.get(at..at + 2)?.try_into().ok()?,
+   )))
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Option<usize> {
@@ -40,7 +39,9 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<usize> {
 
 fn zip_entry(bytes: &[u8], wanted: &str) -> Option<Vec<u8>> {
    let search_from = bytes.len().saturating_sub(65_557);
-   let end = (search_from..bytes.len().saturating_sub(21)).rev().find(|at| bytes[*at..].starts_with(b"PK\x05\x06"))?;
+   let end = (search_from..bytes.len().saturating_sub(21))
+      .rev()
+      .find(|at| bytes[*at..].starts_with(b"PK\x05\x06"))?;
    let count = u16_at(bytes, end + 10)?;
    let mut at = u32_at(bytes, end + 16)?;
    for _ in 0..count {
@@ -71,7 +72,12 @@ fn zip_entry(bytes: &[u8], wanted: &str) -> Option<Vec<u8>> {
 }
 
 fn unescape(text: &str) -> String {
-   text.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'")
+   text
+      .replace("&amp;", "&")
+      .replace("&lt;", "<")
+      .replace("&gt;", ">")
+      .replace("&quot;", "\"")
+      .replace("&apos;", "'")
 }
 
 fn tag_text(xml: &str, tag: &str) -> Option<String> {
@@ -88,7 +94,9 @@ fn tag_text(xml: &str, tag: &str) -> Option<String> {
 
 fn office_names(bytes: &[u8]) -> Vec<(&'static str, String)> {
    let mut found = Vec::new();
-   if let Some(core) = zip_entry(bytes, "docProps/core.xml").and_then(|xml| String::from_utf8(xml).ok()) {
+   if let Some(core) =
+      zip_entry(bytes, "docProps/core.xml").and_then(|xml| String::from_utf8(xml).ok())
+   {
       if let Some(name) = tag_text(&core, "dc:creator") {
          found.push(("author", name));
       }
@@ -96,7 +104,8 @@ fn office_names(bytes: &[u8]) -> Vec<(&'static str, String)> {
          found.push(("last edited by", name));
       }
    }
-   if let Some(app) = zip_entry(bytes, "docProps/app.xml").and_then(|xml| String::from_utf8(xml).ok())
+   if let Some(app) =
+      zip_entry(bytes, "docProps/app.xml").and_then(|xml| String::from_utf8(xml).ok())
       && let Some(name) = tag_text(&app, "Company")
    {
       found.push(("company", name));
@@ -146,9 +155,14 @@ fn pdf_string(text: &str, at: usize) -> Option<String> {
       return (!clean.is_empty() && clean.chars().any(char::is_alphabetic)).then_some(clean);
    }
    let hex = rest.strip_prefix('<')?.split('>').next()?;
-   let bytes = (0..hex.len() / 2).filter_map(|at| u8::from_str_radix(hex.get(at * 2..at * 2 + 2)?, 16).ok()).collect::<Vec<_>>();
+   let bytes = (0..hex.len() / 2)
+      .filter_map(|at| u8::from_str_radix(hex.get(at * 2..at * 2 + 2)?, 16).ok())
+      .collect::<Vec<_>>();
    let text = if bytes.starts_with(&[0xFE, 0xFF]) {
-      let units = bytes[2..].chunks(2).filter_map(|pair| Some(u16::from_be_bytes([*pair.first()?, *pair.get(1)?]))).collect::<Vec<_>>();
+      let units = bytes[2..]
+         .chunks(2)
+         .filter_map(|pair| Some(u16::from_be_bytes([*pair.first()?, *pair.get(1)?])))
+         .collect::<Vec<_>>();
       String::from_utf16_lossy(&units)
    } else {
       String::from_utf8_lossy(&bytes).into_owned()
@@ -163,7 +177,9 @@ fn pdf_scan(text: &str, found: &mut Vec<(&'static str, String)>) {
          found.push(("author", name));
       }
    }
-   if let Some(name) = tag_text(text, "dc:creator").and_then(|block| tag_text(&block, "rdf:li").or(Some(block))) {
+   if let Some(name) =
+      tag_text(text, "dc:creator").and_then(|block| tag_text(&block, "rdf:li").or(Some(block)))
+   {
       let clean = name.split('<').next().unwrap_or_default().trim().to_owned();
       if !clean.is_empty() {
          found.push(("author", clean));
@@ -189,12 +205,16 @@ fn pdf_names(bytes: &[u8]) -> Vec<(&'static str, String)> {
       } else if raw[start..].starts_with('\n') {
          start += 1;
       }
-      let end = raw[start..].find("endstream").map_or(raw.len(), |stop| start + stop);
+      let end = raw[start..]
+         .find("endstream")
+         .map_or(raw.len(), |stop| start + stop);
       from = end.max(start);
       let Some(chunk) = bytes.get(start..end.min(bytes.len())) else {
          break;
       };
-      if let Ok(open) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(chunk, MOST_UNPACKED) {
+      if let Ok(open) =
+         miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(chunk, MOST_UNPACKED)
+      {
          let text = String::from_utf8_lossy(&open);
          if text.contains("/Author") || text.contains("dc:creator") {
             pdf_scan(&text, &mut found);
@@ -208,12 +228,15 @@ fn pdf_names(bytes: &[u8]) -> Vec<(&'static str, String)> {
 }
 
 fn extension(name: &str) -> String {
-   name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default()
+   name
+      .rsplit_once('.')
+      .map(|(_, ext)| ext.to_ascii_lowercase())
+      .unwrap_or_default()
 }
 
 async fn check(filename: String, url: String) {
-   let response = match fetch(Request {
-      method: Method::Get,
+   let response = match web::fetch(web::Request {
+      method: web::Method::Get,
       url,
       headers: Vec::new(),
       body: None,
@@ -222,34 +245,38 @@ async fn check(filename: String, url: String) {
    {
       Ok(response) if response.status == 200 => response,
       Ok(response) => {
-         write(Level::Info, &format!("file-author-check: HTTP {}", response.status));
+         app::note(&format!("file-author-check: HTTP {}", response.status));
          return;
       },
       Err(err) => {
-         write(Level::Info, &format!("file-author-check: download failed: {err:?}"));
+         app::note(&format!("file-author-check: download failed: {err:?}"));
          return;
       },
    };
    let ext = extension(&filename);
-   let mut found = if ext == "pdf" { pdf_names(&response.body) } else { office_names(&response.body) };
+   let mut found = if ext == "pdf" {
+      pdf_names(&response.body)
+   } else {
+      office_names(&response.body)
+   };
    found.dedup_by(|a, b| a.1 == b.1);
    if found.is_empty() {
       return;
    }
-   let listed = found.iter().map(|(what, name)| format!("{what}: {name}")).collect::<Vec<_>>().join(", ");
-   notify(
-      "Your file shows a name",
-      Some(&format!(
+   let listed = found
+      .iter()
+      .map(|(what, name)| format!("{what}: {name}"))
+      .collect::<Vec<_>>()
+      .join(", ");
+   screen::notify(
+      &Note::new("Your file shows a name", &format!(
          "{filename} carries {listed}. Anyone who downloads it can read this. If that is your real name, delete the message and send the file again after removing it in the file's properties"
-      )),
-      true,
-   );
+      )).stay());
 }
 
 struct FileAuthorCheck;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, http],
    description: "After you send a PDF or Office file, checks whether it carries an author or company name and tells you, since that often is your real name",
    version: "1.0.1",
    author: "Velacord",
@@ -257,38 +284,38 @@ struct FileAuthorCheck;
    enabled: false,
 )]
 impl Plugin for FileAuthorCheck {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
+   async fn start() -> Result<(), String> {
+      let all = Only {
          channel: None,
          guild:   None,
-         author:  current_user(),
+         author:  app::me(),
       };
-      let hook = subscribe(0, Event::MessageCreate.name(), all)?;
+      let hook = events::listen(0u32, Event::MessageCreate, all)?;
       HOOKS.set(vec![hook]);
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let json = payload.json();
-      let me = current_user();
-      let author = json.get("author").and_then(|author| author.get("id")).and_then(|id| id.unsigned());
+   async fn heard(_tag: u32, payload: &Heard) {
+      let json = payload;
+      let me = app::me();
+      let author = json.id("author/id");
       if me.is_none() || author != me {
          return;
       }
-      let files = json.get("attachments").map(|list| list.items()).unwrap_or_default();
+      let files = json.list("attachments");
       for file in files {
-         let Some(filename) = file.get("filename").and_then(|name| name.text()) else {
+         let Some(filename) = file.text("filename") else {
             continue;
          };
          let ext = extension(&filename);
          if ext != "pdf" && !OFFICE.contains(&ext.as_str()) {
             continue;
          }
-         let size = file.get("size").and_then(|size| size.unsigned()).unwrap_or(0);
+         let size = file.id("size").unwrap_or(0);
          if size > MOST_BYTES {
             continue;
          }
-         let Some(url) = file.get("url").and_then(|url| url.text()).or_else(|| file.get("proxy_url").and_then(|url| url.text())) else {
+         let Some(url) = file.text("url").or_else(|| file.text("proxy_url")) else {
             continue;
          };
          check(filename, url).await;

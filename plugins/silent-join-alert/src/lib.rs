@@ -6,44 +6,33 @@ use std::{
    collections::HashSet,
 };
 
-use velacord::plugin::{
-   discord::{
-      Endpoint,
-      Interceptor,
+use velacord_sdk::{
+   Tree,
+   app,
+   data::Kind,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   rest::{
+      self,
       Method,
-      Pattern,
       Request,
       Route,
-      observe,
+      Target,
    },
-   entities::Body,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   screen::{
+      self,
+      Note,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   stores::{
-      Cell,
-      sql,
-   },
-   ui::notify,
 };
-use velacord_sdk::Event;
 
 const OWN_JOIN_MS: u64 = 120_000;
 const RECENT_JOIN_MS: u64 = 15 * 60_000;
@@ -67,8 +56,8 @@ struct State {
    loaded:   bool,
    known:    HashSet<u64>,
    pending:  Vec<String>,
-   hooks:    Vec<Subscription>,
-   watchers: Vec<Interceptor>,
+   hooks:    Vec<Listener>,
+   watchers: Vec<rest::Watch>,
 }
 
 thread_local! {
@@ -76,10 +65,10 @@ thread_local! {
    static LAST_JOIN: Flag<u64> = const { Flag::new(0) };
 }
 
-fn snowflake(value: &Value) -> Option<u64> {
-   match value.kind() {
-      Kind::Text => value.text()?.trim().parse().ok(),
-      _ => value.unsigned(),
+fn snowflake(value: &Tree) -> Option<u64> {
+   match value.sort() {
+      Kind::Text => value.as_text()?.trim().parse().ok(),
+      _ => value.as_id(),
    }
    .filter(|id| *id != 0)
 }
@@ -87,18 +76,24 @@ fn snowflake(value: &Value) -> Option<u64> {
 fn key_id(cell: &Cell) -> Option<u64> {
    let text = match cell {
       Cell::Text(text) => text.clone(),
-      Cell::Integer(number) => number.to_string(),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok()?,
-      Cell::Real(_) | Cell::Null => return None,
+      Cell::Whole(number) => number.to_string(),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok()?,
+      Cell::Number(_) | Cell::Nothing => return None,
    };
-   text.rsplit(':').next()?.trim().parse().ok().filter(|id| *id != 0)
+   text
+      .rsplit(':')
+      .next()?
+      .trim()
+      .parse()
+      .ok()
+      .filter(|id| *id != 0)
 }
 
-fn field(guild: &Value, key: &str) -> Option<Value> {
+fn field(guild: &Tree, key: &str) -> Option<Tree> {
    guild
-      .get("properties")
-      .and_then(|properties| properties.get(key))
-      .or_else(|| guild.get(key))
+      .at("properties")
+      .and_then(|properties| properties.field(key))
+      .or_else(|| guild.field(key))
 }
 
 fn digits(bytes: &[u8]) -> Option<u64> {
@@ -124,16 +119,26 @@ fn days_from_civil(year: u64, month: u64, day: u64) -> Option<u64> {
 
 fn iso_ms(text: &str) -> Option<u64> {
    let bytes = text.as_bytes();
-   if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[13] != b':' || bytes[16] != b':' {
+   if bytes.len() < 19
+      || bytes[4] != b'-'
+      || bytes[7] != b'-'
+      || bytes[13] != b':'
+      || bytes[16] != b':'
+   {
       return None;
    }
-   let days = days_from_civil(digits(&bytes[0..4])?, digits(&bytes[5..7])?, digits(&bytes[8..10])?)?;
-   let seconds = digits(&bytes[11..13])? * 3_600 + digits(&bytes[14..16])? * 60 + digits(&bytes[17..19])?;
+   let days = days_from_civil(
+      digits(&bytes[0..4])?,
+      digits(&bytes[5..7])?,
+      digits(&bytes[8..10])?,
+   )?;
+   let seconds =
+      digits(&bytes[11..13])? * 3_600 + digits(&bytes[14..16])? * 60 + digits(&bytes[17..19])?;
    Some((days * 86_400 + seconds) * 1_000)
 }
 
 async fn learn_known() {
-   match sql("SELECT k FROM guilds".to_owned(), Vec::new()).await {
+   match past::ask("SELECT k FROM guilds".to_owned(), Vec::new()).await {
       Ok(rows) => {
          let ids = rows
             .rows
@@ -145,7 +150,7 @@ async fn learn_known() {
             state.loaded = true;
          });
       },
-      Err(err) => write(Level::Warn, &format!("could not read servers: {err}")),
+      Err(err) => app::warn(&format!("could not read servers: {err}")),
    }
 }
 
@@ -169,73 +174,68 @@ fn is_join(tag: Hook, path: &str) -> bool {
 }
 
 async fn check() {
-   sleep(SETTLE_MS).await;
+   app::sleep(SETTLE_MS).await;
    let found = STATE.with_borrow_mut(|state| std::mem::take(&mut state.pending));
-   if found.is_empty() || joined_here_recently(now()) {
+   if found.is_empty() || joined_here_recently(app::clock()) {
       return;
    }
    for name in found {
-      notify(
-         &format!("You were added to {name}"),
-         Some(
+      screen::notify(
+         &Note::new(
+            &format!("You were added to {name}"),
             "You joined this server, but not from this device in the last two minutes. If you did \
              not join it on another device, an app with access to your account may have added you. \
              Check Authorized Apps in Settings.",
-         ),
-         true,
+         )
+         .stay(),
       );
    }
 }
 
 fn route(method: Method, prefix: &str, suffix: Option<&str>) -> Route {
-   Route {
-      method:   Some(method),
-      endpoint: Endpoint::Path(Pattern {
-         prefix: prefix.to_owned(),
-         suffix: suffix.map(str::to_owned),
-      }),
-   }
+   Route::to(Target::under(prefix, suffix)).only(method)
 }
 
 struct SilentJoinAlert;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, discord_read],
    description: "Warns you when you show up in a new server that you did not join from this device",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for SilentJoinAlert {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = Vec::new();
-      for (hook, event) in [(Hook::GuildCreate, Event::GuildCreate), (Hook::GuildDelete, Event::GuildDelete)] {
-         match subscribe(hook.into(), event.name(), all) {
+      for (hook, event) in [
+         (Hook::GuildCreate, Event::GuildCreate),
+         (Hook::GuildDelete, Event::GuildDelete),
+      ] {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Info, &format!("{} is not tracked: {}", event.name(), err.name())),
+            Err(err) => app::note(&format!("{} is not tracked: {}", event.name(), err.name())),
          }
       }
       let watchers = vec![
-         observe(Hook::Invite.into(), &route(Method::Post, "/invites/", None)),
-         observe(Hook::Member.into(), &route(Method::Put, "/guilds/", Some("/members/@me"))),
-         observe(Hook::Create.into(), &route(Method::Post, "/guilds", None)),
+         rest::follow(Hook::Invite, &route(Method::Post, "/invites/", None)),
+         rest::follow(
+            Hook::Member,
+            &route(Method::Put, "/guilds/", Some("/members/@me")),
+         ),
+         rest::follow(Hook::Create, &route(Method::Post, "/guilds", None)),
       ];
       STATE.with_borrow_mut(|state| {
-         state.me = current_user();
+         state.me = app::me();
          state.hooks = hooks;
          state.watchers = watchers;
       });
-      defer(Hook::Load.into(), 0);
+      app::later(Hook::Load, 0);
       Ok(())
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       match tag {
          Hook::Load => learn_known().await,
          Hook::Check => check().await,
@@ -243,20 +243,25 @@ impl Plugin for SilentJoinAlert {
       }
    }
 
-   async fn discord_response(tag: Hook, request: Request, _status: u16, _body: &Body) {
+   async fn answered(tag: Hook, request: Request, _status: u16, _body: &Tree) {
       if is_join(tag, &request.path) {
-         LAST_JOIN.set(now());
+         LAST_JOIN.set(app::clock());
       }
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
-      let Some(guild) = json.get("id").as_ref().and_then(snowflake).or_else(|| payload.guild()) else {
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
+      let Some(guild) = json
+         .at("id")
+         .as_ref()
+         .and_then(snowflake)
+         .or_else(|| payload.guild())
+      else {
          return;
       };
       match tag {
          Hook::GuildCreate => {
-            let flag = |key: &str| json.get(key).and_then(|value| value.boolean()) == Some(true);
+            let flag = |key: &str| json.field(key).and_then(|value| value.as_truth()) == Some(true);
             if flag("unavailable") || flag("lurker") {
                return;
             }
@@ -271,24 +276,23 @@ impl Plugin for SilentJoinAlert {
             if owner.is_some() && owner == me {
                return;
             }
-            let at = now();
+            let at = app::clock();
             let recent = json
-               .get("joined_at")
-               .and_then(|joined| joined.text())
+               .text("joined_at")
                .and_then(|joined| iso_ms(&joined))
                .is_some_and(|joined| at.abs_diff(joined) <= RECENT_JOIN_MS);
             if !recent {
                return;
             }
             let name = field(&json, "name")
-               .and_then(|name| name.text())
+               .and_then(|name| name.as_text())
                .filter(|name| !name.trim().is_empty())
                .unwrap_or_else(|| "a new server".to_owned());
             STATE.with_borrow_mut(|state| state.pending.push(name));
-            defer(Hook::Check.into(), guild);
+            app::later(Hook::Check, guild);
          },
          Hook::GuildDelete => {
-            if json.get("unavailable").and_then(|value| value.boolean()) == Some(true) {
+            if json.truth("unavailable") == Some(true) {
                return;
             }
             STATE.with_borrow_mut(|state| state.known.remove(&guild));

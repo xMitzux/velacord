@@ -14,103 +14,64 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::{
-   discord_write_handler::RequestVerdict,
-   rewrite_handler::Verdict,
-   ui_handler::Event,
-};
-use velacord::plugin::{
-   discord::{
-      Endpoint,
-      Interceptor,
-      Method,
-      Pattern,
-      Request,
-      Response,
-      Route,
+use velacord_sdk::{
+   Icon,
+   Spot,
+   Tree,
+   Trouble,
+   Verdict,
+   app,
+   data::{
+      self,
+      mark,
    },
-   discord_write::{
-      intercept_requests,
-      intercept_responses,
+   desktop::{
+      self,
+      Cover,
+      CoverFace,
+      Shade,
+      Waiting,
    },
-   entities::{
-      Body,
-      MessageFlags,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::{
-      Kind as JsonKind,
-      Value as Json,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
    lists::{
-      Rules,
-      SideList,
-      rules_for,
+      self,
+      RuleSet,
+      Which,
    },
-   log::{
-      Level,
-      write,
+   menus::{
+      self,
+      Entry,
+      On,
+      Row,
    },
-   navigation::open_link,
-   rewrite::intercept,
-   settings::{
-      Choice as SettingChoice,
-      Kind,
-      Select,
-      Spec,
-      SwitchSpec,
-      Value,
-      define,
-      get,
-   },
-   storage,
-   system::{
-      CaptureShield,
-      Cover,
-      CoverLook,
-      SystemError,
-      LoadingCover,
-      add_global_shortcut,
-      bring_to_front,
-      clear_image_cache,
-      hide_from_capture,
-      idle_ms,
-      random_bytes,
-      running_programs,
-      show_cover,
-      window_focused,
-      window_minimized,
-   },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
+   options::{
+      self,
       Choice,
-      MenuAction,
-      MenuTarget,
-      Shortcut,
-      add_menu_action,
-      add_shortcut,
-      current_place,
-      toast,
+      Control,
+      OptionRow,
+      Switch,
+      Value,
    },
-};
-use velacord_sdk::{
-   Api,
-   Event as GatewayEvent,
+   rest::{
+      self,
+      Endpoint,
+      Method,
+      Request,
+      Route,
+      Target,
+   },
+   screen::{
+      self,
+      Keys,
+   },
+   store,
+   travel,
+   view::Touch,
 };
 
 use crate::{
@@ -223,12 +184,12 @@ struct State {
    server_channels:  BTreeMap<u64, u64>,
    removed_channels: BTreeMap<u64, String>,
    removed_friends:  BTreeMap<u64, String>,
-   rules:            Option<Rules>,
-   hooks:            Vec<Subscription>,
-   interceptors:     Vec<Interceptor>,
-   menus:            Vec<Action>,
+   rules:            Option<RuleSet>,
+   hooks:            Vec<Listener>,
+   interceptors:     Vec<rest::Watch>,
+   menus:            Vec<Entry>,
    shortcuts:        Vec<Box<dyn Any>>,
-   shield:           Option<CaptureShield>,
+   shield:           Option<Shade>,
    cover:            Option<Cover>,
 }
 
@@ -243,35 +204,35 @@ fn locked() -> bool {
    LOCKED.get()
 }
 
-fn switch(key: &str, title: &str, description: &str, default: bool) -> Spec {
-   Spec {
-      key:         key.to_owned(),
-      title:       title.to_owned(),
-      description: Some(description.to_owned()),
-      kind:        Kind::Switch(SwitchSpec {
-         default,
+fn switch(key: &str, title: &str, description: &str, default: bool) -> OptionRow {
+   OptionRow {
+      key:     key.to_owned(),
+      title:   title.to_owned(),
+      about:   Some(description.to_owned()),
+      control: Control::Switch(Switch {
+         on:    default,
          holds: None,
       }),
    }
 }
 
-fn text(key: &str, title: &str, description: &str, default: &str) -> Spec {
-   Spec {
-      key:         key.to_owned(),
-      title:       title.to_owned(),
-      description: Some(description.to_owned()),
-      kind:        Kind::Text(default.to_owned()),
+fn text(key: &str, title: &str, description: &str, default: &str) -> OptionRow {
+   OptionRow {
+      key:     key.to_owned(),
+      title:   title.to_owned(),
+      about:   Some(description.to_owned()),
+      control: Control::Line(default.to_owned()),
    }
 }
 
-fn option(value: &str, label: &str) -> SettingChoice {
-   SettingChoice {
+fn option(value: &str, label: &str) -> options::Offer {
+   options::Offer {
       value: value.to_owned(),
       label: label.to_owned(),
    }
 }
 
-fn about_specs() -> Vec<Spec> {
+fn about_specs() -> Vec<OptionRow> {
    let has_pin = has_pin();
    let count = STATE.with_borrow(|state| state.hidden.len());
    let status = if !has_pin {
@@ -279,25 +240,32 @@ fn about_specs() -> Vec<Spec> {
    } else if locked() {
       "🔒 Protection is ON. Protected chats are hidden.".to_owned()
    } else {
-      format!("🔓 Protection is OFF · {count} chats, servers or people protected (visible until you turn it on).")
+      format!(
+         "🔓 Protection is OFF · {count} chats, servers or people protected (visible until you turn it on)."
+      )
    };
    let muted = format!(
       "Right-click a chat, group, server or person → \"Hide with Hidden Chats\". {} turns protection on (instantly) and off (with your PIN). Panic: {}. Nothing turns on by itself unless you enable it below. Only affects Discord on this PC; your phone and the people you chat with notice nothing.",
       text_setting(UNLOCK_HOTKEY, DEFAULT_UNLOCK),
       text_setting(PANIC_HOTKEY, DEFAULT_PANIC),
    );
-   let mut specs = vec![Spec {
-      key:         ABOUT_PROTECTION.to_owned(),
-      title:       if locked() { "Turn protection off" } else { "Turn protection on" }.to_owned(),
-      description: Some(format!("{status}\n{muted}")),
-      kind:        Kind::Button(None),
+   let mut specs = vec![OptionRow {
+      key:     ABOUT_PROTECTION.to_owned(),
+      title:   if locked() {
+         "Turn protection off"
+      } else {
+         "Turn protection on"
+      }
+      .to_owned(),
+      about:   Some(format!("{status}\n{muted}")),
+      control: Control::Button(None),
    }];
    if !has_pin || !locked() {
-      specs.push(Spec {
-         key:         ABOUT_PIN.to_owned(),
-         title:       if has_pin { "Change PIN" } else { "Set PIN" }.to_owned(),
-         description: None,
-         kind:        Kind::Button(None),
+      specs.push(OptionRow {
+         key:     ABOUT_PIN.to_owned(),
+         title:   if has_pin { "Change PIN" } else { "Set PIN" }.to_owned(),
+         about:   None,
+         control: Control::Button(None),
       });
    }
    specs
@@ -330,14 +298,14 @@ fn define_settings() {
          "Programs for the option above, separated by commas.",
          &DEFAULT_WATCHED.join(", "),
       ),
-      Spec {
+      OptionRow {
          key:         AUTO_LOCK_MINUTES.to_owned(),
          title:       "Auto lock after minutes".to_owned(),
-         description: Some(
+         about: Some(
             "Turn protection on after this many minutes without mouse or keyboard input in Discord (0 = never, the default)."
                .to_owned(),
          ),
-         kind:        Kind::Number(0.0),
+         control:        Control::Number(0.0),
       },
       switch(
          LOCK_WHEN_HIDDEN,
@@ -351,20 +319,20 @@ fn define_settings() {
          "Windows only. While protection is off, Discord shows up black in screenshots, recordings, screen shares and remote desktop tools. Off by default.",
          false,
       ),
-      Spec {
+      OptionRow {
          key:         DECOY.to_owned(),
          title:       "Decoy".to_owned(),
-         description: Some(
+         about: Some(
             "Windows only. What the panic hotkey shows. On other systems it only turns protection on. To close it, type your PIN (nothing is shown) and press Enter."
                .to_owned(),
          ),
-         kind:        Kind::Select(Select {
-            options: vec![
+         control:        Control::Choice(Choice {
+            offers: vec![
                option("loading", "Fake loading screen (\"Discord is updating…\")"),
                option("text", "Harmless text"),
                option("none", "None, just turn protection on"),
             ],
-            default: "loading".to_owned(),
+            usual: "loading".to_owned(),
          }),
       },
       text(
@@ -392,25 +360,25 @@ fn define_settings() {
          false,
       ),
    ]);
-   define(&specs);
+   options::show(&specs);
 }
 
 fn flag(key: &str, default: bool) -> bool {
-   match get(key) {
+   match options::read(key) {
       Value::Switch(on) => on,
       _ => default,
    }
 }
 
 fn text_setting(key: &str, default: &str) -> String {
-   match get(key) {
+   match options::read(key) {
       Value::Text(text) => text,
       _ => default.to_owned(),
    }
 }
 
 fn number_setting(key: &str) -> f64 {
-   match get(key) {
+   match options::read(key) {
       Value::Number(number) => number,
       _ => 0.0,
    }
@@ -454,42 +422,41 @@ fn save() {
       optional_text(stored.pin_hash.as_ref()),
       stored.active,
    );
-   if let Err(err) = storage::set(STATE_KEY, &json) {
-      write(Level::Warn, &format!("saving: {}", err.name()));
-      toast("Hidden Chats couldn't save your changes");
+   if let Err(err) = store::write(STATE_KEY, &json) {
+      app::warn(&format!("saving: {}", err.name()));
+      screen::toast("Hidden Chats couldn't save your changes");
    }
    define_settings();
 }
 
 fn load_stored() -> Stored {
-   let Some(json) = storage::get(STATE_KEY).and_then(|text| Json::parse(&text)) else {
+   let Some(json) = store::load::<Tree>(STATE_KEY) else {
       return Stored::default();
    };
    Stored {
-      salt:     json.get("salt").and_then(|salt| salt.text()),
-      pin_hash: json.get("pinHash").and_then(|hash| hash.text()),
+      salt:     json.text("salt"),
+      pin_hash: json.text("pinHash"),
       tags:     json
-         .get("tags")
-         .map(|tags| tags.items().iter().filter_map(Json::text).collect())
+         .at("tags")
+         .map(|tags| tags.items().iter().filter_map(Tree::as_text).collect())
          .unwrap_or_default(),
-      active:   json.get("active").and_then(|active| active.boolean()).unwrap_or(false),
+      active:   json.truth("active").unwrap_or(false),
    }
 }
 
 fn load_key() -> Option<Vec<u8>> {
-   if let Some(key) = storage::get(KEY_KEY)
-      .and_then(|text| Json::parse(&text))
-      .and_then(|value| value.text())
+   if let Some(key) = store::load::<Tree>(KEY_KEY)
+      .and_then(|value| value.as_text())
       .and_then(|text| from_b64(&text))
       .filter(|key| key.len() == 32)
    {
       return Some(key);
    }
-   let key = random_bytes(32);
+   let key = desktop::random(32);
    if key.len() != 32 {
       return None;
    }
-   storage::set(KEY_KEY, &json_text(&to_b64(&key))).ok()?;
+   store::write(KEY_KEY, &json_text(&to_b64(&key))).ok()?;
    Some(key)
 }
 
@@ -498,7 +465,7 @@ fn has_pin() -> bool {
 }
 
 pub async fn set_pin(pin: &str) {
-   let salt = random_bytes(16);
+   let salt = desktop::random(16);
    let hash = pin_hash(pin, &salt).await;
    STATE.with_borrow_mut(|state| {
       state.stored.salt = Some(to_b64(&salt));
@@ -509,7 +476,10 @@ pub async fn set_pin(pin: &str) {
 
 pub async fn check_pin(pin: &str) -> bool {
    let Some((salt, stored)) = STATE.with_borrow(|state| {
-      Some((from_b64(state.stored.salt.as_ref()?)?, state.stored.pin_hash.clone()?))
+      Some((
+         from_b64(state.stored.salt.as_ref()?)?,
+         state.stored.pin_hash.clone()?,
+      ))
    }) else {
       return false;
    };
@@ -535,7 +505,9 @@ fn hidden_channel(channel: Option<u64>, guild: Option<u64>) -> bool {
    hidden_id(channel)
       || hidden_id(guild)
       || private_hidden(channel)
-      || channel.is_some_and(|channel| STATE.with_borrow(|state| state.server_channels.contains_key(&channel)))
+      || channel.is_some_and(|channel| {
+         STATE.with_borrow(|state| state.server_channels.contains_key(&channel))
+      })
 }
 
 fn hidden_private_channels() -> Vec<u64> {
@@ -599,7 +571,7 @@ fn apply_servers() {
          Vec::new()
       };
       if let Err(err) = rules.hide(&ids) {
-         write(Level::Warn, &format!("hiding servers: {}", err.name()));
+         app::warn(&format!("hiding servers: {}", err.name()));
       }
    });
 }
@@ -633,7 +605,11 @@ async fn apply_state() {
 fn safe_link() -> String {
    let path = text_setting(SAFE_PATH, DEFAULT_SAFE_PATH);
    let path = path.trim();
-   let path = if path.is_empty() { DEFAULT_SAFE_PATH } else { path };
+   let path = if path.is_empty() {
+      DEFAULT_SAFE_PATH
+   } else {
+      path
+   };
    if path.starts_with("http") || path.starts_with("discord:") {
       path.to_owned()
    } else {
@@ -642,11 +618,11 @@ fn safe_link() -> String {
 }
 
 fn leave_hidden() {
-   let place = current_place();
+   let place = screen::here();
    if hidden_channel(place.channel, place.guild)
-      && let Err(err) = open_link(&safe_link())
+      && let Err(err) = travel::to_link(&safe_link())
    {
-      write(Level::Info, &format!("leaving a protected chat: {}", err.name()));
+      app::note(&format!("leaving a protected chat: {}", err.name()));
    }
 }
 
@@ -662,12 +638,12 @@ async fn lock(notice: Option<String>) {
       STATE.with_borrow_mut(|state| state.shield = None);
    }
    if let Some(notice) = notice {
-      toast(&notice);
+      screen::toast(&notice);
    }
    apply_state().await;
    if flag(CLEAR_CACHE_ON_LOCK, false) || flag(PC_CHECK_MODE, true) {
-      if let Err(err) = clear_image_cache().await {
-         write(Level::Info, &format!("image cache: {}", err.name()));
+      if let Err(err) = desktop::clear_pictures().await {
+         app::note(&format!("image cache: {}", err.name()));
       }
    }
    if flag(PC_CHECK_MODE, true) {
@@ -680,7 +656,7 @@ async fn unlock() {
    LOCKED.set(false);
    STATE.with_borrow_mut(|state| state.stored.active = false);
    save();
-   LAST_ACTIVITY.set(now());
+   LAST_ACTIVITY.set(app::clock());
    if flag(CAPTURE_PROTECTION, false) {
       shield_on();
    }
@@ -688,15 +664,15 @@ async fn unlock() {
 }
 
 fn shield_on() {
-   match hide_from_capture() {
+   match desktop::keep_off_captures() {
       Ok(shield) => STATE.with_borrow_mut(|state| state.shield = Some(shield)),
-      Err(err) => write(Level::Warn, &format!("capture protection: {}", err.name())),
+      Err(err) => app::warn(&format!("capture protection: {}", err.name())),
    }
 }
 
 async fn unlocked() {
    unlock().await;
-   toast("🔓 Protection off. Everything is visible again.");
+   screen::toast("🔓 Protection off. Everything is visible again.");
 }
 
 fn open_hidden_chats() {
@@ -707,7 +683,7 @@ fn open_hidden_chats() {
       dialog::ask(Mode::Set, Done::Unlocked);
       return;
    }
-   bring_to_front();
+   desktop::to_front();
    dialog::ask(Mode::Unlock, Done::Unlocked);
 }
 
@@ -730,16 +706,16 @@ fn show_decoy() {
       return;
    }
    let look = if choice == "text" {
-      CoverLook::Text(text_setting(DECOY_TEXT, DEFAULT_DECOY_TEXT))
+      CoverFace::Text(text_setting(DECOY_TEXT, DEFAULT_DECOY_TEXT))
    } else {
-      CoverLook::Loading(LoadingCover {
+      CoverFace::Waiting(Waiting {
          title:  "Discord is updating…".to_owned(),
          detail: "This may take a moment.".to_owned(),
       })
    };
-   match show_cover(Hook::Cover.into(), &look) {
+   match desktop::show_cover(Hook::Cover, &look) {
       Ok(cover) => STATE.with_borrow_mut(|state| state.cover = Some(cover)),
-      Err(err) => write(Level::Warn, &format!("decoy: {}", err.name())),
+      Err(err) => app::warn(&format!("decoy: {}", err.name())),
    }
 }
 
@@ -747,14 +723,14 @@ async fn panic() {
    lock(None).await;
    leave_hidden();
    if decoy_choice() != "none" && !has_pin() {
-      toast("Decoy skipped. Set a PIN first.");
+      screen::toast("Decoy skipped. Set a PIN first.");
       return;
    }
    show_decoy();
 }
 
-fn parse_hotkey(text: &str) -> Option<Shortcut> {
-   let mut shortcut = Shortcut {
+fn parse_hotkey(text: &str) -> Option<Keys> {
+   let mut shortcut = Keys {
       key:   String::new(),
       ctrl:  false,
       shift: false,
@@ -775,11 +751,11 @@ fn parse_hotkey(text: &str) -> Option<Shortcut> {
    (!shortcut.key.is_empty()).then_some(shortcut)
 }
 
-fn add_hotkey(tag: u32, shortcut: &Shortcut) -> Result<Box<dyn Any>, String> {
-   match add_global_shortcut(tag, shortcut) {
+fn add_hotkey(tag: u32, shortcut: &Keys) -> Result<Box<dyn Any>, String> {
+   match desktop::add_hotkey(tag, shortcut) {
       Ok(hotkey) => Ok(Box::new(hotkey)),
-      Err(SystemError::NotOnThisPlatform) => {
-         add_shortcut(tag, shortcut)
+      Err(Trouble::OtherSystem) => {
+         screen::shortcut(tag, shortcut)
             .map(|hotkey| Box::new(hotkey) as Box<dyn Any>)
             .map_err(|err| err.name().to_owned())
       },
@@ -802,7 +778,7 @@ fn bind_hotkeys() {
       match parse_hotkey(&accelerator).map(|shortcut| add_hotkey(hook.into(), &shortcut)) {
          Some(Ok(shortcut)) => held.push(shortcut),
          Some(Err(err)) => {
-            write(Level::Info, &format!("hotkey {accelerator}: {err}"));
+            app::note(&format!("hotkey {accelerator}: {err}"));
             failed.push(accelerator);
          },
          None => failed.push(accelerator),
@@ -810,7 +786,10 @@ fn bind_hotkeys() {
    }
    STATE.with_borrow_mut(|state| state.shortcuts = held);
    if !failed.is_empty() {
-      toast(&format!("Hidden Chats: the hotkey {} is not available", failed.join(", ")));
+      screen::toast(&format!(
+         "Hidden Chats: the hotkey {} is not available",
+         failed.join(", ")
+      ));
    }
 }
 
@@ -823,16 +802,16 @@ async fn watch_programs() {
       .map(|name| name.trim().to_owned())
       .filter(|name| !name.is_empty())
       .collect::<Vec<_>>();
-   if let Some(found) = running_programs(&names).first() {
+   if let Some(found) = desktop::running(&names).first() {
       lock(Some(format!("🔒 Protection on: {found} is running"))).await;
    }
 }
 
 fn note_activity() {
-   if window_focused() == Some(true)
-      && let Some(idle) = idle_ms()
+   if desktop::in_front() == Some(true)
+      && let Some(idle) = desktop::idle_ms()
    {
-      let at = now().saturating_sub(u64::from(idle));
+      let at = app::clock().saturating_sub(u64::from(idle));
       if at > LAST_ACTIVITY.get() {
          LAST_ACTIVITY.set(at);
       }
@@ -842,9 +821,9 @@ fn note_activity() {
 async fn run_loop() {
    let mut ticks: u64 = 0;
    loop {
-      sleep(TICK_MS).await;
+      app::sleep(TICK_MS).await;
       ticks += 1;
-      let minimized = window_minimized() == Some(true);
+      let minimized = desktop::minimized() == Some(true);
       let became_hidden = minimized && !WAS_MINIMIZED.get();
       WAS_MINIMIZED.set(minimized);
       if became_hidden && flag(LOCK_WHEN_HIDDEN, false) {
@@ -853,9 +832,13 @@ async fn run_loop() {
       note_activity();
       if ticks.is_multiple_of(15) {
          let minutes = number_setting(AUTO_LOCK_MINUTES);
-         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "minutes are a small setting")]
+         #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "minutes are a small setting"
+         )]
          let limit = (minutes * 60_000.0) as u64;
-         if !locked() && minutes > 0.0 && now().saturating_sub(LAST_ACTIVITY.get()) > limit {
+         if !locked() && minutes > 0.0 && app::clock().saturating_sub(LAST_ACTIVITY.get()) > limit {
             lock(Some("🔒 Protection on: no activity".to_owned())).await;
          }
       }
@@ -870,7 +853,7 @@ async fn run_loop() {
 
 async fn change(id: u64, hide: bool) {
    let Some(key) = STATE.with_borrow(|state| state.key.clone()) else {
-      toast("Hidden Chats couldn't start.");
+      screen::toast("Hidden Chats couldn't start.");
       return;
    };
    let tag = tag_of(&key, id);
@@ -887,7 +870,7 @@ async fn change(id: u64, hide: bool) {
    });
    save();
    apply_state().await;
-   toast(&if !hide {
+   screen::toast(&if !hide {
       "No longer protected.".to_owned()
    } else if locked() {
       "Protected and hidden.".to_owned()
@@ -902,116 +885,104 @@ async fn change(id: u64, hide: bool) {
 pub async fn finish(done: Done) {
    match done {
       Done::Unlocked => unlocked().await,
-      Done::PinSaved => toast("PIN saved."),
+      Done::PinSaved => screen::toast("PIN saved."),
       Done::Change(id, hide) => change(id, hide).await,
    }
 }
 
-fn menu_row(label: &str, icon: &str) -> MenuAction {
-   MenuAction {
-      row:         Choice {
+fn menu_row(label: &str, icon: &str) -> Row {
+   Row {
+      face:       menus::Choice {
          label:  label.to_owned(),
-         icon:   Some(Icon::Mana(icon.to_owned())),
+         icon:   Some(Icon::Named(icon.to_owned())),
          danger: false,
       },
-      priority:    0,
-      conditional: true,
-      children:    Vec::new(),
+      order:      0,
+      asks_first: true,
+      children:   Vec::new(),
    }
 }
 
 const HIDE: (&str, &str) = ("Hide with Hidden Chats", "Lock");
 const SHOW: (&str, &str) = ("Stop hiding (Hidden Chats)", "LockUnlocked");
 
-fn add_menus() -> Vec<Action> {
+fn add_menus() -> Vec<Entry> {
    [
-      (Hook::AddPerson, MenuTarget::User, HIDE),
-      (Hook::RemovePerson, MenuTarget::User, SHOW),
-      (Hook::AddGroup, MenuTarget::Channel, HIDE),
-      (Hook::RemoveGroup, MenuTarget::Channel, SHOW),
-      (Hook::AddServer, MenuTarget::Guild, HIDE),
-      (Hook::RemoveServer, MenuTarget::Guild, SHOW),
+      (Hook::AddPerson, On::Person, HIDE),
+      (Hook::RemovePerson, On::Person, SHOW),
+      (Hook::AddGroup, On::Channel, HIDE),
+      (Hook::RemoveGroup, On::Channel, SHOW),
+      (Hook::AddServer, On::Guild, HIDE),
+      (Hook::RemoveServer, On::Guild, SHOW),
    ]
    .into_iter()
    .filter_map(|(hook, target, (label, icon))| {
-      add_menu_action(hook.into(), target, &menu_row(label, icon))
-         .inspect_err(|err| write(Level::Info, &format!("no menu row: {}", err.name())))
+      menus::add(hook, target, &menu_row(label, icon))
+         .inspect_err(|err| app::note(&format!("no menu row: {}", err.name())))
          .ok()
    })
    .collect()
 }
 
-fn add_hooks() -> Vec<Subscription> {
-   let all = Filter {
-      channel: None,
-      guild:   None,
-      author:  None,
-   };
+fn add_hooks() -> Vec<Listener> {
+   let all = Only::ALL;
    let mut hooks = Vec::new();
    for (hook, event) in [
-      (Hook::Created, GatewayEvent::MessageCreate.name()),
-      (Hook::Updated, GatewayEvent::MessageUpdate.name()),
-      (Hook::Typing, GatewayEvent::TypingStart.name()),
+      (Hook::Created, events::Event::MessageCreate.name()),
+      (Hook::Updated, events::Event::MessageUpdate.name()),
+      (Hook::Typing, events::Event::TypingStart.name()),
       (Hook::Reaction, "MESSAGE_REACTION_ADD"),
       (Hook::Reactions, "MESSAGE_REACTION_ADD_MANY"),
-      (Hook::ChannelCreated, GatewayEvent::ChannelCreate.name()),
-      (Hook::FriendAdded, GatewayEvent::RelationshipAdd.name()),
-      (Hook::GuildCreated, GatewayEvent::GuildCreate.name()),
+      (Hook::ChannelCreated, events::Event::ChannelCreate.name()),
+      (Hook::FriendAdded, events::Event::RelationshipAdd.name()),
+      (Hook::GuildCreated, events::Event::GuildCreate.name()),
    ] {
-      match intercept(hook.into(), event, all) {
+      match events::listen_first(hook, event, all) {
          Ok(subscription) => hooks.push(subscription),
-         Err(err) => write(Level::Info, &format!("no {event}: {err:?}")),
+         Err(err) => app::note(&format!("no {event}: {err:?}")),
       }
    }
-   match subscribe(Hook::Ready.into(), GatewayEvent::Ready.name(), all) {
+   match events::listen(Hook::Ready, events::Event::Ready, all) {
       Ok(subscription) => hooks.push(subscription),
-      Err(err) => write(Level::Info, &format!("no READY: {err:?}")),
+      Err(err) => app::note(&format!("no READY: {err:?}")),
    }
    hooks
 }
 
-fn add_interceptors() -> Vec<Interceptor> {
+fn add_interceptors() -> Vec<rest::Watch> {
    vec![
-      intercept_responses(Hook::MessagesGet.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Api::Messages.into(),
-      }),
-      intercept_responses(Hook::MentionsGet.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Endpoint::Path(Pattern {
-            prefix: "/users/@me/mentions".to_owned(),
-            suffix: None,
-         }),
-      }),
-      intercept_requests(Hook::Science.into(), &Route {
-         method:   Some(Method::Post),
-         endpoint: Endpoint::Path(Pattern {
-            prefix: "/science".to_owned(),
-            suffix: None,
-         }),
-      }),
+      rest::hold_answers(
+         Hook::MessagesGet,
+         &Route::to(Endpoint::Messages).only(Method::Get),
+      ),
+      rest::hold_answers(
+         Hook::MentionsGet,
+         &Route::to(Target::Path("/users/@me/mentions".to_owned())).only(Method::Get),
+      ),
+      rest::hold_requests(
+         Hook::Science,
+         &Route::to(Target::Path("/science".to_owned())).only(Method::Post),
+      ),
    ]
 }
 
-fn message_place(payload: &Payload, json: &Json) -> (Option<u64>, Option<u64>) {
-   let channel = payload.channel().or_else(|| {
-      json
-         .get("message")
-         .and_then(|message| message.get("channel_id"))
-         .and_then(|id| id.unsigned())
-   });
+fn message_place(payload: &Heard, json: &Tree) -> (Option<u64>, Option<u64>) {
+   let channel = payload.channel().or_else(|| json.id("message/channel_id"));
    (channel, payload.guild())
 }
 
-fn new_dm_from_hidden(json: &Json, channel: Option<u64>) -> bool {
+fn new_dm_from_hidden(json: &Tree, channel: Option<u64>) -> bool {
    let Some(channel) = channel else {
       return false;
    };
-   if json.get("guild_id").is_some_and(|guild| guild.kind() != JsonKind::Null) {
+   if json
+      .at("guild_id")
+      .is_some_and(|guild| guild.sort() != data::Kind::Nothing)
+   {
       return false;
    }
-   let author = json.get("author").and_then(|author| author.get("id")).and_then(|id| id.unsigned());
-   if !hidden_id(author) || author == current_user() {
+   let author = json.id("author/id");
+   if !hidden_id(author) || author == app::me() {
       return false;
    }
    STATE.with_borrow_mut(|state| {
@@ -1025,57 +996,62 @@ fn new_dm_from_hidden(json: &Json, channel: Option<u64>) -> bool {
    true
 }
 
-fn on_message(payload: &Payload) -> Verdict {
-   let json = payload.json();
+fn on_message(payload: &Heard) -> bool {
+   let json = payload;
    let (channel, guild) = message_place(payload, &json);
    let hidden = hidden_channel(channel, guild) || new_dm_from_hidden(&json, channel);
    if !hidden {
-      return Verdict::Keep;
+      return true;
    }
    if let Some(message) = payload.message() {
-      if let Err(err) = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS) {
-         write(Level::Warn, &format!("silencing a protected chat: {err:?}"));
+      if let Err(err) = message.set_marks(message.marks() | mark::SILENT) {
+         app::warn(&format!("silencing a protected chat: {err:?}"));
       }
    }
    if locked() && (private_hidden(channel) || flag(PC_CHECK_MODE, true)) {
-      Verdict::Drop
+      false
    } else {
-      Verdict::Keep
+      true
    }
 }
 
-fn on_carrier(payload: &Payload) -> Verdict {
+fn on_carrier(payload: &Heard) -> bool {
    if !locked() {
-      return Verdict::Keep;
+      return true;
    }
-   let json = payload.json();
+   let json = payload;
    let (channel, guild) = message_place(payload, &json);
    if hidden_channel(channel, guild) && (private_hidden(channel) || flag(PC_CHECK_MODE, true)) {
-      Verdict::Drop
+      false
    } else {
-      Verdict::Keep
+      true
    }
 }
 
-fn on_channel(payload: &Payload) -> Verdict {
-   let json = payload.json();
-   let Some(id) = payload.id() else {
-      return Verdict::Keep;
+fn on_channel(payload: &Heard) -> bool {
+   let json = payload;
+   let Some(id) = payload.id("id") else {
+      return true;
    };
-   let kind = json.get("type").and_then(|kind| kind.unsigned());
+   let kind = json.id("type");
    if !matches!(kind, Some(1 | 3)) {
-      return Verdict::Keep;
+      return true;
    }
    let people = json
-      .get("recipient_ids")
-      .map(|ids| ids.items().iter().filter_map(traces::id_of).collect::<Vec<_>>())
+      .at("recipient_ids")
+      .map(|ids| {
+         ids.items()
+            .iter()
+            .filter_map(traces::id_of)
+            .collect::<Vec<_>>()
+      })
       .filter(|ids| !ids.is_empty())
       .or_else(|| {
-         json.get("recipients").map(|users| {
+         json.at("recipients").map(|users| {
             users
                .items()
                .iter()
-               .filter_map(|user| user.get("id").as_ref().and_then(traces::id_of))
+               .filter_map(|user| user.at("id").as_ref().and_then(traces::id_of))
                .collect()
          })
       })
@@ -1088,73 +1064,77 @@ fn on_channel(payload: &Payload) -> Verdict {
    });
    match_ids(&[id]);
    if locked() && private_hidden(Some(id)) {
-      STATE.with_borrow_mut(|state| state.removed_channels.insert(id, json.to_text()));
-      return Verdict::Drop;
+      STATE.with_borrow_mut(|state| state.removed_channels.insert(id, json.json(false)));
+      return false;
    }
-   Verdict::Keep
+   true
 }
 
-fn on_friend(payload: &Payload) -> Verdict {
-   let json = payload.json();
-   let Some(user) = payload.id().or_else(|| json.get("user_id").as_ref().and_then(traces::id_of)) else {
-      return Verdict::Keep;
+fn on_friend(payload: &Heard) -> bool {
+   let json = payload;
+   let Some(user) = payload
+      .id("id")
+      .or_else(|| json.at("user_id").as_ref().and_then(traces::id_of))
+   else {
+      return true;
    };
-   if json.get("type").and_then(|kind| kind.unsigned()) == Some(traces::FRIEND) {
+   if json.id("type") == Some(traces::FRIEND) {
       STATE.with_borrow_mut(|state| state.friends.insert(user));
    }
    match_ids(&[user]);
    if locked() && hidden_id(Some(user)) {
-      STATE.with_borrow_mut(|state| state.removed_friends.insert(user, json.to_text()));
-      return Verdict::Drop;
+      STATE.with_borrow_mut(|state| state.removed_friends.insert(user, json.json(false)));
+      return false;
    }
-   Verdict::Keep
+   true
 }
 
-fn on_guild(payload: &Payload) -> Verdict {
-   if let Some(id) = payload.id()
+fn on_guild(payload: &Heard) -> bool {
+   if let Some(id) = payload.id("id")
       && match_ids(&[id])
    {
       apply_servers();
    }
-   Verdict::Keep
+   true
 }
 
-fn filtered_science(body: &Body) -> Option<String> {
+fn filtered_science(body: &Tree) -> Option<String> {
    let ids = STATE.with_borrow(|state| state.hidden.iter().map(u64::to_string).collect::<Vec<_>>());
    if ids.is_empty() {
       return None;
    }
-   let json = Json::parse(&body.text()?)?;
-   let events = json.get("events")?;
-   if events.kind() != JsonKind::Array {
+   let json = body.copy()?;
+   let events = json.at("events")?;
+   if events.sort() != data::Kind::List {
       return None;
    }
    let all = events.items();
    let kept = all
       .iter()
-      .map(Json::to_text)
+      .map(|it| it.json(false))
       .filter(|event| !ids.iter().any(|id| event.contains(id.as_str())))
       .collect::<Vec<_>>();
    if kept.len() == all.len() {
       return None;
    }
-   json.set("events", &format!("[{}]", kept.join(","))).then(|| json.to_text())
+   json
+      .change("events", &format!("[{}]", kept.join(",")))
+      .then(|| json.json(false))
 }
 
-fn filtered_mentions(body: &Body) -> Option<String> {
-   let list = Json::parse(&body.text()?)?;
-   if list.kind() != JsonKind::Array {
+fn filtered_mentions(body: &Tree) -> Option<String> {
+   if body.sort() != data::Kind::List {
       return None;
    }
-   let all = list.items();
+   let all = body.items();
    let kept = all
       .iter()
       .filter(|message| {
-         let channel = message.get("channel_id").as_ref().and_then(traces::id_of);
-         let guild = message.get("guild_id").as_ref().and_then(traces::id_of);
+         let channel = message.at("channel_id").as_ref().and_then(traces::id_of);
+         let guild = message.at("guild_id").as_ref().and_then(traces::id_of);
          !hidden_channel(channel, guild)
       })
-      .map(Json::to_text)
+      .map(|it| it.json(false))
       .collect::<Vec<_>>();
    (kept.len() != all.len()).then(|| format!("[{}]", kept.join(",")))
 }
@@ -1164,7 +1144,6 @@ struct HiddenChats;
 #[velacord_sdk::plugin(
    tags: Hook,
    platform: "desktop",
-   grants: [rewrite, discord_write, navigation],
    description: "Hides chosen chats, servers and people: add them with a right-click, hide them all with a hotkey (lists, friends, search, mentions, counters and notifications) and bring them back with your PIN. Includes a panic key and, on Windows, a decoy screen.",
    warning: "Hidden chats aren't encrypted. The PIN only locks the screen, it does not protect your files, and turning this plugin off shows everything again. While hidden, it clears Discord's image cache and removes their IDs from Discord's log files and analytics. It saves a check value of your PIN and a code for each hidden chat on this PC",
    version: "1.0.5",
@@ -1172,7 +1151,7 @@ struct HiddenChats;
    enabled: false,
 )]
 impl Plugin for HiddenChats {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       LOCKED.set(true);
       let key = load_key().ok_or("no random key")?;
       STATE.with_borrow_mut(|state| {
@@ -1181,8 +1160,8 @@ impl Plugin for HiddenChats {
          state.key = Some(key);
       });
       define_settings();
-      let rules = rules_for(SideList::Servers)
-         .inspect_err(|err| write(Level::Warn, &format!("server list: {}", err.name())))
+      let rules = lists::rules(Which::Servers)
+         .inspect_err(|err| app::warn(&format!("server list: {}", err.name())))
          .ok();
       let hooks = add_hooks();
       let interceptors = add_interceptors();
@@ -1203,23 +1182,23 @@ impl Plugin for HiddenChats {
          traces::forget_messages().await;
          traces::scrub().await;
       }
-      LAST_ACTIVITY.set(now());
+      LAST_ACTIVITY.set(app::clock());
       bind_hotkeys();
-      defer(Hook::Loop.into(), 0);
+      app::later(Hook::Loop, 0);
       Ok(())
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       if tag == Hook::Loop {
          run_loop().await;
       }
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: Place) {
+   async fn touched(tag: Hook, event: Touch, _place: Spot) {
       match (tag, event) {
-         (Hook::Unlock, Event::Press) => toggle_protection().await,
-         (Hook::Panic, Event::Press) => panic().await,
-         (Hook::Cover, Event::Submit(pin)) => {
+         (Hook::Unlock, Touch::Pressed) => toggle_protection().await,
+         (Hook::Panic, Touch::Pressed) => panic().await,
+         (Hook::Cover, Touch::Entered(pin)) => {
             if check_pin(&pin).await {
                STATE.with_borrow_mut(|state| state.cover = None);
             }
@@ -1228,7 +1207,7 @@ impl Plugin for HiddenChats {
       }
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       match key.as_str() {
          ABOUT_PROTECTION => {
             if locked() {
@@ -1242,28 +1221,29 @@ impl Plugin for HiddenChats {
       }
    }
 
-   async fn setting_changed(key: String, _value: Value) {
+   async fn changed(key: String, _value: Value) {
       if matches!(key.as_str(), UNLOCK_HOTKEY | PANIC_HOTKEY) {
          define_settings();
          bind_hotkeys();
       }
    }
 
-   fn menu_action_visible(tag: Hook, target: MenuTarget, id: u64) -> bool {
+   fn row_fits(tag: Hook, target: On, id: u64) -> bool {
       let hidden = hidden_id(Some(id));
       let fits = match target {
-         MenuTarget::User => Some(id) != current_user(),
-         MenuTarget::Channel => STATE.with_borrow(|state| state.groups.contains(&id)),
-         MenuTarget::Guild => true,
+         On::Person => Some(id) != app::me(),
+         On::Channel => STATE.with_borrow(|state| state.groups.contains(&id)),
+         On::Guild => true,
       };
-      fits && match tag {
-         Hook::AddPerson | Hook::AddGroup | Hook::AddServer => !hidden,
-         Hook::RemovePerson | Hook::RemoveGroup | Hook::RemoveServer => hidden && !locked(),
-         _ => false,
-      }
+      fits
+         && match tag {
+            Hook::AddPerson | Hook::AddGroup | Hook::AddServer => !hidden,
+            Hook::RemovePerson | Hook::RemoveGroup | Hook::RemoveServer => hidden && !locked(),
+            _ => false,
+         }
    }
 
-   async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(tag: Hook, _child: Option<u32>, _target: On, id: u64) {
       let hide = matches!(tag, Hook::AddPerson | Hook::AddGroup | Hook::AddServer);
       if has_pin() {
          change(id, hide).await;
@@ -1272,22 +1252,22 @@ impl Plugin for HiddenChats {
       }
    }
 
-   fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
+   fn passes(tag: Hook, payload: &Heard) -> bool {
       match tag {
          Hook::Created => on_message(payload),
          Hook::Updated | Hook::Typing | Hook::Reaction | Hook::Reactions => on_carrier(payload),
          Hook::ChannelCreated => on_channel(payload),
          Hook::FriendAdded => on_friend(payload),
          Hook::GuildCreated => on_guild(payload),
-         _ => Verdict::Keep,
+         _ => true,
       }
    }
 
-   async fn gateway_event(tag: Hook, _payload: &Payload) {
+   async fn heard(tag: Hook, _payload: &Heard) {
       if tag != Hook::Ready {
          return;
       }
-      sleep(3000).await;
+      app::sleep(3000).await;
       load_candidates().await;
       if locked() {
          STATE.with_borrow_mut(|state| state.removed_channels.clear());
@@ -1298,19 +1278,19 @@ impl Plugin for HiddenChats {
       }
    }
 
-   async fn account_switched(_user: u64) {
+   async fn account(_user: u64) {
       load_candidates().await;
       apply_state().await;
    }
 
-   fn discord_request(tag: Hook, _request: Request, body: &Body) -> RequestVerdict {
+   fn asked(tag: Hook, _request: Request, body: &Tree) -> Verdict {
       if tag != Hook::Science {
-         return RequestVerdict::Keep;
+         return Verdict::Keep;
       }
-      filtered_science(body).map_or(RequestVerdict::Keep, RequestVerdict::Replace)
+      filtered_science(body).map_or(Verdict::Keep, Verdict::Swap)
    }
 
-   async fn discord_rewrite_response(tag: Hook, request: Request, status: u16, body: &Body) -> Option<Response> {
+   async fn held(tag: Hook, request: Request, status: u16, body: &Tree) -> Option<(u16, String)> {
       if !locked() || !(200..300).contains(&status) {
          return None;
       }
@@ -1318,14 +1298,11 @@ impl Plugin for HiddenChats {
          Hook::MessagesGet => {
             let channel = request.channel;
             let guild = request.guild;
-            (hidden_channel(channel, guild) && (private_hidden(channel) || flag(PC_CHECK_MODE, true))).then(|| {
-               Response {
-                  status,
-                  body: "[]".to_owned(),
-               }
-            })
+            (hidden_channel(channel, guild)
+               && (private_hidden(channel) || flag(PC_CHECK_MODE, true)))
+            .then(|| (status, "[]".to_owned()))
          },
-         Hook::MentionsGet => filtered_mentions(body).map(|body| Response { status, body }),
+         Hook::MentionsGet => filtered_mentions(body).map(|body| (status, body)),
          _ => None,
       }
    }

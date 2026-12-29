@@ -6,34 +6,31 @@ use std::{
    collections::HashMap,
 };
 
-use velacord::plugin::{
-   audio::{
-      AudioError,
-      Voice,
-      speak,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::current_user,
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   log::{
+use velacord_sdk::{
+   Tree,
+   Trouble,
+   app::{
+      self,
       Level,
-      write,
    },
-   stores::{
+   data,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   past::{
+      self,
       Cell,
-      sql,
    },
-   ui::toast,
+   screen,
+   sound::{
+      self,
+      Speaker,
+   },
 };
-use velacord_sdk::Event;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
@@ -42,31 +39,31 @@ enum Hook {
    Passive,
 }
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(key = "joins", title = "Say who joins", default = true)]
+   #[option(key = "joins", title = "Say who joins", usual = true)]
    joins:  bool,
-   #[setting(key = "leaves", title = "Say who leaves", default = true)]
+   #[option(key = "leaves", title = "Say who leaves", usual = true)]
    leaves: bool,
-   #[setting(
+   #[option(
       key = "self",
       title = "Say when you join or leave",
-      description = "Also speaks your own moves between voice channels",
-      default = false
+      about = "Also speaks your own moves between voice channels",
+      usual = false
    )]
    own:    bool,
-   #[setting(
+   #[option(
       key = "volume",
       title = "Voice volume",
-      description = "From 0 to 100",
-      default = 80.0
+      about = "From 0 to 100",
+      usual = 80.0
    )]
    volume: f64,
-   #[setting(
+   #[option(
       key = "speed",
       title = "Speaking speed",
-      description = "From -10 (slow) to 10 (fast)",
-      default = 0.0
+      about = "From -10 (slow) to 10 (fast)",
+      usual = 0.0
    )]
    speed:  f64,
 }
@@ -75,7 +72,7 @@ thread_local! {
    static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
    static WHERE: RefCell<HashMap<u64, u64>> = RefCell::default();
    static NAMES: RefCell<HashMap<u64, String>> = RefCell::default();
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    static WARNED: Flag<bool> = const { Flag::new(false) };
 }
 
@@ -113,7 +110,13 @@ enum Said {
    YouLeft,
 }
 
-fn change(me: u64, mine: Option<u64>, user: u64, before: Option<u64>, after: Option<u64>) -> Option<Said> {
+fn change(
+   me: u64,
+   mine: Option<u64>,
+   user: u64,
+   before: Option<u64>,
+   after: Option<u64>,
+) -> Option<Said> {
    if before == after {
       return None;
    }
@@ -157,20 +160,20 @@ fn remember(user: u64, channel: Option<u64>) -> Option<u64> {
    })
 }
 
-fn learn(json: &Value) {
-   match json.kind() {
-      JsonKind::Array => {
+fn learn(json: &Tree) {
+   match json.sort() {
+      data::Kind::List => {
          for item in json.items() {
             learn(&item);
          }
       },
-      JsonKind::Object => {
-         if let Some(user) = json.get("user_id").and_then(|id| id.unsigned()) {
-            remember(user, json.get("channel_id").and_then(|id| id.unsigned()));
+      data::Kind::Object => {
+         if let Some(user) = json.id("user_id") {
+            remember(user, json.id("channel_id"));
             return;
          }
          for key in ["voice_states", "updated_voice_states", "guilds"] {
-            if let Some(list) = json.get(key) {
+            if let Some(list) = json.field(key) {
                learn(&list);
             }
          }
@@ -182,7 +185,7 @@ fn learn(json: &Value) {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
       _ => None,
    }
    .filter(|text| !text.trim().is_empty())
@@ -192,7 +195,7 @@ async fn name_of(user: u64) -> String {
    if let Some(known) = NAMES.with_borrow(|names| names.get(&user).cloned()) {
       return known;
    }
-   let found = match sql(
+   let found = match past::ask(
       "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), \
        json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k = ? LIMIT 1"
          .to_owned(),
@@ -205,7 +208,7 @@ async fn name_of(user: u64) -> String {
          cell_text(row.first()).or_else(|| cell_text(row.get(1)))
       },
       Err(err) => {
-         write(Level::Debug, &format!("voice-narrator: name lookup: {err}"));
+         app::log(Level::Debug, &format!("voice-narrator: name lookup: {err}"));
          None
       },
    };
@@ -215,30 +218,30 @@ async fn name_of(user: u64) -> String {
 }
 
 async fn say(text: &str, options: &Options) {
-   let voice = Voice {
-      volume: volume(options),
-      rate:   rate(options),
+   let voice = Speaker {
+      loud: volume(options),
+      pace: rate(options),
    };
-   match speak(text.to_owned(), voice).await {
-      Ok(()) | Err(AudioError::Busy) => {},
+   match sound::say(text.to_owned(), voice).await {
+      Ok(()) | Err(Trouble::Busy) => {},
       Err(err) => {
-         write(Level::Warn, &format!("voice-narrator: speak: {}", err.name()));
+         app::warn(&format!("voice-narrator: speak: {}", err.name()));
          if !WARNED.replace(true) {
-            toast("Voice Narrator can't speak on this computer");
+            screen::toast("Voice Narrator can't speak on this computer");
          }
       },
    }
 }
 
-async fn live(json: &Value) {
-   let Some(me) = current_user() else {
+async fn live(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
-   let Some(user) = json.get("user_id").and_then(|id| id.unsigned()) else {
+   let Some(user) = json.id("user_id") else {
       learn(json);
       return;
    };
-   let after = json.get("channel_id").and_then(|id| id.unsigned());
+   let after = json.id("channel_id");
    let mine = WHERE.with_borrow(|places| places.get(&me).copied());
    let before = remember(user, after);
    let Some(said) = change(me, mine, user, before, after) else {
@@ -256,8 +259,7 @@ struct VoiceNarrator;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, audio],
-   settings: Options,
+   options: Options,
    description: "Speaks out who joins and leaves the voice channel you are in",
    version: "1.0.0",
    author: "Velacord",
@@ -265,26 +267,23 @@ struct VoiceNarrator;
    enabled: false,
 )]
 impl Plugin for VoiceNarrator {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let mut hooks = vec![subscribe(Hook::Live.into(), Event::VoiceStateUpdate.name(), all)?];
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
+      let mut hooks = vec![events::listen(Hook::Live, Event::VoiceStateUpdate, all)?];
       for (hook, event) in [
          (Hook::Bulk, Event::GuildCreate),
          (Hook::Bulk, Event::ReadySupplemental),
          (Hook::Bulk, Event::CallCreate),
          (Hook::Passive, Event::PassiveUpdateV2),
       ] {
-         match subscribe(hook.into(), event.name(), all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
             Err(err) => {
-               write(
-                  Level::Info,
-                  &format!("voice-narrator: {} is not followed: {}", event.name(), err.name()),
-               );
+               app::note(&format!(
+                  "voice-narrator: {} is not followed: {}",
+                  event.name(),
+                  err.name()
+               ));
             },
          }
       }
@@ -292,15 +291,15 @@ impl Plugin for VoiceNarrator {
       Ok(())
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       match tag {
          Hook::Live => live(&json).await,
          Hook::Bulk | Hook::Passive => learn(&json),
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       OPTIONS.set(Some(options));
    }
 }

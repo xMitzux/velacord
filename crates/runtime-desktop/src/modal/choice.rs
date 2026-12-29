@@ -11,9 +11,9 @@ use std::{
 use super::{
    overlay,
    spec::{
-      ModalButton,
-      ModalSection,
-      PageModalSpec,
+      DialogButton,
+      DialogSection,
+      PageDialogSpec,
    },
    stage::{
       self,
@@ -24,7 +24,7 @@ use crate::switches::locked;
 
 const NOTHING: i32 = -1;
 
-pub struct ChoiceOption {
+pub struct ChoiceRow {
    pub danger: bool,
    pub label:  String,
 }
@@ -54,9 +54,9 @@ impl Choice {
    }
 }
 
-fn button(choice: &Arc<Choice>, option: ChoiceOption, at: i32) -> ModalButton {
+fn button(choice: &Arc<Choice>, option: ChoiceRow, at: i32) -> DialogButton {
    let choice = Arc::clone(choice);
-   ModalButton {
+   DialogButton {
       label:    option.label,
       primary:  false,
       danger:   option.danger,
@@ -66,24 +66,24 @@ fn button(choice: &Arc<Choice>, option: ChoiceOption, at: i32) -> ModalButton {
 
 pub fn open_choice(
    title: String,
-   body: Option<ModalSection>,
-   options: Vec<ChoiceOption>,
+   body: Option<DialogSection>,
+   options: Vec<ChoiceRow>,
 ) -> Arc<Choice> {
    let choice = Arc::new(Choice::default());
    if !overlay::hooked() {
       choice.close();
       return choice;
    }
-   let buttons: Vec<ModalButton> = options
+   let buttons: Vec<DialogButton> = options
       .into_iter()
       .zip(0..)
       .map(|(option, at)| button(&choice, option, at))
       .collect();
-   let buttons = (!buttons.is_empty()).then_some(ModalSection::Buttons {
+   let buttons = (!buttons.is_empty()).then_some(DialogSection::Buttons {
       buttons,
       title: None,
    });
-   let spec = PageModalSpec {
+   let spec = PageDialogSpec {
       title,
       sections: body.into_iter().chain(buttons).collect(),
    };
@@ -93,8 +93,8 @@ pub fn open_choice(
 
 pub fn ask(
    title: String,
-   body: Option<ModalSection>,
-   options: Vec<ChoiceOption>,
+   body: Option<DialogSection>,
+   options: Vec<ChoiceRow>,
    longest: Duration,
 ) -> i32 {
    let choice = open_choice(title, body, options);

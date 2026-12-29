@@ -75,18 +75,24 @@ pub fn script_of(letter: char) -> Option<Script> {
 }
 
 pub fn mixed_word(name: &str) -> bool {
-   name.split(|letter: char| !letter.is_alphabetic()).any(|word| {
-      let mut latin = 0;
-      let mut foreign = 0;
-      for letter in word.chars() {
-         match script_of(letter) {
-            Some(Script::Latin) => latin += 1,
-            Some(Script::Cyrillic | Script::Greek) if latin_twin(letter.to_lowercase().next().unwrap_or(letter)).is_some() => foreign += 1,
-            _ => {},
+   name
+      .split(|letter: char| !letter.is_alphabetic())
+      .any(|word| {
+         let mut latin = 0;
+         let mut foreign = 0;
+         for letter in word.chars() {
+            match script_of(letter) {
+               Some(Script::Latin) => latin += 1,
+               Some(Script::Cyrillic | Script::Greek)
+                  if latin_twin(letter.to_lowercase().next().unwrap_or(letter)).is_some() =>
+               {
+                  foreign += 1
+               },
+               _ => {},
+            }
          }
-      }
-      latin >= 2 && foreign >= 1
-   })
+         latin >= 2 && foreign >= 1
+      })
 }
 
 #[cfg(test)]

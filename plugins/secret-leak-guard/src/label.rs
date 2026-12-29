@@ -15,9 +15,14 @@ pub fn clean(value: &str) -> &str {
 }
 
 pub fn after_sign<'a>(rest: &'a str, signs: &[char]) -> Option<&'a str> {
-   let rest = rest.trim_start_matches(|letter: char| matches!(letter, ' ' | '\t') || is_markup(letter));
+   let rest =
+      rest.trim_start_matches(|letter: char| matches!(letter, ' ' | '\t') || is_markup(letter));
    let arrow = rest.strip_prefix("->").or_else(|| rest.strip_prefix("=>"));
-   arrow.or_else(|| rest.strip_prefix(signs).map(|rest| rest.trim_start_matches(['=', ':', '>'])))
+   arrow.or_else(|| {
+      rest
+         .strip_prefix(signs)
+         .map(|rest| rest.trim_start_matches(['=', ':', '>']))
+   })
 }
 
 pub fn first_value(rest: &str) -> Labelled<'_> {
@@ -44,7 +49,12 @@ pub fn places<'a>(text: &'a str, labels: &[&str], inside_words: bool) -> Vec<&'a
    found
 }
 
-pub fn values<'a>(text: &'a str, labels: &[&str], signs: &[char], inside_words: bool) -> Vec<Labelled<'a>> {
+pub fn values<'a>(
+   text: &'a str,
+   labels: &[&str],
+   signs: &[char],
+   inside_words: bool,
+) -> Vec<Labelled<'a>> {
    places(text, labels, inside_words)
       .into_iter()
       .filter_map(|rest| after_sign(rest, signs))

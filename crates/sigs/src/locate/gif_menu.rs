@@ -4,7 +4,7 @@ use crate::{
    Found,
    index::{
       Body,
-      Index,
+      CodeMap,
       flow::Val,
    },
    locate::{
@@ -18,10 +18,10 @@ use crate::{
    pick::Pick,
 };
 
-pub const ITEM_CAP: usize = 0x200;
-pub const MENU_CAP: usize = 0x200;
-pub const ENTRY_CAP: usize = 0x100;
-pub const ICON_CAP: usize = 0x20;
+pub const ROW_BYTES: usize = 0x200;
+pub const MENU_BYTES: usize = 0x200;
+pub const ENTRY_BYTES: usize = 0x100;
+pub const ICON_BYTES: usize = 0x20;
 
 const COPY_LINK: &[u8] = b"gif-picker-copy-link";
 
@@ -70,7 +70,7 @@ fn local(value: Val) -> Option<isize> {
    stacked(value).filter(|_| value.given().is_none())
 }
 
-fn body_given(ix: &Index<'_>, func: usize, position: usize) -> Found<Body> {
+fn body_given(ix: &CodeMap<'_>, func: usize, position: usize) -> Found<Body> {
    let steps = ix.func(func)?.flat_steps();
    Ok(Body::given(ix, steps, &[(ix.isa.takes(position)?, 0)]))
 }
@@ -89,14 +89,14 @@ fn stored_in(body: &Body, lines: Range<usize>, base: isize) -> impl Iterator<Ite
       .filter_map(move |line| {
          let (value, place) = line.op().store()?;
          Some(Stored {
-            field: stacked(line.reg(place.base))? + place.offset - base,
+            field: stacked(line.reg(place.base))? + place.disp - base,
             size:  place.size,
             held:  line.value(value),
          })
       })
 }
 
-fn loaded_once(ix: &Index<'_>, text: &[u8], what: &str) -> Found<(usize, usize)> {
+fn loaded_once(ix: &CodeMap<'_>, text: &[u8], what: &str) -> Found<(usize, usize)> {
    let texts = ix.text(text).into_iter();
    let users = texts.flat_map(|at| {
       let funcs = ix.uses(at).filter_map(|site| ix.function(site));
@@ -105,7 +105,7 @@ fn loaded_once(ix: &Index<'_>, text: &[u8], what: &str) -> Found<(usize, usize)>
    users.agreed(what)
 }
 
-fn copy_link_in(ix: &Index<'_>, func: usize) -> Found<usize> {
+fn copy_link_in(ix: &CodeMap<'_>, func: usize) -> Found<usize> {
    let mut texts = ix.text(COPY_LINK).into_iter();
    texts
       .find(|&text| ix.funcs(ix.uses(text)).starts_with(func))
@@ -118,7 +118,7 @@ struct Builder {
    id:    usize,
 }
 
-fn builder(ix: &Index<'_>) -> Found<Builder> {
+fn builder(ix: &CodeMap<'_>) -> Found<Builder> {
    const WHAT: &str = "GIF picker menu builder";
    if let Ok((id, build)) = loaded_once(ix, COPY_LINK, WHAT) {
       return Ok(Builder {
@@ -153,14 +153,14 @@ fn builder(ix: &Index<'_>) -> Found<Builder> {
    })
 }
 
-pub fn gif_menu(ix: &Index<'_>) -> Found<GifMenu> {
+pub fn gif_menu(ix: &CodeMap<'_>) -> Found<GifMenu> {
    let Builder { build, items, id } = builder(ix)?;
    let body = body_given(ix, items, 0)?;
-   let id_len = Val::Imm(COPY_LINK.len() as u64);
+   let id_length = Val::Imm(COPY_LINK.len() as u64);
    let calls = body.calls().collect::<Vec<_>>();
    let named = calls
       .iter()
-      .position(|(line, _)| line.arg(1) == Val::Addr(id) && line.arg(2) == id_len)
+      .position(|(line, _)| line.arg(1) == Val::Addr(id) && line.arg(2) == id_length)
       .ok_or_else(|| unlike("no item named Copy Link's id"))?;
    let [
       (new, item_new),
@@ -200,15 +200,15 @@ pub fn gif_menu(ix: &Index<'_>) -> Found<GifMenu> {
    let id = halves
       .next()
       .and_then(|half| usize::try_from(half.0).ok())
-      .filter(|icon| (8..=ICON_CAP - 2).contains(icon))
+      .filter(|icon| (8..=ICON_BYTES - 2).contains(icon))
       .ok_or_else(|| unlike("no icon id"))?;
 
    let click = ItemClick::boxed_by(ix, boxes)?;
    let (item_bytes, bytes) = pushed_sizes(ix, pushes)?;
    let entry = &click.entry;
-   let fits = item_bytes <= ITEM_CAP
-      && bytes <= MENU_CAP
-      && entry.bytes <= ENTRY_CAP
+   let fits = item_bytes <= ROW_BYTES
+      && bytes <= MENU_BYTES
+      && entry.bytes <= ENTRY_BYTES
       && entry
          .at
          .checked_add(entry.bytes)
@@ -234,7 +234,7 @@ pub fn gif_menu(ix: &Index<'_>) -> Found<GifMenu> {
 }
 
 impl ItemClick {
-   fn boxed_by(ix: &Index<'_>, boxes: usize) -> Found<Self> {
+   fn boxed_by(ix: &CodeMap<'_>, boxes: usize) -> Found<Self> {
       let body = body_given(ix, boxes, 1)?;
       let (entry, sets) = body
          .calls()
@@ -251,13 +251,13 @@ impl ItemClick {
       Ok(Self { listen, entry })
    }
 
-   fn copied(ix: &Index<'_>, body: &Body, before: usize, copy: isize) -> Option<Boxed> {
+   fn copied(ix: &CodeMap<'_>, body: &Body, before: usize, copy: isize) -> Option<Boxed> {
       let words = stored_in(body, 0..before, copy).filter(|word| word.size == 8);
       let last = words
          .filter(|word| word.field >= 0)
          .filter_map(|word| {
-            let (from, bias) = word.held.read_from_given()?;
-            (bias == 0).then_some((word.field, from))
+            let (from, shift_by) = word.held.read_from_given()?;
+            (shift_by == 0).then_some((word.field, from))
          })
          .max();
       if let Some((field, from)) = last {
@@ -277,7 +277,7 @@ impl ItemClick {
    }
 }
 
-fn pushed_sizes(ix: &Index<'_>, push: usize) -> Found<(usize, usize)> {
+fn pushed_sizes(ix: &CodeMap<'_>, push: usize) -> Found<(usize, usize)> {
    let body = body_given(ix, push, 0)?;
    let len = |into_menu: bool, what: &str| {
       let blocks = body.copies(ix);
@@ -292,16 +292,16 @@ fn pushed_sizes(ix: &Index<'_>, push: usize) -> Found<(usize, usize)> {
 
 const FIELDS: [&[u8]; 6] = [b"url", b"src", b"gif_src", b"width", b"height", b"video"];
 
-fn each_field(offset: impl Fn(&[u8]) -> Found<usize>) -> Found<GifFields> {
+fn each_field(disp: impl Fn(&[u8]) -> Found<usize>) -> Found<GifFields> {
    Ok(GifFields {
-      url:     offset(b"url")?,
-      src:     offset(b"src")?,
-      gif_src: offset(b"gif_src")?,
-      size:    [offset(b"width")?, offset(b"height")?],
+      url:     disp(b"url")?,
+      src:     disp(b"src")?,
+      gif_src: disp(b"gif_src")?,
+      size:    [disp(b"width")?, disp(b"height")?],
    })
 }
 
-fn serialized_fields(ix: &Index<'_>) -> Found<GifFields> {
+fn serialized_fields(ix: &CodeMap<'_>) -> Found<GifFields> {
    let item = serde_layout::serializer(ix, b"GifItem", &FIELDS)?;
    let offsets = each_field(|name| item.offset(name))?;
    let string = item.writer(b"url")?;
@@ -312,12 +312,12 @@ fn serialized_fields(ix: &Index<'_>) -> Found<GifFields> {
    Ok(offsets)
 }
 
-fn printed_fields(ix: &Index<'_>) -> Found<GifFields> {
+fn printed_fields(ix: &CodeMap<'_>) -> Found<GifFields> {
    let gif = favorite_media::gif_debug_layout(ix)?;
    each_field(|name| gif.offset(name))
 }
 
-pub fn gif_item(ix: &Index<'_>) -> Found<GifItem> {
+pub fn gif_item(ix: &CodeMap<'_>) -> Found<GifItem> {
    let (menu, render) = loaded_once(ix, b"gif-result-menu", "GIF tile render")?;
    let gif = serialized_fields(ix)
       .or_else(|first| {
@@ -333,7 +333,7 @@ pub fn gif_item(ix: &Index<'_>) -> Found<GifItem> {
    Ok(GifItem { copy, gif })
 }
 
-fn item_clone(ix: &Index<'_>, menu: usize, render: usize, gif: &GifFields) -> Found<usize> {
+fn item_clone(ix: &CodeMap<'_>, menu: usize, render: usize, gif: &GifFields) -> Found<usize> {
    let body = body_given(ix, render, 3)?;
    let named = body
       .loading(menu)
@@ -357,7 +357,7 @@ fn item_clone(ix: &Index<'_>, menu: usize, render: usize, gif: &GifFields) -> Fo
 }
 
 fn borrowed_clone(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    render: usize,
    is_clone: impl Fn(usize) -> Found<bool>,
 ) -> Found<usize> {
@@ -399,7 +399,7 @@ fn borrowed_clone(
       .agreed("GIF tile render callers' GifItem clone")
 }
 
-fn moved_through(ix: &Index<'_>, body: &Body, before: usize, lent: isize) -> Vec<isize> {
+fn moved_through(ix: &CodeMap<'_>, body: &Body, before: usize, lent: isize) -> Vec<isize> {
    const MOVES: usize = 3;
    const HEADERS: [isize; 2] = [0, 8];
    let blocks = body.copies(ix).take_while(|block| block.at < before);
@@ -417,7 +417,7 @@ fn moved_through(ix: &Index<'_>, body: &Body, before: usize, lent: isize) -> Vec
    places
 }
 
-fn forwards_to(ix: &Index<'_>, wrapper: usize) -> Option<usize> {
+fn forwards_to(ix: &CodeMap<'_>, wrapper: usize) -> Option<usize> {
    const LARGEST: usize = 64;
    ix.func(wrapper)
       .ok()
@@ -427,7 +427,7 @@ fn forwards_to(ix: &Index<'_>, wrapper: usize) -> Option<usize> {
    (line.arg(0).given() == Some(0)).then_some(callee)
 }
 
-fn copies_size(ix: &Index<'_>, clone: usize, size: [usize; 2]) -> Found<bool> {
+fn copies_size(ix: &CodeMap<'_>, clone: usize, size: [usize; 2]) -> Found<bool> {
    let body = body_given(ix, clone, 0)?;
    let stores = body.lines().filter_map(|line| {
       let (_, place) = line.op().store()?;

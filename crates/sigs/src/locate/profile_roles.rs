@@ -6,8 +6,8 @@ use phoenix_hook::arm64::Insn;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Native,
       Op,
@@ -28,30 +28,30 @@ use crate::{
 
 const NEAR: usize = 6;
 
-pub fn expand_roles(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
+pub fn expand_roles(ix: &CodeMap<'_>) -> Found<Vec<CodePatch>> {
    let label = ix.literal(b"Collapse Roles").one("profile roles")?;
    inline_toggle(ix, &label)
       .or_else(|inline| split_toggle(ix, &label).map_err(|split| format!("{inline}; {split}")))
 }
 
 struct Code<'a> {
-   ix:    &'a Index<'a>,
+   ix:    &'a CodeMap<'a>,
    steps: Vec<Step>,
 }
 
-fn inline_toggle(ix: &Index<'_>, label: &Func<'_>) -> Found<Vec<CodePatch>> {
+fn inline_toggle(ix: &CodeMap<'_>, label: &Func<'_>) -> Found<Vec<CodePatch>> {
    let code = Code {
       ix,
       steps: label.flat_steps(),
    };
    let mut reads = Vec::new();
    evaluate(ix, &code.steps, |now| {
-      reads.extend(byte_read(ix.isa, now).map(|offset| (offset, now.at)));
+      reads.extend(byte_read(ix.isa, now).map(|disp| (disp, now.at)));
    });
-   let counted = reads.iter().map(|&(offset, _)| offset).tally().into_iter();
+   let counted = reads.iter().map(|&(disp, _)| disp).tally().into_iter();
    let twice = counted.filter(|&(count, _)| count == 2);
    twice.decoded("profile roles expanded byte", |(_, expanded)| {
-      let sites = reads.iter().filter(|&&(offset, _)| offset == expanded);
+      let sites = reads.iter().filter(|&&(disp, _)| disp == expanded);
       let [first, second] = sites.map(|&(_, at)| at).collect::<Vec<_>>()[..] else {
          return Err("profile roles expanded byte is not read twice".to_owned());
       };
@@ -65,12 +65,9 @@ fn byte_read(isa: Isa, now: &Moment<'_>) -> Option<isize> {
    }
    let (_, place) = now.step.op.load().filter(|(_, place)| place.size == 1)?;
    let past_arg = now.reg(place.base).past(&Term::given(isa, 0));
-   let in_arg = past_arg.map(|past| past + place.offset);
-   let anywhere = (place.base != isa.sp()).then_some(place.offset);
-   in_arg
-      .into_iter()
-      .chain(anywhere)
-      .find(|&offset| offset > 0)
+   let in_arg = past_arg.map(|past| past + place.disp);
+   let anywhere = (place.base != isa.sp()).then_some(place.disp);
+   in_arg.into_iter().chain(anywhere).find(|&disp| disp > 0)
 }
 
 impl Code<'_> {
@@ -130,7 +127,7 @@ impl Code<'_> {
       let near = self.steps[read.saturating_sub(NEAR)..read].iter();
       let mut skips = near
          .rev()
-         .filter(|step| matches!(step.op, Op::Branch(to) if to > read_at));
+         .filter(|step| matches!(step.op, Op::Fork(to) if to > read_at));
       let guard = skips
          .next()
          .ok_or_else(|| format!("no branch skips the roles button before {read_at:#x}"))?;
@@ -211,7 +208,7 @@ impl Code<'_> {
    }
 }
 
-fn split_toggle(ix: &Index<'_>, label: &Func<'_>) -> Found<Vec<CodePatch>> {
+fn split_toggle(ix: &CodeMap<'_>, label: &Func<'_>) -> Found<Vec<CodePatch>> {
    let list = label.callers().one("profile roles list")?;
    let mut found = Vec::new();
    for section in list.callers() {
@@ -240,7 +237,7 @@ fn split_toggle(ix: &Index<'_>, label: &Func<'_>) -> Found<Vec<CodePatch>> {
    Ok(patches)
 }
 
-fn shown_roles(ix: &Index<'_>, func: &Func<'_>) -> Option<Found<Vec<CodePatch>>> {
+fn shown_roles(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<Found<Vec<CodePatch>>> {
    const LARGEST: usize = 0x200;
    if func.size() > LARGEST {
       return None;

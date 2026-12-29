@@ -10,7 +10,7 @@ use std::{
    },
 };
 
-use phoenix_runtime::ChoiceSpec;
+use phoenix_runtime::RowLook;
 
 use crate::switches::locked;
 
@@ -28,7 +28,7 @@ struct Answers<V> {
 }
 
 static SHOWN: LazyLock<Mutex<Answers<bool>>> = LazyLock::new(Mutex::default);
-static ROWS: LazyLock<Mutex<Answers<Vec<ChoiceSpec>>>> = LazyLock::new(Mutex::default);
+static ROWS: LazyLock<Mutex<Answers<Vec<RowLook>>>> = LazyLock::new(Mutex::default);
 
 impl<V: Clone> Answers<V> {
    fn fresh(&self, key: Key, now: Instant) -> Option<V> {
@@ -105,18 +105,15 @@ pub(super) fn shown(key: Key, ask: impl FnOnce() -> Option<bool>) -> bool {
    is_shown
 }
 
-pub(super) fn rows(
-   key: Key,
-   ask: impl FnOnce() -> Option<Vec<ChoiceSpec>>,
-) -> Option<Vec<ChoiceSpec>> {
+pub(super) fn rows(key: Key, ask: impl FnOnce() -> Option<Vec<RowLook>>) -> Option<Vec<RowLook>> {
    asked(&ROWS, key, Instant::now(), ask)
 }
 
-pub(super) fn kept_rows(key: Key) -> Option<Vec<ChoiceSpec>> {
+pub(super) fn kept_rows(key: Key) -> Option<Vec<RowLook>> {
    locked(&ROWS).kept.get(&key).cloned()
 }
 
-pub(super) fn keep_rows(key: Key, rows: Vec<ChoiceSpec>) {
+pub(super) fn keep_rows(key: Key, rows: Vec<RowLook>) {
    locked(&ROWS).kept.insert(key, rows);
 }
 
@@ -252,7 +249,7 @@ mod tests {
    fn kept_rows_stay_until_their_target_thaws() {
       let target = 900_001;
       let key = (7, target);
-      keep_rows(key, vec![ChoiceSpec::new("Later (4)", false)]);
+      keep_rows(key, vec![RowLook::new("Later (4)", false)]);
       thaw(Some(target + 1));
       assert_eq!(kept_rows(key).map(|rows| rows.len()), Some(1));
       thaw(Some(target));

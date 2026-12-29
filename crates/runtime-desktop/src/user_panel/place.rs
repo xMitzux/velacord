@@ -13,7 +13,7 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::{
-   apply_all,
+   apply_patches,
    user_panel::{
       UserPanel,
       user_panels,
@@ -31,8 +31,8 @@ use crate::{
    front_account,
    gpui::{
       self,
-      RawAnyElement,
       RawDiv,
+      RawElement,
       W_FULL,
    },
    host::{
@@ -41,7 +41,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    modal::DIV_ID,
    shape::{
@@ -60,8 +60,8 @@ type WrapFromFn =
 type SlotFn = unsafe extern "C" fn(
    out: *mut u8,
    name: *const u8,
-   name_len: usize,
-   element: *mut RawAnyElement,
+   name_span: usize,
+   element: *mut RawElement,
    kind: u8,
 ) -> *mut u8;
 
@@ -80,13 +80,13 @@ thread_local! {
    static WAITING: RefCell<Vec<RawDiv>> = const { RefCell::new(Vec::new()) };
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    if let Err(why) = try_install(image, ix) {
       log::warn!("user panel: {why}, plugin panels stay off");
    }
 }
 
-fn try_install(image: &Image<'static>, ix: &LazyIndex<'_>) -> Result<(), String> {
+fn try_install(image: &Image<'static>, ix: &LazyMap<'_>) -> Result<(), String> {
    if !ids_hooked() {
       return Err("Div::id is not hooked".to_owned());
    }
@@ -141,7 +141,7 @@ fn hook_wrap(image: &Image<'static>, found: &UserPanel) -> bool {
    unsafe { WRAP.at_builder_in(image, found.wrapper, RETURN, detour, what) }
 }
 
-fn hook_slot(image: &Image<'static>, ix: &LazyIndex<'_>, render: usize) {
+fn hook_slot(image: &Image<'static>, ix: &LazyMap<'_>, render: usize) {
    let found = match located::get("user_panel::voice_slot_always", || voice_slot(ix, render)) {
       Ok(found) => found,
       Err(err) => {
@@ -152,7 +152,7 @@ fn hook_slot(image: &Image<'static>, ix: &LazyIndex<'_>, render: usize) {
       return;
    }
    if let Some(gate) = found.gate {
-      match unsafe { apply_all(image, &[gate], true) } {
+      match unsafe { apply_patches(image, &[gate], true) } {
          Ok(()) => log::info!("user panel: the voice slot stays open without a call"),
          Err(err) => {
             log::warn!("user panel: {err}, plugin panels sit above the panel without a call");
@@ -258,9 +258,9 @@ unsafe extern "C" fn wrapped(place: usize, stack: *mut RawDiv, held: usize) -> u
    unsafe { WRAP.function()(place, stack, held) }
 }
 
-unsafe fn children<'a>(div: *mut RawDiv) -> Option<&'a mut [RawAnyElement]> {
+unsafe fn children<'a>(div: *mut RawDiv) -> Option<&'a mut [RawElement]> {
    const INLINE: usize = 2;
-   const ROOM: usize = INLINE * size_of::<RawAnyElement>();
+   const ROOM: usize = INLINE * size_of::<RawElement>();
 
    let place = gpui::layout()?.div.children;
    unsafe {
@@ -295,15 +295,15 @@ fn raise<T>(children: &mut [T], before: usize, added: usize) {
    }
 }
 
-const unsafe fn is_empty(element: *const RawAnyElement) -> bool {
+const unsafe fn is_empty(element: *const RawElement) -> bool {
    unsafe { word_at(element.cast(), 0) == 0 }
 }
 
 unsafe extern "C" fn slotted(
    out: *mut u8,
    name: *const u8,
-   name_len: usize,
-   element: *mut RawAnyElement,
+   name_span: usize,
+   element: *mut RawElement,
    kind: u8,
 ) -> *mut u8 {
    if !element.is_null() {
@@ -316,10 +316,10 @@ unsafe extern "C" fn slotted(
          return out;
       }
    }
-   unsafe { SLOT.function()(out, name, name_len, element, kind) }
+   unsafe { SLOT.function()(out, name, name_span, element, kind) }
 }
 
-unsafe fn fill(element: *mut RawAnyElement) {
+unsafe fn fill(element: *mut RawElement) {
    let cards = all_cards();
    if cards.is_empty() {
       return;
@@ -356,16 +356,16 @@ mod tests {
 
    #[test]
    fn an_element_takes_four_words() {
-      assert_eq!(size_of::<RawAnyElement>(), 4 * WORD);
+      assert_eq!(size_of::<RawElement>(), 4 * WORD);
    }
 
    #[test]
    fn only_a_first_word_of_zero_means_nothing() {
       let element = |first: u8| {
-         let mut bytes = [7; size_of::<RawAnyElement>()];
+         let mut bytes = [7; size_of::<RawElement>()];
          bytes[..WORD].fill(0);
          bytes[0] = first;
-         RawAnyElement(bytes)
+         RawElement(bytes)
       };
       assert!(unsafe { is_empty(&raw const *Box::new(element(0))) });
       assert!(!unsafe { is_empty(&raw const *Box::new(element(1))) });

@@ -20,10 +20,11 @@ use crate::wasm::{
    Exports,
    Guest,
    Shared,
-   bindings::exports::velacord::plugin::ui_handler::Event as UiEvent,
+   bindings::velacord::api::view::Touch,
    lock,
    places,
    session::Session,
+   trouble::Trouble,
 };
 
 #[derive(Clone)]
@@ -46,12 +47,12 @@ impl Target {
    }
 }
 
-pub(crate) fn tell_ui(session: &Arc<Session>, tag: u32, event: UiEvent) {
-   let place = places::here();
+pub(crate) fn touched(session: &Arc<Session>, tag: u32, touch: Touch) {
+   let spot = places::here();
    session.run(Box::new(move |accessor, exports| {
       Box::pin(async move {
-         match &exports.ui {
-            Some(ui) => ui.call_on_event(accessor, tag, event, place).await,
+         match &exports.touch {
+            Some(ui) => ui.call_touched(accessor, tag, touch, spot).await,
             None => Ok(()),
          }
       })
@@ -101,19 +102,11 @@ impl<T> Registry<T> {
    }
 }
 
-pub(crate) async fn lend<T, R, F>(
+pub(crate) fn hand_over<T: Send + 'static>(
    accessor: &Accessor<Guest>,
    thing: T,
-   call: impl FnOnce(Resource<T>) -> F,
-) -> wasmtime::Result<R>
-where
-   T: Send + 'static,
-   F: Future<Output = wasmtime::Result<R>>,
-{
-   let held = accessor.with(|mut access| access.get().table.push(thing))?;
-   let answer = call(Resource::new_borrow(held.rep())).await;
-   accessor.with(|mut access| access.get().table.delete(held))?;
-   answer
+) -> wasmtime::Result<Resource<T>> {
+   Ok(accessor.with(|mut access| access.get().table.push(thing))?)
 }
 
 pub(crate) type Answer<'call, R> =
@@ -146,6 +139,10 @@ pub(crate) fn owner<T>(accessor: &Accessor<T, HasSelf<Guest>>) -> Arc<Shared> {
 impl Guest {
    pub(crate) fn target(&self, tag: u32) -> Target {
       Target::new(self.session.clone(), tag)
+   }
+
+   pub(crate) fn keep<T: Send + 'static>(&mut self, thing: T) -> Result<Resource<T>, Trouble> {
+      self.table.push(thing).map_err(|_| Trouble::Failed)
    }
 }
 

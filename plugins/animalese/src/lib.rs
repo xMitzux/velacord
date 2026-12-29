@@ -3,30 +3,21 @@ use std::cell::{
    RefCell,
 };
 
-use velacord::plugin::{
-   audio::{
-      AudioError,
-      Sound,
-      play,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::current_user,
-   log::{
-      Level,
-      write,
-   },
-   ui::{
-      current_place,
-      toast,
-   },
-};
 use velacord_sdk::{
-   Event,
+   Trouble,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   screen,
+   sound::{
+      self,
+      Clip,
+   },
    tone::{
       Note,
       Wave,
@@ -43,29 +34,29 @@ enum Hook {
    Message,
 }
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(key = "own", title = "Babble your own messages too", default = false)]
+   #[option(key = "own", title = "Babble your own messages too", usual = false)]
    own:    bool,
-   #[setting(
+   #[option(
       key = "pitch",
       title = "Voice pitch",
-      description = "From -10 (deep) to 10 (squeaky)",
-      default = 0.0
+      about = "From -10 (deep) to 10 (squeaky)",
+      usual = 0.0
    )]
    pitch:  f64,
-   #[setting(
+   #[option(
       key = "volume",
       title = "Volume",
-      description = "From 0 to 100",
-      default = 40.0
+      about = "From 0 to 100",
+      usual = 40.0
    )]
    volume: f64,
 }
 
 thread_local! {
    static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    static WARNED: Flag<bool> = const { Flag::new(false) };
 }
 
@@ -126,8 +117,7 @@ struct Animalese;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, audio],
-   settings: Options,
+   options: Options,
    description: "Babbles new messages in the channel you have open in a cute animal voice",
    version: "1.0.0",
    author: "Velacord",
@@ -135,24 +125,24 @@ struct Animalese;
    enabled: false,
 )]
 impl Plugin for Animalese {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      HOOKS.set(vec![subscribe(Hook::Message.into(), Event::MessageCreate.name(), all)?]);
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
+      HOOKS.set(vec![events::listen(
+         Hook::Message,
+         Event::MessageCreate,
+         all,
+      )?]);
       Ok(())
    }
 
-   async fn gateway_event(_tag: Hook, payload: &Payload) {
+   async fn heard(_tag: Hook, payload: &Heard) {
       let channel = payload.channel();
-      if channel.is_none() || current_place().channel != channel {
+      if channel.is_none() || screen::here().channel != channel {
          return;
       }
       let options = options();
       let author = payload.author().unwrap_or_default();
-      if !options.own && current_user() == Some(author) {
+      if !options.own && app::me() == Some(author) {
          return;
       }
       let Some(sound) = payload
@@ -161,18 +151,18 @@ impl Plugin for Animalese {
       else {
          return;
       };
-      match play(Sound::Bytes(sound), volume(&options)).await {
-         Ok(()) | Err(AudioError::Busy) => {},
+      match sound::play(Clip::Bytes(sound), volume(&options)).await {
+         Ok(()) | Err(Trouble::Busy) => {},
          Err(err) => {
-            write(Level::Warn, &format!("animalese: play: {}", err.name()));
+            app::warn(&format!("animalese: play: {}", err.name()));
             if !WARNED.replace(true) {
-               toast("Animalese can't play sounds on this computer");
+               screen::toast("Animalese can't play sounds on this computer");
             }
          },
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       OPTIONS.set(Some(options));
    }
 }

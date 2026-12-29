@@ -6,52 +6,59 @@ use std::{
    collections::HashSet,
 };
 
-use velacord::plugin::{
-   audio::{
-      AudioError,
-      Sound,
-      play,
+use velacord_sdk::{
+   Tree,
+   Trouble,
+   app,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   screen,
+   sound::{
+      self,
+      Clip,
    },
-   host::current_user,
-   json::Value,
-   log::{
-      Level,
-      write,
+   tone::{
+      Note,
+      melody,
    },
-   ui::notify,
-};
-use velacord_sdk::tone::{
-   Note,
-   melody,
 };
 
-const RECORDERS: &[&str] = &["craig", "record", "transcri", "scribe", "notetaker", "minutes", "otter", "fireflies", "tldv", "clip"];
+const RECORDERS: &[&str] = &[
+   "craig",
+   "record",
+   "transcri",
+   "scribe",
+   "notetaker",
+   "minutes",
+   "otter",
+   "fireflies",
+   "tldv",
+   "clip",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
    Voice,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "sound",
       title = "Play a tone",
-      description = "Play a short tone along with the notification",
-      default = true
+      about = "Play a short tone along with the notification",
+      usual = true
    )]
    sound:   bool,
-   #[setting(
+   #[option(
       key = "already",
       title = "Bots already in the channel",
-      description = "Also warn when you join a voice channel where a bot is already waiting",
-      default = true
+      about = "Also warn when you join a voice channel where a bot is already waiting",
+      usual = true
    )]
    already: bool,
 }
@@ -60,26 +67,29 @@ struct Options {
 struct State {
    bots:   HashSet<u64>,
    people: HashSet<u64>,
-   hooks:  Vec<Subscription>,
+   hooks:  Vec<Listener>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-fn learn(json: &Value) {
+fn learn(json: &Tree) {
    let mut found = Vec::new();
-   let mut collect = |state: &Value| {
-      let user = state.get("member").and_then(|member| member.get("user")).or_else(|| state.get("user"));
+   let mut collect = |state: &Tree| {
+      let user = state
+         .at("member")
+         .and_then(|member| member.at("user"))
+         .or_else(|| state.at("user"));
       if let Some(user) = user
-         && let Some(id) = user.get("id").and_then(|id| id.unsigned())
+         && let Some(id) = user.id("id")
       {
-         found.push((id, user.get("bot").and_then(|bot| bot.boolean()) == Some(true)));
+         found.push((id, user.truth("bot") == Some(true)));
       }
    };
    collect(json);
    for key in ["voice_states", "updated_voice_states"] {
-      for state in json.get(key).map(|list| list.items()).unwrap_or_default() {
+      for state in json.field(key).map(|list| list.items()).unwrap_or_default() {
          collect(&state);
       }
    }
@@ -132,7 +142,11 @@ async fn warn(bots: &[u64], channel: u64, guild: Option<u64>, already: bool) {
       let lower = name.to_lowercase();
       RECORDERS.iter().any(|word| lower.contains(word))
    });
-   let place = if guild.is_some() { cache::place_label(channel, guild).await } else { "your call".to_owned() };
+   let place = if guild.is_some() {
+      cache::place_label(channel, guild).await
+   } else {
+      "your call".to_owned()
+   };
    let who = names.join(", ");
    let verb = if already { "is already in" } else { "joined" };
    let body = if recorder {
@@ -140,12 +154,26 @@ async fn warn(bots: &[u64], channel: u64, guild: Option<u64>, already: bool) {
    } else {
       format!("{who} {verb} {place}. Bots in voice can record or transcribe the call")
    };
-   notify(if recorder { "A recording bot is listening" } else { "A bot is in your voice channel" }, Some(&body), false);
+   screen::notify(&screen::Note::new(
+      if recorder {
+         "A recording bot is listening"
+      } else {
+         "A bot is in your voice channel"
+      },
+      &body,
+   ));
    if Options::load().sound {
-      let tone = melody(&[Note::new(440.0, 160), Note::new(440.0, 160), Note::new(349.23, 260)], 0.45);
-      match play(Sound::Bytes(tone), 60).await {
-         Ok(()) | Err(AudioError::Busy) => {},
-         Err(err) => write(Level::Info, &format!("recorder-alert: play: {}", err.name())),
+      let tone = melody(
+         &[
+            Note::new(440.0, 160),
+            Note::new(440.0, 160),
+            Note::new(349.23, 260),
+         ],
+         0.45,
+      );
+      match sound::play(Clip::Bytes(tone), 60).await {
+         Ok(()) | Err(Trouble::Busy) => {},
+         Err(err) => app::note(&format!("recorder-alert: play: {}", err.name())),
       }
    }
 }
@@ -154,38 +182,38 @@ struct RecorderAlert;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, audio],
-   settings: Options,
+   options: Options,
    description: "Tells you when a bot joins the voice channel you are in, and says so clearly when it looks like a recording or transcription bot",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for RecorderAlert {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for event in voice::EVENTS {
-         match subscribe(Hook::Voice.into(), event, all) {
+         match events::listen(Hook::Voice, event, all) {
             Ok(held) => hooks.push(held),
-            Err(err) => write(Level::Info, &format!("recorder-alert: no {event} events: {}", err.name())),
+            Err(err) => {
+               app::note(&format!(
+                  "recorder-alert: no {event} events: {}",
+                  err.name()
+               ))
+            },
          }
       }
       STATE.with_borrow_mut(|state| state.hooks = hooks);
       Ok(())
    }
 
-   async fn gateway_event(_tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(_tag: Hook, payload: &Heard) {
+      let json = payload;
       learn(&json);
-      let Some(me) = current_user() else {
+      let Some(me) = app::me() else {
          return;
       };
-      for change in voice::handle(&payload.event(), &json) {
+      for change in voice::handle(&payload.name.clone(), &json) {
          if change.seeding {
             continue;
          }

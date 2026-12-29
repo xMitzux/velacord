@@ -9,12 +9,12 @@ use std::{
 };
 
 use phoenix_sigs::{
-   GatewayEvent,
    GatewayHandler,
    HandlerResult,
    REST_WORDS,
-   RawStr,
-   registry::EventId,
+   RawEvent,
+   RawText,
+   registry::EventNumber,
 };
 
 use super::{
@@ -29,7 +29,7 @@ use super::{
    queue,
    rewrites::{
       self,
-      ObserverAction,
+      EventVerdict,
    },
 };
 use crate::{
@@ -54,14 +54,14 @@ pub(super) struct Call {
    rest:             [u64; REST_WORDS],
 }
 
-const fn raw(text: &str) -> RawStr {
-   RawStr {
+const fn raw(text: &str) -> RawText {
+   RawText {
       ptr: text.as_ptr(),
       len: text.len(),
    }
 }
 
-unsafe fn text<'a>(raw: RawStr) -> Option<&'a str> {
+unsafe fn text<'a>(raw: RawText) -> Option<&'a str> {
    if raw.ptr.is_null() {
       return None;
    }
@@ -70,9 +70,9 @@ unsafe fn text<'a>(raw: RawStr) -> Option<&'a str> {
 }
 
 impl Call {
-   pub(super) fn deliver(self, event: EventId, data: &str) -> bool {
+   pub(super) fn deliver(self, event: EventNumber, data: &str) -> bool {
       let gateway = gateway();
-      let made = GatewayEvent {
+      let made = RawEvent {
          name: raw(gateway.name(event)),
          data: raw(data),
          rest: self.rest,
@@ -83,7 +83,7 @@ impl Call {
    }
 }
 
-pub fn dispatch(event: EventId, data: &str) -> Option<bool> {
+pub fn dispatch(event: EventNumber, data: &str) -> Option<bool> {
    let call = CURRENT.get()?;
    Some(call.deliver(event, data))
 }
@@ -103,7 +103,7 @@ pub fn entry_detour_with_fallback() -> usize {
 
 unsafe extern "C" fn entered(
    store: *mut c_void,
-   event: *const GatewayEvent,
+   event: *const RawEvent,
    ctx: *mut c_void,
 ) -> HandlerResult {
    unsafe { entered_with_fallback(store, event, ctx, 0) }
@@ -111,7 +111,7 @@ unsafe extern "C" fn entered(
 
 unsafe extern "C" fn entered_with_fallback(
    store: *mut c_void,
-   event: *const GatewayEvent,
+   event: *const RawEvent,
    ctx: *mut c_void,
    fallback: usize,
 ) -> HandlerResult {
@@ -128,11 +128,7 @@ unsafe extern "C" fn entered_with_fallback(
    result
 }
 
-unsafe fn receive(
-   call: Call,
-   event: &GatewayEvent,
-   fallback: Option<GatewayHandler>,
-) -> HandlerResult {
+unsafe fn receive(call: Call, event: &RawEvent, fallback: Option<GatewayHandler>) -> HandlerResult {
    rewrites::forget();
    if let Some(platform) = crate::platform() {
       platform.gateway(call.store);
@@ -148,7 +144,7 @@ unsafe fn receive(
       log::error!("gateway event without a registry entry, dropped");
       return HandlerResult::ok(gateway.ok);
    };
-   let pass_on = |event: &GatewayEvent| unsafe { original(call.store, event, call.ctx) };
+   let pass_on = |event: &RawEvent| unsafe { original(call.store, event, call.ctx) };
    let Some(id) = id else {
       log::warn!("gateway event without a registry entry, forwarding to original handler");
       return pass_on(event);
@@ -184,12 +180,12 @@ unsafe fn receive(
    let (result, shown) = match &before {
       Before::Keep => (pass_on(event), data),
       Before::Drop => {
-         rewrites::record(name, event, ObserverAction::Drop);
+         rewrites::record(name, event, EventVerdict::Drop);
          CURRENT.set(None);
          return HandlerResult::ok(gateway.ok);
       },
       Before::Replace(json) => {
-         rewrites::record(name, event, ObserverAction::Replace(json.as_str().into()));
+         rewrites::record(name, event, EventVerdict::Replace(json.as_str().into()));
          let mut changed = *event;
          changed.data = raw(json);
          let result = pass_on(&changed);

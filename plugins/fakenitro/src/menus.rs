@@ -1,36 +1,28 @@
 use std::cell::RefCell;
 
+use velacord_sdk::{
+   Icon,
+   Trouble,
+   app,
+   menus::{
+      self,
+      Choice,
+      Entry,
+      Menu,
+      On,
+      Row,
+   },
+   options::{
+      self,
+      Value,
+   },
+};
+
 use crate::{
    Hook,
    Options,
    SendAs,
    Sharpen,
-   velacord::plugin::{
-      host::current_user,
-      log::{
-         Level,
-         write,
-      },
-      settings::{
-         Value,
-         set,
-      },
-      types::Icon,
-      ui::{
-         Action,
-         Choice,
-         EmojiAction,
-         MenuAction,
-         MenuPlace,
-         MenuTarget,
-         StickerAction,
-         UiError,
-         add_emoji_action,
-         add_menu_action,
-         add_place_action,
-         add_sticker_action,
-      },
-   },
    video,
 };
 
@@ -47,9 +39,9 @@ thread_local! {
 }
 
 struct Rows {
-   _places:   Vec<Action>,
-   _emojis:   Vec<EmojiAction>,
-   _stickers: Vec<StickerAction>,
+   _places:   Vec<Entry>,
+   _emojis:   Vec<Entry>,
+   _stickers: Vec<Entry>,
 }
 
 impl Rows {
@@ -117,7 +109,11 @@ impl Dial {
    }
 
    fn named(self, value: f64) -> String {
-      if value > 0.0 { (self.shown)(value) } else { USUAL.to_owned() }
+      if value > 0.0 {
+         (self.shown)(value)
+      } else {
+         USUAL.to_owned()
+      }
    }
 
    fn rows(self, now: f64) -> Vec<Choice> {
@@ -137,7 +133,7 @@ fn radio(label: &str, picked: bool) -> Choice {
 fn row(label: &str, icon: &str) -> Choice {
    Choice {
       label:  label.to_owned(),
-      icon:   Some(Icon::Mana(icon.to_owned())),
+      icon:   Some(Icon::Named(icon.to_owned())),
       danger: false,
    }
 }
@@ -155,18 +151,18 @@ fn sharpen_rows(now: Sharpen) -> Vec<Choice> {
       .collect()
 }
 
-fn action(row: Choice, priority: i32, conditional: bool, children: Vec<Choice>) -> MenuAction {
-   MenuAction {
-      row,
-      priority,
-      conditional,
+fn action(row: Choice, priority: i32, conditional: bool, children: Vec<Choice>) -> Row {
+   Row {
+      face: row,
+      order: priority,
+      asks_first: conditional,
       children,
    }
 }
 
-fn kept<T>(what: &str, made: Result<T, UiError>) -> Option<T> {
+fn kept<T>(what: &str, made: Result<T, Trouble>) -> Option<T> {
    made
-      .inspect_err(|err| write(Level::Info, &format!("no row in {what}: {}", err.name())))
+      .inspect_err(|err| app::note(&format!("no row in {what}: {}", err.name())))
       .ok()
 }
 
@@ -179,23 +175,38 @@ pub fn show(options: &Options) {
       let label = format!("{}: {}", dial.name, dial.named(now));
       places.extend(kept(
          "the stream menu",
-         add_place_action(
-            tag.into(),
-            MenuPlace::StreamQuality,
+         menus::add(
+            tag,
+            Menu::StreamQuality,
             &action(row(&label, dial.icon), at, false, dial.rows(now)),
          ),
       ));
    }
    for (at, what, place, label) in [
-      (3, "the stream menu", MenuPlace::StreamQuality, "Sharpen streams you watch"),
-      (0, "the menu of a stream", MenuPlace::WatchedStream, "Sharper picture"),
+      (
+         3,
+         "the stream menu",
+         Menu::StreamQuality,
+         "Sharpen streams you watch",
+      ),
+      (
+         0,
+         "the menu of a stream",
+         Menu::WatchedStream,
+         "Sharper picture",
+      ),
    ] {
       places.extend(kept(
          what,
-         add_place_action(
-            Hook::SharpenRow.into(),
+         menus::add(
+            Hook::SharpenRow,
             place,
-            &action(row(label, "Sparkles"), at, false, sharpen_rows(options.sharpen)),
+            &action(
+               row(label, "Sparkles"),
+               at,
+               false,
+               sharpen_rows(options.sharpen),
+            ),
          ),
       ));
    }
@@ -205,33 +216,51 @@ pub fn show(options: &Options) {
    ] {
       places.extend(kept(
          "the camera menu",
-         add_place_action(
-            tag.into(),
-            MenuPlace::Camera,
+         menus::add(
+            tag,
+            Menu::Camera,
             &action(row(label, icon), at, tag == Hook::ForgetCamera, Vec::new()),
          ),
       ));
    }
    places.extend(kept(
       "your own menu",
-      add_menu_action(
-         Hook::OpenExtras.into(),
-         MenuTarget::User,
-         &action(row("Choose your profile extras", "PaintPalette"), 1, true, Vec::new()),
+      menus::add(
+         Hook::OpenExtras,
+         On::Person,
+         &action(
+            row("Choose your profile extras", "PaintPalette"),
+            1,
+            true,
+            Vec::new(),
+         ),
       ),
    ));
    let files = options.send_as == SendAs::File;
    let label = |what: &str| {
-      format!("Send {what} as {}", if files { "links" } else { "image files" })
+      format!(
+         "Send {what} as {}",
+         if files { "links" } else { "image files" }
+      )
    };
    let icon = if files { "Link" } else { "ImageFile" };
    let mut emojis = Vec::new();
    let mut stickers = Vec::new();
    let mut in_pickers = |hook: Hook, emoji_row: &Choice, sticker_row: &Choice| {
-      emojis.extend(kept("the emoji picker", add_emoji_action(hook.into(), emoji_row)));
-      stickers.extend(kept("the sticker picker", add_sticker_action(hook.into(), sticker_row)));
+      emojis.extend(kept(
+         "the emoji picker",
+         menus::add(hook, Menu::Emoji, &Row::of(emoji_row.clone())),
+      ));
+      stickers.extend(kept(
+         "the sticker picker",
+         menus::add(hook, Menu::Sticker, &Row::of(sticker_row.clone())),
+      ));
    };
-   in_pickers(Hook::SendAsRow, &row(&label("emojis"), icon), &row(&label("stickers"), icon));
+   in_pickers(
+      Hook::SendAsRow,
+      &row(&label("emojis"), icon),
+      &row(&label("stickers"), icon),
+   );
    if !files && options.use_hyper_links {
       let name_row = if options.only_picture {
          row("Show others the name too", "ImageText")
@@ -249,13 +278,11 @@ pub fn show(options: &Options) {
 
 pub fn visible(tag: Hook, id: u64) -> Option<bool> {
    Some(match tag {
-      Hook::OwnHeight
-      | Hook::OwnRate
-      | Hook::OwnBitrate
-      | Hook::SharpenRow
-      | Hook::PickCamera => true,
+      Hook::OwnHeight | Hook::OwnRate | Hook::OwnBitrate | Hook::SharpenRow | Hook::PickCamera => {
+         true
+      },
       Hook::ForgetCamera => video::has_camera(),
-      Hook::OpenExtras => current_user() == Some(id) && Options::load().profile_extras,
+      Hook::OpenExtras => app::me() == Some(id) && Options::load().profile_extras,
       _ => return None,
    })
 }
@@ -295,7 +322,11 @@ pub async fn pressed(tag: Hook, child: Option<u32>) -> bool {
 }
 
 pub fn picker_row_pressed(tag: Hook) -> &'static str {
-   if tag == Hook::NameRow { swap_name() } else { swap_send_as() }
+   if tag == Hook::NameRow {
+      swap_name()
+   } else {
+      swap_send_as()
+   }
 }
 
 fn swap_name() -> &'static str {
@@ -318,8 +349,8 @@ fn swap_send_as() -> &'static str {
 }
 
 fn save(key: &str, value: &Value) {
-   if !set(key, value) {
-      write(Level::Warn, &format!("{key} can't be saved"));
+   if !options::change(key, value) {
+      app::warn(&format!("{key} can't be saved"));
    }
 }
 
@@ -330,7 +361,7 @@ mod tests {
    fn picked(rows: &[Choice]) -> Vec<&str> {
       rows
          .iter()
-         .filter(|row| matches!(&row.icon, Some(Icon::Mana(name)) if name == PICKED))
+         .filter(|row| matches!(&row.icon, Some(Icon::Named(name)) if name == PICKED))
          .map(|row| row.label.as_str())
          .collect()
    }
@@ -356,8 +387,15 @@ mod tests {
    #[test]
    fn rows_and_values_line_up() {
       for now in [0.0, 1440.0, 1000.0] {
-         let labels = HEIGHT.rows(now).into_iter().map(|row| row.label).collect::<Vec<_>>();
-         let values = HEIGHT.values(now).into_iter().map(|value| HEIGHT.named(value));
+         let labels = HEIGHT
+            .rows(now)
+            .into_iter()
+            .map(|row| row.label)
+            .collect::<Vec<_>>();
+         let values = HEIGHT
+            .values(now)
+            .into_iter()
+            .map(|value| HEIGHT.named(value));
          assert!(values.eq(labels));
       }
    }

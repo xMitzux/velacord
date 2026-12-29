@@ -17,13 +17,13 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
 static FOUND: OnceLock<MessageWriter> = OnceLock::new();
 
-pub fn install(ix: &LazyIndex<'_>) {
+pub fn install(ix: &LazyMap<'_>) {
    match located::get("message::message_writer", || message_writer(ix)) {
       Ok(found) => {
          log::info!("message json: {found:x?}");

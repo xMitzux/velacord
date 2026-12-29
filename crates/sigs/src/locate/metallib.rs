@@ -11,8 +11,8 @@ pub fn reflects(image: &Image<'_>, fields: &[(&[u8], u32)]) -> bool {
          .and_then(|word| usize::try_from(word).ok())
    };
    let modules = image.find_data(&WRAPPER).into_iter().filter_map(|at| {
-      let (offset, size) = (word(at + 8)?, word(at + 12)?);
-      let bitcode = image.read(at + offset, Some(size).filter(|&size| size <= LARGEST)?)?;
+      let (disp, size) = (word(at + 8)?, word(at + 12)?);
+      let bitcode = image.read(at + disp, Some(size).filter(|&size| size <= LARGEST)?)?;
       Module::read(bitcode.strip_prefix(b"BC\xC0\xDE")?)
    });
    modules.into_iter().any(|module| module.describes(fields))
@@ -174,15 +174,15 @@ impl Module {
             return false;
          };
          let members = ids.windows(5).filter_map(|ids| {
-            let [offset, size, count, kind, name] = ids else {
+            let [disp, size, count, kind, name] = ids else {
                return None;
             };
-            let Node::Number(Some(offset)) = node(offset)? else {
+            let Node::Number(Some(disp)) = node(disp)? else {
                return None;
             };
             match (node(size)?, node(count)?, node(kind)?, node(name)?) {
                (Node::Number(_), Node::Number(_), Node::Text(_), Node::Text(name)) => {
-                  Some((&name[..], u32::try_from(*offset).ok()?))
+                  Some((&name[..], u32::try_from(*disp).ok()?))
                },
                _ => None,
             }

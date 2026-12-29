@@ -1,16 +1,8 @@
-use velacord::plugin::{
-   host::{
-      current_user,
-      defer,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
-   navigation::open_channel,
-   storage,
-   ui::current_place,
+use velacord_sdk::{
+   app,
+   screen,
+   store,
+   travel,
 };
 
 const KEY: &str = "previous";
@@ -20,24 +12,24 @@ const SETTLE: u32 = 1_500;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Previous {
-   #[json(default)]
+   #[json(usual)]
    guild:   Option<u64>,
-   #[json(default)]
+   #[json(usual)]
    channel: Option<u64>,
 }
 
 fn saved() -> Option<Previous> {
-   storage::get(KEY).and_then(|json| Previous::parse(&json))
+   store::load::<Previous>(KEY)
 }
 
 fn save(previous: Previous) {
-   if let Err(err) = storage::set(KEY, &previous.to_json()) {
-      write(Level::Warn, &format!("keep-current-channel: not saved: {err:?}"));
+   if let Err(err) = store::save(KEY, &previous) {
+      app::warn(&format!("keep-current-channel: not saved: {err:?}"));
    }
 }
 
 fn here() -> Previous {
-   let place = current_place();
+   let place = screen::here();
    Previous {
       guild:   place.guild,
       channel: place.channel,
@@ -48,15 +40,16 @@ fn restore(previous: Previous) {
    let Some(channel) = previous.channel else {
       return;
    };
-   if let Err(err) = open_channel(previous.guild, channel) {
-      write(Level::Info, &format!("keep-current-channel: {channel} not opened: {err:?}"));
+   if let Err(err) = travel::to_channel(previous.guild, channel) {
+      app::note(&format!(
+         "keep-current-channel: {channel} not opened: {err:?}"
+      ));
    }
 }
 
 struct KeepCurrentChannel;
 
 #[velacord_sdk::plugin(
-   grants: [navigation],
    description: "Opens the channel you were in when you closed Discord, instead of the friends list",
    version: "1.0.1",
    warning: "Saves the channel you were last in on this PC",
@@ -64,20 +57,20 @@ struct KeepCurrentChannel;
    enabled: false,
 )]
 impl Plugin for KeepCurrentChannel {
-   async fn init() -> Result<(), String> {
-      defer(0, 0);
+   async fn start() -> Result<(), String> {
+      app::later(0u32, 0);
       Ok(())
    }
 
-   async fn deferred(_tag: u32, _id: u64) {
-      while current_user().is_none() {
-         sleep(SIGN_IN_WAIT).await;
+   async fn later(_tag: u32, _id: u64) {
+      while app::me().is_none() {
+         app::sleep(SIGN_IN_WAIT).await;
       }
-      sleep(SETTLE).await;
+      app::sleep(SETTLE).await;
       let mut last = match saved() {
          Some(previous) => {
             restore(previous);
-            sleep(SETTLE).await;
+            app::sleep(SETTLE).await;
             previous
          },
          None => {
@@ -92,7 +85,7 @@ impl Plugin for KeepCurrentChannel {
             save(now);
             last = now;
          }
-         sleep(POLL).await;
+         app::sleep(POLL).await;
       }
    }
 }

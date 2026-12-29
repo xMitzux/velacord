@@ -24,17 +24,17 @@ use crate::{
    Control,
    Header,
    PluginInfo,
-   PluginState,
+   PluginStatus,
    wasm::{
       Shared,
       lock,
       media,
+      options::setting_of,
       session::{
          Live,
          Session,
          exec,
       },
-      settings::setting_of,
       ui,
    },
 };
@@ -134,7 +134,6 @@ impl Plugin {
       if let State::On { session, .. } = before {
          session.close();
       }
-      crate::native::unload(&self.shared.name);
    }
 
    fn end(&self, state: MutexGuard<'_, State>, next: State) {
@@ -265,8 +264,8 @@ impl Plugin {
       session.run(Box::new(move |accessor, exports| {
          Box::pin(async move {
             let _until_it_is_done = tidying;
-            match &exports.stopping {
-               Some(handler) => handler.call_stopping(accessor).await,
+            match &exports.stop {
+               Some(handler) => handler.call_stop(accessor).await,
                None => Ok(()),
             }
          })
@@ -276,12 +275,12 @@ impl Plugin {
       }
    }
 
-   fn shown_state(&self) -> PluginState {
+   fn shown_state(&self) -> PluginStatus {
       match &*lock(&self.state) {
-         State::Foreign { wanted } => PluginState::Unsupported { requested: *wanted },
-         State::Failed(why) => PluginState::Failed(why.clone()),
-         State::Off => PluginState::Off,
-         State::Starting(_) | State::On { .. } | State::Pausing(_) => PluginState::On,
+         State::Foreign { wanted } => PluginStatus::Unsupported { requested: *wanted },
+         State::Failed(why) => PluginStatus::Failed(why.clone()),
+         State::Off => PluginStatus::Off,
+         State::Starting(_) | State::On { .. } | State::Pausing(_) => PluginStatus::On,
       }
    }
 
@@ -336,7 +335,7 @@ mod tests {
       plugin.did_not_start(first, "late".to_owned());
       assert!(plugin.shown_state().is_on());
       plugin.did_not_start(second, "broken".to_owned());
-      assert!(matches!(plugin.shown_state(), PluginState::Failed(why) if why == "broken"));
+      assert!(matches!(plugin.shown_state(), PluginStatus::Failed(why) if why == "broken"));
       assert!(plugin.wanted() && plugin.turn_on().is_some());
       plugin.stop();
       assert!(!plugin.wanted() && plugin.start_over().is_none());
@@ -376,7 +375,7 @@ mod tests {
          );
       }
       plugin.trapped_in(&session(PAUSES.len()), &trap);
-      let PluginState::Failed(why) = plugin.shown_state() else {
+      let PluginStatus::Failed(why) = plugin.shown_state() else {
          panic!("still on");
       };
       assert_eq!(why, "trapped 4 times, last: boom");

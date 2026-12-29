@@ -5,7 +5,7 @@ use phoenix_sigs::locate::gpui_layout::{
 
 use super::{
    raw::{
-      SharedString,
+      TextRef,
       gpui_px,
    },
    toolkit::layout,
@@ -77,6 +77,7 @@ impl Style {
       self.get(field).unwrap_or_default()
    }
 
+   #[cfg(x86_desktop)]
    pub fn read_solid_background(&self) -> Option<[f32; 4]> {
       let start = self.place::<Fill>(self.at.background)?;
       let (kind, color) = unsafe {
@@ -167,7 +168,7 @@ impl Style {
       }
    }
 
-   pub fn shared_string(&self, field: usize, text: SharedString) {
+   pub fn shared_string(&self, field: usize, text: TextRef) {
       self.put(field, text);
    }
 

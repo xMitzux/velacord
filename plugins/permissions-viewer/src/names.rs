@@ -1,74 +1,66 @@
-pub type Named = (u32, &'static str);
+use velacord_sdk::rights::{
+   Named,
+   named,
+};
 
 pub const ADMINISTRATOR: u32 = 3;
 pub const VIEW_CHANNELS: u32 = 10;
 pub const READ_HISTORY: u32 = 16;
 
-pub const GROUPS: [(&str, &[Named]); 3] = [("General", &GENERAL), ("Text", &TEXT), ("Voice", &VOICE)];
+pub const GROUPS: [(&str, &[Named]); 3] =
+   [("General", &GENERAL), ("Text", &TEXT), ("Voice", &VOICE)];
 
-const GENERAL: [Named; 19] = [
-   (VIEW_CHANNELS, "View Channels"),
-   (4, "Manage Channels"),
-   (28, "Manage Roles"),
-   (43, "Create Expressions"),
-   (30, "Manage Expressions"),
-   (7, "View Audit Log"),
-   (19, "View Server Insights"),
-   (41, "View Server Subscription Insights"),
-   (29, "Manage Webhooks"),
-   (5, "Manage Server"),
-   (0, "Create Invite"),
-   (26, "Change Nickname"),
-   (27, "Manage Nicknames"),
-   (1, "Kick Members"),
-   (2, "Ban Members"),
-   (40, "Timeout Members"),
-   (44, "Create Events"),
-   (33, "Manage Events"),
-   (ADMINISTRATOR, "Administrator"),
-];
+const GENERAL: [Named; 19] = named([
+   VIEW_CHANNELS,
+   4,
+   28,
+   43,
+   30,
+   7,
+   19,
+   41,
+   29,
+   5,
+   0,
+   26,
+   27,
+   1,
+   2,
+   40,
+   44,
+   33,
+   ADMINISTRATOR,
+]);
 
-const TEXT: [Named; 20] = [
-   (11, "Send Messages"),
-   (38, "Send Messages in Threads"),
-   (35, "Create Public Threads"),
-   (36, "Create Private Threads"),
-   (14, "Embed Links"),
-   (15, "Attach Files"),
-   (6, "Add Reactions"),
-   (18, "Use External Emoji"),
-   (37, "Use External Stickers"),
-   (17, "Mention @everyone, @here, and All Roles"),
-   (13, "Manage Messages"),
-   (51, "Pin Messages"),
-   (52, "Bypass Slowmode"),
-   (34, "Manage Threads"),
-   (READ_HISTORY, "Read Message History"),
-   (12, "Send Text-to-Speech Messages"),
-   (46, "Send Voice Messages"),
-   (49, "Create Polls"),
-   (31, "Use Application Commands"),
-   (50, "Use External Apps"),
-];
+const TEXT: [Named; 20] = named([
+   11,
+   38,
+   35,
+   36,
+   14,
+   15,
+   6,
+   18,
+   37,
+   17,
+   13,
+   51,
+   52,
+   34,
+   READ_HISTORY,
+   12,
+   46,
+   49,
+   31,
+   50,
+]);
 
-const VOICE: [Named; 13] = [
-   (20, "Connect"),
-   (21, "Speak"),
-   (9, "Video"),
-   (39, "Use Activities"),
-   (42, "Use Soundboard"),
-   (45, "Use External Sounds"),
-   (25, "Use Voice Activity"),
-   (8, "Priority Speaker"),
-   (22, "Mute Members"),
-   (23, "Deafen Members"),
-   (24, "Move Members"),
-   (48, "Set Voice Channel Status"),
-   (32, "Request to Speak"),
-];
+const VOICE: [Named; 13] = named([20, 21, 9, 39, 42, 45, 25, 8, 22, 23, 24, 48, 32]);
 
 pub fn all() -> impl Iterator<Item = Named> {
-   GROUPS.into_iter().flat_map(|(_, names)| names.iter().copied())
+   GROUPS
+      .into_iter()
+      .flat_map(|(_, names)| names.iter().copied())
 }
 
 #[cfg(test)]

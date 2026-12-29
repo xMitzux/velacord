@@ -9,7 +9,7 @@ use std::sync::{
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::wheel::{
    self,
-   PER_LINE,
+   LINE_STEP,
    Wheel,
 };
 
@@ -20,7 +20,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    switches::{
       Flag,
@@ -48,9 +48,9 @@ static OVER_LIST: Original<TurnedFn> = Original::new();
 static OVER_GLIDE: Original<TurnedFn> = Original::new();
 static USERS: Users = Users::none();
 static BY_TEXT: Flag = Flag::off();
-static STORED: AtomicU64 = AtomicU64::new(PER_LINE.to_bits());
+static STORED: AtomicU64 = AtomicU64::new(LINE_STEP.to_bits());
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let places = match located::get("wheel::wheel", || wheel::wheel(ix)) {
       Ok(places) => PLACES.get_or_init(|| places),
       Err(err) => return log::warn!("wheel: {err}, the message list scrolls as far as before"),
@@ -58,8 +58,8 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    if unsafe { OVER_LIST.at_entry(image, places.list, over_list, "wheel over the message list") } {
       log::info!("wheel: hooked at {:#x}", places.list);
    }
-   if let Some(glide) = places.glide {
-      unsafe { OVER_GLIDE.at_entry(image, glide, over_glide, "wheel while gliding") };
+   if let Some(gliding) = places.gliding {
+      unsafe { OVER_GLIDE.at_entry(image, gliding, over_glide, "wheel while gliding") };
    }
 }
 
@@ -94,7 +94,7 @@ fn store(places: &Wheel, distance: f64) {
       match unsafe {
          state
             .image
-            .write_code(places.per_line, &distance.to_le_bytes())
+            .write_code(places.line_step, &distance.to_le_bytes())
       } {
          Ok(()) => STORED.store(bits, Ordering::Relaxed),
          Err(err) => log::error!("wheel: {err}"),
@@ -104,7 +104,7 @@ fn store(places: &Wheel, distance: f64) {
 
 fn follow_text(places: &Wheel, window: *const u8) -> Option<f32> {
    let height = text_line(places, window);
-   store(places, height.map_or(PER_LINE, f64::from));
+   store(places, height.map_or(LINE_STEP, f64::from));
    height
 }
 

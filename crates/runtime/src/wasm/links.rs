@@ -10,9 +10,9 @@ use super::{
    seen::SeenUrls,
 };
 use crate::permissions::{
+   LinkHost,
    Links,
    Permissions,
-   UrlHost,
 };
 
 const DEEPEST: usize = 127;
@@ -39,7 +39,7 @@ impl Vouched {
       permissions: &Permissions,
       before: impl FnOnce() -> Links,
       after: &str,
-   ) -> Option<UrlHost> {
+   ) -> Option<LinkHost> {
       if permissions.points_anywhere() {
          self.links = None;
          return None;

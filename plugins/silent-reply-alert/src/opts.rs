@@ -1,41 +1,39 @@
-use crate::velacord::plugin::settings::{
+use velacord_sdk::options::{
+   self,
+   Control,
    IdKind,
-   IdList,
-   Kind,
-   Spec,
-   SwitchSpec,
-   Value as SettingValue,
-   define_id_lists,
-   get,
+   IdRow,
+   OptionRow,
+   Switch,
 };
 
-pub fn switch(key: &str, title: &str, description: &str, default: bool) -> Spec {
-   Spec {
-      key:         key.to_owned(),
-      title:       title.to_owned(),
-      description: Some(description.to_owned()),
-      kind:        Kind::Switch(SwitchSpec {
-         default,
+pub fn switch(key: &str, title: &str, description: &str, default: bool) -> OptionRow {
+   OptionRow {
+      key:     key.to_owned(),
+      title:   title.to_owned(),
+      about:   Some(description.to_owned()),
+      control: Control::Switch(Switch {
+         on:    default,
          holds: None,
       }),
    }
 }
 
-pub fn text(key: &str, title: &str, description: &str, default: &str) -> Spec {
-   Spec {
-      key:         key.to_owned(),
-      title:       title.to_owned(),
-      description: Some(description.to_owned()),
-      kind:        Kind::Text(default.to_owned()),
+pub fn text(key: &str, title: &str, description: &str, default: &str) -> OptionRow {
+   OptionRow {
+      key:     key.to_owned(),
+      title:   title.to_owned(),
+      about:   Some(description.to_owned()),
+      control: Control::Line(default.to_owned()),
    }
 }
 
 pub fn id_lists(lists: &[(&str, IdKind)]) {
-   define_id_lists(
+   options::show_ids(
       &lists
          .iter()
          .map(|(key, kind)| {
-            IdList {
+            IdRow {
                key:  (*key).to_owned(),
                kind: *kind,
             }
@@ -45,15 +43,15 @@ pub fn id_lists(lists: &[(&str, IdKind)]) {
 }
 
 pub fn flag(key: &str, default: bool) -> bool {
-   match get(key) {
-      SettingValue::Switch(on) => on,
+   match options::read(key) {
+      options::Value::Switch(on) => on,
       _ => default,
    }
 }
 
 pub fn words(key: &str, default: &str) -> String {
-   match get(key) {
-      SettingValue::Text(text) => text,
+   match options::read(key) {
+      options::Value::Text(text) => text,
       _ => default.to_owned(),
    }
 }

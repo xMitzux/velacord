@@ -1,6 +1,6 @@
 use std::ptr;
 
-use phoenix_sigs::locate::commands::BuiltinSections;
+use phoenix_sigs::locate::commands::CommandSections;
 
 use super::options::NOTHING;
 use crate::host::{
@@ -16,7 +16,7 @@ const APP: usize = 1;
 const BEFORE_ITEMS: usize = 2 * WORD;
 
 pub struct Sections<'a> {
-   pub shape:        &'a BuiltinSections,
+   pub shape:        &'a CommandSections,
    pub command_size: usize,
    pub heap:         Heap,
 }
@@ -128,7 +128,7 @@ mod tests {
    const BUILTIN: usize = 7;
    const APP_TAG: usize = 9;
 
-   const SHAPE: BuiltinSections = BuiltinSections {
+   const SHAPE: CommandSections = CommandSections {
       browse:      phoenix_sigs::locate::commands::Callee {
          at:     0,
          out_x8: false,

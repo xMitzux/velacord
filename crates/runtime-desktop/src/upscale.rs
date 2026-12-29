@@ -18,7 +18,7 @@ const UNTOUCHED: u8 = 0;
 #[repr(u8)]
 pub enum Upscaler {
    AnyCard = 1,
-   Nvidia = 3,
+   Nvidia  = 3,
 }
 
 struct Calls {
@@ -30,13 +30,18 @@ struct Calls {
 static CALLS: OnceLock<Calls> = OnceLock::new();
 static WANTED: AtomicU8 = AtomicU8::new(UNTOUCHED);
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    let found = match crate::located::STREAM_UPSCALE.get(ix) {
       Ok(found) => found,
       Err(err) => return log::warn!("sharper streams: {err}"),
    };
    let hooked = unsafe {
-      crate::hook::<ModeFn>(image, found.mode, mode as *const () as usize, "sharper streams")
+      crate::hook::<ModeFn>(
+         image,
+         found.mode,
+         mode as *const () as usize,
+         "sharper streams",
+      )
    };
    if let Some(original) = hooked {
       let _ = CALLS.set(unsafe {
@@ -68,7 +73,10 @@ pub fn set(upscaler: Option<Upscaler>) {
    for arc in &clients {
       unsafe { (calls.renew)(arc, (calls.platform)().into()) };
    }
-   log::info!("sharper streams: mode {wanted} for {} clients", clients.len());
+   log::info!(
+      "sharper streams: mode {wanted} for {} clients",
+      clients.len()
+   );
 }
 
 extern "C" fn mode(client: *const usize, platform: u32) -> u8 {

@@ -13,7 +13,7 @@ use std::{
    },
 };
 
-use phoenix_sigs::registry::EventId;
+use phoenix_sigs::registry::EventNumber;
 
 use super::{
    GATEWAY,
@@ -28,7 +28,7 @@ const WAITS: Duration = Duration::from_mins(30);
 const STAYS: Duration = Duration::from_mins(1);
 
 struct Queued {
-   event:   EventId,
+   event:   EventNumber,
    data:    Arc<str>,
    account: Option<u64>,
    since:   Instant,
@@ -47,7 +47,7 @@ impl Queued {
       !self.given.contains(&store)
    }
 
-   fn give(&mut self, store: usize, account: Option<u64>) -> Option<(EventId, Arc<str>)> {
+   fn give(&mut self, store: usize, account: Option<u64>) -> Option<(EventNumber, Arc<str>)> {
       if !self.is_new_to(store) || !accounts::meant_for(self.account, account) {
          return None;
       }
@@ -56,11 +56,11 @@ impl Queued {
    }
 }
 
-pub fn enqueue(event: EventId, data: String) {
+pub fn enqueue(event: EventNumber, data: String) {
    enqueue_for(event, data, None);
 }
 
-pub fn enqueue_for(event: EventId, data: String, only: Option<u64>) {
+pub fn enqueue_for(event: EventNumber, data: String, only: Option<u64>) {
    if let Some(gateway) = GATEWAY.get() {
       leaving::queued(gateway.name(event), &data);
    }
@@ -75,7 +75,7 @@ pub fn enqueue_for(event: EventId, data: String, only: Option<u64>) {
    WAITING.store(true, Ordering::Release);
 }
 
-fn due(store: usize, account: impl FnOnce() -> Option<u64>) -> Vec<(EventId, Arc<str>)> {
+fn due(store: usize, account: impl FnOnce() -> Option<u64>) -> Vec<(EventNumber, Arc<str>)> {
    let needs_account = |queued: &Queued| queued.account.is_some() && queued.is_new_to(store);
    let account = if held(&QUEUE).iter().any(needs_account) {
       account()
@@ -109,21 +109,19 @@ pub(super) fn flush(call: Call) {
 #[cfg(test)]
 mod tests {
    use phoenix_sigs::registry::{
-      GatewayEntry,
-      GatewayRegistry,
+      EventRow,
+      EventTable,
    };
 
    use super::*;
 
-   fn event() -> EventId {
-      let entry = GatewayEntry {
+   fn event() -> EventNumber {
+      let entry = EventRow {
          name:    "TEST".to_owned(),
          handler: 0,
          slots:   Vec::new(),
       };
-      GatewayRegistry::from_entries(vec![entry])
-         .id("TEST")
-         .unwrap()
+      EventTable::from_entries(vec![entry]).id("TEST").unwrap()
    }
 
    #[test]

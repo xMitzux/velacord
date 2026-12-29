@@ -7,13 +7,13 @@ use std::{
 };
 
 use phoenix_runtime::{
-   ChoiceSpec,
-   IconSpec,
+   IconChoice,
    Lead,
    ListItem,
-   PageEvent,
    PageNode,
+   PageTouch,
    Person,
+   RowLook,
 };
 
 use super::{
@@ -50,8 +50,8 @@ use super::{
 use crate::{
    gpui::{
       self,
+      ClosureTable,
       RawDiv,
-      RcFnVtbl,
       chrome::{
          Hsla,
          faded,
@@ -73,7 +73,7 @@ pub struct ListRow {
    key:        u32,
    on_event:   OnEvent,
    is_pressed: bool,
-   menu:       Vec<ChoiceSpec>,
+   menu:       Vec<RowLook>,
    profile:    Option<Person>,
 }
 
@@ -161,7 +161,7 @@ impl ListRow {
          unsafe { crate::profile_card::open(person, bounds, window, app) };
       }
       if self.is_pressed {
-         page_work(move || (self.on_event)(PageEvent::Pressed(self.key)));
+         page_work(move || (self.on_event)(PageTouch::Pressed(self.key)));
       }
    }
 
@@ -169,14 +169,14 @@ impl ListRow {
       let (on_event, key) = (Arc::clone(&self.on_event), self.key);
       Arc::new(move || {
          close_menu();
-         on_event(PageEvent::Typed(key, at.to_string()));
+         on_event(PageTouch::Typed(key, at.to_string()));
       })
    }
 }
 
 impl Tree<'_> {
    pub fn list_item(&self, node: &PageNode, item: &ListItem) -> Option<RawDiv> {
-      static ROW: RcFnVtbl = listener::<Row>();
+      static ROW: ClosureTable = listener::<Row>();
       let canvas = self.canvas;
       let colors = &canvas.ui.colors;
       let has_picture = matches!(item.lead, Some(Lead::Picture(_)));
@@ -242,7 +242,7 @@ impl Canvas {
       })
    }
 
-   fn glyph(&self, icon: &IconSpec, color: Option<Hsla>) -> Option<RawDiv> {
+   fn glyph(&self, icon: &IconChoice, color: Option<Hsla>) -> Option<RawDiv> {
       const SIDE: f32 = 16.0;
       let color = color.unwrap_or(self.ui.colors.muted);
       let icon = gpui::svg_any(icons::path(icon)?, gpui_px(SIDE), color)?;
@@ -254,7 +254,7 @@ impl Canvas {
       frame.holding(icon)
    }
 
-   fn menu_line(&self, row: &ListRow, at: usize, choice: &ChoiceSpec) -> Option<RawDiv> {
+   fn menu_line(&self, row: &ListRow, at: usize, choice: &RowLook) -> Option<RawDiv> {
       let colors = &self.ui.colors;
       let warning = choice.danger.then_some(colors.bad);
       let words = self.one_line(&choice.label, warning.unwrap_or(colors.text))?;
@@ -274,14 +274,14 @@ impl Canvas {
    }
 
    pub fn row_menu(&self) -> Option<RawDiv> {
-      static AWAY: RcFnVtbl = listener::<Away>();
+      static AWAY: ClosureTable = listener::<Away>();
       let Menu { row, at, .. } = Menu::over(&mut locked(&MENU), self.number)?;
       let [.., wide, tall] = *locked(&ROOM);
       let [left, top] = menu_place(at, row.menu.len(), [wide, tall]);
       let mut away = self.div().styled(covering);
       block_mouse(&mut away);
       listen(&mut away, &AWAY);
-      let fill = color_to_hsla(velacord_palette().bg_surface, Some(1.0));
+      let fill = color_to_hsla(velacord_palette().raised_back, Some(1.0));
       let card = self.ui.stack(0.0).styled(|s| {
          s.place_at(gpui_px(left), gpui_px(top));
          s.wide(gpui_px(MENU_WIDE));

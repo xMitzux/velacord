@@ -13,11 +13,11 @@ const OTHER_ART: [(&str, &str); 1] = [(
 
 #[derive(velacord_sdk::FromJson)]
 pub struct Entry {
-   #[json(rename = "mod")]
+   #[json(name = "mod")]
    origin:  Option<String>,
-   #[json(rename = "badge")]
+   #[json(name = "badge")]
    picture: Option<String>,
-   #[json(rename = "tooltip")]
+   #[json(name = "tooltip")]
    name:    Option<String>,
 }
 
@@ -77,7 +77,10 @@ mod tests {
    }
 
    fn names(entries: &[Entry], anyones: bool) -> Vec<String> {
-      badges(entries, anyones).into_iter().map(|badge| badge.name).collect()
+      badges(entries, anyones)
+         .into_iter()
+         .map(|badge| badge.name)
+         .collect()
    }
 
    #[test]
@@ -106,7 +109,11 @@ mod tests {
    #[test]
    fn the_same_picture_shows_once() {
       let other = "https://badges.vencord.dev/b.png";
-      let entries = [entry("x", ART, "a"), entry("y", other, "b"), entry("z", ART, "c")];
+      let entries = [
+         entry("x", ART, "a"),
+         entry("y", other, "b"),
+         entry("z", ART, "c"),
+      ];
       assert_eq!(names(&entries, false), ["a", "b"]);
    }
 

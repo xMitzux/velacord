@@ -1,31 +1,23 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   ToJson as _,
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   ui::{
+   screen::{
+      self,
+      Note,
       PictureShape,
-      notify,
-      notify_picture,
    },
+   store,
 };
-use velacord_sdk::Event;
 
 const WATCH_KEY: &str = "watched";
 const WATCH_LIMIT: usize = 300;
@@ -36,13 +28,13 @@ const CREATED: u32 = 1;
 const UPDATED: u32 = 2;
 const SAVE: u32 = 3;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "smallFixes",
       title = "Ignore small fixes",
-      description = "Stay quiet when only a few letters changed, like a fixed typo, and no link was added",
-      default = true
+      about = "Stay quiet when only a few letters changed, like a fixed typo, and no link was added",
+      usual = true
    )]
    small_fixes: bool,
 }
@@ -63,31 +55,31 @@ struct State {
    small_fixes: Option<bool>,
    watched:     Vec<Watched>,
    saving:      bool,
-   hooks:       Vec<Subscription>,
+   hooks:       Vec<Listener>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-fn text_of(value: Option<Value>) -> Option<String> {
-   value.and_then(|value| value.text()).filter(|text| !text.is_empty())
+fn text_of(value: Option<Tree>) -> Option<String> {
+   value
+      .and_then(|value| value.as_text())
+      .filter(|text| !text.is_empty())
 }
 
-fn id_of(value: Option<Value>) -> Option<u64> {
-   value.and_then(|value| value.unsigned())
+fn id_of(value: Option<Tree>) -> Option<u64> {
+   value.and_then(|value| value.as_id())
 }
 
 fn load() -> Vec<Watched> {
-   storage::get(WATCH_KEY)
-      .and_then(|text| Vec::<Watched>::parse(&text))
-      .unwrap_or_default()
+   store::load::<Vec<Watched>>(WATCH_KEY).unwrap_or_default()
 }
 
 fn save_soon() {
    let start = STATE.with_borrow_mut(|state| !std::mem::replace(&mut state.saving, true));
    if start {
-      defer(SAVE, 0);
+      app::later(SAVE, 0);
    }
 }
 
@@ -96,8 +88,8 @@ fn save_now() {
       state.saving = false;
       state.watched.to_json()
    });
-   if let Err(err) = storage::set(WATCH_KEY, &json) {
-      write(Level::Warn, &format!("reply-edit-watch: saving: {err:?}"));
+   if let Err(err) = store::write(WATCH_KEY, &json) {
+      app::warn(&format!("reply-edit-watch: saving: {err:?}"));
    }
 }
 
@@ -106,7 +98,14 @@ fn snippet(text: &str) -> String {
    if flat.chars().count() <= SNIPPET_CHARS {
       return flat;
    }
-   format!("{}…", flat.chars().take(SNIPPET_CHARS).collect::<String>().trim_end())
+   format!(
+      "{}…",
+      flat
+         .chars()
+         .take(SNIPPET_CHARS)
+         .collect::<String>()
+         .trim_end()
+   )
 }
 
 fn links(text: &str) -> Vec<String> {
@@ -115,7 +114,9 @@ fn links(text: &str) -> Vec<String> {
       .map(|word| word.trim_matches(|letter: char| "<>()[]".contains(letter)))
       .filter(|word| {
          let lower = word.to_ascii_lowercase();
-         lower.starts_with("http://") || lower.starts_with("https://") || lower.contains("discord.gg/")
+         lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.contains("discord.gg/")
       })
       .map(str::to_owned)
       .collect()
@@ -160,47 +161,49 @@ fn worth_telling(before: &str, after: &str, ignore_small: bool) -> bool {
    letters_changed(&before, &after) > 3
 }
 
-fn on_created(json: &Value) {
-   let Some(me) = current_user() else {
+fn on_created(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
-   if id_of(json.get("author").and_then(|author| author.get("id"))) != Some(me) {
+   if id_of(json.at("author").and_then(|author| author.at("id"))) != Some(me) {
       return;
    }
-   let Some(original) = json.get("referenced_message") else {
+   let Some(original) = json.at("referenced_message") else {
       return;
    };
-   let Some(author) = original.get("author") else {
+   let Some(author) = original.at("author") else {
       return;
    };
-   let Some(person) = id_of(author.get("id")) else {
+   let Some(person) = id_of(author.at("id")) else {
       return;
    };
    if person == me {
       return;
    }
    let (Some(message), Some(channel), Some(text)) = (
-      id_of(original.get("id")),
-      id_of(original.get("channel_id")).or_else(|| id_of(json.get("channel_id"))),
-      text_of(original.get("content")),
+      id_of(original.at("id")),
+      id_of(original.at("channel_id")).or_else(|| id_of(json.at("channel_id"))),
+      text_of(original.at("content")),
    ) else {
       return;
    };
    let entry = Watched {
       message: message.to_string(),
       channel: channel.to_string(),
-      author:  person.to_string(),
-      name:    text_of(author.get("global_name"))
-         .or_else(|| text_of(author.get("username")))
+      author: person.to_string(),
+      name: text_of(author.at("global_name"))
+         .or_else(|| text_of(author.at("username")))
          .unwrap_or_else(|| "Someone".to_owned()),
-      avatar:  text_of(author.get("avatar"))
+      avatar: text_of(author.at("avatar"))
          .map(|hash| format!("https://cdn.discordapp.com/avatars/{person}/{hash}.png?size=128")),
       text,
-      at:      now(),
+      at: app::clock(),
    };
    STATE.with_borrow_mut(|state| {
-      let cutoff = now().saturating_sub(KEEP_MS);
-      state.watched.retain(|known| known.at >= cutoff && known.message != entry.message);
+      let cutoff = app::clock().saturating_sub(KEEP_MS);
+      state
+         .watched
+         .retain(|known| known.at >= cutoff && known.message != entry.message);
       state.watched.push(entry);
       if state.watched.len() > WATCH_LIMIT {
          let extra = state.watched.len() - WATCH_LIMIT;
@@ -210,17 +213,22 @@ fn on_created(json: &Value) {
    save_soon();
 }
 
-fn on_updated(json: &Value) {
-   let Some(message) = id_of(json.get("id")) else {
+fn on_updated(json: &Tree) {
+   let Some(message) = id_of(json.at("id")) else {
       return;
    };
-   let Some(after) = json.get("content").and_then(|content| content.text()) else {
+   let Some(after) = json.text("content") else {
       return;
    };
    let key = message.to_string();
    let found = STATE.with_borrow_mut(|state| {
-      let ignore_small = *state.small_fixes.get_or_insert_with(|| Options::load().small_fixes);
-      let entry = state.watched.iter_mut().find(|entry| entry.message == key)?;
+      let ignore_small = *state
+         .small_fixes
+         .get_or_insert_with(|| Options::load().small_fixes);
+      let entry = state
+         .watched
+         .iter_mut()
+         .find(|entry| entry.message == key)?;
       if !worth_telling(&entry.text, &after, ignore_small) {
          return None;
       }
@@ -239,16 +247,15 @@ fn on_updated(json: &Value) {
    };
    let body = format!("Before: “{}”, {now_text}", snippet(&before));
    match entry.avatar {
-      Some(url) => notify_picture(&title, Some(&body), false, &url, PictureShape::Circle),
-      None => notify(&title, Some(&body), false),
+      Some(url) => screen::notify(&Note::new(&title, &body).with(&url, PictureShape::Circle)),
+      None => screen::notify(&Note::new(&title, &body)),
    }
 }
 
 struct ReplyEditWatch;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    description: "Tells you when someone changes a message after you replied to it, while Discord is open and for 3 days after your reply",
    version: "1.0.2",
    author: "Velacord",
@@ -256,15 +263,11 @@ struct ReplyEditWatch;
    enabled: false,
 )]
 impl Plugin for ReplyEditWatch {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let hooks = vec![
-         subscribe(CREATED, Event::MessageCreate.name(), all)?,
-         subscribe(UPDATED, Event::MessageUpdate.name(), all)?,
+         events::listen(CREATED, Event::MessageCreate, all)?,
+         events::listen(UPDATED, Event::MessageUpdate, all)?,
       ];
       let watched = load();
       STATE.with_borrow_mut(|state| {
@@ -274,8 +277,8 @@ impl Plugin for ReplyEditWatch {
       Ok(())
    }
 
-   async fn gateway_event(tag: u32, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: u32, payload: &Heard) {
+      let json = payload;
       match tag {
          CREATED => on_created(&json),
          UPDATED => on_updated(&json),
@@ -283,14 +286,14 @@ impl Plugin for ReplyEditWatch {
       }
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag == SAVE {
-         sleep(SAVE_DELAY_MS).await;
+         app::sleep(SAVE_DELAY_MS).await;
          save_now();
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| state.small_fixes = Some(options.small_fixes));
    }
 }
@@ -303,8 +306,16 @@ mod tests {
    fn small_fixes_stay_quiet() {
       assert!(!worth_telling("see you at 8", "see you at 8 ", true));
       assert!(!worth_telling("teh plan is fine", "the plan is fine", true));
-      assert!(worth_telling("yes I agree", "no I don't agree at all", true));
-      assert!(worth_telling("check this", "check this https://evil.example", true));
+      assert!(worth_telling(
+         "yes I agree",
+         "no I don't agree at all",
+         true
+      ));
+      assert!(worth_telling(
+         "check this",
+         "check this https://evil.example",
+         true
+      ));
       assert!(worth_telling("teh plan", "the plan", false));
    }
 }

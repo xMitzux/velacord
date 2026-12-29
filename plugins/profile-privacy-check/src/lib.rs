@@ -1,52 +1,42 @@
-mod kit;
-
 use std::cell::{
    Cell,
    RefCell,
 };
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   ui_handler::Event,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   Tree,
+   Trouble,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      register,
+      Form,
    },
-   discord::{
-      RequestError,
-      get,
+   data,
+   options::{
+      self,
+      Control,
+      OptionRow,
    },
-   host::current_user,
-   json::{
-      Kind as JsonKind,
-      Value,
+   pattern::{
+      Matcher,
+      Mode,
    },
-   log::{
-      Level,
-      write,
-   },
-   regex::{
-      Pattern,
-      PatternFlags,
-   },
-   settings::{
-      Kind,
-      Spec,
-      define,
-   },
-   types::Place,
-   ui::{
-      ButtonStyle,
+   rest,
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      Mounted,
+   },
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      open_dialog,
-      toast,
+      Touch,
    },
 };
 
@@ -68,7 +58,8 @@ const DATE_DAY_MONTH: &str = r"\b(0?[1-9]|[12]\d|3[01])(st|nd|rd|th|\.)?\s+(of\s
 const DATE_MONTH_DAY: &str = r"\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\.?\s+(0?[1-9]|[12]\d|3[01])(st|nd|rd|th)?\b";
 const BIRTHDAY: &str = r"\b(bday|b-day|birthday|geburtstag)\b|🎂";
 const STREET: &str = r"\b\d{1,5}\s+([a-z]+\s+){1,3}(street|st\.|avenue|ave|road|rd|lane|ln|drive|dr|boulevard|blvd|court|ct|way|place)\b";
-const STRASSE: &str = r"\b[a-zäöüß\-]+(straße|strasse|str\.|weg|gasse|allee|platz|ring)\s+\d{1,4}[a-z]?\b";
+const STRASSE: &str =
+   r"\b[a-zäöüß\-]+(straße|strasse|str\.|weg|gasse|allee|platz|ring)\s+\d{1,4}[a-z]?\b";
 const SCHOOL: &str = r"\b(high ?school|middle school|elementary|primary school|secondary school|school|grade \d{1,2}|\d{1,2}(st|nd|rd|th) grade|freshman|sophomore|gymnasium|realschule|gesamtschule|grundschule|hauptschule|oberschule|berufsschule|klasse \d{1,2}|\d{1,2}\.\s?klasse|university of [a-z]+|college)\b";
 const SOCIAL: &str = r"\b(instagram\.com|instagr\.am|tiktok\.com|twitter\.com|x\.com|snapchat\.com|facebook\.com|fb\.com|youtube\.com|youtu\.be|twitch\.tv|reddit\.com|github\.com|steamcommunity\.com|linkedin\.com|threads\.net|bsky\.app|linktr\.ee|carrd\.co|guns\.lol|open\.spotify\.com)\b|\b(ig|insta|snap|sc|tiktok|tt|twitter|yt|twitch)\s*[:\-]\s*@?[a-z0-9._]{2,}";
 
@@ -96,7 +87,7 @@ struct Area {
 
 struct Shown {
    _nodes:   Vec<Node>,
-   _mounted: Mounted,
+   _mounted: screen::Shown,
 }
 
 thread_local! {
@@ -105,11 +96,11 @@ thread_local! {
    static BUSY: Cell<bool> = const { Cell::new(false) };
 }
 
-fn text_of(json: &Value, key: &str) -> Option<String> {
+fn text_of(json: &Tree, key: &str) -> Option<String> {
    json
-      .get(key)
-      .filter(|value| value.kind() == JsonKind::Text)
-      .and_then(|value| value.text())
+      .field(key)
+      .filter(|value| value.sort() == data::Kind::Text)
+      .and_then(|value| value.as_text())
       .filter(|text| !text.trim().is_empty())
 }
 
@@ -196,17 +187,22 @@ enum Failure {
    Other,
 }
 
-async fn fetch(path: &str) -> Result<Value, Failure> {
-   match get(path.to_owned()).await {
+async fn fetch(path: &str) -> Result<Tree, Failure> {
+   match rest::get(path.to_owned()).await {
       Ok(response) if (200..300).contains(&response.status) => {
-         Value::parse(&response.body).ok_or(Failure::Other)
+         response.body.tree().ok_or(Failure::Other)
       },
       Ok(response) => {
-         write(Level::Warn, &format!("profile-privacy-check: {path} answered {}", response.status));
+         app::warn(&format!(
+            "profile-privacy-check: {path} answered {}",
+            response.status
+         ));
          match response.status {
             429 => {
-               let wait = Value::parse(&response.body)
-                  .and_then(|body| body.get("retry_after")?.number())
+               let wait = response
+                  .body
+                  .tree()
+                  .and_then(|body| body.number("retry_after"))
                   .map_or(5, |seconds| seconds.ceil().max(1.0) as u64);
                Err(Failure::Slow(wait))
             },
@@ -215,11 +211,11 @@ async fn fetch(path: &str) -> Result<Value, Failure> {
          }
       },
       Err(err) => {
-         write(Level::Warn, &format!("profile-privacy-check: {path}: {err:?}"));
+         app::warn(&format!("profile-privacy-check: {path}: {err:?}"));
          Err(match err {
-            RequestError::NoSessionYet => Failure::NotReady,
-            RequestError::Network => Failure::Network,
-            RequestError::BadPath => Failure::Other,
+            Trouble::NotReady => Failure::NotReady,
+            Trouble::Offline => Failure::Network,
+            _ => Failure::Other,
          })
       },
    }
@@ -229,7 +225,9 @@ fn failure_text(failure: &Failure) -> String {
    match failure {
       Failure::NotReady => "Discord isn't ready yet. Try again in a moment".to_owned(),
       Failure::Network => "Couldn't reach Discord. Check your connection and try again".to_owned(),
-      Failure::Slow(seconds) => format!("Discord asks to slow down. Try again in {seconds} seconds"),
+      Failure::Slow(seconds) => {
+         format!("Discord asks to slow down. Try again in {seconds} seconds")
+      },
       Failure::Refused => "Discord didn't let the check read your profile".to_owned(),
       Failure::Other => "Couldn't load your profile. Please try again".to_owned(),
    }
@@ -274,7 +272,7 @@ fn connection_label(kind: &str) -> String {
 }
 
 async fn load_profile() -> Result<Profile, Failure> {
-   let Some(me) = current_user() else {
+   let Some(me) = app::me() else {
       return Err(Failure::NotReady);
    };
    let account = fetch("/users/@me").await?;
@@ -286,7 +284,7 @@ async fn load_profile() -> Result<Profile, Failure> {
    };
    match fetch(&format!("/users/{me}/profile")).await {
       Ok(full) => {
-         if let Some(details) = full.get("user_profile") {
+         if let Some(details) = full.at("user_profile") {
             if let Some(bio) = text_of(&details, "bio") {
                profile.bio = bio;
             }
@@ -294,7 +292,7 @@ async fn load_profile() -> Result<Profile, Failure> {
                profile.pronouns = pronouns;
             }
          }
-         if let Some(user) = full.get("user")
+         if let Some(user) = full.at("user")
             && profile.bio.is_empty()
             && let Some(bio) = text_of(&user, "bio")
          {
@@ -312,7 +310,7 @@ async fn load_profile() -> Result<Profile, Failure> {
             Connection {
                kind:    text_of(item, "type").unwrap_or_default(),
                name:    text_of(item, "name").unwrap_or_default(),
-               visible: item.get("visibility").and_then(|value| value.integer()) == Some(1),
+               visible: item.whole("visibility") == Some(1),
             }
          })
          .collect()
@@ -320,19 +318,16 @@ async fn load_profile() -> Result<Profile, Failure> {
    profile.custom = fetch("/users/@me/settings-proto/1")
       .await
       .ok()
-      .and_then(|body| body.get("settings")?.text())
+      .and_then(|body| body.text("settings"))
       .and_then(|proto| custom_status_in(&proto));
    Ok(profile)
 }
 
-fn pattern(source: &str) -> Option<Pattern> {
-   match Pattern::parse(
-      source,
-      PatternFlags::GLOBAL | PatternFlags::IGNORE_CASE | PatternFlags::UNICODE,
-   ) {
+fn pattern(source: &str) -> Option<Matcher> {
+   match Matcher::new(source, Mode::EVERY | Mode::ANY_CASE | Mode::UNICODE) {
       Ok(pattern) => Some(pattern),
       Err(err) => {
-         write(Level::Warn, &format!("profile-privacy-check: pattern failed: {err}"));
+         app::warn(&format!("profile-privacy-check: pattern failed: {err}"));
          None
       },
    }
@@ -343,7 +338,7 @@ fn matches(source: &str, text: &str) -> Vec<String> {
       return Vec::new();
    };
    pattern
-      .find(text)
+      .hits(text)
       .iter()
       .filter_map(|found| {
          let start = usize::try_from(found.whole.start).ok()?;
@@ -370,7 +365,12 @@ fn first_quoted(found: &[String]) -> String {
          list.push(piece.clone());
       }
    }
-   list.iter().take(3).map(|piece| quoted(piece)).collect::<Vec<_>>().join(", ")
+   list
+      .iter()
+      .take(3)
+      .map(|piece| quoted(piece))
+      .collect::<Vec<_>>()
+      .join(", ")
 }
 
 fn phone_numbers(text: &str) -> Vec<String> {
@@ -461,7 +461,11 @@ fn areas(profile: &Profile) -> Vec<Area> {
       }],
    });
    let (findings, notes) = match &profile.connections {
-      None => (Vec::new(), vec!["Couldn't load your linked accounts this time.".to_owned()]),
+      None => {
+         (Vec::new(), vec![
+            "Couldn't load your linked accounts this time.".to_owned(),
+         ])
+      },
       Some(connections) if connections.is_empty() => {
          (Vec::new(), vec!["You have no linked accounts.".to_owned()])
       },
@@ -473,7 +477,11 @@ fn areas(profile: &Profile) -> Vec<Area> {
                if connection.name.is_empty() {
                   connection_label(&connection.kind)
                } else {
-                  format!("{} ({})", connection_label(&connection.kind), connection.name)
+                  format!(
+                     "{} ({})",
+                     connection_label(&connection.kind),
+                     connection.name
+                  )
                }
             })
             .collect::<Vec<_>>();
@@ -490,7 +498,8 @@ fn areas(profile: &Profile) -> Vec<Area> {
             Vec::new()
          } else {
             notes.push(
-               "You can hide them in User Settings, Connections, with Display on profile.".to_owned(),
+               "You can hide them in User Settings, Connections, with Display on profile."
+                  .to_owned(),
             );
             vec![format!("Shown on your profile: {}", shown.join(", "))]
          };
@@ -507,21 +516,27 @@ fn areas(profile: &Profile) -> Vec<Area> {
 
 fn area_node(area: &Area, nodes: &mut Vec<Node>) -> Option<Node> {
    let worth = !area.findings.is_empty();
-   let card = kit::card(Some(area.title), Some(if worth { LOOK } else { FINE }))?;
-   let head = kit::row(0, Space::Sm)?;
-   kit::add(
+   let card = build::card(Some(area.title), Some(if worth { LOOK } else { FINE }))?;
+   let head = build::row(0, Gap::Small)?;
+   build::add(
       &head,
-      kit::badge(if worth { "Worth a look" } else { "Fine" }, if worth { LOOK } else { FINE }),
+      build::badge(
+         if worth { "Worth a look" } else { "Fine" },
+         if worth { LOOK } else { FINE },
+      ),
    );
-   card.insert(&head, None);
+   card.put(&head, None);
    for finding in &area.findings {
-      kit::add(&card, kit::text(finding, TextStyle::Body));
+      build::add(&card, build::text(finding, Lettering::Normal));
    }
    if !worth {
-      kit::add(&card, kit::text("Nothing personal found here.", TextStyle::Muted));
+      build::add(
+         &card,
+         build::text("Nothing personal found here.", Lettering::Quiet),
+      );
    }
    for note in &area.notes {
-      kit::add(&card, kit::text(note, TextStyle::Muted));
+      build::add(&card, build::text(note, Lettering::Quiet));
    }
    nodes.push(head);
    Some(card)
@@ -531,32 +546,32 @@ fn show(profile: &Profile) -> Option<()> {
    SHOWN.set(None);
    let list = areas(profile);
    let worth = list.iter().filter(|area| !area.findings.is_empty()).count();
-   let root = kit::column(DIALOG_ROOT, Space::Md)?;
+   let root = build::column(DIALOG_ROOT, Gap::Medium)?;
    let mut nodes = Vec::new();
-   kit::add(
+   build::add(
       &root,
-      kit::text(
+      build::text(
          "This check runs on your device. It only reads your own profile from Discord. Server profiles are not checked.",
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
    for area in &list {
       if let Some(card) = area_node(area, &mut nodes) {
-         root.insert(&card, None);
+         root.put(&card, None);
          nodes.push(card);
       }
    }
-   let footer = kit::row(0, Space::Sm)?;
-   let again = kit::button(AGAIN, "Check my profile again", ButtonStyle::Secondary)?;
-   let close = kit::button(CLOSE, "Close", ButtonStyle::Primary)?;
-   footer.insert(&again, None);
-   footer.insert(&close, None);
+   let footer = build::row(0, Gap::Small)?;
+   let again = build::button(AGAIN, "Check my profile again", ButtonLook::Second)?;
+   let close = build::button(CLOSE, "Close", ButtonLook::Main)?;
+   footer.put(&again, None);
+   footer.put(&close, None);
    let subtitle = match worth {
       0 => "Nothing personal found".to_owned(),
       1 => "1 area is worth a look".to_owned(),
       count => format!("{count} areas are worth a look"),
    };
-   let mounted = open_dialog(
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    "Profile privacy check".to_owned(),
          subtitle: Some(subtitle),
@@ -565,7 +580,7 @@ fn show(profile: &Profile) -> Option<()> {
       &root,
       Some(&footer),
    )
-   .inspect_err(|err| write(Level::Warn, &format!("profile-privacy-check: dialog {}", err.name())))
+   .inspect_err(|err| app::warn(&format!("profile-privacy-check: dialog {}", err.name())))
    .ok()?;
    nodes.extend([root, footer, again, close]);
    SHOWN.set(Some(Shown {
@@ -577,69 +592,69 @@ fn show(profile: &Profile) -> Option<()> {
 
 async fn run_check() {
    if BUSY.replace(true) {
-      toast("Still checking your profile");
+      screen::toast("Still checking your profile");
       return;
    }
-   toast("Checking your profile");
+   screen::toast("Checking your profile");
    let loaded = load_profile().await;
    BUSY.set(false);
    match loaded {
       Ok(profile) => {
          if show(&profile).is_none() {
-            toast("Couldn't open the privacy check");
+            screen::toast("Couldn't open the privacy check");
          }
       },
-      Err(failure) => toast(&failure_text(&failure)),
+      Err(failure) => screen::toast(&failure_text(&failure)),
    }
 }
 
 struct ProfilePrivacyCheck;
 
 #[velacord_sdk::plugin(
-   grants: [discord_read],
    description: "Checks your bio, name, custom status and linked accounts for personal details like your age, birthday, phone number or address",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for ProfilePrivacyCheck {
-   async fn init() -> Result<(), String> {
-      define(&[Spec {
+   async fn start() -> Result<(), String> {
+      options::show(&[OptionRow {
          key:         "check".to_owned(),
          title:       "Check my profile".to_owned(),
-         description: Some(
+         about: Some(
             "Looks for personal details in your profile. Only your own profile is read from Discord, nothing is sent anywhere else"
                .to_owned(),
          ),
-         kind:        Kind::Button(None),
+         control:        Control::Button(None),
       }]);
-      match register(
+      match commands::add(
          COMMAND,
          "privacycheck",
          "Checks your profile for personal details others can see",
          None,
+         &Form::Words,
       ) {
          Ok(command) => COMMAND_HANDLE.set(Some(command)),
-         Err(err) => write(Level::Info, &format!("profile-privacy-check: no /privacycheck: {err:?}")),
+         Err(err) => app::note(&format!("profile-privacy-check: no /privacycheck: {err:?}")),
       }
       Ok(())
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == "check" {
          run_check().await;
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       run_check().await;
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (DIALOG_ROOT, Event::Dismissed) | (CLOSE, Event::Press) => SHOWN.set(None),
-         (AGAIN, Event::Press) => run_check().await,
+         (DIALOG_ROOT, Touch::Closed) | (CLOSE, Touch::Pressed) => SHOWN.set(None),
+         (AGAIN, Touch::Pressed) => run_check().await,
          _ => {},
       }
    }

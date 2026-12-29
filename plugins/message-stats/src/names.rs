@@ -1,12 +1,12 @@
-use crate::velacord::plugin::{
-   json::Value,
-   log::{
+use velacord_sdk::{
+   Tree,
+   app::{
+      self,
       Level,
-      write,
    },
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
 };
 
@@ -16,26 +16,30 @@ pub const GROUP_DM: i64 = 3;
 pub fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
-      Cell::Real(number) => Some(number.to_string()),
-      Cell::Null => None,
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
+      Cell::Number(number) => Some(number.to_string()),
+      Cell::Nothing => None,
    }
    .filter(|text| !text.is_empty())
 }
 
 pub async fn rows(query: &str, args: Vec<String>) -> Vec<Vec<Cell>> {
-   match sql(query.to_owned(), args).await {
+   match past::ask(query.to_owned(), args).await {
       Ok(found) => found.rows,
       Err(err) => {
-         write(Level::Debug, &format!("reading the cache: {err}"));
+         app::log(Level::Debug, &format!("reading the cache: {err}"));
          Vec::new()
       },
    }
 }
 
 pub async fn first_row(query: &str, args: Vec<String>) -> Vec<Cell> {
-   rows(query, args).await.into_iter().next().unwrap_or_default()
+   rows(query, args)
+      .await
+      .into_iter()
+      .next()
+      .unwrap_or_default()
 }
 
 pub async fn user_name(user: u64) -> Option<String> {
@@ -90,13 +94,13 @@ pub async fn channel_info(channel: u64) -> ChannelInfo {
 }
 
 fn ids_in_list(text: &str) -> Vec<u64> {
-   let Some(list) = Value::parse(text) else {
+   let Some(list) = Tree::parse(text) else {
       return Vec::new();
    };
    let mut ids = list
       .items()
       .iter()
-      .filter_map(|item| item.unsigned().or_else(|| item.get("id")?.unsigned()))
+      .filter_map(|item| item.as_id().or_else(|| item.id("id")))
       .collect::<Vec<_>>();
    ids.sort_unstable();
    ids.dedup();
@@ -112,14 +116,26 @@ pub async fn chat_label(channel: u64, me: Option<u64>) -> (bool, String) {
             Some(partner) => user_name(partner).await,
             None => None,
          };
-         (true, name.map_or_else(|| "Direct message".to_owned(), |name| format!("DM with {name}")))
+         (
+            true,
+            name.map_or_else(
+               || "Direct message".to_owned(),
+               |name| format!("DM with {name}"),
+            ),
+         )
       },
       Some(GROUP_DM) => {
          if let Some(name) = info.name {
             return (true, name);
          }
          let mut names = Vec::new();
-         for user in info.recipients.iter().copied().filter(|&id| Some(id) != me).take(3) {
+         for user in info
+            .recipients
+            .iter()
+            .copied()
+            .filter(|&id| Some(id) != me)
+            .take(3)
+         {
             if let Some(name) = user_name(user).await {
                names.push(name);
             }
@@ -130,6 +146,13 @@ pub async fn chat_label(channel: u64, me: Option<u64>) -> (bool, String) {
             (true, names.join(", "))
          }
       },
-      _ => (false, info.name.map_or_else(|| "Unknown channel".to_owned(), |name| format!("#{name}"))),
+      _ => {
+         (
+            false,
+            info
+               .name
+               .map_or_else(|| "Unknown channel".to_owned(), |name| format!("#{name}")),
+         )
+      },
    }
 }

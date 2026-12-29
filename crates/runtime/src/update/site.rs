@@ -37,8 +37,8 @@ pub(crate) struct Site {
    wasm_plugins:               Crcs,
    #[serde(default)]
    sha256:                     BTreeMap<String, String>,
-   #[serde(default)]
-   pub(super) loader_crcs:     Crcs,
+   #[serde(rename = "loader_crcs", default)]
+   pub(super) core_sums:       Crcs,
    #[serde(default)]
    pub(super) launcher_crcs:   Crcs,
    #[serde(default)]
@@ -89,7 +89,7 @@ impl Asset {
    }
 
    pub(super) fn of(update: &Update, name: &str) -> Self {
-      let crc = update.plugin_crcs.get(name).copied();
+      let crc = update.plugin_sums.get(name).copied();
       Self::new(name, crc)
    }
 
@@ -159,11 +159,11 @@ fn download_from(url: &str, file: &str, magic: &[u8], crc: u32) -> Result<Vec<u8
    Ok(bytes)
 }
 
-pub fn download_loader(
+pub fn download_core(
+   update: &Update,
+   version: &str,
    file: &str,
    magic: &[u8],
-   version: &str,
-   update: &Update,
 ) -> Result<Vec<u8>, String> {
    let bytes = get(file, &asset_url(file))?;
    if !bytes.starts_with(magic) {
@@ -179,7 +179,7 @@ fn check_loader(file: &str, version: &str, bytes: &[u8], update: &Update) -> Res
    if !places.any(|place| place == marker.as_bytes()) {
       return Err(format!("missing version marker for {version}"));
    }
-   let crc = update.loader_crcs.get(file);
+   let crc = update.core_sums.get(file);
    let crc = crc.ok_or_else(|| format!("missing CRC-32 for {file} in version.json"))?;
    check(file, Some(*crc), bytes)
 }
@@ -303,7 +303,7 @@ mod tests {
       let crc = list(FILE, dll).unwrap();
       let with = |crc| {
          Update {
-            loader_crcs: [(FILE.to_owned(), crc)].into(),
+            core_sums: [(FILE.to_owned(), crc)].into(),
             ..Update::default()
          }
       };

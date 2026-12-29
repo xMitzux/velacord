@@ -4,8 +4,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Op,
       Value,
       flow::Val,
@@ -17,7 +17,7 @@ const MAX_TEXT: usize = 0x1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Field {
-   pub offset: usize,
+   pub disp:   usize,
    pub vtable: usize,
 }
 
@@ -44,7 +44,7 @@ impl Layout {
    }
 
    pub fn offset(&self, name: &[u8]) -> Found<usize> {
-      self.field(name).map(|field| field.offset)
+      self.field(name).map(|field| field.disp)
    }
 
    fn same_shape(&self, other: &Self) -> bool {
@@ -53,11 +53,11 @@ impl Layout {
             .fields
             .iter()
             .zip(&other.fields)
-            .all(|(ours, theirs)| ours.offset == theirs.offset)
+            .all(|(ours, theirs)| ours.disp == theirs.disp)
    }
 }
 
-pub fn layout(ix: &Index<'_>, name: &[u8]) -> Found<Layout> {
+pub fn layout(ix: &CodeMap<'_>, name: &[u8]) -> Found<Layout> {
    let mut prefix = name.to_vec();
    prefix.push(b' ');
    let mut found = Vec::<Layout>::new();
@@ -97,27 +97,26 @@ pub fn field_names<'a>(text: &'a [u8], name: &[u8]) -> Option<Vec<&'a str>> {
    (!names.is_empty() && names.iter().all(valid)).then_some(names)
 }
 
-fn read(ix: &Index<'_>, func: &Func<'_>, hit: usize, name: &[u8]) -> Option<Layout> {
-   let (this, text_reg, len_reg, values_reg) = (
-      ix.isa.arg(0)?,
-      ix.isa.arg(1)?,
-      ix.isa.arg(2)?,
-      ix.isa.arg(3)?,
-   );
+fn read(ix: &CodeMap<'_>, func: &Func<'_>, hit: usize, name: &[u8]) -> Option<Layout> {
+   let [Some(this), Some(text_reg), Some(len_reg), Some(values_reg)] =
+      [0, 1, 2, 3].map(|index| ix.isa.arg(index))
+   else {
+      return None;
+   };
    let mut steps = func.steps();
    if let Some(first) = steps.iter_mut().find(|step| step.writes & 1 << this != 0)
       && first.op
          == (Op::Load {
-            reg:    this,
-            base:   this,
-            offset: 0,
-            size:   8,
+            reg:  this,
+            base: this,
+            disp: 0,
+            size: 8,
          })
    {
       first.op = Op::Offset {
-         reg:    this,
-         base:   this,
-         offset: 0,
+         reg:  this,
+         base: this,
+         disp: 0,
       };
    }
    let body = Body::given(ix, steps, &[(this, 0)]);
@@ -127,7 +126,7 @@ fn read(ix: &Index<'_>, func: &Func<'_>, hit: usize, name: &[u8]) -> Option<Layo
          Op::Store {
             value,
             base,
-            offset,
+            disp,
             size: 8,
          } => {
             if let Val::Stack(slot) = before[usize::from(base)] {
@@ -135,7 +134,7 @@ fn read(ix: &Index<'_>, func: &Func<'_>, hit: usize, name: &[u8]) -> Option<Layo
                   Value::Reg(reg) => before[usize::from(reg)],
                   Value::Imm(imm) => Val::Imm(imm),
                };
-               memory.insert(slot + offset, stored);
+               memory.insert(slot + disp, stored);
             }
          },
          Op::Call(_) if before[usize::from(text_reg)] == Val::Addr(hit) => {
@@ -152,12 +151,12 @@ fn read(ix: &Index<'_>, func: &Func<'_>, hit: usize, name: &[u8]) -> Option<Layo
                   let entry = array + ENTRY * isize::try_from(at).ok()?;
                   let pointer = *memory.get(&entry)?;
                   let through = || memory.get(&pointer.stack()?)?.given();
-                  let offset = pointer.given().or_else(through)?;
+                  let disp = pointer.given().or_else(through)?;
                   let Val::Addr(vtable) = *memory.get(&(entry + 8))? else {
                      return None;
                   };
                   Some(Field {
-                     offset: usize::try_from(offset).ok()?,
+                     disp: usize::try_from(disp).ok()?,
                      vtable,
                   })
                })

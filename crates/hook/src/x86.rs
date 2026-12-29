@@ -16,19 +16,17 @@ use iced_x86::{
 #[cfg(x86_desktop)]
 pub use crate::patch::{
    Observer,
-   Regs,
+   HeldRegs,
    observe,
 };
 pub use crate::process::read_memory;
 use crate::image::Image;
 
-const ENTRY_JUMP: usize = 14;
-
 pub struct Line {
+   pub target: Option<usize>,
+   pub text:   String,
    pub addr:   usize,
    pub len:    usize,
-   pub text:   String,
-   pub target: Option<usize>,
 }
 
 pub struct CodeRef {
@@ -75,7 +73,7 @@ fn decoder(code: &[u8], at: usize) -> Decoder<'_> {
    Decoder::with_ip(64, code, at as u64, DecoderOptions::NONE)
 }
 
-fn instructions(code: &[u8], at: usize) -> impl Iterator<Item = Instruction> + '_ {
+pub(crate) fn instructions(code: &[u8], at: usize) -> impl Iterator<Item = Instruction> + '_ {
    let mut decoder = decoder(code, at);
    iter::from_fn(move || {
       let next = decoder.can_decode().then(|| decoder.decode());
@@ -109,7 +107,7 @@ pub fn disasm(code: &[u8], at: usize, count: usize) -> Vec<Line> {
    instructions(code, at).take(count).map(|instruction| line(&instruction, &mut formatter)).collect()
 }
 
-fn leaves(instruction: &Instruction) -> bool {
+pub(crate) fn leaves(instruction: &Instruction) -> bool {
    use FlowControl::{
       IndirectBranch,
       Return,
@@ -118,7 +116,7 @@ fn leaves(instruction: &Instruction) -> bool {
    matches!(instruction.flow_control(), IndirectBranch | Return | UnconditionalBranch)
 }
 
-fn end_of_leaf(image: &Image<'_>, func: usize) -> Option<usize> {
+pub(crate) fn end_of_leaf(image: &Image<'_>, func: usize) -> Option<usize> {
    const LONGEST: usize = 0x1000;
    let mut furthest = func;
    for instruction in instructions(image.read(func, LONGEST)?, func) {
@@ -134,34 +132,9 @@ fn end_of_leaf(image: &Image<'_>, func: usize) -> Option<usize> {
    None
 }
 
-pub fn displaced(image: &Image<'_>, func: usize) -> Result<Vec<Instruction>, String> {
-   let end = match image.function_bounds(func) {
-      Some((start, end)) if start == func => end,
-      Some((start, _)) => return Err(format!("{func:#x} belongs to the function at {start:#x}")),
-      None => end_of_leaf(image, func).ok_or_else(|| format!("{func:#x} has no known end"))?,
-   };
-   let code = image.read(func, end - func).ok_or_else(|| format!("{func:#x} is not mapped"))?;
-   let mut opening = Vec::new();
-   let mut covered = 0;
-   for instruction in instructions(code, func) {
-      covered += instruction.len();
-      opening.push(instruction);
-      let stops = leaves(&instruction) || instruction.flow_control() == FlowControl::Interrupt;
-      if covered >= ENTRY_JUMP || stops {
-         break;
-      }
-   }
-   if covered < ENTRY_JUMP {
-      return Err(format!("{func:#x} has only {covered} usable bytes, a hook needs {ENTRY_JUMP}"));
-   }
-
-   let inside = func + 1..func + covered;
-   for instruction in decoder(code, func) {
-      if inside.contains(&place(instruction.near_branch_target())) {
-         return Err(format!("{:#x} jumps into the opening of {func:#x}", instruction.ip()));
-      }
-   }
-   Ok(opening)
+pub(crate) fn distance(next: usize, to: usize) -> Option<[u8; 4]> {
+   let distance = i32::try_from(to.wrapping_sub(next).cast_signed()).ok()?;
+   Some(distance.to_le_bytes())
 }
 
 fn relative(code: &[u8], at: usize, len: usize) -> Option<usize> {
@@ -221,7 +194,7 @@ mod tests {
       Format,
       FunctionTable,
       Pdata,
-      Segment,
+      MappedPart,
    };
 
    const TEXT: usize = 0x2000;
@@ -238,26 +211,12 @@ mod tests {
       }
       code.resize(0x1100, 0xCC);
       let table = Pdata::new(0x8664, 0x1000, 0x8000, rows.len()).unwrap();
-      let segment = |addr: usize, bytes: Vec<u8>, executable: bool| {
-         Segment { addr, bytes: Cow::Owned(bytes), executable, writable: false }
+      let segment = |addr: usize, bytes: Vec<u8>, holds_code: bool| {
+         MappedPart { addr, bytes: Cow::Owned(bytes), holds_code, writable: false }
       };
       image.segments.extend([segment(TEXT, code, true), segment(0x8000, rows, false)]);
       image.table = FunctionTable::Pdata(table);
       image
-   }
-
-   #[test]
-   fn the_opening_of_a_function_makes_room_for_a_hook() {
-      let long = [0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0x4C, 0x24, 0x30, 0xB8, 1, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3];
-      let short = [0xB8, 1, 0, 0, 0, 0xC3];
-      let mut back = long;
-      back[14..16].copy_from_slice(&[0xEB, 0xF4]);
-      let image = program(&[&long, &short, &back]);
-      let opening = displaced(&image, TEXT).unwrap();
-      assert_eq!((opening.len(), opening[2].next_ip()), (3, TEXT as u64 + 14));
-      assert!(displaced(&image, TEXT + 4).unwrap_err().contains("belongs to the function at 0x2000"));
-      assert!(displaced(&image, TEXT + 32).unwrap_err().contains("only 6 usable bytes"));
-      assert!(displaced(&image, TEXT + 48).unwrap_err().contains("jumps into the opening"));
    }
 
    #[test]
@@ -266,7 +225,6 @@ mod tests {
       let leaf = [0x85, 0xC9, 0x74, 3, 0x31, 0xC0, 0xC3, 0xB8, 2, 0, 0, 0, 0x48, 0xFF, 0xC0, 0xC3];
       image.segments[0].bytes.to_mut()[64..80].copy_from_slice(&leaf);
       assert_eq!(end_of_leaf(&image, TEXT + 64), Some(TEXT + 80));
-      assert_eq!(displaced(&image, TEXT + 64).unwrap_err(), "0x2040 has only 7 usable bytes, a hook needs 14");
    }
 
    #[test]

@@ -1,5 +1,8 @@
+use velacord_sdk::{
+   ToJson as _,
+   build,
+};
 mod clock;
-mod kit;
 mod names;
 mod page;
 
@@ -8,58 +11,42 @@ use std::cell::{
    RefCell,
 };
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   ui_handler::Event,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   Tree,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      register,
+      Form,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   data,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
+   options::{
+      self,
+      Control,
+      OptionRow,
+      Switch,
    },
-   json::{
-      Kind as JsonKind,
-      Value,
+   screen::{
+      self,
+      Note,
    },
-   log::{
-      Level,
-      write,
-   },
-   settings::{
-      Choice as SettingChoice,
-      Kind,
-      Select as SettingSelect,
-      Spec,
-      SwitchSpec,
-      Value as SettingValue,
-      define,
-      get,
-   },
-   storage,
-   types::Place,
-   ui::{
-      ButtonStyle,
+   store,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      copy,
-      notify,
-      toast,
+      Touch,
    },
 };
-use velacord_sdk::Event as GatewayEvent;
 
 use crate::page::Page;
 
@@ -84,17 +71,17 @@ const CLEAR: u32 = 12;
 
 #[derive(Clone, Default, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Entry {
-   #[json(rename = "u", default)]
+   #[json(name = "u", usual)]
    user:    u64,
-   #[json(rename = "n", default)]
+   #[json(name = "n", usual)]
    name:    String,
-   #[json(rename = "c", default)]
+   #[json(name = "c", usual)]
    channel: u64,
-   #[json(rename = "w", default)]
+   #[json(name = "w", usual)]
    chat:    String,
-   #[json(rename = "g", default)]
+   #[json(name = "g", usual)]
    group:   bool,
-   #[json(rename = "t", default)]
+   #[json(name = "t", usual)]
    at:      u64,
 }
 
@@ -113,7 +100,7 @@ struct Options {
 }
 
 struct Held {
-   _hooks:   Vec<Subscription>,
+   _hooks:   Vec<Listener>,
    _command: Option<Command>,
 }
 
@@ -129,18 +116,14 @@ thread_local! {
 
 fn with_log<R>(work: impl FnOnce(&mut Vec<Entry>) -> R) -> R {
    LOG.with_borrow_mut(|log| {
-      let list = log.get_or_insert_with(|| {
-         storage::get(LOG_KEY)
-            .and_then(|text| Vec::<Entry>::parse(&text))
-            .unwrap_or_default()
-      });
+      let list = log.get_or_insert_with(|| store::load::<Vec<Entry>>(LOG_KEY).unwrap_or_default());
       work(list)
    })
 }
 
 fn save_soon() {
    if !SAVING.replace(true) {
-      defer(HOOK_SAVE, 0);
+      app::later(HOOK_SAVE, 0);
    }
 }
 
@@ -152,87 +135,102 @@ fn save_now() {
       }
       log.to_json()
    });
-   if let Err(err) = storage::set(LOG_KEY, &json) {
-      write(Level::Warn, &format!("unsent-typing-log: saving failed: {}", err.name()));
-      toast("Couldn't save the typing log");
+   if let Err(err) = store::write(LOG_KEY, &json) {
+      app::warn(&format!("unsent-typing-log: saving failed: {}", err.name()));
+      screen::toast("Couldn't save the typing log");
    }
 }
 
 fn load_options() -> Options {
-   let wait_ms = match get("wait") {
-      SettingValue::Text(text) => text.parse::<u64>().unwrap_or(60),
-      SettingValue::Number(number) if number >= 1.0 => number as u64,
+   let wait_ms = match options::read("wait") {
+      options::Value::Text(text) => text.parse::<u64>().unwrap_or(60),
+      options::Value::Number(number) if number >= 1.0 => number as u64,
       _ => 60,
    } * 1000;
-   let notify = match get("notify") {
-      SettingValue::Switch(on) => on,
+   let notify = match options::read("notify") {
+      options::Value::Switch(on) => on,
       _ => false,
    };
-   Options {
-      wait_ms,
-      notify,
-   }
+   Options { wait_ms, notify }
 }
 
 fn define_settings() {
-   let choices = [("30", "30 seconds"), ("60", "1 minute"), ("120", "2 minutes"), ("300", "5 minutes")];
-   define(&[
-      Spec {
-         key:         "wait".to_owned(),
-         title:       "Wait before logging".to_owned(),
-         description: Some("How long after they stop typing without sending before it counts".to_owned()),
-         kind:        Kind::Select(SettingSelect {
-            options: choices
+   let choices = [
+      ("30", "30 seconds"),
+      ("60", "1 minute"),
+      ("120", "2 minutes"),
+      ("300", "5 minutes"),
+   ];
+   options::show(&[
+      OptionRow {
+         key:     "wait".to_owned(),
+         title:   "Wait before logging".to_owned(),
+         about:   Some(
+            "How long after they stop typing without sending before it counts".to_owned(),
+         ),
+         control: Control::Choice(options::Choice {
+            offers: choices
                .iter()
                .map(|&(value, label)| {
-                  SettingChoice {
+                  options::Offer {
                      value: value.to_owned(),
                      label: label.to_owned(),
                   }
                })
                .collect(),
-            default: "60".to_owned(),
+            usual:  "60".to_owned(),
          }),
       },
-      Spec {
-         key:         "notify".to_owned(),
-         title:       "Notify me".to_owned(),
-         description: Some("Send a notification each time someone typed to you but didn't send".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: false,
-            holds:   None,
+      OptionRow {
+         key:     "notify".to_owned(),
+         title:   "Notify me".to_owned(),
+         about:   Some(
+            "Send a notification each time someone typed to you but didn't send".to_owned(),
+         ),
+         control: Control::Switch(Switch {
+            on:    false,
+            holds: None,
          }),
       },
-      Spec {
-         key:         "open".to_owned(),
-         title:       "Open the typing log".to_owned(),
-         description: Some("See who typed to you in DMs but didn't send anything. You can also type /unsenttyping".to_owned()),
-         kind:        Kind::Button(None),
+      OptionRow {
+         key:     "open".to_owned(),
+         title:   "Open the typing log".to_owned(),
+         about:   Some(
+            "See who typed to you in DMs but didn't send anything. You can also type /unsenttyping"
+               .to_owned(),
+         ),
+         control: Control::Button(None),
       },
    ]);
 }
 
-fn id_of(value: Option<Value>) -> Option<u64> {
-   value?.unsigned()
+fn id_of(value: Option<Tree>) -> Option<u64> {
+   value?.as_id()
 }
 
-fn in_server(json: &Value) -> bool {
-   json.get("guild_id").is_some_and(|guild| guild.kind() != JsonKind::Null)
+fn in_server(json: &Tree) -> bool {
+   json
+      .at("guild_id")
+      .is_some_and(|guild| guild.sort() != data::Kind::Nothing)
 }
 
-fn on_typing(json: &Value) {
+fn on_typing(json: &Tree) {
    if in_server(json) {
       return;
    }
-   let (Some(user), Some(channel)) = (id_of(json.get("user_id")), id_of(json.get("channel_id"))) else {
+   let (Some(user), Some(channel)) = (id_of(json.at("user_id")), id_of(json.at("channel_id")))
+   else {
       return;
    };
-   if Some(user) == current_user() {
+   if Some(user) == app::me() {
       return;
    }
-   let at = now();
+   let at = app::clock();
    PENDING.with_borrow_mut(|pending| {
-      match pending.iter_mut().find(|known| known.channel == channel && known.user == user) {
+      match pending
+         .iter_mut()
+         .find(|known| known.channel == channel && known.user == user)
+      {
          Some(known) => known.last = at,
          None => {
             if pending.len() >= PENDING_LIMIT {
@@ -248,30 +246,38 @@ fn on_typing(json: &Value) {
       }
    });
    if !WATCHING.replace(true) {
-      defer(HOOK_WATCH, 0);
+      app::later(HOOK_WATCH, 0);
    }
 }
 
-fn on_message(json: &Value) {
+fn on_message(json: &Tree) {
    if in_server(json) {
       return;
    }
    let (Some(author), Some(channel)) = (
-      json.get("author").and_then(|author| id_of(author.get("id"))),
-      id_of(json.get("channel_id")),
+      json.at("author").and_then(|author| id_of(author.at("id"))),
+      id_of(json.at("channel_id")),
    ) else {
       return;
    };
-   PENDING.with_borrow_mut(|pending| pending.retain(|known| !(known.channel == channel && known.user == author)));
+   PENDING.with_borrow_mut(|pending| {
+      pending.retain(|known| !(known.channel == channel && known.user == author))
+   });
 }
 
 fn chat_words(entry: &Entry) -> String {
-   if entry.group { format!("In {}", entry.chat) } else { "In your DM".to_owned() }
+   if entry.group {
+      format!("In {}", entry.chat)
+   } else {
+      "In your DM".to_owned()
+   }
 }
 
 async fn record(expired: Pending) {
-   let me = current_user();
-   let name = names::user_name(expired.user).await.unwrap_or_else(|| "Someone".to_owned());
+   let me = app::me();
+   let name = names::user_name(expired.user)
+      .await
+      .unwrap_or_else(|| "Someone".to_owned());
    let (_, label) = names::chat_label(expired.channel, me).await;
    let group = names::channel_info(expired.channel).await.kind == Some(names::GROUP_DM);
    let entry = Entry {
@@ -283,11 +289,14 @@ async fn record(expired: Pending) {
       at: expired.first,
    };
    if OPTIONS.get().notify {
-      notify(
+      screen::notify(&Note::new(
          &format!("{} typed but didn't send", entry.name),
-         Some(&format!("{}, started typing at {}", chat_words(&entry), clock::time(entry.at))),
-         false,
-      );
+         &format!(
+            "{}, started typing at {}",
+            chat_words(&entry),
+            clock::time(entry.at)
+         ),
+      ));
    }
    with_log(|log| {
       log.push(entry);
@@ -301,12 +310,14 @@ async fn record(expired: Pending) {
 
 async fn watch() {
    loop {
-      sleep(CHECK_EVERY_MS).await;
+      app::sleep(CHECK_EVERY_MS).await;
       let wait_ms = OPTIONS.get().wait_ms;
-      let at = now();
+      let at = app::clock();
       let expired = PENDING.with_borrow_mut(|pending| {
-         let (gone, kept): (Vec<_>, Vec<_>) =
-            pending.iter().copied().partition(|known| at.saturating_sub(known.last) >= wait_ms);
+         let (gone, kept): (Vec<_>, Vec<_>) = pending
+            .iter()
+            .copied()
+            .partition(|known| at.saturating_sub(known.last) >= wait_ms);
          *pending = kept;
          gone
       });
@@ -328,51 +339,100 @@ fn entries() -> Vec<Entry> {
 }
 
 fn content_node() -> Option<Node> {
-   let column = kit::column(0, Space::Md)?;
+   let column = build::column(0, Gap::Medium)?;
    let wait = OPTIONS.get().wait_ms / 1000;
-   let wait_words =
-      if wait >= 60 { page::plural(wait / 60, "minute", "minutes") } else { page::plural(wait, "second", "seconds") };
+   let wait_words = if wait >= 60 {
+      page::plural(wait / 60, "minute", "minutes")
+   } else {
+      page::plural(wait, "second", "seconds")
+   };
    let list = entries();
    let (logged, people, today) = with_log(|log| {
       let mut users = log.iter().map(|entry| entry.user).collect::<Vec<_>>();
       users.sort_unstable();
       users.dedup();
-      let this_day = clock::day(now());
-      let today = log.iter().filter(|entry| clock::day(entry.at) == this_day).count();
+      let this_day = clock::day(app::clock());
+      let today = log
+         .iter()
+         .filter(|entry| clock::day(entry.at) == this_day)
+         .count();
       (log.len(), users.len(), today)
    });
-   let tiles = kit::row(0, Space::Sm)?;
-   let count = |value: usize| if value == 0 { "\u{2014}".to_owned() } else { value.to_string() };
-   kit::add(&tiles, kit::stat("Logged", &count(logged), Some("typed but sent nothing"), Some(VIOLET)));
-   kit::add(&tiles, kit::stat("Today", &count(today), None, Some(BLUE)));
-   kit::add(&tiles, kit::stat("People", &count(people), None, Some(GOLD)));
-   kit::add(&tiles, kit::stat("Wait time", &wait_words, Some("of silence before it counts"), None));
-   column.insert(&tiles, None);
-   let card = kit::card(Some("Recent"), Some(VIOLET))?;
-   kit::add(
+   let tiles = build::row(0, Gap::Small)?;
+   let count = |value: usize| {
+      if value == 0 {
+         "\u{2014}".to_owned()
+      } else {
+         value.to_string()
+      }
+   };
+   build::add(
+      &tiles,
+      build::stat(
+         "Logged",
+         &count(logged),
+         Some("typed but sent nothing"),
+         Some(VIOLET),
+      ),
+   );
+   build::add(
+      &tiles,
+      build::stat("Today", &count(today), None, Some(BLUE)),
+   );
+   build::add(
+      &tiles,
+      build::stat("People", &count(people), None, Some(GOLD)),
+   );
+   build::add(
+      &tiles,
+      build::stat(
+         "Wait time",
+         &wait_words,
+         Some("of silence before it counts"),
+         None,
+      ),
+   );
+   column.put(&tiles, None);
+   let card = build::card(Some("Recent"), Some(VIOLET))?;
+   build::add(
       &card,
-      kit::text(
+      build::text(
          &format!(
             "People who started typing to you in a DM or group DM and then sent nothing for {wait_words}. Logged while Discord is open."
          ),
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
    if list.is_empty() {
-      kit::add(&card, kit::text("No unsent typing yet.", TextStyle::Body));
+      build::add(
+         &card,
+         build::text("No unsent typing yet.", Lettering::Normal),
+      );
    }
    for entry in &list {
-      kit::add(&card, kit::divider());
-      let line = kit::column(0, Space::Xs)?;
-      kit::add(&line, kit::text(&entry.name, TextStyle::Label));
-      kit::add(&line, kit::text(&format!("{} \u{b7} {}", chat_words(entry), clock::stamp(entry.at)), TextStyle::Muted));
-      card.insert(&line, None);
+      build::add(&card, build::line());
+      let line = build::column(0, Gap::Tiny)?;
+      build::add(&line, build::text(&entry.name, Lettering::Label));
+      build::add(
+         &line,
+         build::text(
+            &format!("{} \u{b7} {}", chat_words(entry), clock::stamp(entry.at)),
+            Lettering::Quiet,
+         ),
+      );
+      card.put(&line, None);
    }
-   column.insert(&card, None);
-   let actions = kit::row(0, Space::Sm)?;
-   kit::add(&actions, kit::button(COPY_TEXT, "Copy as text", ButtonStyle::Secondary));
-   kit::add(&actions, kit::button(CLEAR, "Clear the log", ButtonStyle::Danger));
-   column.insert(&actions, None);
+   column.put(&card, None);
+   let actions = build::row(0, Gap::Small)?;
+   build::add(
+      &actions,
+      build::button(COPY_TEXT, "Copy as text", ButtonLook::Second),
+   );
+   build::add(
+      &actions,
+      build::button(CLEAR, "Clear the log", ButtonLook::Danger),
+   );
+   column.put(&actions, None);
    Some(column)
 }
 
@@ -397,7 +457,7 @@ fn open_log() {
          PAGE.set(Some(page));
          refresh_page();
       },
-      None => toast("Couldn't open the typing log"),
+      None => screen::toast("Couldn't open the typing log"),
    }
 }
 
@@ -408,54 +468,68 @@ fn as_text() -> String {
    }
    list
       .iter()
-      .map(|entry| format!("{}: {}, {}", entry.name, chat_words(entry), clock::stamp(entry.at)))
+      .map(|entry| {
+         format!(
+            "{}: {}, {}",
+            entry.name,
+            chat_words(entry),
+            clock::stamp(entry.at)
+         )
+      })
       .collect::<Vec<_>>()
       .join("\n")
 }
 
 async fn clear() {
-   if !page::confirm("Clear the typing log?", "This deletes every entry in the log.", "Clear").await {
-      toast("Nothing was deleted");
+   if !page::confirm(
+      "Clear the typing log?",
+      "This deletes every entry in the log.",
+      "Clear",
+   )
+   .await
+   {
+      screen::toast("Nothing was deleted");
       return;
    }
    with_log(Vec::clear);
    save_now();
    refresh_page();
-   toast("Typing log cleared");
+   screen::toast("Typing log cleared");
 }
 
 struct UnsentTypingLog;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Keeps a list of people who started typing to you in a DM but didn't send anything",
    warning: "Saves who typed to you in DMs without sending, on this PC",
    version: "1.1.2",
    author: "Velacord",
 )]
 impl Plugin for UnsentTypingLog {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       define_settings();
       OPTIONS.set(load_options());
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let typing = subscribe(HOOK_TYPING, GatewayEvent::TypingStart.name(), all)?;
-      let messages = subscribe(HOOK_MESSAGE, GatewayEvent::MessageCreate.name(), all)?;
-      let command = register(COMMAND, "unsenttyping", "Shows who typed to you in DMs but didn't send", None)
-         .inspect_err(|err| write(Level::Info, &format!("unsent-typing-log: no /unsenttyping: {err:?}")))
-         .ok();
+      let all = Only::ALL;
+      let typing = events::listen(HOOK_TYPING, events::Event::TypingStart, all)?;
+      let messages = events::listen(HOOK_MESSAGE, events::Event::MessageCreate, all)?;
+      let command = commands::add(
+         COMMAND,
+         "unsenttyping",
+         "Shows who typed to you in DMs but didn't send",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("unsent-typing-log: no /unsenttyping: {err:?}")))
+      .ok();
       HELD.set(Some(Held {
-         _hooks: vec![typing, messages],
+         _hooks:   vec![typing, messages],
          _command: command,
       }));
       Ok(())
    }
 
-   async fn gateway_event(tag: u32, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: u32, payload: &Heard) {
+      let json = payload;
       if tag == HOOK_TYPING {
          on_typing(&json);
       } else {
@@ -463,11 +537,11 @@ impl Plugin for UnsentTypingLog {
       }
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       match tag {
          HOOK_WATCH => watch().await,
          HOOK_SAVE => {
-            sleep(SAVE_DELAY_MS).await;
+            app::sleep(SAVE_DELAY_MS).await;
             SAVING.set(false);
             save_now();
          },
@@ -475,35 +549,35 @@ impl Plugin for UnsentTypingLog {
       }
    }
 
-   async fn setting_changed(_key: String, _value: SettingValue) {
+   async fn changed(_key: String, _value: options::Value) {
       OPTIONS.set(load_options());
       refresh_page();
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == "open" {
          open_log();
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open_log();
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (COPY_TEXT, Event::Press) => {
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (COPY_TEXT, Touch::Pressed) => {
             let text = as_text();
             if text.is_empty() {
-               toast("There is nothing to copy yet");
+               screen::toast("There is nothing to copy yet");
             } else {
-               copy(&text);
-               toast("Copied the typing log");
+               screen::copy(&text);
+               screen::toast("Copied the typing log");
             }
          },
-         (CLEAR, Event::Press) => clear().await,
+         (CLEAR, Touch::Pressed) => clear().await,
          _ => {},
       }
    }

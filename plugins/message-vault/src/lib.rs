@@ -1,6 +1,9 @@
+use velacord_sdk::{
+   ToJson as _,
+   build,
+};
 mod clock;
 mod images;
-mod kit;
 mod view;
 
 use std::{
@@ -12,74 +15,51 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::{
-   rewrite_handler::Verdict,
-   ui_handler::Event,
-};
-use velacord::plugin::{
-   discord::{
-      Interceptor,
+use velacord_sdk::{
+   Icon,
+   Spot,
+   Tree,
+   app::{
+      self,
+      Level,
+   },
+   data::Kind,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
+   },
+   options::{
+      self,
+      Control,
+      IdKind,
+      IdRow,
+      OptionRow,
+      Switch,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   rest::{
+      self,
+      Endpoint,
       Method,
       Request,
       Route,
-      observe,
    },
-   entities::Body,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
+   screen::{
+      self,
+      Shown,
+      Slot,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   rewrite::{
-      enqueue,
-      intercept,
-   },
-   settings::{
-      Choice as SettingChoice,
-      IdKind,
-      IdList,
-      Kind,
-      Select as SettingSelect,
-      Spec,
-      SwitchSpec,
-      Value as SettingValue,
-      define,
-      define_id_lists,
-      get,
-   },
-   storage,
-   stores::{
-      Cell,
-      find_message,
-      sql,
-   },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      ButtonStyle,
-      Mounted,
+   store,
+   view::{
+      ButtonLook,
       Node,
-      current_place,
-      mount,
-      toast,
+      Touch,
    },
-};
-use velacord_sdk::{
-   Api,
-   Event as GatewayEvent,
-   Slot,
 };
 
 const VAULT_KEY: &str = "vault";
@@ -110,17 +90,17 @@ struct Edit {
 struct File {
    name:   String,
    url:    String,
-   #[json(skip_if_none)]
+   #[json(leave_out)]
    proxy:  Option<String>,
-   #[json(skip_if_none)]
+   #[json(leave_out)]
    kind:   Option<String>,
-   #[json(skip_if_none)]
+   #[json(leave_out)]
    width:  Option<u32>,
-   #[json(skip_if_none)]
+   #[json(leave_out)]
    height: Option<u32>,
-   #[json(skip_if_none)]
+   #[json(leave_out)]
    cache:  Option<String>,
-   #[json(skip_if_none)]
+   #[json(leave_out)]
    bytes:  Option<u64>,
 }
 
@@ -138,9 +118,9 @@ struct Kept {
    edits:    Vec<Edit>,
    deleted:  bool,
    at:       u64,
-   #[json(skip_if_none)]
+   #[json(leave_out)]
    avatar:   Option<String>,
-   #[json(skip_if_none)]
+   #[json(leave_out)]
    label:    Option<String>,
 }
 
@@ -179,13 +159,13 @@ struct Memory {
 
 struct ChatButton {
    _node:    Node,
-   _mounted: Mounted,
+   _mounted: Shown,
 }
 
 #[derive(Default)]
 struct Held {
-   _hooks:       Vec<Subscription>,
-   _interceptor: Option<Interceptor>,
+   _hooks:       Vec<Listener>,
+   _interceptor: Option<rest::Watch>,
 }
 
 thread_local! {
@@ -201,15 +181,15 @@ thread_local! {
 }
 
 fn switch(key: &str, default: bool) -> bool {
-   match get(key) {
-      SettingValue::Switch(on) => on,
+   match options::read(key) {
+      options::Value::Switch(on) => on,
       _ => default,
    }
 }
 
 fn words(key: &str) -> String {
-   match get(key) {
-      SettingValue::Text(text) => text,
+   match options::read(key) {
+      options::Value::Text(text) => text,
       _ => String::new(),
    }
 }
@@ -226,8 +206,7 @@ fn ids(key: &str) -> HashSet<u64> {
 }
 
 pub(crate) fn tracked_servers() -> HashSet<u64> {
-   storage::get(SERVERS_KEY)
-      .and_then(|text| Vec::<u64>::parse(&text))
+   store::load::<Vec<u64>>(SERVERS_KEY)
       .map(|list| list.into_iter().collect())
       .unwrap_or_default()
 }
@@ -239,8 +218,8 @@ pub(crate) fn tracks_dms() -> bool {
 pub(crate) fn set_tracked_servers(servers: &HashSet<u64>) {
    let mut list = servers.iter().copied().collect::<Vec<_>>();
    list.sort_unstable();
-   if let Err(err) = storage::set(SERVERS_KEY, &list.to_json()) {
-      write(Level::Warn, &format!("saving tracked servers: {}", err.name()));
+   if let Err(err) = store::save(SERVERS_KEY, &list) {
+      app::warn(&format!("saving tracked servers: {}", err.name()));
    }
    OPTIONS.with_borrow_mut(|options| options.servers = servers.clone());
 }
@@ -263,14 +242,14 @@ fn options() -> Options {
 }
 
 fn seed_servers() {
-   if storage::get(SERVERS_KEY).is_some() {
+   if store::read(SERVERS_KEY).is_some() {
       return;
    }
-   define(&[Spec {
-      key:         "servers".to_owned(),
-      title:       "Servers".to_owned(),
-      description: None,
-      kind:        Kind::Text(String::new()),
+   options::show(&[OptionRow {
+      key:     "servers".to_owned(),
+      title:   "Servers".to_owned(),
+      about:   None,
+      control: Control::Line(String::new()),
    }]);
    let earlier = ids("servers");
    set_tracked_servers(&earlier);
@@ -278,33 +257,33 @@ fn seed_servers() {
 
 fn define_settings() {
    let switch_spec = |key: &str, title: &str, description: &str, default: bool| {
-      Spec {
-         key:         key.to_owned(),
-         title:       title.to_owned(),
-         description: Some(description.to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default,
+      OptionRow {
+         key:     key.to_owned(),
+         title:   title.to_owned(),
+         about:   Some(description.to_owned()),
+         control: Control::Switch(Switch {
+            on:    default,
             holds: None,
          }),
       }
    };
    let text_spec = |key: &str, title: &str, description: &str| {
-      Spec {
-         key:         key.to_owned(),
-         title:       title.to_owned(),
-         description: Some(description.to_owned()),
-         kind:        Kind::Text(String::new()),
+      OptionRow {
+         key:     key.to_owned(),
+         title:   title.to_owned(),
+         about:   Some(description.to_owned()),
+         control: Control::Line(String::new()),
       }
    };
    let button_spec = |key: &str, title: &str, description: Option<&str>| {
-      Spec {
-         key:         key.to_owned(),
-         title:       title.to_owned(),
-         description: description.map(str::to_owned),
-         kind:        Kind::Button(None),
+      OptionRow {
+         key:     key.to_owned(),
+         title:   title.to_owned(),
+         about:   description.map(str::to_owned),
+         control: Control::Button(None),
       }
    };
-   define(&[
+   options::show(&[
       switch_spec(
          "trackDms",
          "Track DMs",
@@ -319,23 +298,23 @@ fn define_settings() {
              handled by the toggle above.",
          ),
       ),
-      Spec {
-         key:         "maxStored".to_owned(),
-         title:       "Max Stored".to_owned(),
-         description: Some(
+      OptionRow {
+         key:     "maxStored".to_owned(),
+         title:   "Max Stored".to_owned(),
+         about:   Some(
             "How many deleted messages to keep before the oldest ones are pruned.".to_owned(),
          ),
-         kind:        Kind::Select(SettingSelect {
-            options: ["200", "500", "1000", "5000", "10000"]
+         control: Control::Choice(options::Choice {
+            offers: ["200", "500", "1000", "5000", "10000"]
                .into_iter()
                .map(|count| {
-                  SettingChoice {
+                  options::Offer {
                      value: count.to_owned(),
                      label: format!("{count} messages"),
                   }
                })
                .collect(),
-            default: "1000".to_owned(),
+            usual:  "1000".to_owned(),
          }),
       },
       switch_spec(
@@ -374,12 +353,12 @@ fn define_settings() {
       button_spec("count", "Stored count", None),
       button_spec("wipe", "Wipe all", None),
    ]);
-   define_id_lists(&[
-      IdList {
+   options::show_ids(&[
+      IdRow {
          key:  "ignoredUsers".to_owned(),
-         kind: IdKind::Users,
+         kind: IdKind::People,
       },
-      IdList {
+      IdRow {
          key:  "ignoredChannels".to_owned(),
          kind: IdKind::Channels,
       },
@@ -396,6 +375,10 @@ fn place_tracked(options: &Options, channel: Option<u64>, guild: Option<u64>) ->
    }
 }
 
+fn is_local_copy(payload: &Heard) -> bool {
+   payload.kind("guild_id") == Some(Kind::Nothing)
+}
+
 fn author_tracked(options: &Options, kept: &Kept) -> bool {
    if options.users.contains(&kept.author) {
       return false;
@@ -403,24 +386,24 @@ fn author_tracked(options: &Options, kept: &Kept) -> bool {
    if options.ignore_bots && kept.bot {
       return false;
    }
-   !(options.ignore_self && current_user() == Some(kept.author))
+   !(options.ignore_self && app::me() == Some(kept.author))
 }
 
 fn tracked(options: &Options, kept: &Kept) -> bool {
    place_tracked(options, Some(kept.channel), kept.guild) && author_tracked(options, kept)
 }
 
-fn text_of(json: &Value, key: &str) -> Option<String> {
+fn text_of(json: &Tree, key: &str) -> Option<String> {
    json
-      .get(key)
-      .and_then(|value| value.text())
+      .field(key)
+      .and_then(|value| value.as_text())
       .filter(|text| !text.is_empty())
 }
 
-fn size_of(json: &Value, key: &str) -> Option<u32> {
+fn size_of(json: &Tree, key: &str) -> Option<u32> {
    json
-      .get(key)
-      .and_then(|value| value.unsigned())
+      .field(key)
+      .and_then(|value| value.as_id())
       .and_then(|value| u32::try_from(value).ok())
       .filter(|&value| value > 0)
 }
@@ -434,11 +417,9 @@ fn file_name(url: &str, fallback: &str) -> String {
       .to_owned()
 }
 
-fn files_of(json: &Value) -> Vec<File> {
+fn files_of(json: &Tree) -> Vec<File> {
    let mut files = json
-      .get("attachments")
-      .map(|list| list.items())
-      .unwrap_or_default()
+      .list("attachments")
       .iter()
       .filter_map(|attachment| {
          let url = text_of(attachment, "url")?;
@@ -454,13 +435,9 @@ fn files_of(json: &Value) -> Vec<File> {
          })
       })
       .collect::<Vec<_>>();
-   for embed in json
-      .get("embeds")
-      .map(|list| list.items())
-      .unwrap_or_default()
-   {
+   for embed in json.list("embeds") {
       let picture = ["image", "thumbnail"].into_iter().find_map(|key| {
-         let part = embed.get(key)?;
+         let part = embed.field(key)?;
          let url = text_of(&part, "url")?;
          Some((part, url))
       });
@@ -487,17 +464,17 @@ fn files_of(json: &Value) -> Vec<File> {
    files
 }
 
-fn kept_from(json: &Value) -> Option<Kept> {
-   let id = json.get("id")?.unsigned()?;
-   let channel = json.get("channel_id")?.unsigned()?;
-   let author = json.get("author")?;
-   let author_id = author.get("id")?.unsigned()?;
+fn kept_from(json: &Tree) -> Option<Kept> {
+   let id = json.id("id")?;
+   let channel = json.id("channel_id")?;
+   let author = json.at("author")?;
+   let author_id = author.id("id")?;
    let name = text_of(&author, "global_name")
       .or_else(|| text_of(&author, "username"))
       .unwrap_or_else(|| "Unknown".to_owned());
    let stickers = json
-      .get("sticker_items")
-      .or_else(|| json.get("stickers"))
+      .at("sticker_items")
+      .or_else(|| json.at("stickers"))
       .map(|list| list.items())
       .unwrap_or_default()
       .iter()
@@ -506,19 +483,16 @@ fn kept_from(json: &Value) -> Option<Kept> {
    Some(Kept {
       id,
       channel,
-      guild: json.get("guild_id").and_then(|guild| guild.unsigned()),
+      guild: json.id("guild_id"),
       author: author_id,
       name,
-      bot: author
-         .get("bot")
-         .and_then(|bot| bot.boolean())
-         .unwrap_or(false),
-      text: json.get("content").and_then(|text| text.text()).unwrap_or_default(),
+      bot: author.truth("bot").unwrap_or(false),
+      text: json.text("content").unwrap_or_default(),
       files: files_of(json),
       stickers,
       edits: Vec::new(),
       deleted: false,
-      at: now(),
+      at: app::clock(),
       avatar: text_of(&author, "avatar"),
       label: None,
    })
@@ -551,20 +525,17 @@ fn remember(kept: Kept) {
 
 pub(crate) fn with_vault<R>(work: impl FnOnce(&mut Vec<Kept>) -> R) -> R {
    VAULT.with_borrow_mut(|vault| {
-      let list = vault.get_or_insert_with(|| {
-         storage::get(VAULT_KEY)
-            .and_then(|text| Vec::<Kept>::parse(&text))
-            .unwrap_or_default()
-      });
+      let list =
+         vault.get_or_insert_with(|| store::load::<Vec<Kept>>(VAULT_KEY).unwrap_or_default());
       work(list)
    })
 }
 
 pub(crate) fn save() {
    let json = with_vault(|vault| vault.to_json());
-   if let Err(err) = storage::set(VAULT_KEY, &json) {
-      write(Level::Warn, &format!("saving the vault: {}", err.name()));
-      toast("Couldn't save the message vault");
+   if let Err(err) = store::write(VAULT_KEY, &json) {
+      app::warn(&format!("saving the vault: {}", err.name()));
+      screen::toast("Couldn't save the message vault");
    }
 }
 
@@ -623,7 +594,7 @@ fn keep(mut kept: Kept, deleted: bool) {
       } else {
          kept.deleted = deleted;
       }
-      kept.at = now();
+      kept.at = app::clock();
       let id = kept.id;
       let deleted_now = kept.deleted;
       vault.insert(0, kept);
@@ -643,7 +614,7 @@ fn keep(mut kept: Kept, deleted: bool) {
    save();
    view::redraw();
    if LABELS.with_borrow(|labels| labels.is_empty()) {
-      defer(HOOK_LABELS, 0);
+      app::later(HOOK_LABELS, 0);
    }
 }
 
@@ -651,12 +622,12 @@ fn known_deleted(id: u64) -> bool {
    with_vault(|vault| vault.iter().any(|entry| entry.id == id && entry.deleted))
 }
 
-fn on_update(payload: &Payload) {
-   let json = payload.json();
-   let Some(id) = json.get("id").and_then(|id| id.unsigned()) else {
+fn on_update(payload: &Heard) {
+   let json = payload;
+   let Some(id) = json.id("id") else {
       return;
    };
-   let content = json.get("content").and_then(|text| text.text());
+   let content = json.text("content");
    let fresh = kept_from(&json);
    let (edited, current) = MEMORY.with_borrow_mut(|memory| {
       let Some(old) = memory.seen.get_mut(&id) else {
@@ -679,7 +650,7 @@ fn on_update(payload: &Payload) {
       }
       old.edits.push(Edit {
          text: std::mem::replace(&mut old.text, content),
-         at:   now(),
+         at:   app::clock(),
       });
       (Some(old.clone()), Some(old.clone()))
    });
@@ -699,19 +670,20 @@ fn on_update(payload: &Payload) {
 }
 
 fn released(id: u64) -> bool {
-   RELEASED.with_borrow_mut(|list| {
-      let at = list.iter().position(|&known| known == id)?;
-      list.remove(at)
-   })
-   .is_some()
+   RELEASED
+      .with_borrow_mut(|list| {
+         let at = list.iter().position(|&known| known == id)?;
+         list.remove(at)
+      })
+      .is_some()
 }
 
-fn on_delete(payload: &Payload) -> Verdict {
-   let Some(id) = payload.id() else {
-      return Verdict::Keep;
+fn on_delete(payload: &Heard) -> bool {
+   let Some(id) = payload.id("id") else {
+      return true;
    };
    if released(id) {
-      return Verdict::Keep;
+      return true;
    }
    let channel = payload.channel();
    let guild = payload.guild();
@@ -724,33 +696,31 @@ fn on_delete(payload: &Payload) -> Verdict {
       if tracked(&options, &kept) {
          keep(kept, true);
       }
-      return Verdict::Keep;
+      return true;
    }
    let Some(channel) = channel.filter(|_| place_tracked(&options, channel, guild)) else {
-      return Verdict::Keep;
+      return true;
    };
    if known_deleted(id) || PENDING.with_borrow(|pending| pending.contains_key(&id)) {
-      return Verdict::Keep;
+      return true;
    }
    PENDING.with_borrow_mut(|pending| pending.insert(id, (channel, guild)));
-   defer(HOOK_FETCH, id);
-   Verdict::Drop
+   app::later(HOOK_FETCH, id);
+   false
 }
 
-fn on_bulk(payload: &Payload) {
-   let json = payload.json();
-   let guild = json.get("guild_id").and_then(|guild| guild.unsigned());
-   let channel = json.get("channel_id").and_then(|channel| channel.unsigned());
+fn on_bulk(payload: &Heard) {
+   let json = payload;
+   let guild = json.id("guild_id");
+   let channel = json.id("channel_id");
    let options = options();
    if !place_tracked(&options, channel, guild) {
       return;
    }
    let found = json
-      .get("ids")
-      .map(|ids| ids.items())
-      .unwrap_or_default()
+      .list("ids")
       .iter()
-      .filter_map(|id| id.unsigned())
+      .filter_map(|id| id.as_id())
       .filter_map(|id| MEMORY.with_borrow_mut(|memory| memory.seen.remove(&id)))
       .collect::<Vec<_>>();
    for kept in found {
@@ -773,8 +743,8 @@ async fn fetch_deleted(id: u64) {
       None => home_of(channel).await,
    };
    if let Some(home) = home
-      && let Some(message) = find_message(id).await
-      && let Some(kept) = kept_from(&message.json())
+      && let Some(message) = past::message(id).await
+      && let Some(kept) = kept_from(&message)
    {
       let kept = Kept {
          channel,
@@ -793,34 +763,38 @@ async fn fetch_deleted(id: u64) {
    });
    let guild = guild.map_or_else(String::new, |guild| format!(r#","guild_id":"{guild}""#));
    let delete = format!(r#"{{"id":"{id}","channel_id":"{channel}"{guild}}}"#);
-   if let Err(err) = enqueue(GatewayEvent::MessageDelete.name(), &delete) {
-      write(Level::Warn, &format!("passing a delete on: {}", err.name()));
-      toast("A deleted message may still show until you switch channels");
+   if let Err(err) = events::feed(events::Event::MessageDelete, &delete) {
+      app::warn(&format!("passing a delete on: {}", err.name()));
+      screen::toast("A deleted message may still show until you switch channels");
    }
 }
 
 pub(crate) fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
    .filter(|text| !text.is_empty())
 }
 
 pub(crate) async fn rows(query: &str, params: Vec<String>) -> Vec<Vec<Cell>> {
-   match sql(query.to_owned(), params).await {
+   match past::ask(query.to_owned(), params).await {
       Ok(found) => found.rows,
       Err(err) => {
-         write(Level::Debug, &format!("reading the cache: {err}"));
+         app::log(Level::Debug, &format!("reading the cache: {err}"));
          Vec::new()
       },
    }
 }
 
 async fn first_row(query: &str, key: String) -> Vec<Cell> {
-   rows(query, vec![key]).await.into_iter().next().unwrap_or_default()
+   rows(query, vec![key])
+      .await
+      .into_iter()
+      .next()
+      .unwrap_or_default()
 }
 
 async fn home_of(channel: u64) -> Option<Home> {
@@ -852,7 +826,7 @@ async fn label_for(channel: u64, guild: Option<u64>) -> Option<String> {
    }
    let name = cell_text(row.first());
    let kind = match row.get(1) {
-      Some(Cell::Integer(kind)) => Some(*kind),
+      Some(Cell::Whole(kind)) => Some(*kind),
       other => cell_text(other).and_then(|kind| kind.parse().ok()),
    };
    Some(match kind {
@@ -910,7 +884,10 @@ async fn resolve_labels() {
       };
       LABELS.with_borrow_mut(|labels| labels.insert(channel, label.clone()));
       with_vault(|vault| {
-         for entry in vault.iter_mut().filter(|entry| entry.channel == channel && lacks_label(entry)) {
+         for entry in vault
+            .iter_mut()
+            .filter(|entry| entry.channel == channel && lacks_label(entry))
+         {
             changed |= entry.label.as_ref() != Some(&label);
             entry.label = Some(label.clone());
          }
@@ -963,15 +940,15 @@ fn sync_button() {
    if BUTTON.with_borrow(Option::is_some) {
       return;
    }
-   let made = Node::create(
+   let made = Node::new(
       CHAT_BUTTON,
-      &kit::look(
+      &build::face(
          "Message Vault",
-         ButtonStyle::Icon,
-         Some(Icon::Svg(VAULT_ICON.to_owned())),
+         ButtonLook::Symbol,
+         Some(Icon::Drawn(VAULT_ICON.to_owned())),
       ),
    )
-   .and_then(|node| Ok((mount(Slot::ComposerActions.name(), &node)?, node)));
+   .and_then(|node| Ok((screen::place(Slot::ComposerActions, &node)?, node)));
    match made {
       Ok((mounted, node)) => {
          BUTTON.set(Some(ChatButton {
@@ -979,7 +956,7 @@ fn sync_button() {
             _mounted: mounted,
          }));
       },
-      Err(err) => write(Level::Info, &format!("no chat bar button: {}", err.name())),
+      Err(err) => app::note(&format!("no chat bar button: {}", err.name())),
    }
 }
 
@@ -991,8 +968,8 @@ async fn confirm_wipe() {
 
 fn show_count() {
    let count = stored_count();
-   write(Level::Info, &format!("{count} deleted messages stored"));
-   toast(&format!(
+   app::note(&format!("{count} deleted messages stored"));
+   screen::toast(&format!(
       "{count} deleted {} stored",
       if count == 1 { "message" } else { "messages" }
    ));
@@ -1001,36 +978,31 @@ fn show_count() {
 struct MessageVault;
 
 #[velacord_sdk::plugin(
-   grants: [rewrite, discord_read, http],
    description: "Stores messages deleted around you in a private local database and lets you browse, search and export them from a dedicated panel. Everything stays on your machine.",
-   version: "1.2.6",
+   version: "1.2.7",
    author: "Velacord",
    warning: "Saves deleted and edited messages on this PC, from DMs and the servers you pick. Pictures in those chats are downloaded from Discord as they arrive. A link preview picture you open can load from its original site, which then sees your IP address",
    enabled: false,
 )]
 impl Plugin for MessageVault {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       seed_servers();
       define_settings();
       OPTIONS.set(load_options());
       view::sync_saving();
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let hooks = vec![
-         intercept(HOOK_CREATE, GatewayEvent::MessageCreate.name(), all)?,
-         intercept(HOOK_UPDATE, GatewayEvent::MessageUpdate.name(), all)?,
-         intercept(HOOK_DELETE, GatewayEvent::MessageDelete.name(), all)?,
-         intercept(HOOK_BULK, GatewayEvent::MessageDeleteBulk.name(), all)?,
+         events::listen_first(HOOK_CREATE, events::Event::MessageCreate, all)?,
+         events::listen_first(HOOK_UPDATE, events::Event::MessageUpdate, all)?,
+         events::listen_first(HOOK_DELETE, events::Event::MessageDelete, all)?,
+         events::listen_first(HOOK_BULK, events::Event::MessageDeleteBulk, all)?,
       ];
-      let history = observe(HOOK_HISTORY, &Route {
-         method:   Some(Method::Get),
-         endpoint: Api::Messages.into(),
-      });
+      let history = rest::follow(
+         HOOK_HISTORY,
+         &Route::to(Endpoint::Messages).only(Method::Get),
+      );
       HELD.set(Held {
-         _hooks: hooks,
+         _hooks:       hooks,
          _interceptor: Some(history),
       });
       sync_button();
@@ -1038,42 +1010,43 @@ impl Plugin for MessageVault {
       Ok(())
    }
 
-   fn rewrite(tag: u32, payload: &Payload) -> Verdict {
+   fn passes(tag: u32, payload: &Heard) -> bool {
       match tag {
+         HOOK_CREATE | HOOK_UPDATE if is_local_copy(payload) => true,
          HOOK_CREATE => {
             if place_tracked(&options(), payload.channel(), payload.guild())
-               && let Some(kept) = kept_from(&payload.json())
+               && let Some(kept) = kept_from(payload)
             {
                if author_tracked(&options(), &kept) {
                   images::prefetch(&kept);
                }
                remember(kept);
             }
-            Verdict::Keep
+            true
          },
          HOOK_UPDATE => {
             if place_tracked(&options(), payload.channel(), payload.guild()) {
                on_update(payload);
             }
-            Verdict::Keep
+            true
          },
          HOOK_DELETE => on_delete(payload),
          HOOK_BULK => {
             on_bulk(payload);
-            Verdict::Keep
+            true
          },
-         _ => Verdict::Keep,
+         _ => true,
       }
    }
 
-   async fn discord_response(_tag: u32, request: Request, status: u16, body: &Body) {
+   async fn answered(_tag: u32, request: Request, status: u16, body: &Tree) {
       if status != 200 {
          return;
       }
       let found = body
          .messages()
          .iter()
-         .filter_map(|message| kept_from(&message.json()))
+         .filter_map(|message| kept_from(&message))
          .collect::<Vec<_>>();
       let Some(channel) = request
          .channel
@@ -1096,7 +1069,7 @@ impl Plugin for MessageVault {
       }
    }
 
-   async fn deferred(tag: u32, id: u64) {
+   async fn later(tag: u32, id: u64) {
       match tag {
          HOOK_FETCH => fetch_deleted(id).await,
          HOOK_LABELS => resolve_labels().await,
@@ -1105,14 +1078,14 @@ impl Plugin for MessageVault {
       }
    }
 
-   async fn setting_changed(_key: String, _value: SettingValue) {
+   async fn changed(_key: String, _value: options::Value) {
       OPTIONS.set(load_options());
       view::sync_saving();
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       match key.as_str() {
-         "open" => view::open_vault(&current_place()),
+         "open" => view::open_vault(&screen::here()),
          "pickServers" => view::open_servers().await,
          "count" => show_count(),
          "wipe" => confirm_wipe().await,
@@ -1120,9 +1093,9 @@ impl Plugin for MessageVault {
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, place: Place) {
+   async fn touched(tag: u32, event: Touch, place: Spot) {
       if tag == CHAT_BUTTON {
-         if matches!(event, Event::Press) {
+         if matches!(event, Touch::Pressed) {
             view::open_vault(&place);
          }
          return;

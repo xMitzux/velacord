@@ -7,7 +7,10 @@ use std::{
    iter,
 };
 
-use phoenix_hook::image::Image;
+use phoenix_hook::image::{
+   Image,
+   WORD,
+};
 
 use crate::{
    Found,
@@ -29,19 +32,19 @@ const SESSIONS: &str = "READY_SUPPLEMENTAL";
 
 #[derive(Debug, flub::Error)]
 pub enum Error {
-   #[error("no gateway table holds {seed}")]
-   NotFound { seed: &'static str },
-   #[error("{} gateway tables hold {seed}", .slots.len())]
+   #[error("no gateway table holds {holding}")]
+   NotFound { holding: &'static str },
+   #[error("{} gateway tables hold {holding}", .slots.len())]
    Ambiguous {
-      seed:  &'static str,
-      slots: Vec<usize>,
+      holding: &'static str,
+      slots:   Vec<usize>,
    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct EventId(usize);
+pub struct EventNumber(usize);
 
-impl EventId {
+impl EventNumber {
    #[must_use]
    pub const fn index(self) -> usize {
       self.0
@@ -49,24 +52,21 @@ impl EventId {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct GatewayEntry {
+pub struct EventRow {
    pub name:    String,
    pub slots:   Vec<usize>,
    pub handler: usize,
 }
 
 #[derive(Default)]
-pub struct GatewayRegistry {
-   entries: Vec<GatewayEntry>,
-   by_name: HashMap<String, EventId>,
+pub struct EventTable {
+   entries: Vec<EventRow>,
+   by_name: HashMap<String, EventNumber>,
 }
 
-impl GatewayRegistry {
+impl EventTable {
    pub fn locate(image: &Image<'_>) -> Result<Self, Error> {
-      let tables = Tables {
-         image,
-         word: image.pointer_width,
-      };
+      let tables = Tables { image, word: WORD };
       let mut entries = tables.messages()?;
       match tables.sessions() {
          Ok(found) => {
@@ -91,8 +91,8 @@ impl GatewayRegistry {
    }
 
    #[must_use]
-   pub fn from_entries(entries: Vec<GatewayEntry>) -> Self {
-      let ids = (0..).map(EventId);
+   pub fn from_entries(entries: Vec<EventRow>) -> Self {
+      let ids = (0..).map(EventNumber);
       let names = entries.iter().map(|entry| entry.name.clone());
       Self {
          by_name: names.zip(ids).collect(),
@@ -101,27 +101,26 @@ impl GatewayRegistry {
    }
 
    #[must_use]
-   pub fn entries(&self) -> &[GatewayEntry] {
+   pub fn entries(&self) -> &[EventRow] {
       &self.entries
    }
 
    #[must_use]
-   pub fn id(&self, name: &str) -> Option<EventId> {
+   pub fn id(&self, name: &str) -> Option<EventNumber> {
       self.by_name.get(name).copied()
    }
 
    #[must_use]
-   pub fn entry(&self, id: EventId) -> &GatewayEntry {
+   pub fn entry(&self, id: EventNumber) -> &EventRow {
       &self.entries[id.index()]
    }
 
-   pub fn iter(&self) -> impl Iterator<Item = (EventId, &GatewayEntry)> {
-      (0..).map(EventId).zip(&self.entries)
+   pub fn iter(&self) -> impl Iterator<Item = (EventNumber, &EventRow)> {
+      (0..).map(EventNumber).zip(&self.entries)
    }
 
    pub fn ok_word(&self, image: &Image<'_>, isa: Isa) -> Found<u64> {
-      let mode = usize::from(isa == Isa::Thumb2);
-      let handlers = self.entries.iter().map(|entry| entry.handler & !mode);
+      let handlers = self.entries.iter().map(|entry| entry.handler);
       let handlers = handlers.collect::<BTreeSet<_>>();
       let functions = image.functions();
       let mut votes = BTreeMap::<u64, usize>::new();
@@ -145,7 +144,7 @@ impl GatewayRegistry {
    }
 }
 
-fn merge(into: &mut Vec<GatewayEntry>, table: Vec<GatewayEntry>) {
+fn merge(into: &mut Vec<EventRow>, table: Vec<EventRow>) {
    for entry in table {
       let Some(known) = into.iter_mut().find(|known| known.name == entry.name) else {
          into.push(entry);
@@ -204,8 +203,8 @@ impl Tables<'_> {
       self.image.is_function(handler).then_some(handler)
    }
 
-   fn entry(&self, slot: usize) -> Option<GatewayEntry> {
-      Some(GatewayEntry {
+   fn entry(&self, slot: usize) -> Option<EventRow> {
+      Some(EventRow {
          name:    self.name(slot, u8::is_ascii_uppercase)?,
          slots:   vec![slot],
          handler: self.handler(slot)?,
@@ -216,7 +215,7 @@ impl Tables<'_> {
       first_of_run(slot, self.entry_size(), |slot| self.entry(slot).is_some())
    }
 
-   fn table(&self, slot: usize) -> Vec<GatewayEntry> {
+   fn table(&self, slot: usize) -> Vec<EventRow> {
       let slots = (self.first_entry(slot)..).step_by(self.entry_size());
       slots.map_while(|slot| self.entry(slot)).collect()
    }
@@ -233,9 +232,9 @@ impl Tables<'_> {
       })
    }
 
-   fn messages(&self) -> Result<Vec<GatewayEntry>, Error> {
+   fn messages(&self) -> Result<Vec<EventRow>, Error> {
       let slots = self.naming(MESSAGES).find(|slots| !slots.is_empty());
-      let slots = slots.ok_or(Error::NotFound { seed: MESSAGES })?;
+      let slots = slots.ok_or(Error::NotFound { holding: MESSAGES })?;
       let domains = slots.iter().map(|&slot| {
          let first = self.first_entry(slot);
          self.domains_with(first, Domain::Numbered)
@@ -251,14 +250,14 @@ impl Tables<'_> {
          [slot] => Ok(self.table(slot)),
          ref slots => {
             Err(Error::Ambiguous {
-               seed:  MESSAGES,
-               slots: slots.to_vec(),
+               holding: MESSAGES,
+               slots:   slots.to_vec(),
             })
          },
       }
    }
 
-   fn sessions(&self) -> Result<Vec<Vec<GatewayEntry>>, Error> {
+   fn sessions(&self) -> Result<Vec<Vec<EventRow>>, Error> {
       let tables = self.naming(SESSIONS).map(|slots| {
          let tables = slots.into_iter().map(|slot| (slot, self.table(slot)));
          tables
@@ -268,21 +267,21 @@ impl Tables<'_> {
       let mut tables = tables.filter(|tables| !tables.is_empty());
       let mut tables = tables.next().unwrap_or_default().into_iter();
       let Some((slot, table)) = tables.next() else {
-         return Err(Error::NotFound { seed: SESSIONS });
+         return Err(Error::NotFound { holding: SESSIONS });
       };
       if !tables.as_slice().is_empty() {
          let others = tables.map(|(slot, _)| slot);
          return Err(Error::Ambiguous {
-            seed:  SESSIONS,
-            slots: iter::once(slot).chain(others).collect(),
+            holding: SESSIONS,
+            slots:   iter::once(slot).chain(others).collect(),
          });
       }
       let whole = self.session_domains(&table);
       Ok(iter::once(table).chain(whole).collect())
    }
 
-   fn session_domains(&self, table: &[GatewayEntry]) -> Option<Vec<GatewayEntry>> {
-      let slot_of = |entry: &GatewayEntry| entry.slots.first().copied();
+   fn session_domains(&self, table: &[EventRow]) -> Option<Vec<EventRow>> {
+      let slot_of = |entry: &EventRow| entry.slots.first().copied();
       let seed = slot_of(table.iter().find(|entry| entry.name == SESSIONS)?)?;
       let slots = table.iter().filter_map(slot_of);
       let slots = slots.filter(|&slot| slot <= seed);
@@ -293,7 +292,7 @@ impl Tables<'_> {
       })
    }
 
-   fn edits(&self) -> impl Iterator<Item = Vec<GatewayEntry>> {
+   fn edits(&self) -> impl Iterator<Item = Vec<EventRow>> {
       let slots = self.naming(EDITS).flatten().collect::<BTreeSet<_>>();
       slots.into_iter().map(|slot| self.table(slot))
    }
@@ -305,7 +304,7 @@ impl Tables<'_> {
       }
    }
 
-   fn domain(&self, at: usize, domain: Domain) -> Option<Vec<GatewayEntry>> {
+   fn domain(&self, at: usize, domain: Domain) -> Option<Vec<EventRow>> {
       const LARGEST_NUMBER: usize = 1024;
       const MOST_ENTRIES: usize = 256;
       self.name(at, u8::is_ascii_lowercase)?;
@@ -322,7 +321,7 @@ impl Tables<'_> {
       entries.collect()
    }
 
-   fn domains_with(&self, list: usize, kind: Domain) -> Option<Vec<GatewayEntry>> {
+   fn domains_with(&self, list: usize, kind: Domain) -> Option<Vec<EventRow>> {
       let list_at = self.list_at(kind);
       let size = list_at + 2 * self.word;
       let is_domain = |at: usize| self.domain(at, kind).is_some();
@@ -361,7 +360,7 @@ fn unlisted(image: &Image<'_>, isa: Isa, start: usize, next: Option<usize>) -> V
          Op::Jump(target) => target <= step.at || last < target,
          _ => false,
       };
-      if let Op::Branch(target) | Op::Jump(target) = step.op
+      if let Op::Fork(target) | Op::Jump(target) = step.op
          && !leaves
       {
          reached = reached.max(target);
@@ -437,11 +436,11 @@ impl Results {
          Op::Load {
             reg,
             base,
-            offset,
+            disp,
             size,
          } => {
             self.forget(1 << reg);
-            if self.is_word(size) && self.spills.contains(&(base, offset)) {
+            if self.is_word(size) && self.spills.contains(&(base, disp)) {
                self.result.add(reg);
             }
          },
@@ -452,36 +451,36 @@ impl Results {
          Op::Store {
             value,
             base,
-            offset,
+            disp,
             size,
          } if self.is_word(size) => {
             if self.result.has(base) {
-               self.answer(value, offset);
+               self.answer(value, disp);
             } else if let Value::Reg(reg) = value {
-               self.spills.retain(|&spill| spill != (base, offset));
+               self.spills.retain(|&spill| spill != (base, disp));
                if self.result.has(reg) {
-                  self.spills.push((base, offset));
+                  self.spills.push((base, disp));
                }
             }
          },
          Op::StorePair {
             values: [first, _],
             base,
-            offset,
+            disp,
             size,
          } if self.is_word(size) && self.result.has(base) => {
-            self.answer(Value::Reg(first), offset);
+            self.answer(Value::Reg(first), disp);
          },
          _ => {},
       }
    }
 
    fn is_word(&self, size: u8) -> bool {
-      isize::from(size) == self.isa.word()
+      usize::from(size) == WORD
    }
 
-   fn answer(&mut self, value: Value, offset: isize) {
-      if offset == 0 {
+   fn answer(&mut self, value: Value, disp: isize) {
+      if disp == 0 {
          self.words.extend(self.number(value));
       }
    }

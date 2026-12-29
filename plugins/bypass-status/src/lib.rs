@@ -3,122 +3,104 @@ use std::{
    collections::BTreeSet,
 };
 
-use exports::velacord::plugin::gateway_send_handler::Verdict as SendVerdict;
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   gateway_send::{
-      SendHook,
-      intercept as intercept_sends,
-   },
-   host::current_user,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   stores::{
-      Cell,
-      sql,
-   },
-   types::Icon,
-   ui::{
-      Action,
-      Choice,
-      MenuAction,
-      MenuTarget,
-      PictureShape,
-      add_menu_action,
-      current_place,
-      notify,
-      notify_picture,
-      toast,
-   },
-};
 use velacord_sdk::{
-   Event,
-   SendOp,
+   Icon,
+   Tree,
+   Verdict,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   menus::{
+      self,
+      Choice,
+      Entry,
+      On,
+      Row,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   screen::{
+      self,
+      Note,
+      PictureShape,
+   },
+   store,
+   wire::{
+      self,
+      Op,
+   },
 };
 
 const SILENT_FLAG: u64 = 1 << 12;
 const SNIPPET_CHARS: usize = 160;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
 enum Status {
    #[default]
-   #[choice(value = "dnd", label = "Do not disturb")]
+   #[offer(value = "dnd", label = "Do not disturb")]
    Dnd,
-   #[choice(value = "idle", label = "Idle")]
+   #[offer(value = "idle", label = "Idle")]
    Idle,
-   #[choice(value = "online", label = "Online")]
+   #[offer(value = "online", label = "Online")]
    Online,
-   #[choice(value = "invisible", label = "Invisible")]
+   #[offer(value = "invisible", label = "Invisible")]
    Invisible,
 }
 
-impl Status {
-   const fn name(self) -> &'static str {
-      match self {
-         Self::Dnd => "dnd",
-         Self::Idle => "idle",
-         Self::Online => "online",
-         Self::Invisible => "invisible",
-      }
-   }
-}
-
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "statusToUse",
       title = "Works while my status is",
-      description = "Alerts from the people and places below only come through while you have this status",
-      default = Status::Dnd
+      about = "Alerts from the people and places below only come through while you have this status",
+      usual = Status::Dnd
    )]
-   status:             Status,
-   #[setting(
+   status:            Status,
+   #[option(
       key = "users",
       title = "People",
-      description = "Their DMs always come through",
-      default = "",
-      ids = "users"
+      about = "Their DMs always come through",
+      usual = "",
+      ids = "people"
    )]
-   users:              String,
-   #[setting(
+   users:             String,
+   #[option(
       key = "channels",
       title = "Channels",
-      description = "Mentions of you in these channels come through",
-      default = "",
+      about = "Mentions of you in these channels come through",
+      usual = "",
       ids = "channels"
    )]
-   channels:           String,
-   #[setting(
+   channels:          String,
+   #[option(
       key = "guilds",
       title = "Servers",
-      description = "Mentions of you anywhere in these servers come through",
-      default = "",
+      about = "Mentions of you anywhere in these servers come through",
+      usual = "",
       ids = "servers"
    )]
-   guilds:             String,
-   #[setting(
+   guilds:            String,
+   #[option(
       key = "allowOutsideOfDms",
       title = "People also outside DMs",
-      description = "Let the people above through when they mention you in a server too",
-      default = false
+      about = "Let the people above through when they mention you in a server too",
+      usual = false
    )]
-   allow_outside_dms:  bool,
-   #[setting(
+   allow_outside_dms: bool,
+   #[option(
       key = "respectSilentPings",
       title = "Respect silent messages",
-      description = "Skip messages sent with @silent",
-      default = true
+      about = "Skip messages sent with @silent",
+      usual = true
    )]
-   respect_silent:     bool,
+   respect_silent:    bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -134,13 +116,13 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   status:  Option<String>,
-   users:   BTreeSet<u64>,
+   status:   Option<String>,
+   users:    BTreeSet<u64>,
    channels: BTreeSet<u64>,
-   guilds:  BTreeSet<u64>,
-   hooks:   Vec<Subscription>,
-   send:    Option<SendHook>,
-   menus:   Vec<Action>,
+   guilds:   BTreeSet<u64>,
+   hooks:    Vec<Listener>,
+   send:     Option<wire::Watch>,
+   menus:    Vec<Entry>,
 }
 
 thread_local! {
@@ -154,56 +136,58 @@ fn ids_in(text: &str) -> BTreeSet<u64> {
       .collect()
 }
 
-fn storage_key(target: MenuTarget) -> &'static str {
+fn storage_key(target: On) -> &'static str {
    match target {
-      MenuTarget::User => "users",
-      MenuTarget::Channel => "channels",
-      MenuTarget::Guild => "guilds",
+      On::Person => "users",
+      On::Channel => "channels",
+      On::Guild => "guilds",
    }
 }
 
-fn load_list(target: MenuTarget) -> BTreeSet<u64> {
-   storage::get(storage_key(target))
-      .and_then(|text| Value::parse(&text))
-      .map(|list| list.items().iter().filter_map(Value::unsigned).collect())
+fn load_list(target: On) -> BTreeSet<u64> {
+   store::load::<Tree>(storage_key(target))
+      .map(|list| list.items().iter().filter_map(Tree::as_id).collect())
       .unwrap_or_default()
 }
 
-fn save_list(target: MenuTarget, ids: &BTreeSet<u64>) {
-   let list = ids.iter().map(|id| format!("\"{id}\"")).collect::<Vec<_>>().join(",");
-   if let Err(err) = storage::set(storage_key(target), &format!("[{list}]")) {
-      write(Level::Warn, &format!("saving the bypass list: {err:?}"));
+fn save_list(target: On, ids: &BTreeSet<u64>) {
+   let list = ids
+      .iter()
+      .map(|id| format!("\"{id}\""))
+      .collect::<Vec<_>>()
+      .join(",");
+   if let Err(err) = store::write(storage_key(target), &format!("[{list}]")) {
+      app::warn(&format!("saving the bypass list: {err:?}"));
    }
 }
 
-fn picked(target: MenuTarget, id: u64) -> bool {
+fn picked(target: On, id: u64) -> bool {
    STATE.with_borrow(|state| {
       match target {
-         MenuTarget::User => state.users.contains(&id),
-         MenuTarget::Channel => state.channels.contains(&id),
-         MenuTarget::Guild => state.guilds.contains(&id),
+         On::Person => state.users.contains(&id),
+         On::Channel => state.channels.contains(&id),
+         On::Guild => state.guilds.contains(&id),
       }
    })
 }
 
-fn in_settings(target: MenuTarget, id: u64) -> bool {
+fn in_settings(target: On, id: u64) -> bool {
    let options = Options::load();
    let text = match target {
-      MenuTarget::User => options.users,
-      MenuTarget::Channel => options.channels,
-      MenuTarget::Guild => options.guilds,
+      On::Person => options.users,
+      On::Channel => options.channels,
+      On::Guild => options.guilds,
    };
    ids_in(&text).contains(&id)
 }
 
-fn bypassed(target: MenuTarget, id: Option<u64>) -> bool {
+fn bypassed(target: On, id: Option<u64>) -> bool {
    id.is_some_and(|id| picked(target, id) || in_settings(target, id))
 }
 
-fn status_from(value: &Value) -> Option<String> {
+fn status_from(value: &Tree) -> Option<String> {
    value
-      .get("status")
-      .and_then(|status| status.text())
+      .text("status")
       .filter(|status| ["online", "idle", "dnd", "invisible"].contains(&status.as_str()))
 }
 
@@ -213,11 +197,11 @@ fn set_status(status: Option<String>) {
    }
 }
 
-fn sessions_status(value: &Value) -> Option<String> {
+fn sessions_status(value: &Tree) -> Option<String> {
    let sessions = value.items();
    sessions
       .iter()
-      .find(|session| session.get("session_id").and_then(|id| id.text()).as_deref() == Some("all"))
+      .find(|session| session.text("session_id").as_deref() == Some("all"))
       .or_else(|| sessions.first())
       .and_then(status_from)
 }
@@ -225,13 +209,13 @@ fn sessions_status(value: &Value) -> Option<String> {
 fn text_of(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
       _ => None,
    }
 }
 
 async fn lookup(query: &str, key: String) -> Option<String> {
-   let rows = sql(query.to_owned(), vec![key]).await.ok()?;
+   let rows = past::ask(query.to_owned(), vec![key]).await.ok()?;
    text_of(rows.rows.first()?.first()).filter(|text| !text.is_empty())
 }
 
@@ -241,28 +225,32 @@ async fn my_roles(guild: u64, me: u64) -> BTreeSet<u64> {
       format!("{guild:020}:{me:020}"),
    )
    .await
-   .and_then(|text| Value::parse(&text))
-   .and_then(|member| member.get("roles"))
-   .map(|roles| roles.items().iter().filter_map(Value::unsigned).collect())
+   .and_then(|text| Tree::parse(&text))
+   .and_then(|member| member.at("roles"))
+   .map(|roles| roles.items().iter().filter_map(Tree::as_id).collect())
    .unwrap_or_default()
 }
 
-async fn mentions_me(json: &Value, me: u64, guild: Option<u64>) -> bool {
+async fn mentions_me(json: &Tree, me: u64, guild: Option<u64>) -> bool {
    let direct = json
-      .get("mentions")
-      .map(|list| list.items())
-      .unwrap_or_default()
+      .list("mentions")
       .iter()
-      .any(|user| user.get("id").and_then(|id| id.unsigned()) == Some(me));
+      .any(|user| user.id("id") == Some(me));
    if direct {
       return true;
    }
-   if json.get("mention_everyone").and_then(|flag| flag.boolean()) == Some(true) {
+   if json.truth("mention_everyone") == Some(true) {
       return true;
    }
    let roles = json
-      .get("mention_roles")
-      .map(|list| list.items().iter().filter_map(Value::unsigned).collect::<Vec<_>>())
+      .at("mention_roles")
+      .map(|list| {
+         list
+            .items()
+            .iter()
+            .filter_map(Tree::as_id)
+            .collect::<Vec<_>>()
+      })
       .unwrap_or_default();
    match guild {
       Some(guild) if !roles.is_empty() => {
@@ -284,16 +272,15 @@ fn snippet(content: &str) -> String {
 
 async fn place_label(channel: Option<u64>, guild: Option<u64>) -> Option<String> {
    let guild = guild?;
-   let channel_name = match channel {
-      Some(channel) => {
-         lookup(
+   let channel_name =
+      match channel {
+         Some(channel) => lookup(
             "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1",
             format!("%:{channel:020}"),
          )
-         .await
-      },
-      None => None,
-   };
+         .await,
+         None => None,
+      };
    let guild_name = lookup(
       "SELECT json_extract(CAST(v AS TEXT), '$.properties.name') FROM guilds WHERE k = ? LIMIT 1",
       format!("{guild:020}"),
@@ -307,8 +294,8 @@ async fn place_label(channel: Option<u64>, guild: Option<u64>) -> Option<String>
    }
 }
 
-async fn handle(payload: &Payload) {
-   let Some(me) = current_user() else {
+async fn handle(payload: &Heard) {
+   let Some(me) = app::me() else {
       return;
    };
    let options = Options::load();
@@ -316,27 +303,26 @@ async fn handle(payload: &Payload) {
    if STATE.with_borrow(|state| state.status.as_deref() != Some(wanted)) {
       return;
    }
-   let json = payload.json();
-   let Some(author) = json.get("author") else {
+   let json = payload;
+   let Some(author) = json.at("author") else {
       return;
    };
-   let author_id = author.get("id").and_then(|id| id.unsigned());
+   let author_id = author.id("id");
    let content = payload.content().unwrap_or_default();
    if author_id == Some(me) || content.trim().is_empty() {
       return;
    }
-   let flags = json.get("flags").and_then(|flags| flags.unsigned()).unwrap_or(0);
+   let flags = json.id("flags").unwrap_or(0);
    if options.respect_silent && flags & SILENT_FLAG != 0 {
       return;
    }
    let channel = payload.channel();
-   if channel.is_some() && current_place().channel == channel {
+   if channel.is_some() && screen::here().channel == channel {
       return;
    }
-   let guild = payload.guild().or_else(|| json.get("guild_id").and_then(|id| id.unsigned()));
-   let place_bypassed =
-      bypassed(MenuTarget::Guild, guild) || bypassed(MenuTarget::Channel, channel);
-   let person_bypassed = bypassed(MenuTarget::User, author_id);
+   let guild = payload.guild().or_else(|| json.id("guild_id"));
+   let place_bypassed = bypassed(On::Guild, guild) || bypassed(On::Channel, channel);
+   let person_bypassed = bypassed(On::Person, author_id);
    if !place_bypassed && !person_bypassed {
       return;
    }
@@ -348,32 +334,37 @@ async fn handle(payload: &Payload) {
    }
    let name = ["global_name", "username"]
       .into_iter()
-      .find_map(|key| author.get(key).and_then(|value| value.text()).filter(|text| !text.is_empty()))
+      .find_map(|key| {
+         author
+            .field(key)
+            .and_then(|value| value.as_text())
+            .filter(|text| !text.is_empty())
+      })
       .unwrap_or_else(|| "New message".to_owned());
    let title = match place_label(channel, guild).await {
       Some(place) => format!("{name} ({place})"),
       None => name,
    };
    let body = snippet(&content);
-   match (author_id, author.get("avatar").and_then(|avatar| avatar.text())) {
+   match (author_id, author.text("avatar")) {
       (Some(id), Some(avatar)) if !avatar.is_empty() => {
          let url = format!("https://cdn.discordapp.com/avatars/{id}/{avatar}.png?size=128");
-         notify_picture(&title, Some(&body), false, &url, PictureShape::Circle);
+         screen::notify(&Note::new(&title, &body).with(&url, PictureShape::Circle));
       },
-      _ => notify(&title, Some(&body), false),
+      _ => screen::notify(&Note::new(&title, &body)),
    }
 }
 
-fn menu_row(target: MenuTarget) -> MenuAction {
-   MenuAction {
-      row:         Choice {
+fn menu_row(target: On) -> Row {
+   Row {
+      face:       Choice {
          label:  "Bypass do not disturb".to_owned(),
-         icon:   Some(Icon::Mana("Bell".to_owned())),
+         icon:   Some(Icon::Named("Bell".to_owned())),
          danger: false,
       },
-      priority:    0,
-      conditional: true,
-      children:    vec![Choice {
+      order:      0,
+      asks_first: true,
+      children:   vec![Choice {
          label:  child_label(target, false).to_owned(),
          icon:   None,
          danger: false,
@@ -381,22 +372,21 @@ fn menu_row(target: MenuTarget) -> MenuAction {
    }
 }
 
-const fn child_label(target: MenuTarget, on: bool) -> &'static str {
+const fn child_label(target: On, on: bool) -> &'static str {
    match (target, on) {
-      (MenuTarget::User, false) => "Let this person through",
-      (MenuTarget::User, true) => "Stop letting this person through",
-      (MenuTarget::Channel, false) => "Let this channel through",
-      (MenuTarget::Channel, true) => "Stop letting this channel through",
-      (MenuTarget::Guild, false) => "Let this server through",
-      (MenuTarget::Guild, true) => "Stop letting this server through",
+      (On::Person, false) => "Let this person through",
+      (On::Person, true) => "Stop letting this person through",
+      (On::Channel, false) => "Let this channel through",
+      (On::Channel, true) => "Stop letting this channel through",
+      (On::Guild, false) => "Let this server through",
+      (On::Guild, true) => "Stop letting this server through",
    }
 }
 
 struct BypassStatus;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, gateway_send],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Still alerts you about chosen people, channels and servers while you are on do not disturb",
    warning: "Saves the IDs of the people, channels and servers you pick on this PC",
@@ -404,41 +394,40 @@ struct BypassStatus;
    author: "Velacord",
 )]
 impl Plugin for BypassStatus {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = vec![
-         subscribe(Hook::Created.into(), Event::MessageCreate.name(), all)
+         events::listen(Hook::Created, Event::MessageCreate, all)
             .map_err(|err| format!("no message events: {err:?}"))?,
       ];
-      for (hook, event) in [(Hook::Ready, Event::Ready.name()), (Hook::Sessions, "SESSIONS_REPLACE")] {
-         match subscribe(hook.into(), event, all) {
+      for (hook, event) in [
+         (Hook::Ready, Event::Ready.name()),
+         (Hook::Sessions, "SESSIONS_REPLACE"),
+      ] {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Info, &format!("{event} is not tracked: {err:?}")),
+            Err(err) => app::note(&format!("{event} is not tracked: {err:?}")),
          }
       }
-      let send = intercept_sends(Hook::Presence.into(), SendOp::PresenceUpdate.op())
-         .inspect_err(|err| write(Level::Info, &format!("status changes are not tracked: {err:?}")))
+      let send = wire::follow(Hook::Presence, Op::Presence)
+         .inspect_err(|err| app::note(&format!("status changes are not tracked: {err:?}")))
          .ok();
       let menus = [
-         (Hook::UserMenu, MenuTarget::User),
-         (Hook::ChannelMenu, MenuTarget::Channel),
-         (Hook::GuildMenu, MenuTarget::Guild),
+         (Hook::UserMenu, On::Person),
+         (Hook::ChannelMenu, On::Channel),
+         (Hook::GuildMenu, On::Guild),
       ]
       .into_iter()
       .filter_map(|(hook, target)| {
-         add_menu_action(hook.into(), target, &menu_row(target))
-            .inspect_err(|err| write(Level::Info, &format!("no menu row: {}", err.name())))
+         menus::add(hook, target, &menu_row(target))
+            .inspect_err(|err| app::note(&format!("no menu row: {}", err.name())))
             .ok()
       })
       .collect();
       let (users, channels, guilds) = (
-         load_list(MenuTarget::User),
-         load_list(MenuTarget::Channel),
-         load_list(MenuTarget::Guild),
+         load_list(On::Person),
+         load_list(On::Channel),
+         load_list(On::Guild),
       );
       STATE.with_borrow_mut(|state| {
          state.users = users;
@@ -451,29 +440,31 @@ impl Plugin for BypassStatus {
       Ok(())
    }
 
-   fn gateway_send(_tag: Hook, _op: u32, d: String) -> SendVerdict {
-      set_status(Value::parse(&d).as_ref().and_then(status_from));
-      SendVerdict::Keep
+   fn leaving(_tag: Hook, _op: u32, d: String) -> Verdict {
+      set_status(Tree::parse(&d).as_ref().and_then(status_from));
+      Verdict::Keep
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       match tag {
          Hook::Created => handle(payload).await,
-         Hook::Sessions => set_status(sessions_status(&payload.json())),
+         Hook::Sessions => set_status(sessions_status(payload)),
          Hook::Ready => {
-            let json = payload.json();
-            let from_sessions = json.get("sessions").and_then(|sessions| sessions_status(&sessions));
+            let json = payload;
+            let from_sessions = json
+               .at("sessions")
+               .and_then(|sessions| sessions_status(&sessions));
             set_status(from_sessions);
          },
          _ => {},
       }
    }
 
-   fn menu_action_visible(_tag: Hook, target: MenuTarget, id: u64) -> bool {
-      !(target == MenuTarget::User && Some(id) == current_user())
+   fn row_fits(_tag: Hook, target: On, id: u64) -> bool {
+      !(target == On::Person && Some(id) == app::me())
    }
 
-   fn menu_children(_tag: Hook, target: MenuTarget, id: u64) -> Vec<Choice> {
+   fn row_children(_tag: Hook, target: On, id: u64) -> Vec<Choice> {
       vec![Choice {
          label:  child_label(target, bypassed(target, Some(id))).to_owned(),
          icon:   None,
@@ -481,16 +472,16 @@ impl Plugin for BypassStatus {
       }]
    }
 
-   async fn menu_action(_tag: Hook, _child: Option<u32>, target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: Hook, _child: Option<u32>, target: On, id: u64) {
       if in_settings(target, id) {
-         toast("This one is in the plugin settings. Remove it there to stop the bypass");
+         screen::toast("This one is in the plugin settings. Remove it there to stop the bypass");
          return;
       }
       let added = STATE.with_borrow_mut(|state| {
          let list = match target {
-            MenuTarget::User => &mut state.users,
-            MenuTarget::Channel => &mut state.channels,
-            MenuTarget::Guild => &mut state.guilds,
+            On::Person => &mut state.users,
+            On::Channel => &mut state.channels,
+            On::Guild => &mut state.guilds,
          };
          let added = if list.remove(&id) {
             false
@@ -501,7 +492,7 @@ impl Plugin for BypassStatus {
          save_list(target, list);
          added
       });
-      toast(if added {
+      screen::toast(if added {
          "Added to the do not disturb bypass"
       } else {
          "Removed from the do not disturb bypass"

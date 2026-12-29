@@ -46,8 +46,8 @@ use super::{
    raw::{
       RawDiv,
       W_FULL,
-      fraction,
       gpui_px,
+      share_done,
    },
    seen,
    style::{
@@ -68,11 +68,10 @@ use crate::{
 
 pub(super) const GEAR: (&str, &str) = (
    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path fill-rule=\"evenodd\" \
-    d=\"M19.90 9.81 L22.64 10.17 L22.64 13.83 L19.90 14.19 L19.13 16.04 L20.82 18.23 L18.23 20.82 \
-    L16.04 19.13 L14.19 19.90 L13.83 22.64 L10.17 22.64 L9.81 19.90 L7.96 19.13 L5.77 20.82 L3.18 \
-    18.23 L4.87 16.04 L4.10 14.19 L1.36 13.83 L1.36 10.17 L4.10 9.81 L4.87 7.96 L3.18 5.77 L5.77 \
-    3.18 L7.96 4.87 L9.81 4.10 L10.17 1.36 L13.83 1.36 L14.19 4.10 L16.04 4.87 L18.23 3.18 L20.82 \
-    5.77 L19.13 7.96Z M12 8.6 A3.4 3.4 0 1 0 12 15.4 A3.4 3.4 0 1 0 12 8.6Z\"/></svg>",
+    d=\"M9.5 4.7 L10.0 1.6 L14.0 1.6 L14.5 4.7 L17.1 6.2 L20.0 5.1 L22.0 8.5 L19.5 10.5 L19.5 \
+    13.5 L22.0 15.5 L20.0 18.9 L17.1 17.8 L14.5 19.3 L14.0 22.4 L10.0 22.4 L9.5 19.3 L6.9 17.8 \
+    L4.0 18.9 L2.0 15.5 L4.5 13.5 L4.5 10.5 L2.0 8.5 L4.0 5.1 L6.9 6.2Z M12 8.7 A3.3 3.3 0 1 0 12 \
+    15.3 A3.3 3.3 0 1 0 12 8.7Z\"/></svg>",
    "\u{2699}",
 );
 
@@ -172,7 +171,7 @@ impl Context {
       let listed = match update::catalog() {
          Catalog::Loaded(listed) => listed,
          Catalog::Loading | Catalog::Failed(_) => Vec::new(),
-         Catalog::Unfetched => {
+         Catalog::Unasked => {
             update::fetch_catalog();
             Vec::new()
          },
@@ -575,7 +574,7 @@ pub(super) fn grid(ui: &Ui, title: &str, total: usize, cards: Vec<RawDiv>, empty
    }
    let free_half = || {
       ui.kit.div().styled(|s| {
-         s.wide(fraction(0.5));
+         s.wide(share_done(0.5));
          s.shrink(0.0);
       })
    };
@@ -600,7 +599,7 @@ pub(super) fn frame(ui: &Ui, text: RawDiv, controls: RawDiv) -> RawDiv {
       s.round(10.0);
       s.pad(14.0);
       s.solid_background(faded(ui.colors.text, 0.03));
-      s.wide(fraction(0.5));
+      s.wide(share_done(0.5));
       s.length(s.at.min_size[0], gpui_px(0.0));
    });
    card

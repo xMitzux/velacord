@@ -7,26 +7,24 @@ use std::{
    },
 };
 
+use velacord_sdk::{
+   Tree,
+   app,
+   rest,
+};
+
 use crate::{
    HISTORY,
    STATE,
    cache,
    extras,
+   markup,
    markup::{
-      self,
       Known,
       Mention,
    },
    memory::Entry,
    redraw,
-   velacord::plugin::{
-      discord,
-      json::Value,
-      log::{
-         Level,
-         write,
-      },
-   },
 };
 
 const NAMES_LIMIT: usize = 4096;
@@ -92,22 +90,25 @@ fn keep(server: Option<u64>, mention: Mention, name: String) {
    NAMES.with_borrow_mut(|names| names.keep(server, mention, name));
 }
 
-fn text_of(value: &Value, field: &str) -> Option<String> {
-   value.get(field)?.text().filter(|text| !text.is_empty())
+fn text_of(value: &Tree, field: &str) -> Option<String> {
+   value
+      .field(field)?
+      .as_text()
+      .filter(|text| !text.is_empty())
 }
 
 fn people_in(copy: &str) -> Vec<(u64, String)> {
-   let Some(copy) = Value::parse(copy) else {
+   let Some(copy) = Tree::parse(copy) else {
       return Vec::new();
    };
-   let mentioned = copy.get("mentions").map(|mentions| mentions.items()).unwrap_or_default();
+   let mentioned = copy.list("mentions");
    copy
-      .get("author")
+      .at("author")
       .iter()
       .chain(&mentioned)
       .filter_map(|person| {
          let name = text_of(person, "global_name").or_else(|| text_of(person, "username"))?;
-         Some((person.get("id")?.unsigned()?, name))
+         Some((person.id("id")?, name))
       })
       .collect()
 }
@@ -119,7 +120,11 @@ async fn server_of(id: u64, entry: &Entry) -> Option<u64> {
    let server = cache::home_of(entry.channel?).await.server();
    if server.is_some() {
       STATE.with_borrow_mut(|state| {
-         if let Some(known) = state.seen.get_mut(&id).filter(|known| known.channel == entry.channel) {
+         if let Some(known) = state
+            .seen
+            .get_mut(&id)
+            .filter(|known| known.channel == entry.channel)
+         {
             known.guild = known.guild.or(server);
          }
       });
@@ -166,7 +171,11 @@ pub async fn resolve_names(id: u64) {
 }
 
 async fn name_people(server: Option<u64>, people: &[u64], copy: Option<&str>) {
-   let mut found = copy.map(people_in).unwrap_or_default().into_iter().collect::<HashMap<_, _>>();
+   let mut found = copy
+      .map(people_in)
+      .unwrap_or_default()
+      .into_iter()
+      .collect::<HashMap<_, _>>();
    found.extend(extras::user_names(people).await);
    if let Some(server) = server {
       found.extend(cache::nicknames(server, people).await);
@@ -186,14 +195,18 @@ async fn name_channels(channels: &[u64]) {
       keep(None, Mention::Channel(channel), name);
    }
    for channel in unknown.into_iter().take(MOST_REQUESTS) {
-      match discord::get(format!("/channels/{channel}")).await {
+      match rest::get(format!("/channels/{channel}")).await {
          Ok(answer) if answer.status == 200 => {
-            if let Some(name) = Value::parse(&answer.body).and_then(|channel| text_of(&channel, "name")) {
+            if let Some(name) = answer
+               .body
+               .tree()
+               .and_then(|channel| text_of(&channel, "name"))
+            {
                keep(None, Mention::Channel(channel), name);
             }
          },
-         Ok(answer) => write(Level::Info, &format!("a channel name answered {}", answer.status)),
-         Err(err) => write(Level::Info, &format!("a channel name could not be loaded: {err:?}")),
+         Ok(answer) => app::note(&format!("a channel name answered {}", answer.status)),
+         Err(err) => app::note(&format!("a channel name could not be loaded: {err:?}")),
       }
    }
 }
@@ -218,7 +231,12 @@ mod tests {
       let mut names = Names::default();
       names.keep(Some(5), Mention::Person(1), "Ada in five".to_owned());
       names.keep(None, Mention::Channel(2), "general".to_owned());
-      let there = |guild| InGuild { names: &names, guild };
+      let there = |guild| {
+         InGuild {
+            names: &names,
+            guild,
+         }
+      };
       assert_eq!(there(Some(5)).name(Mention::Person(1)), Some("Ada in five"));
       assert_eq!(there(Some(6)).name(Mention::Person(1)), None);
       assert_eq!(there(Some(6)).name(Mention::Channel(2)), Some("general"));

@@ -1,11 +1,8 @@
+lib.crate-type = ["cdylib"]
+dependencies.velacord-sdk.workspace = true
+
 [package]
-name              = "no-profile-themes"
-version           = "0.3.2"
-edition.workspace = true
+name = "no-profile-themes"
+version = "0.3.2"
 publish.workspace = true
-
-[lib]
-crate-type = [ "cdylib" ]
-
-[dependencies]
-velacord-sdk = { workspace = true }
+edition.workspace = true

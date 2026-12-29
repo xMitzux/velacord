@@ -1,8 +1,8 @@
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Op,
       Place,
       Reg,
@@ -48,7 +48,7 @@ impl Written {
    }
 }
 
-pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
+pub fn submenu(ix: &CodeMap<'_>) -> Found<SubmenuLayout> {
    const HEAD: usize = 40;
    const STUB: usize = 4;
    let sp = ix.isa.sp();
@@ -109,26 +109,26 @@ fn shape(head: &[Step], sp: Reg, copied: impl Fn(usize) -> Option<u64>) -> Optio
    let mut written = written(head);
    let mut starts = written
       .iter()
-      .filter(|write| write.place.offset == 0 && write.place.base != sp);
+      .filter(|write| write.place.disp == 0 && write.place.base != sp);
    let (tagged, item, tag) =
       starts.find_map(|write| Some((write.at, write.place.base, write.small()?)))?;
    written.retain(|write| write.place.base == item);
-   let holds = |offset: isize, word: Word| {
-      let mut at = written.iter().filter(|write| write.place.offset == offset);
+   let holds = |disp: isize, word: Word| {
+      let mut at = written.iter().filter(|write| write.place.disp == disp);
       at.next().is_some_and(|write| write.word == word)
    };
    let builder = written
       .iter()
-      .map(|write| write.place.offset)
+      .map(|write| write.place.disp)
       .find(|&at| at > 0 && holds(at, Word::Other) && holds(at + 8, Word::Address))?;
    let mut kinds = written
       .iter()
-      .filter(|write| write.place.offset > builder + 8);
-   let (kind, kind_value) = kinds.find_map(|write| Some((write.place.offset, write.small()?)))?;
+      .filter(|write| write.place.disp > builder + 8);
+   let (kind, kind_value) = kinds.find_map(|write| Some((write.place.disp, write.small()?)))?;
    let mut before = head[..tagged].iter();
    let props = before.find_map(|step| {
       match step.op {
-         Op::Offset { base, offset, .. } if base == item && offset > kind => Some(offset),
+         Op::Offset { base, disp, .. } if base == item && disp > kind => Some(disp),
          _ => None,
       }
    })?;

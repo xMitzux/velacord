@@ -1,0 +1,58 @@
+package velacord:api@1.0.0;
+
+world calls-out {
+   import base;
+   import app;
+   import data;
+   import store;
+   import pattern;
+   import past;
+   import options;
+   import commands;
+   import view;
+   import screen;
+   import marks;
+   import menus;
+   import chat;
+   import events;
+   import events-edit;
+   import rest;
+   import rest-edit;
+   import typing;
+   import wire;
+   import web;
+   import desktop;
+   import travel;
+   import tweaks;
+   import lists;
+   import sound;
+   import presence;
+   import calls;
+   import replay;
+   import share;
+   import looks;
+}
+
+world everything {
+   include calls-out;
+   export plugin;
+   export on-stop;
+   export on-account;
+   export on-options;
+   export on-command;
+   export on-hints;
+   export on-touch;
+   export on-draw;
+   export on-menu;
+   export on-menu-open;
+   export on-tap;
+   export on-join;
+   export on-event;
+   export on-event-first;
+   export on-answer;
+   export on-request;
+   export on-held-answer;
+   export on-typing;
+   export on-wire;
+   export on-groups;
+}

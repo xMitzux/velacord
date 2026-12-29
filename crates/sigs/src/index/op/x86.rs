@@ -1,10 +1,8 @@
 use iced_x86::{
+   self as iced,
    Decoder,
-   DecoderOptions,
    FlowControl,
    Instruction,
-   InstructionInfoFactory,
-   InstructionInfoOptions,
    Mnemonic,
    OpAccess,
    OpKind,
@@ -35,9 +33,9 @@ pub(super) fn decode(
    steps: &mut Vec<Step>,
 ) {
    const USUAL: usize = 4;
-   let mut decoder = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE);
+   let mut decoder = Decoder::with_ip(64, code, start as u64, iced::DecoderOptions::NONE);
    let mut insn = Instruction::default();
-   let mut factory = InstructionInfoFactory::new();
+   let mut factory = iced::InstructionInfoFactory::new();
    let mut stack = Stack::default();
    steps.reserve(limit.min(code.len() / USUAL + 1));
    while steps.len() < limit && decoder.can_decode() {
@@ -58,7 +56,7 @@ pub(super) fn decode(
          op: stack
             .frame
             .map_or(op, |frame| op.rebased(FP, SP, frame.depth)),
-         writeback: moved.map(|by| (SP, by)),
+         moved_base: moved.map(|by| (SP, by)),
          writes,
          native: Native::X86(insn.mnemonic()),
       });
@@ -95,8 +93,8 @@ fn sets(insn: &Instruction) -> Register {
    }
 }
 
-fn written(factory: &mut InstructionInfoFactory, insn: &Instruction) -> u32 {
-   let info = factory.info_options(insn, InstructionInfoOptions::NO_MEMORY_USAGE);
+fn written(factory: &mut iced::InstructionInfoFactory, insn: &Instruction) -> u32 {
+   let info = factory.info_options(insn, iced::InstructionInfoOptions::NO_MEMORY_USAGE);
    let used = info.used_registers().iter();
    let changed = used.filter(|used| {
       matches!(
@@ -117,7 +115,7 @@ fn lower(image: &Image<'_>, insn: &Instruction, pushed: Option<u64>) -> Op {
    let in_code = |target: &usize| image.is_code(*target);
    let lowered = match insn.flow_control() {
       FlowControl::Return => Some(Op::Ret),
-      FlowControl::ConditionalBranch => near().map(Op::Branch),
+      FlowControl::ConditionalBranch => near().map(Op::Fork),
       FlowControl::UnconditionalBranch => near().map(Op::Jump),
       FlowControl::IndirectBranch => behind_global().filter(in_code).map(Op::Jump),
       FlowControl::Call | FlowControl::IndirectCall => {
@@ -136,9 +134,9 @@ fn number(insn: &Instruction) -> Option<u64> {
 
 fn place(insn: &Instruction) -> Option<Place> {
    Some(Place {
-      base:   gpr(insn.memory_base())?,
-      offset: signed(insn.memory_displacement64()),
-      size:   insn.memory_size().size().min(8).to_le_bytes()[0],
+      base: gpr(insn.memory_base())?,
+      disp: signed(insn.memory_displacement64()),
+      size: insn.memory_size().size().min(8).to_le_bytes()[0],
    })
 }
 
@@ -152,8 +150,8 @@ fn lower_plain(insn: &Instruction, global: Option<usize>, pushed: Option<u64>) -
    let indexed = || insn.memory_index() != Register::None;
    let operands = (insn.op0_kind(), insn.op1_kind());
    if insn.has_lock_prefix() && !indexed() {
-      let Place { base, offset, .. } = place(insn)?;
-      return Some(Op::Atomic { base, offset });
+      let Place { base, disp, .. } = place(insn)?;
+      return Some(Op::Atomic { base, disp });
    }
    match insn.mnemonic() {
       M::Mov | M::Movzx | M::Movsx | M::Movsxd => moved(insn, global),
@@ -162,8 +160,8 @@ fn lower_plain(insn: &Instruction, global: Option<usize>, pushed: Option<u64>) -
          if let Some(target) = global {
             return Some(Op::Addr { reg, target });
          }
-         let Place { base, offset, .. } = place(insn).filter(|_| !indexed())?;
-         Some(Op::Offset { reg, base, offset })
+         let Place { base, disp, .. } = place(insn).filter(|_| !indexed())?;
+         Some(Op::Offset { reg, base, disp })
       },
       M::Add
          if operands.0 == Gpr
@@ -173,7 +171,7 @@ fn lower_plain(insn: &Instruction, global: Option<usize>, pushed: Option<u64>) -
          Some(Op::Offset {
             reg,
             base: reg,
-            offset: signed(by),
+            disp: signed(by),
          })
       },
       M::Cmp if operands.0 == Gpr => {
@@ -183,18 +181,18 @@ fn lower_plain(insn: &Instruction, global: Option<usize>, pushed: Option<u64>) -
          })
       },
       kind @ (M::Cmp | M::Test) if operands.0 == Memory && global.is_none() && !indexed() => {
-         let (Place { base, offset, size }, value) = (place(insn)?, number(insn)?);
+         let (Place { base, disp, size }, value) = (place(insn)?, number(insn)?);
          Some(if kind == M::Cmp {
             Op::CmpMem {
                base,
-               offset,
+               disp,
                size,
                value,
             }
          } else {
             Op::TestMem {
                base,
-               offset,
+               disp,
                size,
                value,
             }
@@ -239,11 +237,11 @@ fn moved(insn: &Instruction, global: Option<usize>) -> Option<Op> {
       } else {
          Value::Imm(number(insn)?)
       };
-      let Place { base, offset, size } = place(insn)?;
+      let Place { base, disp, size } = place(insn)?;
       return Some(Op::Store {
          value,
          base,
-         offset,
+         disp,
          size,
       });
    }
@@ -256,22 +254,22 @@ fn moved(insn: &Instruction, global: Option<usize>) -> Option<Op> {
          })
       },
       Memory => {
-         let Place { base, offset, size } = place(insn)?;
+         let Place { base, disp, size } = place(insn)?;
          let Some(index) = gpr(insn.memory_index()) else {
             return Some(Op::Load {
                reg,
                base,
-               offset,
+               disp,
                size,
             });
          };
          let scale = insn.memory_index_scale().to_le_bytes()[0];
-         Some(Op::LoadIndexed {
+         Some(Op::LoadAt {
             reg,
             base,
             index,
             scale,
-            offset,
+            disp,
             size,
          })
       },
@@ -348,9 +346,9 @@ impl Frame {
             Op::Offset {
                reg: SP,
                base: FP,
-               offset,
+               disp,
             },
-         ) => -offset,
+         ) => -disp,
          _ if sets(insn) == Register::RSP => return None,
          _ => self.depth,
       };

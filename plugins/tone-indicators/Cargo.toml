@@ -1,11 +1,8 @@
+lib.crate-type = ["cdylib"]
+dependencies.velacord-sdk.workspace = true
+
 [package]
-name              = "tone-indicators"
-version           = "1.0.0"
-edition.workspace = true
+name = "tone-indicators"
+version = "1.0.0"
 publish.workspace = true
-
-[lib]
-crate-type = [ "cdylib" ]
-
-[dependencies]
-velacord-sdk = { workspace = true }
+edition.workspace = true

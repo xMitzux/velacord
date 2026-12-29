@@ -1,8 +1,8 @@
 use std::ops::RangeInclusive;
 
 use phoenix_runtime::{
+   Denied,
    Tweak,
-   UiRefusal,
 };
 
 use crate::{
@@ -21,7 +21,7 @@ const MACOS: bool = cfg!(target_os = "macos");
 const WINDOWS: bool = cfg!(windows);
 const X86: bool = cfg!(x86_desktop);
 
-pub fn hold_for(tweak: Tweak) -> Result<Hold, UiRefusal> {
+pub fn hold_for(tweak: Tweak) -> Result<Hold, Denied> {
    let hold = match tweak {
       Tweak::CollapseChannels => Hold::CollapsedChannels,
       Tweak::ExpandProfileRoles => Hold::ExpandRoles,
@@ -30,10 +30,10 @@ pub fn hold_for(tweak: Tweak) -> Result<Hold, UiRefusal> {
       Tweak::HideFriendRequestCount => Hold::HiddenCount(Count::FriendRequests),
       Tweak::HideMessageRequestCount => Hold::HiddenCount(Count::MessageRequests),
       Tweak::KeepDmCalls => Hold::CallIdleOff(Timer::DmCall),
-      Tweak::NoAfkMove => Hold::CallIdleOff(Timer::GuildAfk),
+      Tweak::NoAfkMove => Hold::CallIdleOff(Timer::ServerAfk),
       Tweak::NoF1 => Hold::NoF1,
       Tweak::OpenUnloadedUsers => Hold::OpenUnloadedUsers,
-      Tweak::SaveAvatars => Hold::AvatarViewer,
+      Tweak::SaveAvatars => Hold::PictureViewer,
       Tweak::SharperStreams => Hold::SharperStreams(Upscaler::AnyCard),
       Tweak::SpotifyKeepActivityWhenIdle => Hold::Spotify(Music::WhileIdle),
       Tweak::SpotifyKeepPlayingInVoice => Hold::Spotify(Music::InCalls),
@@ -54,7 +54,7 @@ pub fn hold_for(tweak: Tweak) -> Result<Hold, UiRefusal> {
       Tweak::SharperStreamsNvidia => only_on(WINDOWS, Hold::SharperStreams(Upscaler::Nvidia))?,
       Tweak::VoiceUnblock => only_on(WINDOWS, Hold::VoiceUnblock)?,
       Tweak::WheelLineHeight => only_on(LINUX && X86, Hold::WheelLineHeight)?,
-      Tweak::NoHaptics => return Err(UiRefusal::NotOnThisPlatform),
+      Tweak::NoHaptics => return Err(Denied::NotOnThisPlatform),
 
       Tweak::QuickReactions(count) => within(1..=reactions::MOST, count, Hold::QuickReactions)?,
       Tweak::SoundVolume(percent) => within(0..=100, percent, Hold::SoundVolume)?,
@@ -65,33 +65,31 @@ pub fn hold_for(tweak: Tweak) -> Result<Hold, UiRefusal> {
    Ok(hold)
 }
 
-pub fn hidden(id: &str) -> Result<Hold, UiRefusal> {
+pub fn hidden(id: &str) -> Result<Hold, Denied> {
    let hold = match id {
       "avatars" => Hold::CoveredAvatars,
       "composer.gift" => Hold::HiddenGift,
       "dm.call" => Hold::HiddenCalls,
       "image-metadata" => Hold::StrippedImageMetadata,
       "image-metadata.toasts" => Hold::AnnouncedImageMetadata,
-      row => Hold::HiddenRow(Row::named(row).ok_or(UiRefusal::NotOnThisPlatform)?),
+      row => Hold::HiddenRow(Row::named(row).ok_or(Denied::NotOnThisPlatform)?),
    };
    Ok(hold)
 }
 
-fn only_on(built_for: bool, hold: Hold) -> Result<Hold, UiRefusal> {
-   built_for
-      .then_some(hold)
-      .ok_or(UiRefusal::NotOnThisPlatform)
+fn only_on(built_for: bool, hold: Hold) -> Result<Hold, Denied> {
+   built_for.then_some(hold).ok_or(Denied::NotOnThisPlatform)
 }
 
 fn within<T: PartialOrd>(
    allowed: RangeInclusive<T>,
    value: T,
    hold: fn(T) -> Hold,
-) -> Result<Hold, UiRefusal> {
+) -> Result<Hold, Denied> {
    if allowed.contains(&value) {
       Ok(hold(value))
    } else {
-      Err(UiRefusal::Failed)
+      Err(Denied::Failed)
    }
 }
 
@@ -129,16 +127,13 @@ mod tests {
          Tweak::StreamRate(145),
       ];
       for tweak in wrong {
-         assert!(
-            matches!(hold_for(tweak), Err(UiRefusal::Failed)),
-            "{tweak:?}"
-         );
+         assert!(matches!(hold_for(tweak), Err(Denied::Failed)), "{tweak:?}");
       }
    }
 
    #[test]
    fn platforms_refuse_what_they_do_not_have() {
-      let refuses = |tweak| matches!(hold_for(tweak), Err(UiRefusal::NotOnThisPlatform));
+      let refuses = |tweak| matches!(hold_for(tweak), Err(Denied::NotOnThisPlatform));
       assert!(refuses(Tweak::NoHaptics));
       assert_eq!(refuses(Tweak::NativeTitlebar), !LINUX);
       assert_eq!(refuses(Tweak::VoiceUnblock), !WINDOWS);
@@ -159,9 +154,6 @@ mod tests {
          hidden("image-metadata.toasts"),
          Ok(Hold::AnnouncedImageMetadata)
       ));
-      assert!(matches!(
-         hidden("nothing"),
-         Err(UiRefusal::NotOnThisPlatform)
-      ));
+      assert!(matches!(hidden("nothing"), Err(Denied::NotOnThisPlatform)));
    }
 }

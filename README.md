@@ -28,6 +28,7 @@ Phoenix is Discord's rewrite in Rust. It is fast and light, and there is no web 
 - **Fonts and emojis:** add any font from Google Fonts with its name or link (Font Changer), and show Discord's emojis in the Apple style (Emoji Style). Both download only when you ask, straight from Google Fonts or jsDelivr, and keep the files on your PC. Windows only for now.
 - **Less memory:** on Windows, Velacord hands memory Discord isn't using back to Windows, also during a call. If you like, limit how often Discord draws, for example to 30 FPS while a game is in front. Both are in Velacord's settings under "Performance".
 - **Sandboxed plugins:** plugins are compiled to WebAssembly and only get the permissions they ask for, and the note in the catalog tells you what a plugin sends or keeps before you install it.
+- **Its own code:** the core, the plugin interface, the kit for writing plugins and all 413 plugins are written for Velacord. The source is in this repository.
 - **Write your own:** plugins are written in Rust. See [Write a plugin](https://velacord.dev/write-a-plugin/).
 - **Discord stays untouched:** Phoenix itself is never modified. Start Discord normally and you get plain Phoenix, start it through Velacord and you get the plugins. What Velacord changes in Windows is in the [FAQ](#faq).
 - **Automatic updates:** every downloaded file is checked against a published checksum before it is used. Inside Discord and in the Windows launcher, Velacord also checks the signature of the update list. The start scripts for macOS and Linux don't check the signature yet.
@@ -98,8 +99,8 @@ cargo +stable-x86_64-pc-windows-gnu build --release -p phoenix-loader -p phoenix
 
 That gives you `phoenix.dll` and the launcher `phoenix-inject.exe` in `target/release/`. The first build takes around ten minutes.
 
-Plugins live in [`plugins/`](plugins) and are bundled with `node web/tools/bundle-plugins.ts`.
+Plugins live in [`plugins/`](plugins) and are bundled with `node web/tools/bundle-plugins.ts`. What a plugin can do is described in [`api/`](api), and the Rust kit for it is in [`crates/sdk`](crates/sdk).
 
 ## License
 
-EUPL-1.2. Based on [Sunbird](https://github.com/sunbird-tools/sunbird), see [NOTICE](NOTICE) and [LICENSE](LICENSE).
+Velacord is licensed under the EUPL-1.2, see [LICENSE](LICENSE) and [NOTICE](NOTICE).

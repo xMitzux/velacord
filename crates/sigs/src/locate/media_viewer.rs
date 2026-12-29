@@ -9,8 +9,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Isa,
       Line,
       Native,
@@ -40,25 +40,25 @@ const OPS: &str = "ops/media_viewer.rs";
 const COPY: &[u8] = b"can_copy_image";
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct AvatarViewer {
+pub struct PictureViewer {
    pub build:        usize,
    pub items:        isize,
-   pub hide_options: isize,
+   pub without_menu: isize,
    pub copy:         isize,
    pub save:         isize,
 }
 
-pub fn avatar_viewer(ix: &Index<'_>) -> Found<AvatarViewer> {
+pub fn picture_viewer(ix: &CodeMap<'_>) -> Found<PictureViewer> {
    let named = !ix.text(COPY).is_empty();
    if !named && !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("the viewer's item fields have no names in this build".to_owned());
    }
    let build = builder(ix)?;
-   let (hide_options, copy, save) = if named {
+   let (without_menu, copy, save) = if named {
       named_fields(ix)?
    } else {
       let body = build.flat_body();
-      let hide_options = only_flag(ix, &build)?;
+      let without_menu = only_flag(ix, &build)?;
       let (copy, clone) = copy_flag(ix, item_size(ix, &body)?)?;
       let save = copy + 1;
       if !reads_after_clone(ix, clone, save) {
@@ -66,20 +66,20 @@ pub fn avatar_viewer(ix: &Index<'_>) -> Found<AvatarViewer> {
             "the save button does not read +{save:#x} of its item"
          ));
       }
-      (hide_options, copy, save)
+      (without_menu, copy, save)
    };
-   let items = stored_list(ix, &build, hide_options)?;
+   let items = stored_list(ix, &build, without_menu)?;
    entry_hookable(ix, build.start)?;
-   Ok(AvatarViewer {
+   Ok(PictureViewer {
       build: build.start,
       items,
-      hide_options,
+      without_menu,
       copy,
       save,
    })
 }
 
-fn named_fields(ix: &Index<'_>) -> Found<(isize, isize, isize)> {
+fn named_fields(ix: &CodeMap<'_>) -> Found<(isize, isize, isize)> {
    let item = serde_layout::written_with(ix, COPY)?;
    let start = serde_layout::written_with(ix, b"has_gallery")?;
    let signed = |at: usize| isize::try_from(at).map_err(|err| err.to_string());
@@ -95,7 +95,7 @@ fn named_fields(ix: &Index<'_>) -> Found<(isize, isize, isize)> {
    Ok((signed(start.offset(b"hide_media_options")?)?, copy, save))
 }
 
-fn builder<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+fn builder<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
    let ops = ix.source(OPS);
    let callees = ops
       .iter()
@@ -113,17 +113,17 @@ fn builder<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    Ok(build)
 }
 
-fn names_avatar(ix: &Index<'_>, steps: &[Step]) -> bool {
+fn names_avatar(ix: &CodeMap<'_>, steps: &[Step]) -> bool {
    const AVATAR: [u8; 6] = *b"avatar";
    const AVAT: u64 = u32::from_le_bytes(*b"avat") as u64;
    const AR: u64 = u16::from_le_bytes(*b"ar") as u64;
    let half = |step: &Step, wanted: u64, size: u8| {
       let (value, place) = step.op.store()?;
-      (value == Value::Imm(wanted) && place.size == size).then_some((place.base, place.offset))
+      (value == Value::Imm(wanted) && place.size == size).then_some((place.base, place.disp))
    };
    let spells = |first: &Step, second: &Step| {
       let (head, tail) = (half(first, AVAT, 4), half(second, AR, 2));
-      head.is_some() && head.map(|(base, offset)| (base, offset + 4)) == tail
+      head.is_some() && head.map(|(base, disp)| (base, disp + 4)) == tail
    };
    let mut texts = steps.iter().filter_map(|step| step.op.address());
    texts.any(|(_, text)| ix.bytes(text) == Some(AVATAR))
@@ -132,7 +132,7 @@ fn names_avatar(ix: &Index<'_>, steps: &[Step]) -> bool {
          .any(|pair| spells(&pair[0], &pair[1]) || spells(&pair[1], &pair[0]))
 }
 
-fn item_size(ix: &Index<'_>, body: &Body) -> Found<isize> {
+fn item_size(ix: &CodeMap<'_>, body: &Body) -> Found<isize> {
    const LEAST: usize = 0x100;
    let copies = body
       .copies(ix)
@@ -141,7 +141,7 @@ fn item_size(ix: &Index<'_>, body: &Body) -> Found<isize> {
    isize::try_from(sizes.agreed("ViewerItem size")?).map_err(|err| err.to_string())
 }
 
-fn only_flag(ix: &Index<'_>, build: &Func<'_>) -> Found<isize> {
+fn only_flag(ix: &CodeMap<'_>, build: &Func<'_>) -> Found<isize> {
    let out = ix.isa.returns_through()?;
    let body = Body::given(ix, build.flat_steps(), &[(out, 0)]);
    let flags = body.lines().flat_map(|line| {
@@ -159,7 +159,7 @@ fn only_flag(ix: &Index<'_>, build: &Func<'_>) -> Found<isize> {
    }
 }
 
-fn stored_list(ix: &Index<'_>, build: &Func<'_>, flag: isize) -> Found<isize> {
+fn stored_list(ix: &CodeMap<'_>, build: &Func<'_>, flag: isize) -> Found<isize> {
    let out = Term::Arg(ix.isa.returns_through()?);
    let mut flags = 0;
    let mut lists = Vec::new();
@@ -168,7 +168,7 @@ fn stored_list(ix: &Index<'_>, build: &Func<'_>, flag: isize) -> Found<isize> {
          let Some(start) = now.reg(place.base).past(&out) else {
             continue;
          };
-         let bytes = start + place.offset..start + place.offset + isize::from(place.size);
+         let bytes = start + place.disp..start + place.disp + isize::from(place.size);
          match now.value(value) {
             Term::Number(_) if place.size <= 2 && bytes.contains(&flag) => flags += 1,
             Term::Returned(_) if place.size == 8 => lists.push(bytes.start),
@@ -187,20 +187,20 @@ fn stored_list(ix: &Index<'_>, build: &Func<'_>, flag: isize) -> Found<isize> {
 fn tested_byte(line: &Line<'_>) -> Option<isize> {
    let place = match line.op() {
       Op::CmpMem {
-         base, offset, size, ..
+         base, disp, size, ..
       }
       | Op::TestMem {
-         base, offset, size, ..
+         base, disp, size, ..
       }
       | Op::Load {
-         base, offset, size, ..
-      } => Place { base, offset, size },
+         base, disp, size, ..
+      } => Place { base, disp, size },
       _ => return None,
    };
    line.on_stack(place).filter(|_| place.size == 1)
 }
 
-fn copy_flag(ix: &Index<'_>, item: isize) -> Found<(isize, usize)> {
+fn copy_flag(ix: &CodeMap<'_>, item: isize) -> Found<(isize, usize)> {
    const BRANCH: usize = 2;
    const ARM: usize = 12;
    let label = b"media-viewer-copy-image";
@@ -215,7 +215,7 @@ fn copy_flag(ix: &Index<'_>, item: isize) -> Found<(isize, usize)> {
    let gate = button.lines().take(labelled).rev().find_map(|line| {
       let flag = tested_byte(&line)?;
       let mut next = button.after(line.at).take(BRANCH);
-      let skips = next.find(|line| matches!(line.op(), Op::Branch(to) if to > past))?;
+      let skips = next.find(|line| matches!(line.op(), Op::Fork(to) if to > past))?;
       let mut arm = button.after(skips.at).take(ARM - 1);
       let clone = arm.find(|line| line.op().callee().is_some())?;
       let Val::Stack(from) = clone.arg(1) else {
@@ -229,7 +229,7 @@ fn copy_flag(ix: &Index<'_>, item: isize) -> Found<(isize, usize)> {
    gate.ok_or_else(|| "the copy button checks no flag of its item".to_owned())
 }
 
-fn reads_after_clone(ix: &Index<'_>, clone: usize, field: isize) -> bool {
+fn reads_after_clone(ix: &CodeMap<'_>, clone: usize, field: isize) -> bool {
    let Ok(button) = ix.text_users(b"media-viewer-save").one("save button") else {
       return false;
    };
@@ -249,7 +249,7 @@ fn reads_after_clone(ix: &Index<'_>, clone: usize, field: isize) -> bool {
       .any(|at| fields.contains(&at))
 }
 
-pub fn image_view(ix: &Index<'_>) -> Found<usize> {
+pub fn image_view(ix: &CodeMap<'_>) -> Found<usize> {
    let view = ix
       .literal(b"media-viewer-image-menu")
       .one("image viewer")?
@@ -275,7 +275,7 @@ struct Lookup {
    stride: usize,
 }
 
-pub fn image_viewer(ix: &Index<'_>) -> Found<ImageViewer> {
+pub fn image_viewer(ix: &CodeMap<'_>) -> Found<ImageViewer> {
    let view = image_view(ix)?;
    let func = ix.func(view)?;
    let is_x86 = matches!(ix.isa, Isa::X86_64 { .. });
@@ -317,17 +317,17 @@ pub fn image_viewer(ix: &Index<'_>) -> Found<ImageViewer> {
    })
 }
 
-fn read_float(ix: &Index<'_>, step: &Step) -> Option<Place> {
+fn read_float(ix: &CodeMap<'_>, step: &Step) -> Option<Place> {
    if let Op::VecLoad {
       base,
-      offset,
+      disp,
       size: 4,
       ..
    } = step.op
    {
       return Some(Place {
          base,
-         offset,
+         disp,
          size: 4,
       });
    }
@@ -340,7 +340,7 @@ fn read_float(ix: &Index<'_>, step: &Step) -> Option<Place> {
 }
 
 fn lookups(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    func: &Func<'_>,
    viewer: Reg,
    inside: isize,
@@ -402,7 +402,7 @@ fn lookups(
    found
 }
 
-fn returned_field(ix: &Index<'_>, getter: usize) -> Option<isize> {
+fn returned_field(ix: &CodeMap<'_>, getter: usize) -> Option<isize> {
    const HEAD: usize = 5;
    const FRAME: Op = Op::Move { dst: 5, src: 4 };
    let mut head = ix.func(getter).ok()?.head(HEAD);
@@ -415,5 +415,5 @@ fn returned_field(ix: &Index<'_>, getter: usize) -> Option<isize> {
    };
    let (reg, place) = load.op.load()?;
    let returns = reg == ix.isa.ret() && ret.op == Op::Ret;
-   (returns && Some(place.base) == ix.isa.arg(0)).then_some(place.offset)
+   (returns && Some(place.base) == ix.isa.arg(0)).then_some(place.disp)
 }

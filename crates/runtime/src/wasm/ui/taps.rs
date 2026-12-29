@@ -1,57 +1,52 @@
 use wasmtime::component::Resource;
 
 use super::{
-   UiError,
-   mounts::{
-      Kind,
-      Mounted,
-   },
-   platform,
-   refusal,
-   ui::{
-      self,
-      TapModifier,
-   },
+   lenses,
+   rows::shown_message,
 };
 use crate::{
+   Denied,
    Gesture,
    Platform,
-   TapModifiers,
-   UiRefusal,
+   TapKeys,
    wasm::{
       Guest,
-      bindings::exports::velacord::plugin::voice_join_handler::Verdict,
+      bindings::velacord::api::chat::{
+         self,
+         Completion,
+         Host,
+         HostWatch,
+         Lens,
+         Tap,
+      },
       calls::{
          Entry,
          Registry,
          Target,
-         lend,
+         hand_over,
       },
-      entities::Lease,
+      data::Lease,
       next_id,
-      ui::rows::shown_message,
+      trouble::{
+         Trouble,
+         platform,
+      },
    },
 };
 
-#[derive(Clone, Copy)]
-struct Tap {
-   single:   bool,
-   modifier: Option<TapModifier>,
-}
-
 static TAPS: Registry<Tap> = Registry::new();
-static VOICE_JOINS: Registry<()> = Registry::new();
+static JOINS: Registry<()> = Registry::new();
 
-type Switch = fn(&dyn Platform, bool) -> Result<(), UiRefusal>;
+type Switch = fn(&dyn Platform, bool) -> Result<(), Denied>;
 
 const TAP_EVENTS: Switch = |platform, on| platform.double_taps(on);
-const VOICE_EVENTS: Switch = |platform, on| platform.voice_joins(on);
+const JOIN_EVENTS: Switch = |platform, on| platform.voice_joins(on);
 
-fn add<T>(registry: &Registry<T>, switch: Switch, target: Target, what: T) -> Result<u64, UiError> {
+fn add<T>(registry: &Registry<T>, switch: Switch, target: Target, what: T) -> Result<u64, Trouble> {
    let platform = platform()?;
    let mut entries = registry.entries();
    if entries.is_empty() {
-      switch(platform, true).map_err(refusal)?;
+      switch(platform, true)?;
    }
    let id = next_id();
    entries.push(Entry { id, target, what });
@@ -69,44 +64,109 @@ fn take_away<T>(registry: &Registry<T>, switch: Switch, id: u64) {
    }
 }
 
-pub(super) fn remove(id: u64) {
-   take_away(&TAPS, TAP_EVENTS, id);
+#[derive(Clone, Copy)]
+enum Watched {
+   Taps,
+   Joins,
+   Completions,
 }
 
-pub(super) fn remove_voice(id: u64) {
-   take_away(&VOICE_JOINS, VOICE_EVENTS, id);
+pub struct Watch {
+   what: Watched,
+   id:   u64,
 }
 
-impl Guest {
-   pub(super) fn hook_taps(
-      &mut self,
-      tag: u32,
-      single: bool,
-      modifier: Option<TapModifier>,
-   ) -> Result<Resource<Mounted>, UiError> {
-      let id = add(&TAPS, TAP_EVENTS, self.target(tag), Tap {
-         single,
-         modifier,
-      })?;
-      self.mounted(Kind::Tap, id)
-   }
-
-   pub(super) fn hook_voice_joins(&mut self, tag: u32) -> Result<Resource<Mounted>, UiError> {
-      if !self.answers(|exports| exports.voice.is_some()) {
-         return Err(UiError::Invalid);
+impl Drop for Watch {
+   fn drop(&mut self) {
+      match self.what {
+         Watched::Taps => take_away(&TAPS, TAP_EVENTS, self.id),
+         Watched::Joins => take_away(&JOINS, JOIN_EVENTS, self.id),
+         Watched::Completions => {
+            if let Some(platform) = crate::platform() {
+               platform.hints_removed(self.id);
+            }
+         },
       }
-      let id = add(&VOICE_JOINS, VOICE_EVENTS, self.target(tag), ())?;
-      self.mounted(Kind::VoiceJoin, id)
    }
 }
 
-fn tapped(target: &Target, message: &Lease) -> Option<ui::Gesture> {
+impl Host for Guest {
+   fn watch_taps(&mut self, tag: u32, tap: Tap) -> Result<Resource<Watch>, Trouble> {
+      let id = add(&TAPS, TAP_EVENTS, self.target(tag), tap)?;
+      self.keep(Watch {
+         what: Watched::Taps,
+         id,
+      })
+   }
+
+   fn watch_joins(&mut self, tag: u32) -> Result<Resource<Watch>, Trouble> {
+      if !self.answers(|exports| exports.join.is_some()) {
+         return Err(Trouble::Invalid);
+      }
+      let id = add(&JOINS, JOIN_EVENTS, self.target(tag), ())?;
+      self.keep(Watch {
+         what: Watched::Joins,
+         id,
+      })
+   }
+
+   fn complete(&mut self, rows: Vec<Completion>) -> Result<Resource<Watch>, Trouble> {
+      let id = self.offer_completions(rows)?;
+      self.keep(Watch {
+         what: Watched::Completions,
+         id,
+      })
+   }
+
+   fn blur(&mut self, message: u64, on: bool) {
+      if let Some(platform) = crate::platform() {
+         platform.set_blurred(message, on);
+      }
+   }
+
+   fn pick_areas(&mut self, on: bool) -> bool {
+      crate::platform().is_some_and(|platform| platform.set_picker(on))
+   }
+
+   fn show_areas(&mut self, on: bool) {
+      if let Some(platform) = crate::platform() {
+         platform.show_picked_areas(on);
+      }
+   }
+
+   fn forget_areas(&mut self) {
+      if let Some(platform) = crate::platform() {
+         platform.clear_picked_areas();
+      }
+   }
+
+   fn set_lens(&mut self, lens: Option<Lens>) -> bool {
+      lenses::zoom(&self.plugin.name, lens.as_ref())
+   }
+
+   fn lens_now(&mut self) -> Option<Lens> {
+      lenses::current_zoom()
+   }
+
+   fn louder(&mut self, factor: f32) -> bool {
+      lenses::louder(&self.plugin.name, factor)
+   }
+}
+
+impl HostWatch for Guest {
+   fn drop(&mut self, watch: Resource<Watch>) -> wasmtime::Result<()> {
+      self.table.delete(watch)?;
+      Ok(())
+   }
+}
+
+fn tapped(target: &Target, message: &Lease) -> Option<chat::Gesture> {
    let (session, tag) = target.reach()?;
    let gesture = session.blocking(async |accessor, exports| {
-      match &exports.ui {
+      match &exports.tap {
          Some(handler) => {
-            let call = |message| handler.call_double_tapped(accessor, tag, message);
-            lend(accessor, message.root(), call).await
+            let tree = hand_over(accessor, message.root())?;
+            handler.call_tapped(accessor, tag, tree).await
          },
          None => Ok(None),
       }
@@ -116,11 +176,11 @@ fn tapped(target: &Target, message: &Lease) -> Option<ui::Gesture> {
 
 #[must_use]
 pub fn single_taps() -> bool {
-   TAPS.has(|tap| tap.single)
+   TAPS.has(|tap| *tap == Tap::One)
 }
 
 pub fn single_tapped(message: &str) -> bool {
-   let targets = TAPS.targets(|tap| tap.single);
+   let targets = TAPS.targets(|tap| *tap == Tap::One);
    if targets.is_empty() {
       return false;
    }
@@ -132,48 +192,43 @@ pub fn single_tapped(message: &str) -> bool {
    true
 }
 
-fn held(wanted: Option<TapModifier>, held: Option<TapModifiers>) -> bool {
-   held.is_none_or(|held| {
-      match wanted {
-         Some(TapModifier::Ctrl) => held.ctrl,
-         Some(TapModifier::Shift) => held.shift,
-         None => true,
-      }
-   })
+fn twice(wanted: Tap, held: Option<TapKeys>) -> bool {
+   match wanted {
+      Tap::One => false,
+      Tap::Two => true,
+      Tap::TwoWithCtrl => held.is_none_or(|held| held.ctrl),
+      Tap::TwoWithShift => held.is_none_or(|held| held.shift),
+   }
 }
 
 #[must_use]
-pub fn double_tapped(message: &str, modifiers: Option<TapModifiers>) -> Option<Gesture> {
-   let targets = TAPS.targets(|tap| !tap.single && held(tap.modifier, modifiers));
+pub fn double_tapped(message: &str, modifiers: Option<TapKeys>) -> Option<Gesture> {
+   let targets = TAPS.targets(|tap| twice(*tap, modifiers));
    let message = shown_message(message);
    let gesture = targets.iter().find_map(|target| tapped(target, &message));
    message.end();
    gesture.map(|gesture| {
       match gesture {
-         ui::Gesture::Edit => Gesture::Edit,
-         ui::Gesture::Reply => Gesture::Reply,
+         chat::Gesture::Edit => Gesture::Edit,
+         chat::Gesture::Reply => Gesture::Reply,
       }
    })
 }
 
 #[must_use]
-pub fn voice_join(channel: u64) -> bool {
-   VOICE_JOINS
+pub fn join_calls(channel: u64) -> bool {
+   JOINS
       .targets(|()| true)
       .iter()
       .filter_map(Target::reach)
       .all(|(session, tag)| {
-         let verdict = session.blocking(async |accessor, exports| {
-            match &exports.voice {
-               Some(handler) => {
-                  handler
-                     .call_on_voice_join_request(accessor, tag, channel)
-                     .await
-               },
-               None => Ok(Verdict::Keep),
+         let may_join = session.blocking(async |accessor, exports| {
+            match &exports.join {
+               Some(handler) => handler.call_may_join(accessor, tag, channel).await,
+               None => Ok(true),
             }
          });
-         verdict != Some(Verdict::Drop)
+         may_join != Some(false)
       })
 }
 
@@ -183,11 +238,12 @@ mod tests {
 
    #[test]
    fn a_wanted_key_has_to_be_held_when_the_keys_are_known() {
-      let keys = |ctrl, shift| Some(TapModifiers { ctrl, shift });
-      assert!(held(None, keys(false, false)) && held(None, None));
-      assert!(held(Some(TapModifier::Ctrl), keys(true, false)));
-      assert!(!held(Some(TapModifier::Ctrl), keys(false, true)));
-      assert!(!held(Some(TapModifier::Shift), keys(true, false)));
-      assert!(held(Some(TapModifier::Shift), None));
+      let keys = |ctrl, shift| Some(TapKeys { ctrl, shift });
+      assert!(twice(Tap::Two, keys(false, false)) && twice(Tap::Two, None));
+      assert!(twice(Tap::TwoWithCtrl, keys(true, false)));
+      assert!(!twice(Tap::TwoWithCtrl, keys(false, true)));
+      assert!(!twice(Tap::TwoWithShift, keys(true, false)));
+      assert!(twice(Tap::TwoWithShift, None));
+      assert!(!twice(Tap::One, None) && !twice(Tap::One, keys(true, true)));
    }
 }

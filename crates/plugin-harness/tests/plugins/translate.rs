@@ -9,7 +9,7 @@ use phoenix_runtime::{
    MenuTarget,
    console::{
       self,
-      Tee,
+      Twofold,
    },
 };
 use plugin_harness::{
@@ -91,7 +91,7 @@ impl Log for Quiet {
 fn logged(token: &str) -> String {
    let mut record = Record::builder();
    record.level(Level::Info);
-   Tee(Quiet).log(&record.args(format_args!("asked with {token}")).build());
+   Twofold(Quiet).log(&record.args(format_args!("asked with {token}")).build());
    console::lines()[0].text.clone()
 }
 

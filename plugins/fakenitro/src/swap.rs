@@ -19,7 +19,9 @@ fn word(text: &str) -> Option<&str> {
 }
 
 fn code(text: &str) -> Option<(usize, u64)> {
-   let named = text.strip_prefix("<a:").or_else(|| text.strip_prefix("<:"))?;
+   let named = text
+      .strip_prefix("<a:")
+      .or_else(|| text.strip_prefix("<:"))?;
    let behind_name = named.strip_prefix(word(named)?)?.strip_prefix(':')?;
    let digits = word(behind_name)?;
    let rest = behind_name.strip_prefix(digits)?.strip_prefix('>')?;
@@ -107,7 +109,8 @@ pub fn swap<'text>(
    let mut copied = 0;
    for hit in hits(text) {
       let touches_link = copied > 0 && copied == hit.start;
-      let before = !touches_link && text[..hit.start].ends_with(|letter: char| !letter.is_whitespace());
+      let before =
+         !touches_link && text[..hit.start].ends_with(|letter: char| !letter.is_whitespace());
       let after = text[hit.end..].starts_with(|letter: char| !letter.is_whitespace());
       if let Some(fresh) = replacement(&hit, (before, after)) {
          out.push_str(&text[copied..hit.start]);
@@ -192,7 +195,11 @@ mod tests {
    fn a_link_never_touches_other_text() {
       let linked = |text: &str| {
          swap(text, |_, (before, after)| {
-            Some(format!("{}LINK{}", if before { " " } else { "" }, if after { " " } else { "" }))
+            Some(format!(
+               "{}LINK{}",
+               if before { " " } else { "" },
+               if after { " " } else { "" }
+            ))
          })
       };
       assert_eq!(linked("hi:cat:there").as_deref(), Some("hi LINK there"));
@@ -204,7 +211,9 @@ mod tests {
 
    #[test]
    fn what_is_not_replaced_stays_as_it_was_written() {
-      let only_dogs = swap(":cat: :dog::cat:", |hit, _| (hit.written == Written::Name("dog")).then(|| "D".to_owned()));
+      let only_dogs = swap(":cat: :dog::cat:", |hit, _| {
+         (hit.written == Written::Name("dog")).then(|| "D".to_owned())
+      });
       assert_eq!(only_dogs.as_deref(), Some(":cat: D:cat:"));
    }
 }

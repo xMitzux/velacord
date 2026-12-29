@@ -12,7 +12,7 @@ use crate::{
    config,
    discord_pins::{
       self,
-      Pin,
+      PinnedBuild,
    },
    discord_version,
    switches::locked,
@@ -29,7 +29,7 @@ pub use startup::{
 use verdict::{
    Updater,
    Verdict,
-   decide,
+   judge,
 };
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -79,19 +79,19 @@ pub enum Gate {
    #[default]
    Idle,
    Checking,
-   Offer(Pin),
+   Offer(PinnedBuild),
    #[cfg_attr(
       target_os = "macos",
       expect(dead_code, reason = "only Windows and Linux download Discord builds")
    )]
-   Staging(Pin),
+   Preparing(PinnedBuild),
    Refused(String),
    Note(String),
 }
 
 impl Gate {
    pub const fn pending(&self) -> bool {
-      matches!(self, Self::Checking | Self::Offer(_) | Self::Staging(_))
+      matches!(self, Self::Checking | Self::Offer(_) | Self::Preparing(_))
    }
 
    fn saved(channel: Channel, then: Self) -> Self {
@@ -163,7 +163,7 @@ pub fn request(target: Channel) {
 fn verdict_on(target: Channel) -> (Option<String>, Verdict) {
    let pins = discord_pins::fetch_for(target);
    let installed = discord_version::installed();
-   let verdict = decide(
+   let verdict = judge(
       target,
       installed.as_deref(),
       pins.as_ref().map_err(String::as_str),
@@ -191,10 +191,10 @@ fn check(turn: Turn, target: Channel) {
          }
          return;
       },
-      Verdict::Refuse(why) => Gate::Refused(why),
+      Verdict::Reject(why) => Gate::Refused(why),
       Verdict::Switch => Gate::saved(target, Gate::Idle),
-      Verdict::SwitchUntested { pin } => Gate::saved(target, untested_stable(&pin)),
-      Verdict::SwitchStaged { pin } => {
+      Verdict::AskSwitch { pin } => Gate::saved(target, untested_stable(&pin)),
+      Verdict::SwitchReady { pin } => {
          let ready = format!("Discord {pin} is downloaded. Restart Discord to install it.");
          Gate::saved(target, Gate::Note(ready))
       },
@@ -210,7 +210,7 @@ fn back_to_stable(turn: Turn) {
    builds::discard_staged();
    let (_, verdict) = verdict_on(Channel::Stable);
    turn.show(match verdict {
-      Verdict::SwitchUntested { pin } => untested_stable(&pin),
+      Verdict::AskSwitch { pin } => untested_stable(&pin),
       _ => Gate::Idle,
    });
 }
@@ -232,8 +232,8 @@ fn untested_stable(pin: &str) -> Gate {
    ))
 }
 
-pub fn offer_text(pin: &Pin) -> (String, String) {
-   let Pin { version, .. } = pin;
+pub fn offer_text(pin: &PinnedBuild) -> (String, String) {
+   let PinnedBuild { version, .. } = pin;
    let title = format!("Prerelease needs Discord {version} ({:.0} MB)", pin.mb());
    let body = format!(
       "Discord {} is installed. Velacord stays on Stable until Discord {version} is downloaded \
@@ -265,15 +265,15 @@ fn ask_download(_: String, _: String) {}
 #[cfg(any(windows, target_os = "linux"))]
 pub fn download() {
    use crate::discord_update::{
-      Distro,
-      download_distro,
+      DiscordRelease,
+      download_release,
    };
 
    const BUSY: &str = "A Discord download is running. Try again once it's done.";
 
    if let (turn, Gate::Offer(pin)) = Turn::current() {
-      turn.show(Gate::Staging(pin.clone()));
-      if !download_distro(Distro::pinned(pin, Some(Channel::Prerelease))) {
+      turn.show(Gate::Preparing(pin.clone()));
+      if !download_release(DiscordRelease::pinned(pin, Some(Channel::Prerelease))) {
          turn.show(Gate::Refused(BUSY.into()));
       }
    }
@@ -286,7 +286,7 @@ pub fn cancel() {
    match gate() {
       Gate::Idle => {},
       #[cfg(any(windows, target_os = "linux"))]
-      Gate::Staging(_) => crate::discord_update::cancel(),
+      Gate::Preparing(_) => crate::discord_update::cancel(),
       _ => {
          Turn::begin(Gate::Idle);
       },

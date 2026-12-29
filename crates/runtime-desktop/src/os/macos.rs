@@ -13,10 +13,10 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_runtime::TapModifiers;
+use phoenix_runtime::TapKeys;
 use phoenix_sigs::locate::macos::{
    RELAUNCH_SCRIPT,
-   Relaunch,
+   RestartWay,
    relaunch,
 };
 
@@ -25,7 +25,7 @@ use crate::{
    host::WORD,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -36,20 +36,20 @@ unsafe extern "C" {
 
 unsafe extern "C" {
    fn getsectiondata(
-      header: *const c_void,
-      segment: *const c_char,
-      section: *const c_char,
-      size: *mut c_ulong,
+      image: *const c_void,
+      part: *const c_char,
+      name: *const c_char,
+      bytes: *mut c_ulong,
    ) -> *mut u8;
 }
 
-pub fn tap_modifiers() -> TapModifiers {
+pub fn tap_modifiers() -> TapKeys {
    const HARDWARE: i32 = 1;
    const SHIFT: u64 = 1 << 17;
    const COMMAND: u64 = 1 << 20;
 
    let held = unsafe { CGEventSourceFlagsState(HARDWARE) };
-   TapModifiers {
+   TapKeys {
       ctrl:  held & COMMAND != 0,
       shift: held & SHIFT != 0,
    }
@@ -76,10 +76,10 @@ pub fn system() -> String {
    format!("macOS {}", version.to_string_lossy())
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    match located::get("macos::relaunch", || relaunch(ix)) {
-      Ok(Relaunch::Script(at)) => replace_script(image, at),
-      Ok(Relaunch::Helper(_)) => replace_helper(image),
+      Ok(RestartWay::Script(at)) => replace_script(image, at),
+      Ok(RestartWay::Helper(_)) => replace_helper(image),
       Err(err) => log::warn!("relaunch: {err}, an update restarts without Velacord"),
    }
 }
@@ -120,22 +120,17 @@ type Spawn = unsafe extern "C" fn(
    *const *mut c_char,
 ) -> c_int;
 
+pub unsafe fn import_table(image: *const c_void) -> Option<(usize, usize)> {
+   let (part, name) = (c"__DATA_CONST".as_ptr(), c"__got".as_ptr());
+   let mut bytes = 0;
+   let start = unsafe { getsectiondata(image, part, name, &raw mut bytes) };
+   let bytes = usize::try_from(bytes).ok()?;
+   (!start.is_null()).then(|| (start.expose_provenance(), bytes))
+}
+
 fn imports(image: &Image<'static>) -> Option<(usize, usize)> {
-   let header = image_base(image);
-   if header == 0 {
-      return None;
-   }
-   let mut len = 0;
-   let start = unsafe {
-      getsectiondata(
-         ptr::with_exposed_provenance(header),
-         c"__DATA_CONST".as_ptr(),
-         c"__got".as_ptr(),
-         &raw mut len,
-      )
-   };
-   let len = usize::try_from(len).ok()?;
-   (!start.is_null()).then(|| (start.expose_provenance(), len))
+   let header = Some(image_base(image)).filter(|&header| header != 0)?;
+   unsafe { import_table(ptr::with_exposed_provenance(header)) }
 }
 
 fn replace_helper(image: &Image<'static>) {

@@ -140,18 +140,16 @@ impl Lane {
 impl Drop for Lane {
    fn drop(&mut self) {
       let mut io = lock(&self.0.io);
-      let next = io.waiting.pop_front();
-      if next.is_none() {
+      let Some(task) = io.waiting.pop_front() else {
          io.running -= 1;
-      }
+         return;
+      };
       drop(io);
-      if let Some(next) = next {
-         POOL.give(next);
-      }
+      POOL.give(task);
    }
 }
 
-pub(crate) async fn off_thread<R: Send + 'static>(
+pub(crate) async fn aside<R: Send + 'static>(
    plugin: &Arc<Shared>,
    work: impl FnOnce() -> R + Send + 'static,
 ) -> Option<R> {
@@ -185,7 +183,7 @@ mod tests {
       let (now, most) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
       let asked = (0..40).map(|number| {
          let (now, most) = (Arc::clone(&now), Arc::clone(&most));
-         off_thread(&plugin, move || {
+         aside(&plugin, move || {
             most.fetch_max(now.fetch_add(1, Ordering::AcqRel) + 1, Ordering::AcqRel);
             thread::sleep(Duration::from_millis(3));
             now.fetch_sub(1, Ordering::AcqRel);
@@ -204,12 +202,12 @@ mod tests {
    fn a_task_that_panics_frees_its_place() {
       let plugin = Arc::new(Shared::for_tests("panic"));
       for _ in 0..AT_ONCE_PER_PLUGIN * 2 {
-         let answer = block_on(off_thread(&plugin, || -> u8 {
+         let answer = block_on(aside(&plugin, || -> u8 {
             std::panic::resume_unwind(Box::new(()))
          }));
          assert_eq!(answer, None);
       }
-      assert_eq!(block_on(off_thread(&plugin, || 5)), Some(5));
+      assert_eq!(block_on(aside(&plugin, || 5)), Some(5));
    }
 
    #[test]

@@ -42,7 +42,7 @@ use super::{
 use crate::{
    gpui_theme::{
       self,
-      ThemeFile,
+      ThemeCard,
    },
    looks::{
       self,
@@ -139,14 +139,14 @@ fn download(link: &str) -> Result<String, String> {
       return Err("Theme links must start with https://".to_owned());
    }
    let request = Request {
-      url:              link.to_owned(),
-      method:           "GET".to_owned(),
-      headers:          Vec::new(),
-      body:             None,
-      follow_redirects: false,
+      url:       link.to_owned(),
+      method:    "GET".to_owned(),
+      headers:   Vec::new(),
+      body:      None,
+      redirects: false,
    };
    let failed = |why: String| format!("Downloading the theme: {why}");
-   let answer = fetch::send_within(request, is_safe).map_err(|err| failed(err.to_string()))?;
+   let answer = fetch::send_checked(request, is_safe).map_err(|err| failed(err.to_string()))?;
    if answer.status / 100 != 2 {
       return Err(failed(format!("HTTP {}", answer.status)));
    }
@@ -211,8 +211,8 @@ fn tools(ui: &Ui, supported: bool) -> RawDiv {
       .with_all(last.flatten())
 }
 
-fn card(ui: &Ui, theme: ThemeFile, on: Option<bool>) -> RawDiv {
-   let ThemeFile {
+fn card(ui: &Ui, theme: ThemeCard, on: Option<bool>) -> RawDiv {
+   let ThemeCard {
       file,
       name,
       description,

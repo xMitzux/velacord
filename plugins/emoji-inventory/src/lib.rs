@@ -1,35 +1,34 @@
-mod kit;
 mod rest;
 mod shared;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   entities::Message,
-   json::Value,
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      ButtonStyle,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Tree,
+   Trouble,
+   build,
+   menus::{
+      self,
       Choice,
-      Component,
-      Image,
-      MenuAction,
-      MenuTarget,
-      Mounted,
+      Entry,
+      Menu,
+      On,
+      Row,
+   },
+   screen::{
+      self,
+      Shown,
+   },
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      UiError,
-      add_menu_action,
-      add_message_action,
-      copy,
-      open_page,
-      toast,
+      Part,
+      Picture,
+      Touch,
    },
 };
 
@@ -80,12 +79,15 @@ impl Emoji {
 
    fn picture(&self) -> String {
       let ending = if self.animated { "gif" } else { "png" };
-      format!("https://cdn.discordapp.com/emojis/{}.{ending}?size=48", self.id)
+      format!(
+         "https://cdn.discordapp.com/emojis/{}.{ending}?size=48",
+         self.id
+      )
    }
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    holder:   Node,
    list:     Option<Node>,
    emojis:   Vec<Emoji>,
@@ -94,12 +96,12 @@ struct Page {
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
 }
 
-fn adder(emoji: &Value) -> Option<String> {
-   let user = emoji.get("user")?;
+fn adder(emoji: &Tree) -> Option<String> {
+   let user = emoji.at("user")?;
    let shown = word(&user, "global_name");
    let username = word(&user, "username");
    match (shown, username) {
@@ -110,17 +112,17 @@ fn adder(emoji: &Value) -> Option<String> {
    }
 }
 
-fn emojis_in(list: &Value) -> Vec<Emoji> {
+fn emojis_in(list: &Tree) -> Vec<Emoji> {
    list
       .items()
       .iter()
       .filter_map(|emoji| {
          Some(Emoji {
-            id:        snowflake(emoji.get("id"))?,
+            id:        snowflake(emoji.at("id"))?,
             name:      word(emoji, "name").unwrap_or_else(|| "emoji".to_owned()),
             animated:  flag(emoji, "animated"),
             managed:   flag(emoji, "managed"),
-            available: emoji.get("available").and_then(|value| value.boolean()).unwrap_or(true),
+            available: emoji.truth("available").unwrap_or(true),
             added_by:  adder(emoji),
          })
       })
@@ -128,42 +130,52 @@ fn emojis_in(list: &Value) -> Vec<Emoji> {
 }
 
 fn emoji_node(emoji: &Emoji, index: u32) -> Option<Node> {
-   let line = kit::row(0, Space::Sm)?;
-   if let Ok(picture) = Node::create(0, &Component::Image(Image {
-      url:    emoji.picture(),
-      width:  32,
-      height: 32,
-   })) {
-      line.insert(&picture, None);
+   let line = build::row(0, Gap::Small)?;
+   if let Ok(picture) = Node::new(
+      0,
+      &Part::Picture(Picture {
+         url:    emoji.picture(),
+         width:  32,
+         height: 32,
+      }),
+   ) {
+      line.put(&picture, None);
    }
-   let words = kit::column(0, Space::Xs)?;
-   let head = kit::row(0, Space::Xs)?;
-   kit::add(&head, kit::text(&format!(":{}:", emoji.name), TextStyle::Label));
+   let words = build::column(0, Gap::Tiny)?;
+   let head = build::row(0, Gap::Tiny)?;
+   build::add(
+      &head,
+      build::text(&format!(":{}:", emoji.name), Lettering::Label),
+   );
    if emoji.animated {
-      kit::add(&head, kit::badge("Animated", VIOLET));
+      build::add(&head, build::badge("Animated", VIOLET));
    }
    if emoji.managed {
-      kit::add(&head, kit::badge("From an integration", YELLOW));
+      build::add(&head, build::badge("From an integration", YELLOW));
    }
    if !emoji.available {
-      kit::add(&head, kit::badge("Unavailable", RED));
+      build::add(&head, build::badge("Unavailable", RED));
    }
-   words.insert(&head, None);
+   words.put(&head, None);
    let added = match &emoji.added_by {
       Some(person) => format!("Added {} by {person}", created_on(emoji.id)),
       None => format!("Added {}", created_on(emoji.id)),
    };
-   kit::add(&words, kit::text(&added, TextStyle::Muted));
-   line.insert(&words, None);
-   kit::add(
+   build::add(&words, build::text(&added, Lettering::Quiet));
+   line.put(&words, None);
+   build::add(
       &line,
-      kit::button(ROWS + index, &format!("Copy :{}:", emoji.name), ButtonStyle::Secondary),
+      build::button(
+         ROWS + index,
+         &format!("Copy :{}:", emoji.name),
+         ButtonLook::Second,
+      ),
    );
    Some(line)
 }
 
 fn build_list(page: &mut Page) -> Option<Node> {
-   let list = kit::column(0, Space::Sm)?;
+   let list = build::column(0, Gap::Small)?;
    let query = page.query.trim().trim_matches(':').to_lowercase();
    let found = page
       .emojis
@@ -177,14 +189,17 @@ fn build_list(page: &mut Page) -> Option<Node> {
       } else {
          "No emoji matches your search."
       };
-      kit::add(&list, kit::text(empty, TextStyle::Muted));
+      build::add(&list, build::text(empty, Lettering::Quiet));
    }
    for (index, emoji) in (0u32..).zip(found.iter().take(LIST_CAP)) {
       page.shown.push((emoji.code(), emoji.name.clone()));
-      kit::add(&list, emoji_node(emoji, index));
+      build::add(&list, emoji_node(emoji, index));
    }
    if found.len() > LIST_CAP {
-      kit::add(&list, kit::text(&more_line(found.len() - LIST_CAP), TextStyle::Muted));
+      build::add(
+         &list,
+         build::text(&more_line(found.len() - LIST_CAP), Lettering::Quiet),
+      );
    }
    Some(list)
 }
@@ -198,9 +213,9 @@ fn redraw() {
          return;
       };
       if let Some(old) = page.list.take() {
-         page.holder.remove(&old);
+         page.holder.take(&old);
       }
-      page.holder.insert(&list, None);
+      page.holder.put(&list, None);
       page.list = Some(list);
    });
 }
@@ -212,16 +227,19 @@ fn usage(used: usize, limit: usize, extra_slots: bool) -> (String, String) {
          "This server has extra slots, so the real limit may be higher".to_owned(),
       )
    } else {
-      (format!("{used} / {limit}"), format!("{} left", limit.saturating_sub(used)))
+      (
+         format!("{used} / {limit}"),
+         format!("{} left", limit.saturating_sub(used)),
+      )
    }
 }
 
 async fn open_inventory(guild: u64) {
-   toast("Loading emojis");
+   screen::toast("Loading emojis");
    let info = match fetch(&format!("/guilds/{guild}"), "this server's emojis").await {
       Ok(info) => info,
       Err(reason) => {
-         toast(&reason);
+         screen::toast(&reason);
          return;
       },
    };
@@ -229,15 +247,18 @@ async fn open_inventory(guild: u64) {
    let tier = usize::try_from(number(&info, "premium_tier").unwrap_or(0)).unwrap_or(0);
    let limit = LIMITS.get(tier).copied().unwrap_or(LIMITS[0]);
    let extra_slots = info
-      .get("features")
-      .map(|list| list.items())
-      .unwrap_or_default()
+      .list("features")
       .iter()
-      .filter_map(Value::text)
+      .filter_map(Tree::as_text)
       .any(|feature| feature == "MORE_EMOJI");
    let mut emojis = match fetch(&format!("/guilds/{guild}/emojis"), "the emoji list").await {
       Ok(list) => emojis_in(&list),
-      Err(_) => info.get("emojis").map(|list| emojis_in(&list)).unwrap_or_default(),
+      Err(_) => {
+         info
+            .at("emojis")
+            .map(|list| emojis_in(&list))
+            .unwrap_or_default()
+      },
    };
    emojis.sort_by_key(|emoji| emoji.name.to_lowercase());
    let animated = emojis.iter().filter(|emoji| emoji.animated).count();
@@ -246,37 +267,46 @@ async fn open_inventory(guild: u64) {
    let unavailable = emojis.iter().filter(|emoji| !emoji.available).count();
    PAGE.set(None);
    let opened = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      let grid = kit::row(0, Space::Sm)?;
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      let grid = build::row(0, Gap::Small)?;
       let (value, hint) = usage(still, limit, extra_slots);
-      kit::add(&grid, kit::stat("Static emojis", &value, Some(&hint), Some(BLUE)));
-      let (value, hint) = usage(animated, limit, extra_slots);
-      kit::add(&grid, kit::stat("Animated emojis", &value, Some(&hint), Some(VIOLET)));
-      kit::add(
+      build::add(
          &grid,
-         kit::stat("From integrations", &managed.to_string(), None, None),
+         build::stat("Static emojis", &value, Some(&hint), Some(BLUE)),
       );
-      kit::add(
+      let (value, hint) = usage(animated, limit, extra_slots);
+      build::add(
          &grid,
-         kit::stat(
+         build::stat("Animated emojis", &value, Some(&hint), Some(VIOLET)),
+      );
+      build::add(
+         &grid,
+         build::stat("From integrations", &managed.to_string(), None, None),
+      );
+      build::add(
+         &grid,
+         build::stat(
             "Unavailable",
             &unavailable.to_string(),
             Some("Usually after the server lost boosts"),
             if unavailable > 0 { Some(RED) } else { None },
          ),
       );
-      root.insert(&grid, None);
-      kit::add(
+      root.put(&grid, None);
+      build::add(
          &root,
-         kit::tinted(&format!("Boost level {tier}"), TextStyle::Muted, GREY),
+         build::colored(&format!("Boost level {tier}"), Lettering::Quiet, GREY),
       );
-      let tools = kit::row(0, Space::Sm)?;
-      kit::add(&tools, kit::search(SEARCH, "", "Search emoji names"));
-      kit::add(&tools, kit::button(COPY_ALL, "Copy all codes", ButtonStyle::Secondary));
-      root.insert(&tools, None);
-      let holder = kit::scroll()?;
-      root.insert(&holder, None);
-      let mounted = open_page(&format!("Emojis in {server}"), &root).ok()?;
+      let tools = build::row(0, Gap::Small)?;
+      build::add(&tools, build::search(SEARCH, "", "Search emoji names"));
+      build::add(
+         &tools,
+         build::button(COPY_ALL, "Copy all codes", ButtonLook::Second),
+      );
+      root.put(&tools, None);
+      let holder = build::scroll()?;
+      root.put(&holder, None);
+      let mounted = screen::open_page(&format!("Emojis in {server}"), &root).ok()?;
       let mut page = Page {
          _mounted: mounted,
          holder,
@@ -286,13 +316,13 @@ async fn open_inventory(guild: u64) {
          shown: Vec::new(),
       };
       let list = build_list(&mut page)?;
-      page.holder.insert(&list, None);
+      page.holder.put(&list, None);
       page.list = Some(list);
       Some(page)
    })();
    match opened {
       Some(page) => PAGE.set(Some(page)),
-      None => toast("Couldn't open the emoji inventory"),
+      None => screen::toast("Couldn't open the emoji inventory"),
    }
 }
 
@@ -304,42 +334,44 @@ fn copy_all() {
          .unwrap_or_default()
    });
    if codes.is_empty() {
-      toast("There are no emojis to copy");
+      screen::toast("There are no emojis to copy");
       return;
    }
-   copy(&codes.join("\n"));
-   toast(&format!("Copied {}", plural(codes.len(), "emoji code", "emoji codes")));
+   screen::copy(&codes.join("\n"));
+   screen::toast(&format!(
+      "Copied {}",
+      plural(codes.len(), "emoji code", "emoji codes")
+   ));
 }
 
-fn menu_row() -> MenuAction {
-   MenuAction {
-      row:         Choice {
+fn menu_row() -> Row {
+   Row {
+      face:       Choice {
          label:  "Emoji inventory".to_owned(),
-         icon:   Some(Icon::Mana("Inventory".to_owned())),
+         icon:   Some(Icon::Named("Inventory".to_owned())),
          danger: false,
       },
-      priority:    0,
-      conditional: false,
-      children:    Vec::new(),
+      order:      0,
+      asks_first: false,
+      children:   Vec::new(),
    }
 }
 
 struct EmojiInventory;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read],
    description: "Adds an Emoji inventory row that shows a server's emoji slots, who added each emoji and lets you copy their codes",
    version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for EmojiInventory {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let entry = menu_row();
-      let action = match add_menu_action(MENU, MenuTarget::Guild, &entry) {
-         Err(UiError::NotOnThisPlatform) => {
-            add_message_action(MENU, &MenuAction {
-               conditional: true,
+      let action = match menus::add(MENU, On::Guild, &entry) {
+         Err(Trouble::OtherSystem) => {
+            menus::add(MENU, Menu::Message, &Row {
+               asks_first: true,
                ..entry
             })
          },
@@ -350,25 +382,25 @@ impl Plugin for EmojiInventory {
       Ok(())
    }
 
-   async fn menu_action(_tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: u32, _child: Option<u32>, _target: On, id: u64) {
       open_inventory(id).await;
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       message.guild().is_some()
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       match message.guild() {
          Some(guild) => open_inventory(guild).await,
-         None => toast("This message is not in a server"),
+         None => screen::toast("This message is not in a server"),
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (SEARCH, Event::Input(text) | Event::Submit(text)) => {
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (SEARCH, Touch::Typed(text) | Touch::Entered(text)) => {
             PAGE.with_borrow_mut(|page| {
                if let Some(page) = page.as_mut() {
                   page.query = text;
@@ -376,8 +408,8 @@ impl Plugin for EmojiInventory {
             });
             redraw();
          },
-         (COPY_ALL, Event::Press) => copy_all(),
-         (tag, Event::Press) if tag >= ROWS => {
+         (COPY_ALL, Touch::Pressed) => copy_all(),
+         (tag, Touch::Pressed) if tag >= ROWS => {
             let picked = PAGE.with_borrow(|page| {
                page
                   .as_ref()?
@@ -386,8 +418,8 @@ impl Plugin for EmojiInventory {
                   .cloned()
             });
             if let Some((code, name)) = picked {
-               copy(&code);
-               toast(&format!("Copied :{name}:"));
+               screen::copy(&code);
+               screen::toast(&format!("Copied :{name}:"));
             }
          },
          _ => {},

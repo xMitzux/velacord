@@ -1,7 +1,7 @@
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       flow::Val,
    },
    locate::{
@@ -58,7 +58,7 @@ fn named_id(id: &Built, bytes: usize) -> Found<NamedId> {
    })
 }
 
-pub fn radio(ix: &Index<'_>) -> Found<Option<Radio>> {
+pub fn radio(ix: &CodeMap<'_>) -> Found<Option<Radio>> {
    const OPTION_LEAST: usize = 0x30;
    let Some(page) = Page::anchored(ix, b"report-radio")? else {
       return Ok(None);
@@ -119,7 +119,7 @@ pub fn radio(ix: &Index<'_>) -> Found<Option<Radio>> {
    }))
 }
 
-fn option_new(ix: &Index<'_>, options: usize) -> Found<usize> {
+fn option_new(ix: &CodeMap<'_>, options: usize) -> Found<usize> {
    const DEPTH: usize = 3;
    let mut level = vec![options];
    for _ in 0..DEPTH {

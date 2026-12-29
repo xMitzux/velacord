@@ -1,25 +1,20 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   entities::{
-      Attachment,
-      Message,
-   },
-   http::{
-      FetchError,
-      Method,
-      Request,
-      fetch,
-   },
-   types::Icon,
-   ui::{
-      Action,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Tree,
+   menus::{
+      self,
       Choice,
-      MessageAction,
-      add_message_action,
-      choose,
-      copy,
-      toast,
+      Entry,
+      Menu,
+      Row,
+   },
+   screen,
+   web::{
+      self,
+      WebTrouble,
    },
 };
 
@@ -37,14 +32,62 @@ const TEXT_TYPES: [&str; 8] = [
 ];
 
 const TEXT_EXTENSIONS: [&str; 52] = [
-   "txt", "md", "log", "csv", "tsv", "json", "jsonc", "json5", "xml", "html", "htm", "css", "scss",
-   "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "rs", "go", "java", "kt", "c", "h", "cpp", "hpp",
-   "cs", "rb", "php", "lua", "sh", "bat", "ps1", "toml", "yaml", "yml", "ini", "cfg", "conf", "sql",
-   "swift", "dart", "vue", "svelte", "diff", "patch", "env", "gradle", "properties", "srt",
+   "txt",
+   "md",
+   "log",
+   "csv",
+   "tsv",
+   "json",
+   "jsonc",
+   "json5",
+   "xml",
+   "html",
+   "htm",
+   "css",
+   "scss",
+   "js",
+   "mjs",
+   "cjs",
+   "ts",
+   "tsx",
+   "jsx",
+   "py",
+   "rs",
+   "go",
+   "java",
+   "kt",
+   "c",
+   "h",
+   "cpp",
+   "hpp",
+   "cs",
+   "rb",
+   "php",
+   "lua",
+   "sh",
+   "bat",
+   "ps1",
+   "toml",
+   "yaml",
+   "yml",
+   "ini",
+   "cfg",
+   "conf",
+   "sql",
+   "swift",
+   "dart",
+   "vue",
+   "svelte",
+   "diff",
+   "patch",
+   "env",
+   "gradle",
+   "properties",
+   "srt",
 ];
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
 }
 
 struct TextFile {
@@ -52,28 +95,36 @@ struct TextFile {
    url:  String,
 }
 
-fn looks_like_text(attachment: &Attachment) -> bool {
-   if let Some(kind) = attachment.content_type() {
+fn looks_like_text(attachment: &Tree) -> bool {
+   if let Some(kind) = attachment.text("content_type") {
       let kind = kind.to_ascii_lowercase();
       if TEXT_TYPES.iter().any(|prefix| kind.starts_with(prefix)) {
          return true;
       }
    }
    attachment
-      .filename()
-      .and_then(|name| name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()))
+      .text("filename")
+      .and_then(|name| {
+         name
+            .rsplit_once('.')
+            .map(|(_, ext)| ext.to_ascii_lowercase())
+      })
       .is_some_and(|ext| TEXT_EXTENSIONS.contains(&ext.as_str()))
 }
 
 fn text_files(message: &Message) -> Vec<TextFile> {
    message
-      .attachments()
+      .list("attachments")
       .iter()
       .filter(|attachment| looks_like_text(attachment))
       .filter_map(|attachment| {
-         let url = attachment.url().or_else(|| attachment.proxy_url())?;
+         let url = attachment
+            .text("url")
+            .or_else(|| attachment.text("proxy_url"))?;
          Some(TextFile {
-            name: attachment.filename().unwrap_or_else(|| "file".to_owned()),
+            name: attachment
+               .text("filename")
+               .unwrap_or_else(|| "file".to_owned()),
             url,
          })
       })
@@ -94,13 +145,13 @@ async fn pick(files: Vec<TextFile>) -> Option<TextFile> {
          }
       })
       .collect();
-   let picked = choose(Some("Copy which file?".to_owned()), None, rows).await?;
+   let picked = screen::ask(Some("Copy which file?".to_owned()), None, rows).await?;
    files.into_iter().nth(usize::try_from(picked).ok()?)
 }
 
 async fn download(url: String) -> Result<String, &'static str> {
-   let response = fetch(Request {
-      method: Method::Get,
+   let response = web::fetch(web::Request {
+      method: web::Method::Get,
       url,
       headers: Vec::new(),
       body: None,
@@ -108,8 +159,8 @@ async fn download(url: String) -> Result<String, &'static str> {
    .await
    .map_err(|err| {
       match err {
-         FetchError::TooLarge => "This file is too large to copy",
-         FetchError::Timeout => "The download took too long. Try again",
+         WebTrouble::TooBig => "This file is too large to copy",
+         WebTrouble::TooSlow => "The download took too long. Try again",
          _ => "Could not download the file",
       }
    })?;
@@ -125,49 +176,48 @@ async fn download(url: String) -> Result<String, &'static str> {
 struct CopyFileContents;
 
 #[velacord_sdk::plugin(
-   grants: [http],
    description: "Adds a message action that copies the text inside a text file attachment",
    version: "1.0.1",
    author: "Velacord",
    warning: "Downloads the file from Discord when you press Copy file contents. Nothing is uploaded",
 )]
 impl Plugin for CopyFileContents {
-   async fn init() -> Result<(), String> {
-      let action = add_message_action(0, &MessageAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let action = menus::add(0u32, Menu::Message, &Row {
+         face:       Choice {
             label:  "Copy file contents".to_owned(),
-            icon:   Some(Icon::Mana("Copy".to_owned())),
+            icon:   Some(Icon::Named("Copy".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       })
       .map_err(|err| err.name().to_owned())?;
       ACTION.set(Some(action));
       Ok(())
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       !text_files(message).is_empty()
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       let files = text_files(message);
       if files.is_empty() {
-         toast("This message has no text file");
+         screen::toast("This message has no text file");
          return;
       }
       let Some(file) = pick(files).await else {
          return;
       };
       match download(file.url).await {
-         Ok(text) if text.is_empty() => toast("This file is empty"),
+         Ok(text) if text.is_empty() => screen::toast("This file is empty"),
          Ok(text) => {
-            copy(&text);
-            toast(&format!("Copied the contents of {}", file.name));
+            screen::copy(&text);
+            screen::toast(&format!("Copied the contents of {}", file.name));
          },
-         Err(reason) => toast(reason),
+         Err(reason) => screen::toast(reason),
       }
    }
 }

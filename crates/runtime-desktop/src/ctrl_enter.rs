@@ -4,7 +4,6 @@ use std::{
       Mutex,
       MutexGuard,
       OnceLock,
-      PoisonError,
    },
 };
 
@@ -19,10 +18,13 @@ use crate::{
    detour::Original,
    gpui_shortcuts,
    located::{
-      LazyIndex,
+      LazyMap,
       RICH_TEXT_FOCUS,
    },
-   switches::Flag,
+   switches::{
+      Flag,
+      locked,
+   },
 };
 
 type FocusChanged = unsafe fn(*const u8, *const u8, *mut c_void, *mut c_void);
@@ -38,7 +40,7 @@ impl<K: Copy + PartialEq, V: Copy> Recent<K, V> {
    }
 
    fn entries(&self) -> MutexGuard<'_, Vec<(K, V)>> {
-      self.0.lock().unwrap_or_else(PoisonError::into_inner)
+      locked(&self.0)
    }
 
    fn put(&self, key: K, value: V) {
@@ -64,7 +66,7 @@ static SWAPPED: Flag = Flag::off();
 static EDITORS: Recent<FocusId, u64> = Recent::new();
 static MESSAGE_BOXES: Recent<u64, bool> = Recent::new();
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    match RICH_TEXT_FOCUS.get(ix) {
       Ok(layout) => {
          LAYOUT.get_or_init(|| layout);

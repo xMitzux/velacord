@@ -170,7 +170,10 @@ impl Position {
             size,
             length,
          } => {
-            let edge = Edge::ALL.iter().position(|known| *known == edge).unwrap_or(0);
+            let edge = Edge::ALL
+               .iter()
+               .position(|known| *known == edge)
+               .unwrap_or(0);
             format!("d{edge}{},{}", hold.key(), tenths(&[size, length]))
          },
          Self::Free {
@@ -186,7 +189,12 @@ impl Position {
       let numbers = |list: &str| {
          list
             .split(',')
-            .map(|number| number.parse::<u16>().ok().map(|number| f32::from(number) / 10.0))
+            .map(|number| {
+               number
+                  .parse::<u16>()
+                  .ok()
+                  .map(|number| f32::from(number) / 10.0)
+            })
             .collect::<Option<Vec<_>>>()
       };
       let found = match (code.get(..1)?, code.get(1..)?) {
@@ -241,12 +249,16 @@ impl Piece {
 
    pub fn tidied(mut self) -> Self {
       self.position = self.position.tidied();
-      self.round = self.round.map(|round| round.round().clamp(0.0, CORNERS_MOST));
+      self.round = self
+         .round
+         .map(|round| round.round().clamp(0.0, CORNERS_MOST));
       self
    }
 
    fn code(&self, pictures: bool) -> String {
-      let round = self.round.map_or_else(String::new, |round| format!("{round:.0}"));
+      let round = self
+         .round
+         .map_or_else(String::new, |round| format!("{round:.0}"));
       let picture = self
          .picture
          .as_ref()
@@ -334,7 +346,10 @@ pub fn code(pieces: &[Piece], pictures: bool) -> String {
 }
 
 pub fn from_code(code: &str) -> Option<Vec<Piece>> {
-   let pieces = code.split(';').map(Piece::from_code).collect::<Option<Vec<_>>>()?;
+   let pieces = code
+      .split(';')
+      .map(Piece::from_code)
+      .collect::<Option<Vec<_>>>()?;
    let count = pieces.len();
    let pieces = tidied(pieces);
    (pieces.len() == count).then_some(pieces)

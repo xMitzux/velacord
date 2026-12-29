@@ -22,7 +22,12 @@ impl Json {
 
    pub fn get(&self, key: &str) -> Option<&Self> {
       match self {
-         Self::Object(fields) => fields.iter().find(|(name, _)| name == key).map(|(_, value)| value),
+         Self::Object(fields) => {
+            fields
+               .iter()
+               .find(|(name, _)| name == key)
+               .map(|(_, value)| value)
+         },
          _ => None,
       }
    }

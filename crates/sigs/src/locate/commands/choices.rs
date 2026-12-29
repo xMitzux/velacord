@@ -1,6 +1,6 @@
 use super::{
-   BuiltinCode,
    Callee,
+   CommandCode,
    at_most,
    stored::factors,
    table::option,
@@ -9,8 +9,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Op,
       Place,
       RegSet,
@@ -46,14 +46,14 @@ pub struct ChoiceRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct BuiltinChoices {
+pub struct CommandChoices {
    pub pushes: Vec<Callee>,
    pub list:   ListLayout,
    pub option: OptionRecord,
    pub choice: ChoiceRecord,
 }
 
-pub fn builtin_choices(ix: &Index<'_>, code: &BuiltinCode) -> Found<BuiltinChoices> {
+pub fn command_choices(ix: &CodeMap<'_>, code: &CommandCode) -> Found<CommandChoices> {
    const LARGEST: usize = 0x4000;
    const DEEPEST: usize = 4;
    const WORD: usize = 8;
@@ -83,7 +83,7 @@ pub fn builtin_choices(ix: &Index<'_>, code: &BuiltinCode) -> Found<BuiltinChoic
       at_most(ix, push.start, 2, "option push")?;
    }
    let option_size = sizes.into_iter().agreed("size of a built-in option")?;
-   Ok(BuiltinChoices {
+   Ok(CommandChoices {
       pushes: pushes
          .iter()
          .map(|(push, _)| Callee::of(ix, push))
@@ -104,13 +104,13 @@ pub fn builtin_choices(ix: &Index<'_>, code: &BuiltinCode) -> Found<BuiltinChoic
    })
 }
 
-fn pushes_option(ix: &Index<'_>, func: &Func<'_>) -> Option<bool> {
+fn pushes_option(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<bool> {
    const HEAD: usize = 64;
    let steps = func.flat_steps();
    let flags = steps.iter().filter_map(|step| step.op.load());
    let flags = flags.filter(|(_, from)| from.size == 1);
    let flags = flags.filter_map(|(_, from)| from.field()).settled();
-   if ![option::REQUIRED, option::TYPE]
+   if ![option::NEEDED, option::TYPE]
       .iter()
       .all(|field| flags.contains(field))
    {
@@ -119,7 +119,7 @@ fn pushes_option(ix: &Index<'_>, func: &Func<'_>) -> Option<bool> {
    let [mut list, mut pushed] = [RegSet::of(ix.isa.arg(0)?), RegSet::of(ix.isa.arg(1)?)];
    let mut behind = false;
    for step in func.head(HEAD) {
-      if matches!(step.op, Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Ret) {
+      if matches!(step.op, Op::Call(_) | Op::Jump(_) | Op::Fork(_) | Op::Ret) {
          return None;
       }
       if let Some((_, from)) = step.op.load() {
@@ -175,7 +175,7 @@ impl Number {
       }
    }
 
-   fn read_by(self, ix: &Index<'_>, step: &Step) -> Vec<Place> {
+   fn read_by(self, ix: &CodeMap<'_>, step: &Step) -> Vec<Place> {
       if self == Self::Double {
          return double_read(ix, step).into_iter().collect();
       }
@@ -184,17 +184,17 @@ impl Number {
    }
 }
 
-pub fn builtin_option_layout(ix: &Index<'_>, choices: &BuiltinChoices) -> Found<OptionLayout> {
+pub fn command_option_layout(ix: &CodeMap<'_>, choices: &CommandChoices) -> Found<OptionLayout> {
    let option = struct_serializer(ix, b"CommandOption", &[
-      b"min_value",
-      b"max_value",
-      b"min_length",
-      b"max_length",
-      b"channel_types",
-      b"choices",
-      b"required",
-      b"autocomplete",
       b"type",
+      b"required",
+      b"choices",
+      b"autocomplete",
+      b"channel_types",
+      b"min_length",
+      b"min_value",
+      b"max_length",
+      b"max_value",
    ])?;
    let choices_at = option.offset(b"choices")?;
    if choices_at != choices.option.choices_at {
@@ -241,7 +241,7 @@ pub fn builtin_option_layout(ix: &Index<'_>, choices: &BuiltinChoices) -> Found<
    })
 }
 
-fn follows_tag(ix: &Index<'_>, serializer: usize, number: Number) -> bool {
+fn follows_tag(ix: &CodeMap<'_>, serializer: usize, number: Number) -> bool {
    let behind = isize::from(number.size());
    let reached = ix.reached(serializer, SHIM, DEPTH);
    reached.iter().any(|func| {
@@ -251,18 +251,18 @@ fn follows_tag(ix: &Index<'_>, serializer: usize, number: Number) -> bool {
          let first = step.op.loads().next().map(|(_, from)| from);
          if let Some(tag) = first
             .or_else(|| step.op.reads())
-            .filter(|tag| tag.offset == 0)
+            .filter(|tag| tag.disp == 0)
          {
             tagged.add(tag.base);
          }
       }
       tagged.remove(ix.isa.sp());
       let mut numbers = steps.iter().flat_map(|step| number.read_by(ix, step));
-      numbers.any(|from| from.offset == behind && tagged.has(from.base))
+      numbers.any(|from| from.disp == behind && tagged.has(from.base))
    })
 }
 
-fn double_read(ix: &Index<'_>, step: &Step) -> Option<Place> {
+fn double_read(ix: &CodeMap<'_>, step: &Step) -> Option<Place> {
    if matches!(step.op, Op::VecLoad { size: 8, .. }) {
       return step.op.lanes().next().map(|lane| lane.place);
    }
@@ -270,7 +270,7 @@ fn double_read(ix: &Index<'_>, step: &Step) -> Option<Place> {
    ix.touches(step).first().map(|touch| touch.place)
 }
 
-fn choice_number(ix: &Index<'_>, choices: &BuiltinChoices) -> Found<u64> {
+fn choice_number(ix: &CodeMap<'_>, choices: &CommandChoices) -> Found<u64> {
    let choice = struct_serializer(ix, b"CommandChoice", &[b"name", b"value"])?;
    let value_at = choice.offset(b"value")?;
    if value_at != choices.choice.value_at {
@@ -292,7 +292,7 @@ fn choice_number(ix: &Index<'_>, choices: &BuiltinChoices) -> Found<u64> {
    }
 }
 
-fn highest_tag(ix: &Index<'_>, func: &Func<'_>) -> Option<u64> {
+fn highest_tag(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<u64> {
    const LARGEST: usize = 0x100;
    const MOST: u64 = 8;
    if func.size() > LARGEST {
@@ -300,14 +300,14 @@ fn highest_tag(ix: &Index<'_>, func: &Func<'_>) -> Option<u64> {
    }
    let steps = func.flat_steps();
    let mut words = steps.iter().filter_map(|step| step.op.loads_word());
-   let (_, tag) = words.find(|(_, from)| from.offset == 0)?;
+   let (_, tag) = words.find(|(_, from)| from.disp == 0)?;
    let [value, len] = [tag.next(), tag.next().next()];
    let reads = |wanted: Place| {
       let mut loads = steps.iter().flat_map(|step| step.op.loads());
       loads.any(|(_, from)| from == wanted)
    };
    let mut doubles = steps.iter().filter_map(|step| double_read(ix, step));
-   let is_double = doubles.any(|from| (from.base, from.offset) == (value.base, value.offset));
+   let is_double = doubles.any(|from| (from.base, from.disp) == (value.base, value.disp));
    if !is_double || !reads(value) || !reads(len) {
       return None;
    }

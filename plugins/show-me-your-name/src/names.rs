@@ -1,8 +1,8 @@
-use crate::velacord::plugin::{
-   json::Value,
-   stores::{
+use velacord_sdk::{
+   Tree,
+   past::{
+      self,
       Cell,
-      sql,
    },
 };
 
@@ -59,8 +59,8 @@ const ANYWHERE: &str = "WITH wanted AS (SELECT value AS k FROM json_each(?)), \
 fn text_in(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Null | Cell::Integer(_) | Cell::Real(_) => None,
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Nothing | Cell::Whole(_) | Cell::Number(_) => None,
    }
    .filter(|text| !text.is_empty())
 }
@@ -74,10 +74,14 @@ pub async fn load(spot: Spot, users: &[u64]) -> Result<Vec<(u64, Names)>, String
    let wanted = format!("[{keys}]");
    let found = match spot {
       Spot::Server(server) => {
-         sql(IN_A_SERVER.to_owned(), vec![wanted, format!("{server:020}")]).await?
+         past::ask(IN_A_SERVER.to_owned(), vec![
+            wanted,
+            format!("{server:020}"),
+         ])
+         .await?
       },
-      Spot::Private => sql(IN_PRIVATE.to_owned(), vec![wanted]).await?,
-      Spot::Unknown => sql(ANYWHERE.to_owned(), vec![wanted]).await?,
+      Spot::Private => past::ask(IN_PRIVATE.to_owned(), vec![wanted]).await?,
+      Spot::Unknown => past::ask(ANYWHERE.to_owned(), vec![wanted]).await?,
    };
    Ok(found
       .rows
@@ -91,15 +95,12 @@ pub async fn load(spot: Spot, users: &[u64]) -> Result<Vec<(u64, Names)>, String
       .collect())
 }
 
-fn word(json: &Value, key: &str) -> Option<String> {
-   json
-      .get(key)?
-      .text()
-      .filter(|text| !text.is_empty())
+fn word(json: &Tree, key: &str) -> Option<String> {
+   json.field(key)?.as_text().filter(|text| !text.is_empty())
 }
 
-pub fn told(user: &Value, member: Option<&Value>) -> Option<(u64, Names)> {
-   let id = user.get("id")?.unsigned()?;
+pub fn told(user: &Tree, member: Option<&Tree>) -> Option<(u64, Names)> {
+   let id = user.id("id")?;
    let nickname = member.and_then(|member| word(member, "nick"));
    let names = Names::new(word(user, "username")?, nickname, word(user, "global_name"));
    Some((id, names))

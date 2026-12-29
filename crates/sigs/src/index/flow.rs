@@ -14,7 +14,7 @@ use crate::index::{
 const GIVEN: isize = 1 << 40;
 const FIRST_GIVEN: isize = GIVEN / 2;
 
-pub type Regs = [Val; 32];
+pub type HeldRegs = [Val; 32];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Val {
@@ -23,16 +23,16 @@ pub enum Val {
    Imm(u64),
    Addr(usize),
    Stack(isize),
-   Spilled {
-      slot: isize,
-      bias: isize,
+   Parked {
+      slot:     isize,
+      shift_by: isize,
    },
 }
 
 impl Val {
    #[must_use]
-   pub const fn from_given(offset: isize) -> Self {
-      Self::Stack(GIVEN + offset)
+   pub const fn from_given(disp: isize) -> Self {
+      Self::Stack(GIVEN + disp)
    }
 
    #[must_use]
@@ -55,10 +55,10 @@ impl Val {
    #[must_use]
    pub const fn read_from_given(self) -> Option<(isize, isize)> {
       match self {
-         Self::Spilled {
+         Self::Parked {
             slot: slot @ FIRST_GIVEN..,
-            bias,
-         } => Some((slot - GIVEN, bias)),
+            shift_by,
+         } => Some((slot - GIVEN, shift_by)),
          _ => None,
       }
    }
@@ -67,21 +67,21 @@ impl Val {
       match self {
          Self::Addr(at) => Self::Addr(at.wrapping_add_signed(by)),
          Self::Stack(at) => Self::Stack(at + by),
-         Self::Spilled { slot, bias } => {
-            Self::Spilled {
+         Self::Parked { slot, shift_by } => {
+            Self::Parked {
                slot,
-               bias: bias + by,
+               shift_by: shift_by + by,
             }
          },
          Self::Unknown | Self::Imm(_) => Self::Unknown,
       }
    }
 
-   const fn read_at(self, offset: isize) -> Self {
+   const fn read_at(self, disp: isize) -> Self {
       if let Self::Stack(at) = self {
-         Self::Spilled {
-            slot: at + offset,
-            bias: 0,
+         Self::Parked {
+            slot:     at + disp,
+            shift_by: 0,
          }
       } else {
          Self::Unknown
@@ -95,21 +95,11 @@ enum Unnamed {
 }
 
 const fn unnamed(step: &Step) -> Option<Unnamed> {
-   const RETURNS: u32 = 0x80;
    match step.native {
-      #[cfg(desktop_locators)]
       Native::X86(iced_x86::Mnemonic::Call) => Some(Unnamed::Call),
-      #[cfg(desktop_locators)]
       Native::X86(iced_x86::Mnemonic::Jmp) if matches!(step.op, Op::Other) => Some(Unnamed::Jump),
       Native::Arm64(Insn::Blr { .. }) => Some(Unnamed::Call),
       Native::Arm64(Insn::Br { .. }) => Some(Unnamed::Jump),
-      Native::Thumb(insn @ 0x4700..0x4800) if insn.trailing_zeros() > 2 => {
-         Some(if insn & RETURNS == 0 {
-            Unnamed::Jump
-         } else {
-            Unnamed::Call
-         })
-      },
       _ => None,
    }
 }
@@ -123,7 +113,6 @@ pub(crate) const fn jumps_away(step: &Step) -> bool {
    matches!(unnamed(step), Some(Unnamed::Jump))
 }
 
-#[cfg(desktop_locators)]
 pub(crate) fn probes_stack(isa: Isa, steps: &[Step], index: usize) -> bool {
    let size = match isa {
       Isa::Aarch64 => 15,
@@ -135,11 +124,6 @@ pub(crate) fn probes_stack(isa: Isa, steps: &[Step], index: usize) -> bool {
    number.is_some_and(|(reg, _)| reg == size)
 }
 
-#[cfg(not(desktop_locators))]
-pub(crate) const fn probes_stack(_: Isa, _: &[Step], _: usize) -> bool {
-   false
-}
-
 fn clobbered(isa: Isa, steps: &[Step], index: usize) -> u32 {
    if calls(&steps[index]) && !probes_stack(isa, steps, index) {
       isa.caller_saved()
@@ -148,7 +132,7 @@ fn clobbered(isa: Isa, steps: &[Step], index: usize) -> u32 {
    }
 }
 
-pub fn walk(isa: Isa, steps: &[Step], visit: impl FnMut(usize, &Step, &Regs)) {
+pub fn walk(isa: Isa, steps: &[Step], visit: impl FnMut(usize, &Step, &HeldRegs)) {
    walk_given(isa, steps, &[], visit);
 }
 
@@ -156,12 +140,12 @@ pub fn walk_given(
    isa: Isa,
    steps: &[Step],
    given: &[(Reg, isize)],
-   mut visit: impl FnMut(usize, &Step, &Regs),
+   mut visit: impl FnMut(usize, &Step, &HeldRegs),
 ) {
    let mut state = State::default();
    state.regs[usize::from(isa.sp())] = Val::Stack(0);
-   for &(reg, offset) in given {
-      state.regs[usize::from(reg)] = Val::from_given(offset);
+   for &(reg, disp) in given {
+      state.regs[usize::from(reg)] = Val::from_given(disp);
    }
    for (index, step) in steps.iter().enumerate() {
       state.arrive(step.at);
@@ -172,9 +156,9 @@ pub fn walk_given(
 
 #[derive(Default)]
 struct State {
-   regs:     Regs,
+   regs:     HeldRegs,
    ended:    bool,
-   arriving: HashMap<usize, Regs>,
+   arriving: HashMap<usize, HeldRegs>,
 }
 
 impl State {
@@ -204,20 +188,20 @@ impl State {
          Op::Move { dst, src } => set(dst, of(src)),
          Op::Imm { reg, value } => set(reg, Val::Imm(value)),
          Op::Addr { reg, target } => set(reg, Val::Addr(target)),
-         Op::Offset { reg, base, offset } => set(reg, of(base).offset(offset)),
-         Op::LoadIndexed { reg, .. } => set(reg, Val::Unknown),
+         Op::Offset { reg, base, disp } => set(reg, of(base).offset(disp)),
+         Op::LoadAt { reg, .. } => set(reg, Val::Unknown),
          _ => {
             for (reg, from) in step.op.loads() {
-               set(reg, of(from.base).read_at(from.offset));
+               set(reg, of(from.base).read_at(from.disp));
             }
          },
       }
-      if let Op::Branch(target) | Op::Jump(target) = step.op {
+      if let Op::Fork(target) | Op::Jump(target) = step.op {
          self.leave(target);
       }
       self.ended = matches!(step.op, Op::Jump(_) | Op::Ret) || jumps_away(step);
       self.forget(clobbered);
-      if let Some((reg, by)) = step.writeback {
+      if let Some((reg, by)) = step.moved_base {
          self.regs[usize::from(reg)] = of(reg).offset(by);
       }
    }
@@ -231,7 +215,7 @@ impl State {
    }
 }
 
-fn meet(into: &mut Regs, other: &Regs) {
+fn meet(into: &mut HeldRegs, other: &HeldRegs) {
    for (val, other) in into.iter_mut().zip(other) {
       if val != other {
          *val = Val::Unknown;
@@ -256,14 +240,14 @@ pub fn follow(
       let loaded = step
          .op
          .loads()
-         .find(|(_, from)| from.size == 8 && spills.contains(&(from.base, from.offset)));
+         .find(|(_, from)| from.size == 8 && spills.contains(&(from.base, from.disp)));
       let copy = match step.op {
          Op::Move { dst, src } if copies.has(src) => Some(dst),
          _ => loaded.map(|(reg, _)| reg),
       };
       copies.forget(step.writes | clobbered(isa, steps, index));
       spills.retain(|&(base, _)| !step.sets(base));
-      spills.extend(spilled.map(|(_, into)| (into.base, into.offset)));
+      spills.extend(spilled.map(|(_, into)| (into.base, into.disp)));
       if let Some(reg) = copy {
          copies.add(reg);
       }

@@ -40,7 +40,9 @@ impl Swap {
 
 fn domain_in(typed: &str) -> Option<String> {
    let lower = typed.trim().to_ascii_lowercase();
-   let address = lower.split_once("://").map_or(lower.as_str(), |(_, address)| address);
+   let address = lower
+      .split_once("://")
+      .map_or(lower.as_str(), |(_, address)| address);
    let domain = address.split('/').next()?;
    let labels_are_fine = domain.split('.').all(|label| {
       !label.is_empty()
@@ -73,15 +75,27 @@ fn own_rules(typed: &str) -> impl Iterator<Item = Swap> {
 pub fn from_options(options: &Options) -> Vec<Swap> {
    let mut swaps = own_rules(&options.custom_rules).collect::<Vec<_>>();
    if options.twitter {
-      let to = mirror(&options.custom_twitter_domain, options.twitter_domain.as_str(), "fixupx.com");
+      let to = mirror(
+         &options.custom_twitter_domain,
+         options.twitter_domain.name(),
+         "fixupx.com",
+      );
       swaps.extend(TWITTER.map(|from| Swap::new(from, &to)));
    }
    if options.instagram {
-      let to = mirror(&options.custom_instagram_domain, options.instagram_domain.as_str(), "kkinstagram.com");
+      let to = mirror(
+         &options.custom_instagram_domain,
+         options.instagram_domain.name(),
+         "kkinstagram.com",
+      );
       swaps.extend(INSTAGRAM.map(|from| Swap::new(from, &to)));
    }
    if options.tiktok {
-      let to = mirror(&options.custom_tiktok_domain, options.tiktok_domain.as_str(), "tnktok.com");
+      let to = mirror(
+         &options.custom_tiktok_domain,
+         options.tiktok_domain.name(),
+         "tnktok.com",
+      );
       swaps.extend(TIKTOK.map(|from| {
          Swap {
             kept: &TIKTOK_SHORT_LINKS,

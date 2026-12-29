@@ -1,19 +1,17 @@
-use crate::velacord::plugin::{
-   discord::get,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::{
+use velacord_sdk::{
+   Tree,
+   app,
+   past::{
+      self,
       Cell,
-      sql,
    },
+   rest,
 };
 
 const SERVERS: &str = "SELECT k, coalesce(json_extract(CAST(v AS TEXT), '$.properties.name'), \
                        json_extract(CAST(v AS TEXT), '$.name')) FROM guilds";
-const CHANNEL: &str = "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1";
+const CHANNEL: &str =
+   "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1";
 
 fn text_in(cell: Option<&Cell>) -> Option<String> {
    match cell? {
@@ -23,21 +21,23 @@ fn text_in(cell: Option<&Cell>) -> Option<String> {
 }
 
 async fn rows(query: &str, parameters: Vec<String>) -> Vec<Vec<Cell>> {
-   match sql(query.to_owned(), parameters).await {
+   match past::ask(query.to_owned(), parameters).await {
       Ok(found) => found.rows,
       Err(err) => {
-         write(Level::Info, &format!("keyword-notify: Discord's saved names could not be read: {err}"));
+         app::note(&format!(
+            "keyword-notify: Discord's saved names could not be read: {err}"
+         ));
          Vec::new()
       },
    }
 }
 
-pub fn name_of_server(server: &Value) -> Option<String> {
+pub fn name_of_server(server: &Tree) -> Option<String> {
    server
-      .get("properties")
-      .and_then(|properties| properties.get("name"))
-      .or_else(|| server.get("name"))?
-      .text()
+      .at("properties")
+      .and_then(|properties| properties.at("name"))
+      .or_else(|| server.at("name"))?
+      .as_text()
       .filter(|name| !name.is_empty())
 }
 
@@ -52,15 +52,21 @@ pub async fn saved_servers() -> Vec<(u64, String)> {
       .collect()
 }
 
-async fn asked(path: String) -> Option<Value> {
-   match get(path).await {
-      Ok(response) if response.status == 200 => Value::parse(&response.body),
+async fn asked(path: String) -> Option<Tree> {
+   match rest::get(path).await {
+      Ok(response) if response.status == 200 => response.body.tree(),
       Ok(response) => {
-         write(Level::Info, &format!("keyword-notify: a name was not found: status {}", response.status));
+         app::note(&format!(
+            "keyword-notify: a name was not found: status {}",
+            response.status
+         ));
          None
       },
       Err(err) => {
-         write(Level::Info, &format!("keyword-notify: a name was not found: {}", err.name()));
+         app::note(&format!(
+            "keyword-notify: a name was not found: {}",
+            err.name()
+         ));
          None
       },
    }
@@ -75,8 +81,5 @@ pub async fn channel_name(channel: u64) -> Option<String> {
    if let Some(name) = saved.first().and_then(|row| text_in(row.first())) {
       return Some(name);
    }
-   asked(format!("/channels/{channel}"))
-      .await?
-      .get("name")?
-      .text()
+   asked(format!("/channels/{channel}")).await?.text("name")
 }

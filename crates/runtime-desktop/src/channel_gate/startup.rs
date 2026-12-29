@@ -16,8 +16,8 @@ use crate::{
    config,
    discord_pins::{
       self,
-      Pin,
-      Pins,
+      BuildList,
+      PinnedBuild,
       parts,
    },
    discord_version,
@@ -25,7 +25,7 @@ use crate::{
    notices::{
       self,
       Notice,
-      NoticeAction,
+      NoticeButton,
    },
    settings,
 };
@@ -33,7 +33,7 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Startup {
    Current,
-   Older(Pin),
+   Older(PinnedBuild),
    Untested {
       installed: String,
       pin:       String,
@@ -41,7 +41,7 @@ enum Startup {
 }
 
 impl Startup {
-   fn of(installed: Option<&str>, pins: &Pins) -> Self {
+   fn of(installed: Option<&str>, pins: &BuildList) -> Self {
       let known = pins.pin.as_ref().zip(installed);
       let known = known.and_then(|(pin, installed)| Some((pin, installed, parts(&pin.version)?)));
       let Some((pin, installed, needed)) = known else {
@@ -111,7 +111,7 @@ enum Help {
 }
 
 impl Help {
-   fn with(pin: &Pin) -> Self {
+   fn with(pin: &PinnedBuild) -> Self {
       match builds::updater() {
          Updater::Velacord if builds::is_staged(&pin.version) => Self::Restart,
          Updater::Velacord => Self::Download,
@@ -120,12 +120,12 @@ impl Help {
    }
 }
 
-fn sticky(title: &str, body: &str, actions: Vec<NoticeAction>) -> Notice {
+fn sticky(title: &str, body: &str, actions: Vec<NoticeButton>) -> Notice {
    const YELLOW: u32 = 0xFFF0_B232;
 
    Notice {
       accent: Some(YELLOW),
-      duration: None,
+      stays_for: None,
       actions,
       ..Notice::plain("Velacord", title, Some(body))
    }
@@ -142,14 +142,14 @@ fn show(notice: Notice) {
    }
 }
 
-fn too_old(pin: &Pin, installed: &str, help: Help) -> Notice {
+fn too_old(pin: &PinnedBuild, installed: &str, help: Help) -> Notice {
    let version = &pin.version;
    let mut title = format!("Velacord Prerelease needs Discord {version}");
    let (body, action) = match help {
       Help::Restart => {
          (
             "It's downloaded. Restart Discord to install it, or switch back to Stable.".into(),
-            Some(NoticeAction::new("Restart", true, install_discord)),
+            Some(NoticeButton::new("Restart", true, install_discord)),
          )
       },
       Help::Download => {
@@ -161,7 +161,7 @@ fn too_old(pin: &Pin, installed: &str, help: Help) -> Notice {
                "Discord {installed} is installed, and this prerelease is tested with {version}. \
                 Download it, or switch back to Stable."
             ),
-            Some(NoticeAction::new("Download", true, download)),
+            Some(NoticeButton::new("Download", true, download)),
          )
       },
       Help::Other(updater) => {
@@ -172,7 +172,7 @@ fn too_old(pin: &Pin, installed: &str, help: Help) -> Notice {
          )
       },
    };
-   let back = NoticeAction::new("Switch to Stable", false, switch_to_stable);
+   let back = NoticeButton::new("Switch to Stable", false, switch_to_stable);
    sticky(&title, &body, action.into_iter().chain([back]).collect())
 }
 
@@ -193,26 +193,26 @@ fn untested(installed: &str, pin: &str, failed: usize) -> Notice {
 
 #[cfg(any(windows, target_os = "linux"))]
 mod own {
-   use super::Pin;
+   use super::PinnedBuild;
    pub use crate::discord_update::restart as install_discord;
    use crate::{
       discord_prompt,
       discord_update::{
          self,
-         Distro,
+         DiscordRelease,
       },
    };
 
-   pub fn download_quietly(pin: Pin) {
-      discord_prompt::fetch(Distro::pinned(pin, None));
+   pub fn download_quietly(pin: PinnedBuild) {
+      discord_prompt::fetch(DiscordRelease::pinned(pin, None));
    }
 
-   pub fn download(pin: Pin) {
+   pub fn download(pin: PinnedBuild) {
       let is_free = !discord_update::busy();
       if is_free {
          discord_prompt::follow();
       }
-      if !is_free || !discord_update::download_distro(Distro::pinned(pin, None)) {
+      if !is_free || !discord_update::download_release(DiscordRelease::pinned(pin, None)) {
          phoenix_ui_desktop::toast("A Discord download is already running.");
       }
    }
@@ -220,11 +220,11 @@ mod own {
 
 #[cfg(target_os = "macos")]
 mod own {
-   use super::Pin;
+   use super::PinnedBuild;
 
    pub const fn install_discord() {}
-   pub fn download_quietly(_: Pin) {}
-   pub fn download(_: Pin) {}
+   pub fn download_quietly(_: PinnedBuild) {}
+   pub fn download(_: PinnedBuild) {}
 }
 
 use own::{
@@ -250,7 +250,7 @@ fn switch(channel: Channel) {
    Turn::begin(Gate::Idle);
    settings::refresh();
    let name = channel.label();
-   let restart = NoticeAction::new("Restart", true, crate::restart_after_update);
+   let restart = NoticeButton::new("Restart", true, crate::restart_after_update);
    show(Notice {
       accent: None,
       ..sticky(
@@ -287,7 +287,10 @@ mod tests {
       assert_eq!(on(Some(OLD)), Startup::Older(pins.pin.clone().unwrap()));
       assert_eq!(on(Some(NEWER)), untested(NEWER));
       assert_eq!(on(Some("2.0.x")), untested("2.0.x"));
-      assert_eq!(Startup::of(Some(OLD), &Pins::default()), Startup::Current);
+      assert_eq!(
+         Startup::of(Some(OLD), &BuildList::default()),
+         Startup::Current
+      );
    }
 
    #[test]
@@ -295,7 +298,7 @@ mod tests {
       let pin = pins(NEW).pin.unwrap();
       let offered = |help| {
          let notice = too_old(&pin, OLD, help);
-         assert!(notice.duration.is_none() && notice.accent.is_some());
+         assert!(notice.stays_for.is_none() && notice.accent.is_some());
          let actions = notice.actions.iter().map(|action| action.label.clone());
          (notice.title, actions.collect::<Vec<_>>())
       };

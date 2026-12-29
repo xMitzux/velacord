@@ -1,6 +1,9 @@
+use velacord_sdk::{
+   ToJson as _,
+   build,
+};
 mod cache;
 mod clock;
-mod kit;
 mod opts;
 mod page;
 mod voice;
@@ -16,47 +19,31 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   ui_handler::Event,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      register,
+      Form,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
-   navigation::open_channel,
-   settings::{
-      Value as SettingValue,
-      define,
-   },
-   storage,
-   types::Place,
-   ui::{
-      ButtonStyle,
-      Choice,
+   options,
+   screen,
+   store,
+   travel,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      choose,
-      copy,
-      toast,
+      Touch,
    },
 };
 
@@ -91,7 +78,7 @@ struct Stream {
 
 #[derive(Default)]
 struct State {
-   hooks:    Vec<Subscription>,
+   hooks:    Vec<Listener>,
    command:  Option<Command>,
    friends:  HashSet<u64>,
    everyone: bool,
@@ -109,9 +96,7 @@ thread_local! {
 fn with_streams<R>(work: impl FnOnce(&mut Vec<Stream>) -> R) -> R {
    STREAMS.with_borrow_mut(|streams| {
       let list = streams.get_or_insert_with(|| {
-         let mut saved = storage::get(KEY)
-            .and_then(|text| Vec::<Stream>::parse(&text))
-            .unwrap_or_default();
+         let mut saved = store::load::<Vec<Stream>>(KEY).unwrap_or_default();
          for stream in &mut saved {
             if stream.end == 0 {
                stream.end = stream.start;
@@ -125,7 +110,7 @@ fn with_streams<R>(work: impl FnOnce(&mut Vec<Stream>) -> R) -> R {
 
 fn save_soon() {
    if !SAVING.replace(true) {
-      defer(HOOK_SAVE, 0);
+      app::later(HOOK_SAVE, 0);
    }
 }
 
@@ -143,15 +128,15 @@ fn save_now() {
       }
       streams.to_json()
    });
-   if let Err(err) = storage::set(KEY, &json) {
-      write(Level::Warn, &format!("saving stream history: {}", err.name()));
-      toast("Couldn't save the stream history");
+   if let Err(err) = store::write(KEY, &json) {
+      app::warn(&format!("saving stream history: {}", err.name()));
+      screen::toast("Couldn't save the stream history");
    }
 }
 
 fn followed(user: u64) -> bool {
    STATE.with_borrow(|state| {
-      if Some(user) == current_user() {
+      if Some(user) == app::me() {
          return state.mine;
       }
       state.everyone || state.friends.contains(&user)
@@ -173,7 +158,7 @@ fn close(user: u64, at: u64) {
 async fn begin(user: u64, voice: voice::Voice, late: bool) {
    let name = cache::user_name(user).await;
    let place = cache::place_label(voice.channel, voice.guild).await;
-   let at = now();
+   let at = app::clock();
    let index = with_streams(|streams| {
       streams.push(Stream {
          user,
@@ -193,7 +178,7 @@ async fn begin(user: u64, voice: voice::Voice, late: bool) {
 
 async fn on_change(change: voice::Change) {
    if change.stopped_stream() {
-      close(change.user, now());
+      close(change.user, app::clock());
    }
    if change.started_stream()
       && let Some(after) = change.after
@@ -204,14 +189,18 @@ async fn on_change(change: voice::Change) {
 }
 
 fn length(stream: &Stream) -> String {
-   let end = if stream.end == 0 { now() } else { stream.end };
+   let end = if stream.end == 0 {
+      app::clock()
+   } else {
+      stream.end
+   };
    clock::span(end.saturating_sub(stream.start))
 }
 
 fn build() -> Option<Node> {
-   let column = kit::column(0, Space::Md)?;
+   let column = build::column(0, Gap::Medium)?;
    let streams = with_streams(|streams| streams.clone());
-   let at = now();
+   let at = app::clock();
    let week = streams
       .iter()
       .filter(|stream| at.saturating_sub(stream.start) < WEEK_MS)
@@ -223,54 +212,112 @@ fn build() -> Option<Node> {
       *per_person.entry(stream.name.clone()).or_default() += end.saturating_sub(stream.start);
    }
    let top = per_person.into_iter().max_by_key(|(_, ms)| *ms);
-   let tiles = kit::row(0, Space::Sm)?;
-   kit::add(&tiles, kit::stat("Live now", &live.to_string(), None, Some(RED)));
-   kit::add(&tiles, kit::stat("Streams in 7 days", &week.len().to_string(), None, Some(VIOLET)));
-   match top {
-      Some((name, ms)) => kit::add(
-         &tiles,
-         kit::stat("Streamed the most", &name, Some(&format!("{} in 7 days", clock::span(ms))), Some(BLUE)),
+   let tiles = build::row(0, Gap::Small)?;
+   build::add(
+      &tiles,
+      build::stat("Live now", &live.to_string(), None, Some(RED)),
+   );
+   build::add(
+      &tiles,
+      build::stat(
+         "Streams in 7 days",
+         &week.len().to_string(),
+         None,
+         Some(VIOLET),
       ),
-      None => kit::add(&tiles, kit::stat("Streamed the most", "\u{2014}", None, Some(BLUE))),
+   );
+   match top {
+      Some((name, ms)) => {
+         build::add(
+            &tiles,
+            build::stat(
+               "Streamed the most",
+               &name,
+               Some(&format!("{} in 7 days", clock::span(ms))),
+               Some(BLUE),
+            ),
+         )
+      },
+      None => {
+         build::add(
+            &tiles,
+            build::stat("Streamed the most", "\u{2014}", None, Some(BLUE)),
+         )
+      },
    }
-   column.insert(&tiles, None);
+   column.put(&tiles, None);
    if streams.is_empty() {
-      kit::add(
+      build::add(
          &column,
-         kit::text(
+         build::text(
             "No streams seen yet. Streams by your friends show up here while your Discord is open.",
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
    }
    let mut shown = Vec::new();
    for (index, stream) in (0u32..).zip(streams.iter().rev().take(SHOWN)) {
       let running = stream.end == 0;
-      let card = kit::card(Some(&stream.name), Some(if running { RED } else { VIOLET }))?;
+      let card = build::card(Some(&stream.name), Some(if running { RED } else { VIOLET }))?;
       let when = if running {
-         format!("Live now for {} \u{b7} since {}", length(stream), clock::time(stream.start))
+         format!(
+            "Live now for {} \u{b7} since {}",
+            length(stream),
+            clock::time(stream.start)
+         )
       } else if clock::day(stream.start) == clock::day(stream.end) {
-         format!("{}\u{2013}{} \u{b7} {}", clock::stamp(stream.start), clock::time(stream.end), length(stream))
+         format!(
+            "{}\u{2013}{} \u{b7} {}",
+            clock::stamp(stream.start),
+            clock::time(stream.end),
+            length(stream)
+         )
       } else {
-         format!("{} until {} \u{b7} {}", clock::stamp(stream.start), clock::stamp(stream.end), length(stream))
+         format!(
+            "{} until {} \u{b7} {}",
+            clock::stamp(stream.start),
+            clock::stamp(stream.end),
+            length(stream)
+         )
       };
-      kit::add(&card, kit::text(&format!("In {}", stream.place), TextStyle::Body));
-      kit::add(&card, kit::text(&when, TextStyle::Muted));
+      build::add(
+         &card,
+         build::text(&format!("In {}", stream.place), Lettering::Normal),
+      );
+      build::add(&card, build::text(&when, Lettering::Quiet));
       if stream.late {
-         kit::add(&card, kit::text("Was already live when first seen, so it started earlier", TextStyle::Muted));
+         build::add(
+            &card,
+            build::text(
+               "Was already live when first seen, so it started earlier",
+               Lettering::Quiet,
+            ),
+         );
       }
-      kit::add(&card, kit::button(ROWS + index, "Open the channel", ButtonStyle::Ghost));
-      column.insert(&card, None);
+      build::add(
+         &card,
+         build::button(ROWS + index, "Open the channel", ButtonLook::Bare),
+      );
+      column.put(&card, None);
       shown.push((stream.channel, stream.guild));
    }
    STATE.with_borrow_mut(|state| state.shown = shown);
-   let footer = kit::row(0, Space::Sm)?;
-   kit::add(&footer, kit::button(EXPORT, "Copy as JSON", ButtonStyle::Secondary));
-   kit::add(&footer, kit::button(WIPE, "Delete the stream history", ButtonStyle::Danger));
-   column.insert(&footer, None);
-   kit::add(
+   let footer = build::row(0, Gap::Small)?;
+   build::add(
+      &footer,
+      build::button(EXPORT, "Copy as JSON", ButtonLook::Second),
+   );
+   build::add(
+      &footer,
+      build::button(WIPE, "Delete the stream history", ButtonLook::Danger),
+   );
+   column.put(&footer, None);
+   build::add(
       &column,
-      kit::text("Only streams seen while your Discord is open. Keeps the last 300.", TextStyle::Muted),
+      build::text(
+         "Only streams seen while your Discord is open. Keeps the last 300.",
+         Lettering::Quiet,
+      ),
    );
    Some(column)
 }
@@ -282,31 +329,20 @@ fn open() {
 }
 
 async fn wipe() {
-   let picked = choose(
+   let picked = screen::ask(
       Some("Delete the stream history?".to_owned()),
       Some("This deletes every stream saved so far.".to_owned()),
-      vec![
-         Choice {
-            label:  "Delete".to_owned(),
-            icon:   None,
-            danger: true,
-         },
-         Choice {
-            label:  "Cancel".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-      ],
+      screen::risky_or_cancel("Delete"),
    )
    .await;
    if picked != Some(0) {
-      toast("Nothing was deleted");
+      screen::toast("Nothing was deleted");
       return;
    }
    with_streams(Vec::clear);
    STATE.with_borrow_mut(|state| state.open.clear());
    save_now();
-   toast("Stream history deleted");
+   screen::toast("Stream history deleted");
    page::fill(build());
 }
 
@@ -320,7 +356,6 @@ fn load_options() {
 struct StreamHistory;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, navigation],
    description: "Keeps a history of who went live in voice, where, when and for how long, so you can see what you missed with /streams",
    warning: "Saves who streamed, where and when on this PC",
    version: "1.0.2",
@@ -328,42 +363,57 @@ struct StreamHistory;
    enabled: false,
 )]
 impl Plugin for StreamHistory {
-   async fn init() -> Result<(), String> {
-      define(&[
+   async fn start() -> Result<(), String> {
+      options::show(&[
          opts::switch(
             "everyone",
             "Everyone, not only friends",
             "Also save streams by people in your servers who are not your friends",
             false,
          ),
-         opts::switch("mine", "My own streams", "Also save the streams you start", false),
-         opts::button("open", "Open the stream history", "Shows who went live and for how long"),
-         opts::button("wipe", "Delete the stream history", "Deletes every stream saved so far"),
+         opts::switch(
+            "mine",
+            "My own streams",
+            "Also save the streams you start",
+            false,
+         ),
+         opts::button(
+            "open",
+            "Open the stream history",
+            "Shows who went live and for how long",
+         ),
+         opts::button(
+            "wipe",
+            "Delete the stream history",
+            "Deletes every stream saved so far",
+         ),
       ]);
       load_options();
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for event in voice::EVENTS {
-         match subscribe(HOOK_VOICE, event, all) {
+         match events::listen(HOOK_VOICE, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("{event} is not followed: {err:?}")),
+            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
          }
       }
       if hooks.is_empty() {
          return Err("This Discord version doesn't share voice updates with plugins".to_owned());
       }
       for event in ["RELATIONSHIP_ADD", "RELATIONSHIP_REMOVE"] {
-         if let Ok(hook) = subscribe(HOOK_FRIENDS, event, all) {
+         if let Ok(hook) = events::listen(HOOK_FRIENDS, event, all) {
             hooks.push(hook);
          }
       }
-      let command = register(COMMAND, "streams", "See who went live and for how long", None)
-         .inspect_err(|err| write(Level::Info, &format!("no /streams: {err:?}")))
-         .ok();
+      let command = commands::add(
+         COMMAND,
+         "streams",
+         "See who went live and for how long",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("no /streams: {err:?}")))
+      .ok();
       let friends = cache::friends().await.unwrap_or_default();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
@@ -373,14 +423,14 @@ impl Plugin for StreamHistory {
       Ok(())
    }
 
-   async fn gateway_event(tag: u32, payload: &Payload) {
+   async fn heard(tag: u32, payload: &Heard) {
       if tag == HOOK_FRIENDS {
          if let Some(friends) = cache::friends().await {
             STATE.with_borrow_mut(|state| state.friends = friends);
          }
          return;
       }
-      for change in voice::net(voice::handle(&payload.event(), &payload.json())) {
+      for change in voice::net(voice::handle(&payload.name.clone(), payload)) {
          on_change(change).await;
       }
       if page::is_open() {
@@ -388,24 +438,24 @@ impl Plugin for StreamHistory {
       }
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag == HOOK_SAVE {
-         sleep(SAVE_DELAY_MS).await;
+         app::sleep(SAVE_DELAY_MS).await;
          SAVING.set(false);
          save_now();
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open();
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn setting_changed(_key: String, _value: SettingValue) {
+   async fn changed(_key: String, _value: options::Value) {
       load_options();
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       match key.as_str() {
          "open" => open(),
          "wipe" => wipe().await,
@@ -413,20 +463,20 @@ impl Plugin for StreamHistory {
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => page::close(),
-         (WIPE, Event::Press) => wipe().await,
-         (EXPORT, Event::Press) => {
-            copy(&with_streams(|streams| streams.to_json()));
-            toast("Copied the stream history as JSON");
+         (PAGE_ROOT, Touch::Closed) => page::close(),
+         (WIPE, Touch::Pressed) => wipe().await,
+         (EXPORT, Touch::Pressed) => {
+            screen::copy(&with_streams(|streams| streams.to_json()));
+            screen::toast("Copied the stream history as JSON");
          },
-         (tag, Event::Press) if tag >= ROWS => {
+         (tag, Touch::Pressed) if tag >= ROWS => {
             let picked = STATE.with_borrow(|state| state.shown.get((tag - ROWS) as usize).copied());
             if let Some((channel, guild)) = picked
-               && open_channel(guild, channel).is_err()
+               && travel::to_channel(guild, channel).is_err()
             {
-               toast("Couldn't open that channel");
+               screen::toast("Couldn't open that channel");
             }
          },
          _ => {},

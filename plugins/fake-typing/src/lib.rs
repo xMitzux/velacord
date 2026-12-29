@@ -1,27 +1,54 @@
 use std::{
-   cell::{Cell, RefCell},
+   cell::{
+      Cell,
+      RefCell,
+   },
    collections::BTreeSet,
 };
 
-use exports::velacord::plugin::ui_handler::Event as UiEvent;
-use velacord::plugin::{
-   discord::get as discord_get,
-   discord_write::{Write, WriteMethod, send},
-   host::{defer, sleep},
-   json::Value as Json,
-   log::{Level, write},
-   settings::{
-      Choice as SettingChoice, IdKind, IdList, Kind, Select, Spec, SwitchSpec, Value, define,
-      define_id_lists, get,
+use velacord_sdk::{
+   Icon,
+   Spot,
+   app,
+   options::{
+      self,
+      Choice,
+      Control,
+      IdKind,
+      IdRow,
+      OptionRow,
+      Switch,
+      Value,
    },
-   types::{Icon, Place},
-   ui::{
-      Align, Badge, Button, ButtonStyle, Component, Dialog, DialogSize, Input, InputStyle,
-      Mounted, Node, Select as UiSelect, SelectEntry, Shortcut, Space, Stack, Text, TextStyle,
-      add_shortcut, current_place, mount, open_dialog, toast,
+   rest::{
+      self,
+      Method,
+   },
+   screen::{
+      self,
+      Dialog,
+      DialogSize,
+      Keys,
+      Shown,
+      Slot,
+   },
+   view::{
+      self,
+      Align,
+      Badge,
+      Button,
+      ButtonLook,
+      Gap,
+      Input,
+      InputLook,
+      Lettering,
+      Node,
+      Offer,
+      Part,
+      Stack,
+      Words,
    },
 };
-use velacord_sdk::Slot;
 
 const MODE: &str = "mode";
 const CHANNEL_IDS: &str = "channelIds";
@@ -62,23 +89,23 @@ enum Mode {
 }
 
 struct ComposerButton {
-   node: Node,
-   _mounted: Mounted,
+   node:     Node,
+   _mounted: Shown,
 }
 
 struct Menu {
-   _mounted: Mounted,
-   pill: Node,
-   confirm: Node,
+   _mounted:   Shown,
+   pill:       Node,
+   confirm:    Node,
    ids_holder: Node,
-   ids: Option<Node>,
+   ids:        Option<Node>,
 }
 
 thread_local! {
    static ROUND: Cell<u64> = const { Cell::new(0) };
    static RUNNING: Cell<bool> = const { Cell::new(false) };
    static BUTTON: RefCell<Option<ComposerButton>> = const { RefCell::new(None) };
-   static KEYS: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+   static KEYS: RefCell<Option<Shown>> = const { RefCell::new(None) };
    static COUNT: Cell<usize> = const { Cell::new(0) };
    static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
    static PICKED_MODE: Cell<Option<Mode>> = const { Cell::new(None) };
@@ -86,67 +113,67 @@ thread_local! {
    static PICKED_INTERVAL: Cell<Option<f64>> = const { Cell::new(None) };
 }
 
-fn switch(key: &str, title: &str, description: &str, default: bool) -> Spec {
-   Spec {
-      key: key.to_owned(),
-      title: title.to_owned(),
-      description: Some(description.to_owned()),
-      kind: Kind::Switch(SwitchSpec {
-         default,
+fn switch(key: &str, title: &str, description: &str, default: bool) -> OptionRow {
+   OptionRow {
+      key:     key.to_owned(),
+      title:   title.to_owned(),
+      about:   Some(description.to_owned()),
+      control: Control::Switch(Switch {
+         on:    default,
          holds: None,
       }),
    }
 }
 
-fn option(value: &str, label: &str) -> SettingChoice {
-   SettingChoice {
+fn option(value: &str, label: &str) -> options::Offer {
+   options::Offer {
       value: value.to_owned(),
       label: label.to_owned(),
    }
 }
 
 fn define_settings() {
-   define(&[
-      Spec {
-         key: MODE.to_owned(),
-         title: "Mode".to_owned(),
-         description: Some("Which channels to spam typing in".to_owned()),
-         kind: Kind::Select(Select {
-            options: vec![
+   options::show(&[
+      OptionRow {
+         key:     MODE.to_owned(),
+         title:   "Mode".to_owned(),
+         about:   Some("Which channels to spam typing in".to_owned()),
+         control: Control::Choice(Choice {
+            offers: vec![
                option("current", "Current channel (whatever you're viewing)"),
                option("manual", "Custom list (paste channel IDs below)"),
                option("dms", "All open DMs (chaos mode)"),
             ],
-            default: "current".to_owned(),
+            usual:  "current".to_owned(),
          }),
       },
-      Spec {
-         key: CHANNEL_IDS.to_owned(),
-         title: "Channel IDs".to_owned(),
-         description: Some(
+      OptionRow {
+         key:     CHANNEL_IDS.to_owned(),
+         title:   "Channel IDs".to_owned(),
+         about:   Some(
             "Custom mode: comma- or newline-separated channel IDs to spam typing in".to_owned(),
          ),
-         kind: Kind::Text(String::new()),
+         control: Control::Line(String::new()),
       },
-      Spec {
-         key: INTERVAL.to_owned(),
-         title: "Interval seconds".to_owned(),
-         description: Some(
+      OptionRow {
+         key:     INTERVAL.to_owned(),
+         title:   "Interval seconds".to_owned(),
+         about:   Some(
             "How often to refresh typing (seconds). Discord's typing lasts ~10s, so 8 is a safe \
              default. Below 5 risks rate limits."
                .to_owned(),
          ),
-         kind: Kind::Number(8.0),
+         control: Control::Number(8.0),
       },
-      Spec {
-         key: SHORTCUT.to_owned(),
-         title: "Toggle hotkey".to_owned(),
-         description: Some(
+      OptionRow {
+         key:     SHORTCUT.to_owned(),
+         title:   "Toggle hotkey".to_owned(),
+         about:   Some(
             "Press this key combination anywhere in Discord to turn fake typing on or off, like \
              Ctrl+F11. It needs Ctrl or Alt. Leave empty to turn it off."
                .to_owned(),
          ),
-         kind: Kind::Text(DEFAULT_SHORTCUT.to_owned()),
+         control: Control::Line(DEFAULT_SHORTCUT.to_owned()),
       },
       switch(
          SHOW_BUTTON,
@@ -160,27 +187,27 @@ fn define_settings() {
          "Show a toast notification when toggled on/off",
          true,
       ),
-      Spec {
-         key: OPEN_MENU.to_owned(),
-         title: "Open Fake Typing menu".to_owned(),
-         description: Some("Pick where to type and start it".to_owned()),
-         kind: Kind::Button(None),
+      OptionRow {
+         key:     OPEN_MENU.to_owned(),
+         title:   "Open Fake Typing menu".to_owned(),
+         about:   Some("Pick where to type and start it".to_owned()),
+         control: Control::Button(None),
       },
-      Spec {
-         key: TOGGLE_NOW.to_owned(),
-         title: "Toggle Fake Typing (skip menu)".to_owned(),
-         description: Some("Start or stop fake typing right away".to_owned()),
-         kind: Kind::Button(None),
+      OptionRow {
+         key:     TOGGLE_NOW.to_owned(),
+         title:   "Toggle Fake Typing (skip menu)".to_owned(),
+         about:   Some("Start or stop fake typing right away".to_owned()),
+         control: Control::Button(None),
       },
    ]);
-   define_id_lists(&[IdList {
+   options::show_ids(&[IdRow {
       key:  CHANNEL_IDS.to_owned(),
       kind: IdKind::Channels,
    }]);
 }
 
 fn flag(key: &str, default: bool) -> bool {
-   match get(key) {
+   match options::read(key) {
       Value::Switch(on) => on,
       _ => default,
    }
@@ -198,7 +225,7 @@ fn mode() -> Mode {
    if let Some(picked) = PICKED_MODE.get() {
       return picked;
    }
-   match get(MODE) {
+   match options::read(MODE) {
       Value::Text(text) if text == "manual" => Mode::Manual,
       Value::Text(text) if text == "dms" => Mode::DirectMessages,
       _ => Mode::Current,
@@ -209,7 +236,7 @@ fn interval_seconds() -> f64 {
    if let Some(picked) = PICKED_INTERVAL.get() {
       return picked;
    }
-   match get(INTERVAL) {
+   match options::read(INTERVAL) {
       Value::Number(seconds) if seconds.is_finite() => seconds,
       _ => 8.0,
    }
@@ -228,7 +255,7 @@ fn ids_text() -> String {
    if let Some(picked) = PICKED_IDS.with_borrow(Clone::clone) {
       return picked;
    }
-   match get(CHANNEL_IDS) {
+   match options::read(CHANNEL_IDS) {
       Value::Text(text) => text,
       _ => String::new(),
    }
@@ -247,23 +274,26 @@ fn manual_ids() -> Vec<u64> {
 }
 
 async fn direct_message_ids() -> Result<Vec<u64>, String> {
-   let response = discord_get("/users/@me/channels".to_owned())
+   let response = rest::get("/users/@me/channels".to_owned())
       .await
       .map_err(|err| err.name().to_owned())?;
    if !(200..300).contains(&response.status) {
       return Err(format!("status {}", response.status));
    }
-   let list = Json::parse(&response.body).ok_or_else(|| "unreadable answer".to_owned())?;
+   let list = response
+      .body
+      .tree()
+      .ok_or_else(|| "unreadable answer".to_owned())?;
    Ok(list
       .items()
       .iter()
-      .filter_map(|channel| channel.get("id").and_then(|id| id.unsigned()))
+      .filter_map(|channel| channel.id("id"))
       .collect())
 }
 
 async fn targets() -> Result<Vec<u64>, String> {
    match mode() {
-      Mode::Current => Ok(current_place().channel.into_iter().collect()),
+      Mode::Current => Ok(screen::here().channel.into_iter().collect()),
       Mode::Manual => Ok(manual_ids()),
       Mode::DirectMessages => direct_message_ids().await,
    }
@@ -276,16 +306,13 @@ enum Typing {
 }
 
 async fn send_typing(channel: u64) -> Typing {
-   let request = Write {
-      method: WriteMethod::Post,
-      path: format!("/channels/{channel}/typing"),
-      body: None,
-   };
-   match send(request).await {
+   match rest::send(Method::Post, format!("/channels/{channel}/typing"), None).await {
       Ok(response) if (200..300).contains(&response.status) => Typing::Shown,
       Ok(response) if response.status == 429 => {
-         let wait = Json::parse(&response.body)
-            .and_then(|body| body.get("retry_after")?.number())
+         let wait = response
+            .body
+            .tree()
+            .and_then(|body| body.number("retry_after"))
             .unwrap_or(5.0);
          #[expect(
             clippy::cast_possible_truncation,
@@ -299,18 +326,18 @@ async fn send_typing(channel: u64) -> Typing {
 }
 
 fn shortcut_text() -> String {
-   match get(SHORTCUT) {
+   match options::read(SHORTCUT) {
       Value::Text(text) => text,
       _ => DEFAULT_SHORTCUT.to_owned(),
    }
 }
 
-fn parse_shortcut(text: &str) -> Option<Shortcut> {
-   let mut shortcut = Shortcut {
-      key: String::new(),
-      ctrl: false,
+fn parse_shortcut(text: &str) -> Option<Keys> {
+   let mut shortcut = Keys {
+      key:   String::new(),
+      ctrl:  false,
       shift: false,
-      alt: false,
+      alt:   false,
    };
    for part in text
       .split('+')
@@ -333,24 +360,24 @@ fn bind_shortcut(announce: bool) {
    let text = shortcut_text();
    if text.trim().is_empty() {
       if announce {
-         toast("Fake typing hotkey is off");
+         screen::toast("Fake typing hotkey is off");
       }
       return;
    }
    let Some(shortcut) = parse_shortcut(&text) else {
-      toast("That hotkey does not work. Use Ctrl or Alt plus a key, like Ctrl+F11");
+      screen::toast("That hotkey does not work. Use Ctrl or Alt plus a key, like Ctrl+F11");
       return;
    };
-   match add_shortcut(Hook::Shortcut.into(), &shortcut) {
+   match screen::shortcut(Hook::Shortcut, &shortcut) {
       Ok(held) => {
          KEYS.set(Some(held));
          if announce {
-            toast(&format!("Fake typing hotkey is now {}", text.trim()));
+            screen::toast(&format!("Fake typing hotkey is now {}", text.trim()));
          }
       },
       Err(err) => {
-         write(Level::Info, &format!("no shortcut: {}", err.name()));
-         toast("Could not set that hotkey. Try another key");
+         app::note(&format!("no shortcut: {}", err.name()));
+         screen::toast("Could not set that hotkey. Try another key");
       },
    }
 }
@@ -366,9 +393,9 @@ fn pencil_icon(on: bool) -> String {
    }
 }
 
-fn look(on: bool) -> Component {
-   Component::Button(Button {
-      label: if on {
+fn look(on: bool) -> Part {
+   Part::Button(Button {
+      label:    if on {
          match COUNT.get() {
             0 => "FAKE TYPING".to_owned(),
             count => format!("FAKE TYPING · {count}"),
@@ -376,9 +403,9 @@ fn look(on: bool) -> Component {
       } else {
          "Fake typing: off".to_owned()
       },
-      icon: Some(Icon::Svg(pencil_icon(on))),
-      style: ButtonStyle::Icon,
-      active: on,
+      icon:     Some(Icon::Drawn(pencil_icon(on))),
+      look:     ButtonLook::Symbol,
+      active:   on,
       disabled: false,
    })
 }
@@ -386,7 +413,7 @@ fn look(on: bool) -> Component {
 fn redraw() {
    BUTTON.with_borrow(|button| {
       if let Some(button) = button {
-         let _ = button.node.update(&look(RUNNING.get()));
+         let _ = button.node.change(&look(RUNNING.get()));
       }
    });
 }
@@ -399,8 +426,8 @@ fn show_button(on: bool) {
    if BUTTON.with_borrow(Option::is_some) {
       return;
    }
-   let made = Node::create(Hook::Button.into(), &look(RUNNING.get()))
-      .and_then(|node| Ok((mount(Slot::ComposerActions.name(), &node)?, node)));
+   let made = Node::new(Hook::Button.into(), &look(RUNNING.get()))
+      .and_then(|node| Ok((screen::place(Slot::ComposerActions, &node)?, node)));
    match made {
       Ok((mounted, node)) => {
          BUTTON.set(Some(ComposerButton {
@@ -408,19 +435,23 @@ fn show_button(on: bool) {
             _mounted: mounted,
          }));
       },
-      Err(err) => write(Level::Info, &format!("no chat bar button: {}", err.name())),
+      Err(err) => app::note(&format!("no chat bar button: {}", err.name())),
    }
 }
 
 async fn my_name() -> String {
-   let Ok(response) = discord_get("/users/@me".to_owned()).await else {
+   let Ok(response) = rest::get("/users/@me".to_owned()).await else {
       return "you".to_owned();
    };
-   Json::parse(&response.body)
+   response
+      .body
+      .tree()
       .and_then(|me| {
-         ["global_name", "username"]
-            .into_iter()
-            .find_map(|key| me.get(key).and_then(|name| name.text()).filter(|name| !name.is_empty()))
+         ["global_name", "username"].into_iter().find_map(|key| {
+            me.field(key)
+               .and_then(|name| name.as_text())
+               .filter(|name| !name.is_empty())
+         })
       })
       .unwrap_or_else(|| "you".to_owned())
 }
@@ -430,14 +461,14 @@ async fn start() {
    let found = match targets().await {
       Ok(found) => found,
       Err(reason) => {
-         write(Level::Warn, &format!("loading DMs: {reason}"));
-         toast("Could not load your direct messages. Try again in a moment");
+         app::warn(&format!("loading DMs: {reason}"));
+         screen::toast("Could not load your direct messages. Try again in a moment");
          return;
       },
    };
    if found.is_empty() {
       if toasts {
-         toast("FakeTyping: no target channels (check mode + list)");
+         screen::toast("FakeTyping: no target channels (check mode + list)");
       }
       return;
    }
@@ -448,13 +479,13 @@ async fn start() {
    redraw();
    refresh_menu();
    if toasts {
-      toast(&format!(
+      screen::toast(&format!(
          "FakeTyping ON: {} is now \"typing\" in {} channel(s)",
          my_name().await,
          found.len()
       ));
    }
-   defer(Hook::Loop.into(), round);
+   app::later(Hook::Loop, round);
 }
 
 fn stop(announce: bool) {
@@ -464,7 +495,7 @@ fn stop(announce: bool) {
    redraw();
    refresh_menu();
    if announce && was_running && flag(SHOW_TOAST, true) {
-      toast("FakeTyping: OFF");
+      screen::toast("FakeTyping: OFF");
    }
 }
 
@@ -478,84 +509,88 @@ async fn toggle() {
 
 fn pill_badge(on: bool) -> Badge {
    Badge {
-      text: if on { "ON" } else { "OFF" }.to_owned(),
+      text:  if on { "ON" } else { "OFF" }.to_owned(),
       color: Some(if on { GREEN } else { GREY }),
    }
 }
 
-fn plain_button(label: &str, style: ButtonStyle) -> Component {
-   Component::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      style,
-      active: false,
+fn plain_button(label: &str, style: ButtonLook) -> Part {
+   Part::Button(Button {
+      label:    label.to_owned(),
+      icon:     None,
+      look:     style,
+      active:   false,
       disabled: false,
    })
 }
 
-fn confirm_look(running: bool) -> Component {
+fn confirm_look(running: bool) -> Part {
    if running {
-      plain_button("Stop", ButtonStyle::Danger)
+      plain_button("Stop", ButtonLook::Danger)
    } else {
-      plain_button("Start typing", ButtonStyle::Primary)
+      plain_button("Start typing", ButtonLook::Main)
    }
 }
 
 fn refresh_menu() {
    MENU.with_borrow(|menu| {
       if let Some(menu) = menu {
-         let _ = menu.pill.update_badge(&pill_badge(RUNNING.get()));
-         let _ = menu.confirm.update(&confirm_look(RUNNING.get()));
+         let _ = menu.pill.change(&Part::Badge(pill_badge(RUNNING.get())));
+         let _ = menu.confirm.change(&confirm_look(RUNNING.get()));
       }
    });
 }
 
-fn stack(tag: u32, vertical: bool, gap: Space) -> Option<Node> {
+fn stack(tag: u32, vertical: bool, gap: Gap) -> Option<Node> {
    let stack = Stack {
       gap,
-      align: if vertical { Align::Stretch } else { Align::Center },
-      wrap: false,
+      align: if vertical {
+         Align::Stretch
+      } else {
+         Align::Middle
+      },
+      wraps: false,
    };
-   Node::create(
+   Node::new(
       tag,
       &if vertical {
-         Component::Column(stack)
+         Part::Column(stack)
       } else {
-         Component::Row(stack)
+         Part::Row(stack)
       },
    )
    .ok()
 }
 
 fn label(text: &str) -> Option<Node> {
-   Node::create(
+   Node::new(
       0,
-      &Component::Text(Text {
-         value: text.to_owned(),
-         style: TextStyle::Label,
-         color: None,
+      &Part::Words(Words {
+         text:      text.to_owned(),
+         lettering: Lettering::Label,
+         color:     None,
       }),
    )
    .ok()
 }
 
 fn input(tag: Hook, initial: &str, placeholder: &str, multiline: bool) -> Option<Node> {
-   Node::create(
+   Node::new(
       tag.into(),
-      &Component::Input(Input {
-         initial: initial.to_owned(),
-         placeholder: placeholder.to_owned(),
-         style: InputStyle::Plain,
-         multiline,
+      &Part::Input(Input {
+         text:       initial.to_owned(),
+         hint:       placeholder.to_owned(),
+         look:       InputLook::Normal,
+         many_lines: multiline,
       }),
    )
    .ok()
 }
 
 fn ids_field() -> Option<Node> {
-   let column = stack(0, true, Space::Xs)?;
+   let column = stack(0, true, Gap::Tiny)?;
    if let Some(text) = label("Channel IDs (comma or newline separated)") {
-      column.insert(&text, None);
+      column.put(&text, None);
    }
    let field = input(
       Hook::MenuIds,
@@ -563,7 +598,7 @@ fn ids_field() -> Option<Node> {
       "123456789012345678\n987654321098765432",
       true,
    )?;
-   column.insert(&field, None);
+   column.put(&field, None);
    Some(column)
 }
 
@@ -576,12 +611,12 @@ fn sync_ids_field() {
       match (&menu.ids, wanted) {
          (None, true) => {
             if let Some(field) = ids_field() {
-               menu.ids_holder.insert(&field, None);
+               menu.ids_holder.put(&field, None);
                menu.ids = Some(field);
             }
          },
          (Some(field), false) => {
-            menu.ids_holder.remove(field);
+            menu.ids_holder.take(field);
             menu.ids = None;
          },
          _ => {},
@@ -592,45 +627,58 @@ fn sync_ids_field() {
 fn open_menu() {
    MENU.set(None);
    let opened = (|| {
-      let root = stack(Hook::MenuRoot.into(), true, Space::Md)?;
-      let top = stack(0, false, Space::Sm)?;
-      let pill = Node::create_badge(0, &pill_badge(RUNNING.get())).ok()?;
-      top.insert(&pill, None);
-      root.insert(&top, None);
+      let root = stack(Hook::MenuRoot.into(), true, Gap::Medium)?;
+      let top = stack(0, false, Gap::Small)?;
+      let pill = Node::new(0, &Part::Badge(pill_badge(RUNNING.get()))).ok()?;
+      top.put(&pill, None);
+      root.put(&top, None);
       if let Some(text) = label("Target") {
-         root.insert(&text, None);
+         root.put(&text, None);
       }
-      if let Ok(radio) = Node::create_radio(Hook::MenuTarget.into(), &UiSelect {
-         entries: TARGETS
-            .iter()
-            .map(|&(value, label)| SelectEntry {
-               value: value.to_owned(),
-               label: label.to_owned(),
-            })
-            .collect(),
-         selected: Some(mode_value(mode()).to_owned()),
-      }) {
-         root.insert(&radio, None);
+      if let Ok(radio) = Node::new(
+         Hook::MenuTarget.into(),
+         &Part::Radio(view::Pick {
+            offers: TARGETS
+               .iter()
+               .map(|&(value, label)| {
+                  Offer {
+                     value: value.to_owned(),
+                     label: label.to_owned(),
+                  }
+               })
+               .collect(),
+            chosen: Some(mode_value(mode()).to_owned()),
+         }),
+      ) {
+         root.put(&radio, None);
       }
-      let ids_holder = stack(0, true, Space::None)?;
-      root.insert(&ids_holder, None);
+      let ids_holder = stack(0, true, Gap::None)?;
+      root.put(&ids_holder, None);
       if let Some(text) = label("Refresh interval (seconds)") {
-         root.insert(&text, None);
+         root.put(&text, None);
       }
-      if let Some(field) = input(Hook::MenuInterval, &format!("{}", interval_seconds()), "8", false) {
-         root.insert(&field, None);
+      if let Some(field) = input(
+         Hook::MenuInterval,
+         &format!("{}", interval_seconds()),
+         "8",
+         false,
+      ) {
+         root.put(&field, None);
       }
-      let footer = stack(0, false, Space::Sm)?;
-      if let Ok(close) = Node::create(Hook::MenuClose.into(), &plain_button("Close", ButtonStyle::Secondary)) {
-         footer.insert(&close, None);
+      let footer = stack(0, false, Gap::Small)?;
+      if let Ok(close) = Node::new(
+         Hook::MenuClose.into(),
+         &plain_button("Close", ButtonLook::Second),
+      ) {
+         footer.put(&close, None);
       }
-      let confirm = Node::create(Hook::MenuConfirm.into(), &confirm_look(RUNNING.get())).ok()?;
-      footer.insert(&confirm, None);
-      let mounted = open_dialog(
+      let confirm = Node::new(Hook::MenuConfirm.into(), &confirm_look(RUNNING.get())).ok()?;
+      footer.put(&confirm, None);
+      let mounted = screen::open_dialog(
          &Dialog {
-            title: "⌨️ FakeTyping".to_owned(),
+            title:    "⌨️ FakeTyping".to_owned(),
             subtitle: None,
-            size: DialogSize::Small,
+            size:     DialogSize::Small,
          },
          &root,
          Some(&footer),
@@ -649,7 +697,7 @@ fn open_menu() {
          MENU.set(Some(menu));
          sync_ids_field();
       },
-      None => toast("Couldn't open the Fake Typing menu"),
+      None => screen::toast("Couldn't open the Fake Typing menu"),
    }
 }
 
@@ -680,19 +728,19 @@ async fn typing_loop(round: u64) {
             return;
          }
          if index > 0 {
-            sleep(GAP_MS).await;
+            app::sleep(GAP_MS).await;
          }
          match send_typing(*channel).await {
             Typing::Shown => {},
             Typing::Failed => failed += 1,
             Typing::TooFast(wait) => {
-               sleep(wait).await;
+               app::sleep(wait).await;
                break;
             },
          }
       }
       if first && failed > 0 {
-         toast(&format!(
+         screen::toast(&format!(
             "Could not show typing in {failed} of {} channel(s). You may not be allowed to write there",
             channels.len()
          ));
@@ -702,7 +750,7 @@ async fn typing_loop(round: u64) {
          redraw();
       }
       first = false;
-      sleep(interval_ms()).await;
+      app::sleep(interval_ms()).await;
    }
 }
 
@@ -710,7 +758,6 @@ struct FakeTyping;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [discord_write],
    description: "Toggle (default Ctrl+F11) to make others see you as permanently typing in chosen channels. Choose between current channel, a custom list, or every open DM. Refreshes every N seconds so the typing indicator never disappears. Pure prank, no message is ever sent.",
    warning: "While it is on, your account keeps sending typing signals to the chats you picked",
    version: "1.0.3",
@@ -718,29 +765,29 @@ struct FakeTyping;
    enabled: false,
 )]
 impl Plugin for FakeTyping {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       define_settings();
       show_button(flag(SHOW_BUTTON, true));
       bind_shortcut(false);
       Ok(())
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       if matches!(tag, Hook::Loop) {
          typing_loop(id).await;
       }
    }
 
-   async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
+   async fn touched(tag: Hook, event: view::Touch, _place: Spot) {
       match (tag, event) {
-         (Hook::Button | Hook::Shortcut, UiEvent::Press) => shortcut_pressed().await,
-         (Hook::MenuRoot, UiEvent::Dismissed) => MENU.set(None),
-         (Hook::MenuClose, UiEvent::Press) => MENU.set(None),
-         (Hook::MenuConfirm, UiEvent::Press) => {
+         (Hook::Button | Hook::Shortcut, view::Touch::Pressed) => shortcut_pressed().await,
+         (Hook::MenuRoot, view::Touch::Closed) => MENU.set(None),
+         (Hook::MenuClose, view::Touch::Pressed) => MENU.set(None),
+         (Hook::MenuConfirm, view::Touch::Pressed) => {
             MENU.set(None);
             toggle().await;
          },
-         (Hook::MenuTarget, UiEvent::Input(value)) => {
+         (Hook::MenuTarget, view::Touch::Typed(value)) => {
             let picked = match value.as_str() {
                "manual" => Mode::Manual,
                "dms" => Mode::DirectMessages,
@@ -749,8 +796,8 @@ impl Plugin for FakeTyping {
             PICKED_MODE.set(Some(picked));
             sync_ids_field();
          },
-         (Hook::MenuIds, UiEvent::Input(text)) => PICKED_IDS.set(Some(text)),
-         (Hook::MenuInterval, UiEvent::Input(text)) => {
+         (Hook::MenuIds, view::Touch::Typed(text)) => PICKED_IDS.set(Some(text)),
+         (Hook::MenuInterval, view::Touch::Typed(text)) => {
             if let Ok(seconds) = text.trim().parse::<f64>()
                && seconds.is_finite()
             {
@@ -761,7 +808,7 @@ impl Plugin for FakeTyping {
       }
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       match key.as_str() {
          OPEN_MENU => open_menu(),
          TOGGLE_NOW => toggle().await,
@@ -769,7 +816,7 @@ impl Plugin for FakeTyping {
       }
    }
 
-   async fn setting_changed(key: String, _value: Value) {
+   async fn changed(key: String, _value: Value) {
       match key.as_str() {
          SHOW_BUTTON => show_button(flag(SHOW_BUTTON, true)),
          SHORTCUT => bind_shortcut(true),

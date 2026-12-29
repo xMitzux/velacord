@@ -8,7 +8,7 @@ use std::{
 use crate::{
    ThemeSpec,
    files,
-   valid_theme_file,
+   is_theme_file,
 };
 
 pub const MAX_THEME_BYTES: usize = 1 << 20;
@@ -36,7 +36,7 @@ pub enum ImportError {
 }
 
 #[derive(Debug)]
-pub struct Imported {
+pub struct ReadTheme {
    pub file: String,
    pub text: String,
    pub spec: ThemeSpec,
@@ -81,7 +81,7 @@ fn file_name(name: &str, title: &str) -> String {
    format!("{}.theme.{kind}", stem.as_deref().unwrap_or("theme"))
 }
 
-pub fn prepare(address: &str, bytes: &[u8]) -> Result<Imported, ImportError> {
+pub fn prepare(address: &str, bytes: &[u8]) -> Result<ReadTheme, ImportError> {
    if bytes.len() > MAX_THEME_BYTES {
       return Err(ImportError::TooLarge);
    }
@@ -92,7 +92,7 @@ pub fn prepare(address: &str, bytes: &[u8]) -> Result<Imported, ImportError> {
    if !spec.is_active() {
       return Err(ImportError::NoColors);
    }
-   Ok(Imported {
+   Ok(ReadTheme {
       file: file_name(name, &spec.meta.name),
       text: text.to_owned(),
       spec,
@@ -105,7 +105,7 @@ fn on_disk<T>(
    doing: &'static str,
    work: impl FnOnce(&Path) -> io::Result<T>,
 ) -> Result<T, ImportError> {
-   if !valid_theme_file(file) {
+   if !is_theme_file(file) {
       return Err(ImportError::BadName {
          file: file.to_owned(),
       });
@@ -119,7 +119,7 @@ fn on_disk<T>(
    })
 }
 
-pub fn save(folder: &Path, theme: &Imported) -> Result<bool, ImportError> {
+pub fn save(folder: &Path, theme: &ReadTheme) -> Result<bool, ImportError> {
    on_disk(folder, &theme.file, "saving", |path| {
       let replaced = path.is_file();
       files::replace(path, &theme.text).map(|()| replaced)
@@ -160,7 +160,7 @@ mod tests {
       ] {
          let file = file_name(last_part(address), title);
          assert_eq!(file, expected, "{address:?}");
-         assert!(valid_theme_file(&file), "{file}");
+         assert!(is_theme_file(&file), "{file}");
       }
    }
 

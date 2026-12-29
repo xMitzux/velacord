@@ -95,7 +95,7 @@ impl Rules {
    }
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    let start = match crate::located::get("chat::reply_start", || chat::reply_start(ix)) {
       Ok(start) => start,
       Err(err) => {

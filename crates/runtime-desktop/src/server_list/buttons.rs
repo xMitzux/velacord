@@ -9,8 +9,8 @@ use super::{
 use crate::{
    gpui::{
       self,
-      RawAnyElement,
       RawDiv,
+      RawElement,
       gpui_px,
    },
    mana_theme::{
@@ -86,7 +86,7 @@ fn drawn(draw: impl Fn(&Button) -> Option<RawDiv>) -> Vec<RawDiv> {
    locked(&BUTTONS).iter().filter_map(draw).collect()
 }
 
-pub fn put_below(home: *mut RawAnyElement) {
+pub fn put_below(home: *mut RawElement) {
    const GAP: f32 = 8.0;
 
    let buttons = drawn(pill);
@@ -132,14 +132,14 @@ fn pill(button: &Button) -> Option<RawDiv> {
       style.lengths(&[padding[TOP], padding[BOTTOM]], gpui_px(4.0));
       style.length(style.at.size[WIDE], gpui_px(WIDTH));
       style.lengths(&style.at.border.corners, gpui_px(8.0));
-      style.solid_background(color_to_hsla(palette.bg_surface, None));
+      style.solid_background(color_to_hsla(palette.raised_back, None));
       style.set(style.at.flex.align, ALIGN_CENTER);
       style.set(style.at.flex.justify, JUSTIFY_CENTER);
       style.set(style.at.cursor, POINTING_HAND);
    });
    #[cfg(all(windows, x86_desktop))]
    let pill = brighter_on_hover(pill, button.id);
-   let label = small_text(&button.label, color_to_hsla(palette.text_muted, None), FONT)?;
+   let label = small_text(&button.label, color_to_hsla(palette.quiet_text, None), FONT)?;
    let mut pill = gpui::push_div(pill, label);
    presses::listen::<Press>(&mut pill, button.id);
    Some(pill)
@@ -153,7 +153,7 @@ fn brighter_on_hover(mut pill: RawDiv, id: u64) -> RawDiv {
    gpui::hover_background(
       &mut pill,
       &format!("velacord-server-list-button-{id}"),
-      color_to_hsla(palette.bg_surface.mix(palette.text, HOVERED), None),
+      color_to_hsla(palette.raised_back.mix(palette.text, HOVERED), None),
    );
    pill
 }

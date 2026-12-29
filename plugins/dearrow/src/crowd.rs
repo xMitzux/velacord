@@ -1,11 +1,6 @@
-use crate::velacord::plugin::{
-   http::{
-      Method,
-      Request,
-      Response,
-      fetch,
-   },
-   json::Value,
+use velacord_sdk::{
+   Tree,
+   web,
 };
 
 const BRANDING: &str = "https://sponsor.ajay.app/api/branding?videoID=";
@@ -17,38 +12,29 @@ pub struct Rewording {
    pub picture: Option<String>,
 }
 
-async fn ask(url: String) -> Result<Response, String> {
-   let request = Request {
-      method: Method::Get,
+async fn ask(url: String) -> Result<web::Answer, String> {
+   let request = web::Request {
+      method: web::Method::Get,
       url,
       headers: Vec::new(),
       body: None,
    };
-   Ok(fetch(request).await?)
+   Ok(web::fetch(request).await?)
 }
 
-fn accepted(entry: &Value) -> bool {
-   let locked = entry
-      .get("locked")
-      .and_then(|locked| locked.boolean())
-      .unwrap_or(false);
-   let votes = entry
-      .get("votes")
-      .and_then(|votes| votes.integer())
-      .unwrap_or(0);
+fn accepted(entry: &Tree) -> bool {
+   let locked = entry.truth("locked").unwrap_or(false);
+   let votes = entry.whole("votes").unwrap_or(0);
    locked || votes >= 0
 }
 
-fn from_uploader(entry: &Value) -> bool {
-   entry
-      .get("original")
-      .and_then(|original| original.boolean())
-      .unwrap_or(false)
+fn from_uploader(entry: &Tree) -> bool {
+   entry.truth("original").unwrap_or(false)
 }
 
-fn favorite(answer: &Value, list: &str) -> Option<Value> {
+fn favorite(answer: &Tree, list: &str) -> Option<Tree> {
    answer
-      .get(list)?
+      .field(list)?
       .items()
       .into_iter()
       .find(accepted)
@@ -84,14 +70,14 @@ pub async fn rewording_of(video: &str, with_picture: bool) -> Result<Rewording, 
    }
    let answer = String::from_utf8(response.body)
       .ok()
-      .and_then(|text| Value::parse(&text))
+      .and_then(|text| Tree::parse(&text))
       .ok_or("DeArrow's answer can't be read")?;
    let title = favorite(&answer, "titles")
-      .and_then(|entry| entry.get("title")?.text())
+      .and_then(|entry| entry.text("title"))
       .and_then(|title| readable(&title));
    let second = favorite(&answer, "thumbnails")
       .filter(|_| with_picture)
-      .and_then(|entry| entry.get("timestamp")?.number());
+      .and_then(|entry| entry.number("timestamp"));
    let picture = match second {
       Some(second) => picture_at(video, second).await,
       None => None,

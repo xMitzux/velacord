@@ -1,6 +1,9 @@
+use velacord_sdk::{
+   ToJson as _,
+   build,
+};
 mod cache;
 mod clock;
-mod kit;
 mod opts;
 mod page;
 mod presence;
@@ -13,40 +16,30 @@ use std::{
    collections::HashMap,
 };
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   ui_handler::Event,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      register,
+      Form,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      defer,
-      now,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
-   settings::define,
-   storage,
-   types::Place,
-   ui::{
-      ButtonStyle,
+   options,
+   screen,
+   store,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      copy,
-      toast,
+      Touch,
    },
 };
 
@@ -77,7 +70,7 @@ struct Song {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
+   hooks:   Vec<Listener>,
    command: Option<Command>,
    shown:   Vec<String>,
 }
@@ -90,18 +83,14 @@ thread_local! {
 
 fn with_songs<R>(work: impl FnOnce(&mut Vec<Song>) -> R) -> R {
    SONGS.with_borrow_mut(|songs| {
-      let list = songs.get_or_insert_with(|| {
-         storage::get(KEY)
-            .and_then(|text| Vec::<Song>::parse(&text))
-            .unwrap_or_default()
-      });
+      let list = songs.get_or_insert_with(|| store::load::<Vec<Song>>(KEY).unwrap_or_default());
       work(list)
    })
 }
 
 fn save_soon() {
    if !SAVING.replace(true) {
-      defer(HOOK_SAVE, 0);
+      app::later(HOOK_SAVE, 0);
    }
 }
 
@@ -113,8 +102,8 @@ fn save_now() {
       }
       songs.to_json()
    });
-   if let Err(err) = storage::set(KEY, &json) {
-      write(Level::Warn, &format!("saving the music feed: {}", err.name()));
+   if let Err(err) = store::write(KEY, &json) {
+      app::warn(&format!("saving the music feed: {}", err.name()));
    }
 }
 
@@ -147,7 +136,7 @@ async fn on_seen(seen: presence::Seen) {
          title,
          artist,
          app: act.name.clone(),
-         at: now(),
+         at: app::clock(),
       });
    });
    save_soon();
@@ -162,11 +151,11 @@ fn song_words(title: &str, artist: &str) -> String {
 }
 
 fn build() -> Option<Node> {
-   let column = kit::column(0, Space::Md)?;
+   let column = build::column(0, Gap::Medium)?;
    let songs = with_songs(|songs| songs.clone());
-   let at = now();
+   let at = app::clock();
    let mut shown = Vec::new();
-   let now_card = kit::card(Some("Listening right now"), Some(GREEN))?;
+   let now_card = build::card(Some("Listening right now"), Some(GREEN))?;
    let mut anyone = false;
    for (user, presence) in presence::everyone() {
       if !presence::is_friend(user) {
@@ -178,18 +167,30 @@ fn build() -> Option<Node> {
          anyone = true;
          let artist = act.state.clone().unwrap_or_default();
          let name = cache::known_user(user).unwrap_or_else(|| "A friend".to_owned());
-         kit::add(
+         build::add(
             &now_card,
-            kit::text(&format!("{name} \u{b7} {}", song_words(title, &artist)), TextStyle::Body),
+            build::text(
+               &format!("{name} \u{b7} {}", song_words(title, &artist)),
+               Lettering::Normal,
+            ),
          );
       }
    }
    if !anyone {
-      kit::add(&now_card, kit::text("None of your friends is listening to music right now.", TextStyle::Muted));
+      build::add(
+         &now_card,
+         build::text(
+            "None of your friends is listening to music right now.",
+            Lettering::Quiet,
+         ),
+      );
    }
-   column.insert(&now_card, None);
+   column.put(&now_card, None);
    let mut artists: HashMap<String, (u64, Vec<String>)> = HashMap::new();
-   for song in songs.iter().filter(|song| at.saturating_sub(song.at) < WEEK_MS && !song.artist.is_empty()) {
+   for song in songs
+      .iter()
+      .filter(|song| at.saturating_sub(song.at) < WEEK_MS && !song.artist.is_empty())
+   {
       let entry = artists.entry(song.artist.clone()).or_default();
       entry.0 += 1;
       if !entry.1.contains(&song.name) {
@@ -199,41 +200,62 @@ fn build() -> Option<Node> {
    let mut artists = artists.into_iter().collect::<Vec<_>>();
    artists.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
    if !artists.is_empty() {
-      let card = kit::card(Some("Top artists among your friends this week"), Some(VIOLET))?;
+      let card = build::card(
+         Some("Top artists among your friends this week"),
+         Some(VIOLET),
+      )?;
       for (artist, (count, people)) in artists.iter().take(8) {
-         kit::add(
+         build::add(
             &card,
-            kit::text(
-               &format!("{artist} \u{b7} {} \u{b7} {}", cache::plural(*count, "song", "songs"), people.join(", ")),
-               TextStyle::Body,
+            build::text(
+               &format!(
+                  "{artist} \u{b7} {} \u{b7} {}",
+                  cache::plural(*count, "song", "songs"),
+                  people.join(", ")
+               ),
+               Lettering::Normal,
             ),
          );
       }
-      column.insert(&card, None);
+      column.put(&card, None);
    }
-   let card = kit::card(Some("Recently played"), Some(PINK))?;
+   let card = build::card(Some("Recently played"), Some(PINK))?;
    if songs.is_empty() {
-      kit::add(
+      build::add(
          &card,
-         kit::text("No songs yet. What your friends listen to shows up here while your Discord is open.", TextStyle::Muted),
+         build::text(
+            "No songs yet. What your friends listen to shows up here while your Discord is open.",
+            Lettering::Quiet,
+         ),
       );
    }
    for (index, song) in (0u32..).zip(songs.iter().rev().take(SHOWN)) {
-      let line = kit::row(0, Space::Sm)?;
-      kit::add(
+      let line = build::row(0, Gap::Small)?;
+      build::add(
          &line,
-         kit::text(
-            &format!("{} \u{b7} {} \u{b7} {}", clock::ago(song.at), song.name, song_words(&song.title, &song.artist)),
-            TextStyle::Body,
+         build::text(
+            &format!(
+               "{} \u{b7} {} \u{b7} {}",
+               clock::ago(song.at),
+               song.name,
+               song_words(&song.title, &song.artist)
+            ),
+            Lettering::Normal,
          ),
       );
-      kit::add(&line, kit::button(COPY_ROWS + index, "Copy song name", ButtonStyle::Ghost));
-      card.insert(&line, None);
+      build::add(
+         &line,
+         build::button(COPY_ROWS + index, "Copy song name", ButtonLook::Bare),
+      );
+      card.put(&line, None);
       shown.push(song_words(&song.title, &song.artist));
    }
-   column.insert(&card, None);
+   column.put(&card, None);
    STATE.with_borrow_mut(|state| state.shown = shown);
-   kit::add(&column, kit::button(WIPE, "Delete the music feed", ButtonStyle::Danger));
+   build::add(
+      &column,
+      build::button(WIPE, "Delete the music feed", ButtonLook::Danger),
+   );
    Some(column)
 }
 
@@ -246,7 +268,6 @@ fn open() {
 struct MusicFeed;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Shows what your friends listen to right now and which songs and artists they played lately, with /musicfeed",
    version: "1.0.2",
    author: "Velacord",
@@ -254,26 +275,32 @@ struct MusicFeed;
    enabled: false,
 )]
 impl Plugin for MusicFeed {
-   async fn init() -> Result<(), String> {
-      define(&[opts::button("open", "Open the music feed", "Shows what your friends listen to")]);
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      options::show(&[opts::button(
+         "open",
+         "Open the music feed",
+         "Shows what your friends listen to",
+      )]);
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for event in presence::EVENTS {
-         match subscribe(HOOK_PRESENCE, event, all) {
+         match events::listen(HOOK_PRESENCE, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("{event} is not followed: {err:?}")),
+            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
          }
       }
       if hooks.is_empty() {
          return Err("This Discord version doesn't share what friends listen to".to_owned());
       }
-      let command = register(COMMAND, "musicfeed", "See what your friends listen to", None)
-         .inspect_err(|err| write(Level::Info, &format!("no /musicfeed: {err:?}")))
-         .ok();
+      let command = commands::add(
+         COMMAND,
+         "musicfeed",
+         "See what your friends listen to",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("no /musicfeed: {err:?}")))
+      .ok();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.command = command;
@@ -282,45 +309,46 @@ impl Plugin for MusicFeed {
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      for seen in presence::handle(&payload.event(), &payload.json()) {
+   async fn heard(_tag: u32, payload: &Heard) {
+      for seen in presence::handle(&payload.name.clone(), payload) {
          on_seen(seen).await;
       }
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag == HOOK_SAVE {
-         sleep(SAVE_DELAY_MS).await;
+         app::sleep(SAVE_DELAY_MS).await;
          SAVING.set(false);
          save_now();
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open();
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == "open" {
          open();
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => page::close(),
-         (WIPE, Event::Press) => {
+         (PAGE_ROOT, Touch::Closed) => page::close(),
+         (WIPE, Touch::Pressed) => {
             with_songs(Vec::clear);
             save_now();
-            toast("Music feed deleted");
+            screen::toast("Music feed deleted");
             page::fill(build());
          },
-         (tag, Event::Press) if tag >= COPY_ROWS => {
-            let picked = STATE.with_borrow(|state| state.shown.get((tag - COPY_ROWS) as usize).cloned());
+         (tag, Touch::Pressed) if tag >= COPY_ROWS => {
+            let picked =
+               STATE.with_borrow(|state| state.shown.get((tag - COPY_ROWS) as usize).cloned());
             if let Some(song) = picked {
-               copy(&song);
-               toast("Copied the song name");
+               screen::copy(&song);
+               screen::toast("Copied the song name");
             }
          },
          _ => {},

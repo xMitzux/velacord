@@ -1,28 +1,25 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   log::{
-      Level,
-      write,
-   },
+use velacord_sdk::{
+   app,
    tweaks::{
-      Held,
-      take,
+      self,
+      Dial,
+      Kept,
    },
 };
-use velacord_sdk::sound_volume;
 
 thread_local! {
-   static LEVEL: RefCell<Option<Held>> = const { RefCell::new(None) };
+   static LEVEL: RefCell<Option<Kept>> = const { RefCell::new(None) };
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "volume",
       title = "Volume",
-      description = "Loudness of Discord's own sounds in percent. 0 is silent, 100 is Discord's normal volume",
-      default = 50.0
+      about = "Loudness of Discord's own sounds in percent. 0 is silent, 100 is Discord's normal volume",
+      usual = 50.0
    )]
    volume: f64,
 }
@@ -39,7 +36,7 @@ impl Options {
 }
 
 fn play_at(percent: u8) -> Result<(), String> {
-   let level = take(&sound_volume(percent))
+   let level = tweaks::turn(Dial::SoundVolume(percent))
       .map_err(|err| format!("Discord's sounds can't be changed here: {}", err.name()))?;
    LEVEL.set(Some(level));
    Ok(())
@@ -49,21 +46,20 @@ struct NotificationVolume;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   settings: Options,
-   grants: [],
+   options: Options,
    description: "Turns down Discord's own sounds, like new messages and ringing, without touching voices in a call",
    version: "0.1.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for NotificationVolume {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       play_at(Options::load().percent())
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       if let Err(why) = play_at(options.percent()) {
-         write(Level::Warn, &why);
+         app::warn(&why);
       }
    }
 }

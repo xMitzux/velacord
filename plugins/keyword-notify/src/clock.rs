@@ -41,7 +41,10 @@ pub fn in_utc(time: u64) -> String {
    }
    let hour = seconds % DAY / 3600;
    let minute = seconds % 3600 / 60;
-   format!("{year}-{month:02}-{:02} {hour:02}:{minute:02} UTC", days + 1)
+   format!(
+      "{year}-{month:02}-{:02} {hour:02}:{minute:02} UTC",
+      days + 1
+   )
 }
 
 #[cfg(test)]

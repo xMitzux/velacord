@@ -1,8 +1,10 @@
+use phoenix_hook::image::WORD;
+
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Op,
       flow::{
          Val,
@@ -10,8 +12,8 @@ use crate::{
       },
    },
    locate::{
+      join_calls,
       stack_arity,
-      voice_join,
    },
    one,
 };
@@ -30,8 +32,8 @@ pub struct VoiceRequest {
    pub session: usize,
 }
 
-pub fn voice_request(ix: &Index<'_>) -> Found<VoiceRequest> {
-   let found = voice_join::voice_join(ix)?;
+pub fn voice_request(ix: &CodeMap<'_>) -> Found<VoiceRequest> {
+   let found = join_calls::join_calls(ix)?;
    if found.channel_arg != 1 {
       return Err(format!(
          "the join takes its channel as argument {}",
@@ -55,7 +57,7 @@ pub fn voice_request(ix: &Index<'_>) -> Found<VoiceRequest> {
       .copied()
       .collect::<Vec<_>>();
    let quiet = one("quiet voice join", &quiet)?;
-   let word = ix.image.pointer_width;
+   let word = WORD;
    let table = ix
       .image
       .pointers_to(quiet.start)
@@ -92,7 +94,7 @@ pub fn voice_request(ix: &Index<'_>) -> Found<VoiceRequest> {
 }
 
 fn passes<const N: usize>(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    caller: &Func<'_>,
    callee: usize,
    wanted: [(usize, u64); N],

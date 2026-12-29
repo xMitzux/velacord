@@ -97,7 +97,7 @@ impl Compiler {
       let engine = Engine::new(&config).map_err(|err| WasmError::start("engine", err))?;
       let mut linker = Linker::new(&engine);
       let linked =
-         bindings::Plugin::add_to_linker::<Guest, HasSelf<Guest>>(&mut linker, |guest| guest);
+         bindings::Everything::add_to_linker::<Guest, HasSelf<Guest>>(&mut linker, |guest| guest);
       linked.map_err(|err| WasmError::start("linker", err))?;
       let mut version = DefaultHasher::new();
       engine.precompile_compatibility_hash().hash(&mut version);
@@ -190,7 +190,7 @@ impl Compiler {
       };
       let grants = self.grants(name, &component)?;
       let code = self.linker.instantiate_pre(&component).map_err(|err| {
-         WasmError::Outdated {
+         WasmError::TooNew {
             name:   name.to_owned(),
             detail: err.to_string(),
          }

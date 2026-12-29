@@ -1,4 +1,7 @@
-mod kit;
+use velacord_sdk::{
+   ToJson as _,
+   build,
+};
 mod shared;
 
 use std::{
@@ -16,61 +19,50 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Tree,
+   Trouble,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      Outcome,
-      register,
+      Form,
    },
-   entities::Message,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      defer,
-      now,
-      sleep,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   settings::{
-      Kind,
-      Spec,
-      Value as SettingValue,
-      define,
-      get,
-   },
-   storage,
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      ButtonStyle,
+   menus::{
+      self,
       Choice,
-      MenuAction,
-      MenuTarget,
-      Mounted,
+      Menu,
+      On,
+      Row,
+   },
+   options::{
+      self,
+      Control,
+      OptionRow,
+   },
+   screen::{
+      self,
+      Shown,
+   },
+   store,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      UiError,
-      add_menu_action,
-      add_message_action,
-      choose,
-      open_page,
-      toast,
+      Touch,
    },
 };
-use velacord_sdk::Event as GatewayEvent;
 
 use crate::shared::{
    BLUE,
@@ -144,7 +136,7 @@ struct Snapshot {
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    holder:   Node,
    list:     Option<Node>,
    counter:  Node,
@@ -153,9 +145,9 @@ struct Page {
 
 #[derive(Default)]
 struct Held {
-   _hooks:   Vec<Subscription>,
+   _hooks:   Vec<Listener>,
    _command: Option<Command>,
-   _action:  Option<Action>,
+   _action:  Option<menus::Entry>,
 }
 
 thread_local! {
@@ -179,8 +171,8 @@ fn topic_of(text: &str) -> Topic {
 }
 
 fn read_keep_days() -> u64 {
-   let days = match get(KEEP_DAYS_KEY) {
-      SettingValue::Number(days) if days.is_finite() => days,
+   let days = match options::read(KEEP_DAYS_KEY) {
+      options::Value::Number(days) if days.is_finite() => days,
       _ => DEFAULT_KEEP_DAYS,
    };
    days.clamp(1.0, 3650.0) as u64
@@ -188,17 +180,14 @@ fn read_keep_days() -> u64 {
 
 fn with_history<R>(work: impl FnOnce(&mut Vec<Entry>) -> R) -> R {
    HISTORY.with_borrow_mut(|history| {
-      let list = history.get_or_insert_with(|| {
-         storage::get(HISTORY_KEY)
-            .and_then(|text| Vec::<Entry>::parse(&text))
-            .unwrap_or_default()
-      });
+      let list =
+         history.get_or_insert_with(|| store::load::<Vec<Entry>>(HISTORY_KEY).unwrap_or_default());
       work(list)
    })
 }
 
 fn prune(history: &mut Vec<Entry>) {
-   let oldest = now().saturating_sub(KEEP_DAYS.get() * DAY_MS);
+   let oldest = app::clock().saturating_sub(KEEP_DAYS.get() * DAY_MS);
    history.retain(|entry| entry.at >= oldest);
    history.sort_by_key(|entry| std::cmp::Reverse(entry.at));
    history.truncate(MOST_ENTRIES);
@@ -210,9 +199,9 @@ fn save_now() {
       prune(history);
       history.to_json()
    });
-   if let Err(err) = storage::set(HISTORY_KEY, &json) {
-      write(Level::Warn, &format!("channel-history: saving: {}", err.name()));
-      toast("Couldn't save the channel history");
+   if let Err(err) = store::write(HISTORY_KEY, &json) {
+      app::warn(&format!("channel-history: saving: {}", err.name()));
+      screen::toast("Couldn't save the channel history");
    }
 }
 
@@ -222,12 +211,12 @@ fn save_soon() {
       return;
    }
    if !SAVING.replace(true) {
-      defer(HOOK_SAVE, 0);
+      app::later(HOOK_SAVE, 0);
    }
 }
 
 async fn save_later() {
-   sleep(SAVE_DELAY_MS).await;
+   app::sleep(SAVE_DELAY_MS).await;
    SAVING.set(false);
    if UNSAVED.get() > 0 {
       save_now();
@@ -244,7 +233,7 @@ fn remember(channel: u64, snapshot: Snapshot, only_if_new: bool) {
       }
       if known.len() >= MOST_SNAPSHOTS {
          if !FULL_WARNED.replace(true) {
-            write(Level::Info, "channel-history: channel memory is full, new channels are not followed");
+            app::note("channel-history: channel memory is full, new channels are not followed");
          }
          return;
       }
@@ -288,7 +277,8 @@ async fn learn_from_cache() {
                .and_then(|slow| slow.parse::<u64>().ok())
                .unwrap_or(0)
          });
-         let nsfw = present(6).then(|| cell_text(row.get(7)).is_some_and(|nsfw| nsfw == "1" || nsfw == "true"));
+         let nsfw = present(6)
+            .then(|| cell_text(row.get(7)).is_some_and(|nsfw| nsfw == "1" || nsfw == "true"));
          let overwrites = cell_text(row.get(8)).and_then(|count| count.parse::<usize>().ok());
          remember(
             channel,
@@ -308,19 +298,21 @@ async fn learn_from_cache() {
          break;
       }
       cursor = last;
-      sleep(0).await;
+      app::sleep(0).await;
    }
-   write(Level::Info, &format!("channel-history: following {learned} channels"));
+   app::note(&format!("channel-history: following {learned} channels"));
 }
 
-fn snapshot_from(json: &Value, guild: u64) -> Snapshot {
-   let topic = json.get("topic").map(|topic| topic_of(&topic.text().unwrap_or_default()));
+fn snapshot_from(json: &Tree, guild: u64) -> Snapshot {
+   let topic = json
+      .at("topic")
+      .map(|topic| topic_of(&topic.as_text().unwrap_or_default()));
    let slow = json
-      .get("rate_limit_per_user")
-      .map(|slow| slow.unsigned().unwrap_or(0));
-   let nsfw = json.get("nsfw").map(|nsfw| nsfw.boolean().unwrap_or(false));
+      .at("rate_limit_per_user")
+      .map(|slow| slow.as_id().unwrap_or(0));
+   let nsfw = json.at("nsfw").map(|nsfw| nsfw.as_truth().unwrap_or(false));
    let overwrites = json
-      .get("permission_overwrites")
+      .at("permission_overwrites")
       .map(|list| list.items().len());
    Snapshot {
       guild,
@@ -342,7 +334,11 @@ fn slow_words(seconds: u64) -> String {
 }
 
 fn on_off(on: bool) -> String {
-   if on { "on".to_owned() } else { "off".to_owned() }
+   if on {
+      "on".to_owned()
+   } else {
+      "off".to_owned()
+   }
 }
 
 fn topic_words(topic: &Topic) -> String {
@@ -356,22 +352,38 @@ fn topic_words(topic: &Topic) -> String {
 fn differences(old: &Snapshot, new: &Snapshot) -> Vec<(String, String, String)> {
    let mut found = Vec::new();
    if !old.name.is_empty() && !new.name.is_empty() && old.name != new.name {
-      found.push(("Renamed".to_owned(), format!("#{}", old.name), format!("#{}", new.name)));
+      found.push((
+         "Renamed".to_owned(),
+         format!("#{}", old.name),
+         format!("#{}", new.name),
+      ));
    }
    if let (Some(before), Some(after)) = (&old.topic, &new.topic)
       && before.hash != after.hash
    {
-      found.push(("Topic changed".to_owned(), topic_words(before), topic_words(after)));
+      found.push((
+         "Topic changed".to_owned(),
+         topic_words(before),
+         topic_words(after),
+      ));
    }
    if let (Some(before), Some(after)) = (old.slow, new.slow)
       && before != after
    {
-      found.push(("Slow mode changed".to_owned(), slow_words(before), slow_words(after)));
+      found.push((
+         "Slow mode changed".to_owned(),
+         slow_words(before),
+         slow_words(after),
+      ));
    }
    if let (Some(before), Some(after)) = (old.nsfw, new.nsfw)
       && before != after
    {
-      found.push(("Age restriction changed".to_owned(), on_off(before), on_off(after)));
+      found.push((
+         "Age restriction changed".to_owned(),
+         on_off(before),
+         on_off(after),
+      ));
    }
    if let (Some(before), Some(after)) = (old.overwrites, new.overwrites)
       && before != after
@@ -388,7 +400,11 @@ fn differences(old: &Snapshot, new: &Snapshot) -> Vec<(String, String, String)> 
 fn merged(old: &Snapshot, new: Snapshot) -> Snapshot {
    Snapshot {
       guild:      new.guild,
-      name:       if new.name.is_empty() { old.name.clone() } else { new.name },
+      name:       if new.name.is_empty() {
+         old.name.clone()
+      } else {
+         new.name
+      },
       topic:      new.topic.or_else(|| old.topic.clone()),
       slow:       new.slow.or(old.slow),
       nsfw:       new.nsfw.or(old.nsfw),
@@ -400,8 +416,10 @@ async fn record(guild: u64, channel: u64, name: &str, changes: Vec<(String, Stri
    if changes.is_empty() {
       return;
    }
-   let server = server_name(guild).await.unwrap_or_else(|| format!("Server {guild}"));
-   let at = now();
+   let server = server_name(guild)
+      .await
+      .unwrap_or_else(|| format!("Server {guild}"));
+   let at = app::clock();
    let count = changes.len();
    with_history(|history| {
       for (change, before, after) in changes {
@@ -423,8 +441,8 @@ async fn record(guild: u64, channel: u64, name: &str, changes: Vec<(String, Stri
    redraw();
 }
 
-fn kind_words(json: &Value) -> &'static str {
-   match json.get("type").and_then(|kind| kind.unsigned()) {
+fn kind_words(json: &Tree) -> &'static str {
+   match json.id("type") {
       Some(2) => "voice channel",
       Some(4) => "category",
       Some(5) => "announcement channel",
@@ -435,17 +453,16 @@ fn kind_words(json: &Value) -> &'static str {
    }
 }
 
-async fn on_event(tag: u32, payload: &Payload) {
-   let json = payload.json();
-   let Some(channel) = snowflake(json.get("id")) else {
+async fn on_event(tag: u32, payload: &Heard) {
+   let json = payload;
+   let Some(channel) = snowflake(json.at("id")) else {
       return;
    };
-   let Some(guild) = snowflake(json.get("guild_id")).or_else(|| payload.guild()) else {
+   let Some(guild) = snowflake(json.at("guild_id")).or_else(|| payload.guild()) else {
       return;
    };
    if json
-      .get("type")
-      .and_then(|kind| kind.unsigned())
+      .id("type")
       .is_some_and(|kind| SKIPPED_KINDS.contains(&kind))
    {
       return;
@@ -493,33 +510,39 @@ async fn on_event(tag: u32, payload: &Payload) {
 }
 
 fn entry_node(entry: &Entry) -> Option<Node> {
-   let card = kit::column(0, Space::Xs)?;
-   let head = kit::row(0, Space::Sm)?;
-   kit::add(&head, kit::text(&format!("#{}", entry.name), TextStyle::Label));
+   let card = build::column(0, Gap::Tiny)?;
+   let head = build::row(0, Gap::Small)?;
+   build::add(
+      &head,
+      build::text(&format!("#{}", entry.name), Lettering::Label),
+   );
    let color = match entry.change.as_str() {
       "Created" => GREEN,
       "Deleted" => RED,
       "Permission overrides changed" | "Age restriction changed" => YELLOW,
       _ => BLUE,
    };
-   kit::add(&head, kit::badge(&entry.change, color));
-   card.insert(&head, None);
+   build::add(&head, build::badge(&entry.change, color));
+   card.put(&head, None);
    let body = match (entry.before.is_empty(), entry.after.is_empty()) {
       (true, _) => entry.after.clone(),
       (_, true) => format!("Was {}", entry.before),
       _ => format!("{} → {}", entry.before, entry.after),
    };
-   kit::add(&card, kit::text(&body, TextStyle::Body));
-   kit::add(
+   build::add(&card, build::text(&body, Lettering::Normal));
+   build::add(
       &card,
-      kit::text(&format!("{} · {}", stamp(entry.at), entry.server), TextStyle::Muted),
+      build::text(
+         &format!("{} · {}", stamp(entry.at), entry.server),
+         Lettering::Quiet,
+      ),
    );
-   kit::add(&card, kit::divider());
+   build::add(&card, build::line());
    Some(card)
 }
 
 fn build_list(page: &Page) -> Option<Node> {
-   let list = kit::column(0, Space::Sm)?;
+   let list = build::column(0, Gap::Small)?;
    let entries = with_history(|history| {
       prune(history);
       history
@@ -528,28 +551,31 @@ fn build_list(page: &Page) -> Option<Node> {
          .cloned()
          .collect::<Vec<_>>()
    });
-   let _ = page.counter.update(&kit::line(
+   let _ = page.counter.change(&build::words(
       &match entries.len() {
          0 => "No changes recorded yet".to_owned(),
          count => format!("{} recorded", plural(count, "change", "changes")),
       },
-      TextStyle::Muted,
+      Lettering::Quiet,
       None,
    ));
    if entries.is_empty() {
-      kit::add(
+      build::add(
          &list,
-         kit::text(
+         build::text(
             "Renamed channels, new topics, slow mode and permission changes show up here as they happen.",
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
    }
    for entry in entries.iter().take(LIST_CAP) {
-      kit::add(&list, entry_node(entry));
+      build::add(&list, entry_node(entry));
    }
    if entries.len() > LIST_CAP {
-      kit::add(&list, kit::text(&more_line(entries.len() - LIST_CAP), TextStyle::Muted));
+      build::add(
+         &list,
+         build::text(&more_line(entries.len() - LIST_CAP), Lettering::Quiet),
+      );
    }
    Some(list)
 }
@@ -563,9 +589,9 @@ fn redraw() {
          return;
       };
       if let Some(old) = page.list.take() {
-         page.holder.remove(&old);
+         page.holder.take(&old);
       }
-      page.holder.insert(&list, None);
+      page.holder.put(&list, None);
       page.list = Some(list);
    });
 }
@@ -575,39 +601,48 @@ async fn open_history(guild: Option<u64>) {
       Some(guild) => {
          format!(
             "Channel history in {}",
-            server_name(guild).await.unwrap_or_else(|| "this server".to_owned())
+            server_name(guild)
+               .await
+               .unwrap_or_else(|| "this server".to_owned())
          )
       },
       None => "Channel history".to_owned(),
    };
    PAGE.set(None);
    let opened = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      let counter = kit::text("", TextStyle::Muted)?;
-      let head = kit::row(0, Space::Sm)?;
-      kit::add(
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      let counter = build::text("", Lettering::Quiet)?;
+      let head = build::row(0, Gap::Small)?;
+      build::add(
          &head,
-         kit::stat(
+         build::stat(
             "Kept for",
-            &plural(usize::try_from(KEEP_DAYS.get()).unwrap_or(30), "day", "days"),
+            &plural(
+               usize::try_from(KEEP_DAYS.get()).unwrap_or(30),
+               "day",
+               "days",
+            ),
             None,
             Some(VIOLET),
          ),
       );
-      kit::add(&head, kit::button(CLEAR, "Clear history", ButtonStyle::Danger));
-      root.insert(&head, None);
-      root.insert(&counter, None);
-      kit::add(
+      build::add(
+         &head,
+         build::button(CLEAR, "Clear history", ButtonLook::Danger),
+      );
+      root.put(&head, None);
+      root.put(&counter, None);
+      build::add(
          &root,
-         kit::tinted(
+         build::colored(
             "Only changes seen while Discord was open are recorded.",
-            TextStyle::Muted,
+            Lettering::Quiet,
             GREY,
          ),
       );
-      let holder = kit::scroll()?;
-      root.insert(&holder, None);
-      let mounted = open_page(&title, &root).ok()?;
+      let holder = build::scroll()?;
+      root.put(&holder, None);
+      let mounted = screen::open_page(&title, &root).ok()?;
       let mut page = Page {
          _mounted: mounted,
          holder,
@@ -616,70 +651,58 @@ async fn open_history(guild: Option<u64>) {
          guild,
       };
       let list = build_list(&page)?;
-      page.holder.insert(&list, None);
+      page.holder.put(&list, None);
       page.list = Some(list);
       Some(page)
    })();
    match opened {
       Some(page) => PAGE.set(Some(page)),
-      None => toast("Couldn't open the channel history"),
+      None => screen::toast("Couldn't open the channel history"),
    }
 }
 
 async fn clear_history() {
-   let picked = choose(
+   let picked = screen::ask(
       Some("Clear the channel history?".to_owned()),
       Some("This deletes every recorded channel change.".to_owned()),
-      vec![
-         Choice {
-            label:  "Clear".to_owned(),
-            icon:   None,
-            danger: true,
-         },
-         Choice {
-            label:  "Cancel".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-      ],
+      screen::risky_or_cancel("Clear"),
    )
    .await;
    if picked != Some(0) {
-      toast("Nothing was cleared");
+      screen::toast("Nothing was cleared");
       return;
    }
    with_history(Vec::clear);
    save_now();
    redraw();
-   toast("History cleared");
+   screen::toast("History cleared");
 }
 
 fn define_settings() {
-   define(&[Spec {
-      key:         KEEP_DAYS_KEY.to_owned(),
-      title:       "Keep entries for (days)".to_owned(),
-      description: Some("Older changes are removed from the history".to_owned()),
-      kind:        Kind::Number(DEFAULT_KEEP_DAYS),
+   options::show(&[OptionRow {
+      key:     KEEP_DAYS_KEY.to_owned(),
+      title:   "Keep entries for (days)".to_owned(),
+      about:   Some("Older changes are removed from the history".to_owned()),
+      control: Control::Number(DEFAULT_KEEP_DAYS),
    }]);
 }
 
-fn menu_row() -> MenuAction {
-   MenuAction {
-      row:         Choice {
+fn menu_row() -> Row {
+   Row {
+      face:       Choice {
          label:  "Channel history".to_owned(),
-         icon:   Some(Icon::Mana("Clock".to_owned())),
+         icon:   Some(Icon::Named("Clock".to_owned())),
          danger: false,
       },
-      priority:    0,
-      conditional: false,
-      children:    Vec::new(),
+      order:      0,
+      asks_first: false,
+      children:   Vec::new(),
    }
 }
 
 struct ChannelHistory;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Keeps a history of renamed, created and deleted channels and of changed topics, slow mode and permissions",
    warning: "Saves channel changes with server and channel names on this PC, for 30 days unless you change it",
    version: "1.0.3",
@@ -687,33 +710,36 @@ struct ChannelHistory;
    enabled: false,
 )]
 impl Plugin for ChannelHistory {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       define_settings();
       KEEP_DAYS.set(read_keep_days());
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let mut held = Held::default();
       for (hook, event) in [
-         (HOOK_CREATE, GatewayEvent::ChannelCreate.name()),
-         (HOOK_UPDATE, GatewayEvent::ChannelUpdate.name()),
-         (HOOK_DELETE, GatewayEvent::ChannelDelete.name()),
+         (HOOK_CREATE, events::Event::ChannelCreate.name()),
+         (HOOK_UPDATE, events::Event::ChannelUpdate.name()),
+         (HOOK_DELETE, events::Event::ChannelDelete.name()),
       ] {
          held._hooks.push(
-            subscribe(hook, event, all).map_err(|err| format!("{event} is not available: {err:?}"))?,
+            events::listen(hook, event, all)
+               .map_err(|err| format!("{event} is not available: {err:?}"))?,
          );
       }
-      match register(COMMAND, "channelhistory", "Show recent channel changes in your servers", None) {
+      match commands::add(
+         COMMAND,
+         "channelhistory",
+         "Show recent channel changes in your servers",
+         None,
+         &Form::Words,
+      ) {
          Ok(command) => held._command = Some(command),
-         Err(err) => write(Level::Info, &format!("channel-history: no command: {}", err.name())),
+         Err(err) => app::note(&format!("channel-history: no command: {}", err.name())),
       }
       let entry = menu_row();
-      let action = match add_menu_action(MENU, MenuTarget::Guild, &entry) {
-         Err(UiError::NotOnThisPlatform) => {
-            add_message_action(MENU, &MenuAction {
-               conditional: true,
+      let action = match menus::add(MENU, On::Guild, &entry) {
+         Err(Trouble::OtherSystem) => {
+            menus::add(MENU, Menu::Message, &Row {
+               asks_first: true,
                ..entry
             })
          },
@@ -721,14 +747,19 @@ impl Plugin for ChannelHistory {
       };
       match action {
          Ok(action) => held._action = Some(action),
-         Err(err) => write(Level::Info, &format!("channel-history: no server menu row: {}", err.name())),
+         Err(err) => {
+            app::note(&format!(
+               "channel-history: no server menu row: {}",
+               err.name()
+            ))
+         },
       }
       HELD.set(held);
-      defer(HOOK_LEARN, 0);
+      app::later(HOOK_LEARN, 0);
       Ok(())
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       match tag {
          HOOK_LEARN => learn_from_cache().await,
          HOOK_SAVE => save_later().await,
@@ -736,11 +767,11 @@ impl Plugin for ChannelHistory {
       }
    }
 
-   async fn gateway_event(tag: u32, payload: &Payload) {
+   async fn heard(tag: u32, payload: &Heard) {
       on_event(tag, payload).await;
    }
 
-   async fn setting_changed(key: String, _value: SettingValue) {
+   async fn changed(key: String, _value: options::Value) {
       if key == KEEP_DAYS_KEY {
          KEEP_DAYS.set(read_keep_days());
          save_now();
@@ -748,27 +779,27 @@ impl Plugin for ChannelHistory {
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open_history(None).await;
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn menu_action(_tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: u32, _child: Option<u32>, _target: On, id: u64) {
       open_history(Some(id)).await;
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       message.guild().is_some()
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       open_history(message.guild()).await;
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (CLEAR, Event::Press) => clear_history().await,
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (CLEAR, Touch::Pressed) => clear_history().await,
          _ => {},
       }
    }

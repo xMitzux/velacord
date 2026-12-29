@@ -12,49 +12,32 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::{
-   composer_handler::KeyVerdict,
-   messages_handler::Verdict,
-};
-use velacord::plugin::{
-   composer::{
-      KeyHook,
-      Keystroke,
-      hook_keys,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::Value,
-   log::{
+use velacord_sdk::{
+   Spot,
+   Tree,
+   Verdict,
+   app::{
+      self,
       Level,
-      write,
    },
-   messages::{
-      SendHook,
-      hook_send,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
-   types::Place,
-   ui::{
-      copy,
-      insert_composer,
-      toast,
+   screen,
+   typing::{
+      self,
+      Moment,
+      Stroke,
    },
 };
-use velacord_sdk::Event;
 
 use crate::words::Dice;
 
@@ -65,9 +48,9 @@ const PER_CHANNEL: usize = 60;
 const MOST_CHANNELS: usize = 300;
 const TRIGGER: &str = "@someone";
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(key = "bots", title = "Bots can be picked too", default = false)]
+   #[option(key = "bots", title = "Bots can be picked too", usual = false)]
    bots: bool,
 }
 
@@ -80,9 +63,9 @@ struct Seen {
 }
 
 struct Hooks {
-   _send:    SendHook,
-   _keys:    Option<KeyHook>,
-   _created: Option<Subscription>,
+   _send:    typing::Watch,
+   _keys:    Option<typing::Watch>,
+   _created: Option<Listener>,
 }
 
 thread_local! {
@@ -112,20 +95,21 @@ fn learn(channel: u64, person: u64, bot: bool) {
 fn cell_id(cell: Option<&Cell>) -> Option<u64> {
    match cell? {
       Cell::Text(text) => text.trim().parse().ok(),
-      Cell::Integer(number) => u64::try_from(*number).ok(),
-      Cell::Blob(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
+      Cell::Whole(number) => u64::try_from(*number).ok(),
+      Cell::Bytes(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
       _ => None,
    }
 }
 
 fn truthy(cell: Option<&Cell>) -> bool {
-   matches!(cell, Some(Cell::Integer(1))) || matches!(cell, Some(Cell::Text(text)) if text == "true" || text == "1")
+   matches!(cell, Some(Cell::Whole(1)))
+      || matches!(cell, Some(Cell::Text(text)) if text == "true" || text == "1")
 }
 
 async fn load(channel: u64) {
    let query = "SELECT json_extract(CAST(v AS TEXT), '$.author.id'), json_extract(CAST(v AS TEXT), '$.author.bot') \
                 FROM messages WHERE k LIKE ? ORDER BY k ASC";
-   match sql(query.to_owned(), vec![format!("{channel:020}:%")]).await {
+   match past::ask(query.to_owned(), vec![format!("{channel:020}:%")]).await {
       Ok(found) => {
          for row in &found.rows {
             if let Some(person) = cell_id(row.first()) {
@@ -133,15 +117,23 @@ async fn load(channel: u64) {
             }
          }
       },
-      Err(err) => write(Level::Debug, &format!("at-someone: reading messages: {err}")),
+      Err(err) => {
+         app::log(
+            Level::Debug,
+            &format!("at-someone: reading messages: {err}"),
+         )
+      },
    }
    let recipients = "SELECT json_extract(CAST(v AS TEXT), '$.recipient_ids') FROM channels WHERE k LIKE ? LIMIT 1";
-   if let Ok(found) = sql(recipients.to_owned(), vec![format!("%:{channel:020}")]).await
+   if let Ok(found) = past::ask(recipients.to_owned(), vec![format!("%:{channel:020}")]).await
       && let Some(Cell::Text(list)) = found.rows.first().and_then(|row| row.first())
-      && let Some(list) = Value::parse(list)
+      && let Some(list) = Tree::parse(list)
    {
       for person in list.items() {
-         let id = person.text().and_then(|text| text.parse().ok()).or_else(|| person.unsigned());
+         let id = person
+            .as_text()
+            .and_then(|text| text.parse().ok())
+            .or_else(|| person.as_id());
          if let Some(id) = id {
             SEEN.with_borrow_mut(|seen| {
                let known = seen.people.entry(channel).or_default();
@@ -159,9 +151,10 @@ async fn load(channel: u64) {
 }
 
 fn load_soon(channel: u64) {
-   let start = SEEN.with_borrow_mut(|seen| !seen.loaded.contains(&channel) && seen.loading.insert(channel));
+   let start =
+      SEEN.with_borrow_mut(|seen| !seen.loaded.contains(&channel) && seen.loading.insert(channel));
    if start {
-      defer(LOAD, channel);
+      app::later(LOAD, channel);
    }
 }
 
@@ -170,13 +163,15 @@ fn mentions_trigger(text: &str) -> bool {
 }
 
 fn candidates(channel: u64) -> Vec<u64> {
-   let me = current_user();
+   let me = app::me();
    let bots = BOTS.get();
    SEEN.with_borrow(|seen| {
-      seen.people
+      seen
+         .people
          .get(&channel)
          .map(|list| {
-            list.iter()
+            list
+               .iter()
                .copied()
                .filter(|person| Some(*person) != me && (bots || !seen.bots.contains(person)))
                .collect()
@@ -188,7 +183,7 @@ fn candidates(channel: u64) -> Vec<u64> {
 fn replaced(text: &str, mut pool: Vec<u64>) -> String {
    let stir = STIR.get().wrapping_add(0x2545_F491_4F6C_DD1D);
    STIR.set(stir);
-   let mut dice = Dice::new(now() ^ stir);
+   let mut dice = Dice::new(app::clock() ^ stir);
    let lower = text.to_lowercase();
    let mut out = String::with_capacity(text.len() + 16);
    let mut last = 0;
@@ -202,7 +197,11 @@ fn replaced(text: &str, mut pool: Vec<u64>) -> String {
          && after.is_none_or(|letter| !letter.is_alphanumeric() && letter != '_');
       if alone && !pool.is_empty() {
          let index = usize::try_from(dice.below(pool.len() as u64)).unwrap_or(0);
-         let person = if pool.len() > 1 { pool.swap_remove(index) } else { pool[0] };
+         let person = if pool.len() > 1 {
+            pool.swap_remove(index)
+         } else {
+            pool[0]
+         };
          out.push_str(&text[last..at]);
          out.push_str(&format!("<@{person}>"));
          last = end;
@@ -216,71 +215,61 @@ fn replaced(text: &str, mut pool: Vec<u64>) -> String {
 struct AtSomeone;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, messages],
-   settings: Options,
+   options: Options,
    description: "Turns @someone in your messages into a mention of a random person who chats in that channel",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for AtSomeone {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       BOTS.set(Options::load().bots);
-      let keys = hook_keys(0)
-         .inspect_err(|err| write(Level::Info, &format!("at-someone: no key hook: {}", err.name())))
+      let keys = typing::follow(0u32, Moment::Key)
+         .inspect_err(|err| app::note(&format!("at-someone: no key hook: {}", err.name())))
          .ok();
-      let created = subscribe(0, Event::MessageCreate.name(), Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      })
-      .inspect_err(|err| write(Level::Info, &format!("at-someone: no message events: {err:?}")))
-      .ok();
+      let created = events::listen(0u32, Event::MessageCreate, Only::ALL)
+         .inspect_err(|err| app::note(&format!("at-someone: no message events: {err:?}")))
+         .ok();
       HOOKS.set(Some(Hooks {
-         _send: hook_send(0),
-         _keys: keys,
+         _send:    typing::follow(0u32, Moment::Send)?,
+         _keys:    keys,
          _created: created,
       }));
       Ok(())
    }
 
-   fn composer_key(_tag: u32, _key: Keystroke, place: Place) -> KeyVerdict {
+   fn before_key(_tag: u32, _key: Stroke, place: Spot) -> Verdict {
       if let Some(channel) = place.channel {
          load_soon(channel);
       }
-      KeyVerdict::Keep
+      Verdict::Keep
    }
 
-   async fn deferred(tag: u32, channel: u64) {
+   async fn later(tag: u32, channel: u64) {
       match tag {
          LOAD => load(channel).await,
          RESTORE => {
-            sleep(RESTORE_DELAY_MS).await;
+            app::sleep(RESTORE_DELAY_MS).await;
             if let Some(text) = RESTORING.take()
-               && insert_composer(&text).is_err()
+               && screen::write(&text).is_err()
             {
-               copy(&text);
-               toast("Your message is copied, paste it back to try again");
+               screen::copy(&text);
+               screen::toast("Your message is copied, paste it back to try again");
             }
          },
          _ => {},
       }
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
+   async fn heard(_tag: u32, payload: &Heard) {
       let (Some(channel), Some(author)) = (payload.channel(), payload.author()) else {
          return;
       };
-      let bot = payload
-         .json()
-         .get("author")
-         .and_then(|author| author.get("bot"))
-         .and_then(|bot| bot.boolean())
-         .unwrap_or(false);
+      let bot = payload.truth("author/bot").unwrap_or(false);
       learn(channel, author, bot);
    }
 
-   fn send(_tag: u32, text: String, place: Place) -> Verdict {
+   fn before_send(_tag: u32, text: String, place: Spot) -> Verdict {
       if !mentions_trigger(&text) || text.starts_with('/') {
          return Verdict::Keep;
       }
@@ -290,16 +279,20 @@ impl Plugin for AtSomeone {
       let pool = candidates(channel);
       if pool.is_empty() {
          load_soon(channel);
-         toast("Nobody to pick here yet. Wait for someone to chat, then try again");
+         screen::toast("Nobody to pick here yet. Wait for someone to chat, then try again");
          RESTORING.set(Some(text));
-         defer(RESTORE, 0);
+         app::later(RESTORE, 0);
          return Verdict::Drop;
       }
       let result = replaced(&text, pool);
-      if result == text { Verdict::Keep } else { Verdict::Replace(result) }
+      if result == text {
+         Verdict::Keep
+      } else {
+         Verdict::Swap(result)
+      }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       BOTS.set(options.bots);
    }
 }

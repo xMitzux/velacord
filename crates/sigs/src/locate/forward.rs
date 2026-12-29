@@ -6,8 +6,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Isa,
       Line,
       Native,
@@ -21,7 +21,7 @@ use crate::{
    pick::Pick,
 };
 
-pub fn stay_after_forward(ix: &Index<'_>) -> Found<CodePatch> {
+pub fn stay_after_forward(ix: &CodeMap<'_>) -> Found<CodePatch> {
    const X86_RET: [u8; 1] = [0xC3];
    const ARM64_RET: u32 = 0xD65F_03C0;
    let dialog = ix.isa.takes(0)?;
@@ -45,10 +45,8 @@ pub fn stay_after_forward(ix: &Index<'_>) -> Found<CodePatch> {
    }
    let switch = switches.into_iter().single("forward channel switch")?;
    match ix.isa {
-      #[cfg(desktop_locators)]
       Isa::X86_64 { .. } => CodePatch::at(ix, switch, &X86_RET),
       Isa::Aarch64 => CodePatch::at(ix, switch, &ARM64_RET.to_le_bytes()),
-      Isa::Thumb2 => Err("no desktop build runs Thumb-2".to_owned()),
    }
 }
 
@@ -61,7 +59,7 @@ fn one_target_test(steps: &[Step], at: usize) -> Option<(Place, usize)> {
    (len.size == 8 && compared).then_some((len, at + 2))
 }
 
-fn is_switch(ix: &Index<'_>, start: usize, dialog: Reg) -> bool {
+fn is_switch(ix: &CodeMap<'_>, start: usize, dialog: Reg) -> bool {
    const LARGEST: usize = 0x80;
    let Some(func) = ix.func(start).ok().filter(|func| func.size() <= LARGEST) else {
       return false;
@@ -71,10 +69,10 @@ fn is_switch(ix: &Index<'_>, start: usize, dialog: Reg) -> bool {
       .filter_map(|at| one_target_test(&steps, at))
       .find(|(len, _)| len.base == dialog);
    len.is_some_and(|(len, _)| {
-      let targets = Place::word(dialog, len.offset - 8);
+      let targets = Place::word(dialog, len.disp - 8);
       let reads_targets = |op: Op| op.load().is_some_and(|(_, place)| place == targets);
       let moves_on = |op: Op| {
-         matches!(op, Op::Offset { reg, base, offset: 1.. } if reg == dialog && base == dialog)
+         matches!(op, Op::Offset { reg, base, disp: 1.. } if reg == dialog && base == dialog)
       };
       func.has(reads_targets) && func.has(moves_on)
    })
@@ -85,7 +83,7 @@ struct Skip {
    branch: Step,
 }
 
-fn inlined_switch(ix: &Index<'_>, dialogs: &[Func<'_>], dialog: Reg) -> Found<CodePatch> {
+fn inlined_switch(ix: &CodeMap<'_>, dialogs: &[Func<'_>], dialog: Reg) -> Found<CodePatch> {
    let mut skips = dialogs
       .iter()
       .flat_map(|func| {
@@ -102,9 +100,7 @@ fn inlined_switch(ix: &Index<'_>, dialogs: &[Func<'_>], dialog: Reg) -> Found<Co
 
    let unequal = match branch.native {
       Native::Arm64(insn) => matches!(insn, Insn::BCond { cond: 1, .. }),
-      #[cfg(desktop_locators)]
       Native::X86(mnemonic) => mnemonic == iced_x86::Mnemonic::Jne,
-      Native::Thumb(_) => false,
    };
    let patch = CodePatch::always(ix, &branch)?;
    if unequal && !(patch.len == 2 && patch.straddles()) {
@@ -139,11 +135,11 @@ fn skip_at(body: &Body, at: usize) -> Option<Skip> {
    let reads_targets = opened.clone().any(|line| {
       let word = line.op().load().map(|(_, place)| place);
       word.is_some_and(|place| {
-         place == Place::word(place.base, len.offset - 8) && is_dialog(&line, place.base)
+         place == Place::word(place.base, len.disp - 8) && is_dialog(&line, place.base)
       })
    });
    let moves_on = opened.clone().any(
-      |line| matches!(line.op(), Op::Offset { base, offset: 1.., .. } if is_dialog(&line, base)),
+      |line| matches!(line.op(), Op::Offset { base, disp: 1.., .. } if is_dialog(&line, base)),
    );
    (reads_targets && moves_on).then(|| {
       Skip {
@@ -153,7 +149,7 @@ fn skip_at(body: &Body, at: usize) -> Option<Skip> {
    })
 }
 
-fn reloaded(ix: &Index<'_>, body: &Body) -> Vec<Step> {
+fn reloaded(ix: &CodeMap<'_>, body: &Body) -> Vec<Step> {
    let sp = ix.isa.sp();
    let mut steps = body.steps.clone();
    let mut saved = HashMap::<isize, Option<isize>>::new();
@@ -170,7 +166,7 @@ fn reloaded(ix: &Index<'_>, body: &Body) -> Vec<Step> {
          steps[line.at].op = Op::Offset {
             reg,
             base: sp,
-            offset: held - now,
+            disp: held - now,
          };
       }
    }

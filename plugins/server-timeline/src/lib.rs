@@ -1,35 +1,32 @@
-mod kit;
 mod shared;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   commands::{
-      Command,
-      Outcome,
-      register,
-   },
-   host::{
-      current_user,
-      now,
-   },
-   log::{
+use velacord_sdk::{
+   Spot,
+   app::{
+      self,
       Level,
-      write,
    },
-   types::Place,
-   ui::{
-      ButtonStyle,
-      Mounted,
+   build,
+   commands::{
+      self,
+      Call,
+      Command,
+      Form,
+   },
+   screen::{
+      self,
+      Shown,
+   },
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Select,
-      SelectEntry,
-      Space,
-      TextStyle,
-      copy,
-      open_page,
-      toast,
+      Offer,
+      Part,
+      Pick,
+      Touch,
    },
 };
 
@@ -63,7 +60,7 @@ struct Server {
 }
 
 struct Page {
-   _mounted:     Mounted,
+   _mounted:     Shown,
    holder:       Node,
    list:         Option<Node>,
    servers:      Vec<Server>,
@@ -89,7 +86,10 @@ async fn my_servers(me: u64) -> Vec<Server> {
    found
       .iter()
       .filter_map(|row| {
-         let id = cell_text(row.first())?.parse::<u64>().ok().filter(|id| *id != 0)?;
+         let id = cell_text(row.first())?
+            .parse::<u64>()
+            .ok()
+            .filter(|id| *id != 0)?;
          let name = cell_text(row.get(1))
             .or_else(|| cell_text(row.get(2)))
             .unwrap_or_else(|| format!("Server {id}"));
@@ -109,35 +109,41 @@ async fn my_servers(me: u64) -> Vec<Server> {
 }
 
 fn server_node(server: &Server, index: u32) -> Option<Node> {
-   let entry = kit::column(0, Space::Xs)?;
-   let head = kit::row(0, Space::Sm)?;
-   kit::add(&head, kit::text(&server.name, TextStyle::Label));
+   let entry = build::column(0, Gap::Tiny)?;
+   let head = build::row(0, Gap::Small)?;
+   build::add(&head, build::text(&server.name, Lettering::Label));
    if server.owned {
-      kit::add(&head, kit::badge("You own this", YELLOW));
+      build::add(&head, build::badge("You own this", YELLOW));
    }
-   kit::add(&head, kit::button(ROWS + index, "Copy ID", ButtonStyle::Ghost));
-   entry.insert(&head, None);
+   build::add(
+      &head,
+      build::button(ROWS + index, "Copy ID", ButtonLook::Bare),
+   );
+   entry.put(&head, None);
    let stay = match server.joined {
       Some(joined) => {
          format!(
             "Joined {} · there for {}",
             date(joined),
-            span_words(now().saturating_sub(joined))
+            span_words(app::clock().saturating_sub(joined))
          )
       },
       None => "Join date not known yet".to_owned(),
    };
-   kit::add(&entry, kit::text(&stay, TextStyle::Body));
-   kit::add(
+   build::add(&entry, build::text(&stay, Lettering::Normal));
+   build::add(
       &entry,
-      kit::text(&format!("Server created {}", created_on(server.id)), TextStyle::Muted),
+      build::text(
+         &format!("Server created {}", created_on(server.id)),
+         Lettering::Quiet,
+      ),
    );
-   kit::add(&entry, kit::divider());
+   build::add(&entry, build::line());
    Some(entry)
 }
 
 fn build_list(page: &mut Page) -> Option<Node> {
-   let list = kit::column(0, Space::Sm)?;
+   let list = build::column(0, Gap::Small)?;
    let mut ordered = page.servers.clone();
    ordered.sort_by_key(|server| {
       let unknown = server.joined.is_none();
@@ -152,10 +158,13 @@ fn build_list(page: &mut Page) -> Option<Node> {
    page.shown.clear();
    for (index, server) in (0u32..).zip(ordered.iter().take(LIST_CAP)) {
       page.shown.push(server.id);
-      kit::add(&list, server_node(server, index));
+      build::add(&list, server_node(server, index));
    }
    if ordered.len() > LIST_CAP {
-      kit::add(&list, kit::text(&more_line(ordered.len() - LIST_CAP), TextStyle::Muted));
+      build::add(
+         &list,
+         build::text(&more_line(ordered.len() - LIST_CAP), Lettering::Quiet),
+      );
    }
    Some(list)
 }
@@ -169,96 +178,115 @@ fn redraw() {
          return;
       };
       if let Some(old) = page.list.take() {
-         page.holder.remove(&old);
+         page.holder.take(&old);
       }
-      page.holder.insert(&list, None);
+      page.holder.put(&list, None);
       page.list = Some(list);
    });
 }
 
 fn order_picker() -> Option<Node> {
-   let select = Select {
-      entries:  [(NEWEST, "Newest first"), (OLDEST, "Oldest first")]
+   let select = Pick {
+      offers: [(NEWEST, "Newest first"), (OLDEST, "Oldest first")]
          .into_iter()
          .map(|(value, label)| {
-            SelectEntry {
+            Offer {
                value: value.to_owned(),
                label: label.to_owned(),
             }
          })
          .collect(),
-      selected: Some(NEWEST.to_owned()),
+      chosen: Some(NEWEST.to_owned()),
    };
-   Node::create_segmented(ORDER, &select)
-      .or_else(|_| Node::create_select(ORDER, &select))
+   Node::new(ORDER, &Part::Segments(select.clone()))
+      .or_else(|_| Node::new(ORDER, &Part::Dropdown(select)))
       .ok()
 }
 
 fn stats_node(servers: &[Server]) -> Option<Node> {
-   let grid = kit::row(0, Space::Sm)?;
-   kit::add(&grid, kit::stat("Servers", &servers.len().to_string(), None, Some(VIOLET)));
+   let grid = build::row(0, Gap::Small)?;
+   build::add(
+      &grid,
+      build::stat("Servers", &servers.len().to_string(), None, Some(VIOLET)),
+   );
    let known = servers
       .iter()
       .filter_map(|server| Some((server.joined?, server)))
       .collect::<Vec<_>>();
    if let Some((joined, server)) = known.iter().min_by_key(|(joined, _)| *joined) {
-      kit::add(
+      build::add(
          &grid,
-         kit::stat(
+         build::stat(
             "Oldest membership",
-            &span_words(now().saturating_sub(*joined)),
+            &span_words(app::clock().saturating_sub(*joined)),
             Some(&server.name),
             None,
          ),
       );
    }
    if let Some((joined, server)) = known.iter().max_by_key(|(joined, _)| *joined) {
-      kit::add(&grid, kit::stat("Newest membership", &date(*joined), Some(&server.name), None));
+      build::add(
+         &grid,
+         build::stat(
+            "Newest membership",
+            &date(*joined),
+            Some(&server.name),
+            None,
+         ),
+      );
    }
-   let this_year = month_of(now()).0;
+   let this_year = month_of(app::clock()).0;
    let joined_this_year = known
       .iter()
       .filter(|(joined, _)| month_of(*joined).0 == this_year)
       .count();
-   kit::add(
+   build::add(
       &grid,
-      kit::stat("Joined this year", &joined_this_year.to_string(), None, None),
+      build::stat(
+         "Joined this year",
+         &joined_this_year.to_string(),
+         None,
+         None,
+      ),
    );
    Some(grid)
 }
 
 async fn open_timeline() {
-   let Some(me) = current_user() else {
-      toast("Discord is still starting. Try again in a moment.");
+   let Some(me) = app::me() else {
+      screen::toast("Discord is still starting. Try again in a moment.");
       return;
    };
    let servers = my_servers(me).await;
    if servers.is_empty() {
-      toast("Discord hasn't loaded your servers yet");
+      screen::toast("Discord hasn't loaded your servers yet");
       return;
    }
-   let unknown = servers.iter().filter(|server| server.joined.is_none()).count();
+   let unknown = servers
+      .iter()
+      .filter(|server| server.joined.is_none())
+      .count();
    PAGE.set(None);
    let opened = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      kit::add(&root, stats_node(&servers));
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      build::add(&root, stats_node(&servers));
       if unknown > 0 {
-         kit::add(
+         build::add(
             &root,
-            kit::tinted(
+            build::colored(
                &format!(
                   "Discord hasn't told this device when you joined {} yet. Opening them fills it in.",
                   shared::plural(unknown, "server", "servers")
                ),
-               TextStyle::Muted,
+               Lettering::Quiet,
                GREY,
             ),
          );
       }
-      kit::add(&root, order_picker());
-      let holder = kit::scroll()?;
-      root.insert(&holder, None);
-      let mounted = open_page("Your servers by join date", &root).ok()?;
+      build::add(&root, order_picker());
+      let holder = build::scroll()?;
+      root.put(&holder, None);
+      let mounted = screen::open_page("Your servers by join date", &root).ok()?;
       let mut page = Page {
          _mounted: mounted,
          holder,
@@ -268,46 +296,46 @@ async fn open_timeline() {
          shown: Vec::new(),
       };
       let list = build_list(&mut page)?;
-      page.holder.insert(&list, None);
+      page.holder.put(&list, None);
       page.list = Some(list);
       Some(page)
    })();
    match opened {
       Some(page) => PAGE.set(Some(page)),
-      None => toast("Couldn't open your server timeline"),
+      None => screen::toast("Couldn't open your server timeline"),
    }
 }
 
 struct ServerTimeline;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Adds a /servertimeline command that lists your servers by the day you joined them",
    version: "1.0.3",
    author: "Velacord",
 )]
 impl Plugin for ServerTimeline {
-   async fn init() -> Result<(), String> {
-      let command = register(
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
          COMMAND,
          "servertimeline",
          "Show your servers by the day you joined them",
          None,
+         &Form::Words,
       )
       .map_err(|err| format!("no /servertimeline: {}", err.name()))?;
       REGISTERED.set(Some(command));
       Ok(())
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open_timeline().await;
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (ORDER, Event::Input(value)) => {
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (ORDER, Touch::Typed(value)) => {
             PAGE.with_borrow_mut(|page| {
                if let Some(page) = page.as_mut() {
                   page.oldest_first = value == OLDEST;
@@ -315,7 +343,7 @@ impl Plugin for ServerTimeline {
             });
             redraw();
          },
-         (tag, Event::Press) if tag >= ROWS => {
+         (tag, Touch::Pressed) if tag >= ROWS => {
             let id = PAGE.with_borrow(|page| {
                page
                   .as_ref()?
@@ -325,10 +353,10 @@ impl Plugin for ServerTimeline {
             });
             match id {
                Some(id) => {
-                  copy(&id.to_string());
-                  toast("Server ID copied");
+                  screen::copy(&id.to_string());
+                  screen::toast("Server ID copied");
                },
-               None => write(Level::Debug, "server-timeline: pressed a row that is gone"),
+               None => app::log(Level::Debug, "server-timeline: pressed a row that is gone"),
             }
          },
          _ => {},

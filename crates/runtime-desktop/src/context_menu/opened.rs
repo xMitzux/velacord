@@ -23,12 +23,12 @@ use crate::{
       word_at,
    },
    located::{
-      LazyIndex,
+      LazyMap,
       MESSAGE_CONTEXT_MENU,
    },
 };
 
-static BUILD: Original<BuildFn> = Original::new();
+static BUILD: Original<BuildMenuFn> = Original::new();
 static PLACES: std::sync::OnceLock<Places> = std::sync::OnceLock::new();
 
 struct Places {
@@ -41,7 +41,7 @@ pub(super) fn is_hooked() -> bool {
    BUILD.is_hooked()
 }
 
-pub(super) fn install(image: &Image<'static>, ix: &LazyIndex<'_>) -> bool {
+pub(super) fn install(image: &Image<'static>, ix: &LazyMap<'_>) -> bool {
    let menu = match MESSAGE_CONTEXT_MENU.get(ix) {
       Ok(menu) => menu,
       Err(err) => {
@@ -103,7 +103,7 @@ unsafe fn finish(list: *mut Parts, target: Target) {
 }
 
 #[cfg(not(arm64_desktop))]
-type BuildFn =
+type BuildMenuFn =
    unsafe extern "C" fn(*mut Parts, *const u8, usize, usize, u64, u64, u64, u64) -> *mut Parts;
 
 #[cfg(not(arm64_desktop))]
@@ -141,7 +141,7 @@ unsafe extern "C" fn built(
 }
 
 #[cfg(arm64_desktop)]
-type BuildFn = unsafe extern "C" fn(
+type BuildMenuFn = unsafe extern "C" fn(
    *const u8,
    usize,
    usize,

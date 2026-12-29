@@ -7,29 +7,24 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-   },
-   stores::find_message,
-   ui::{
-      Decorator,
-      Piece,
-      Rendered,
-      decorate,
-      toast,
-   },
-};
 use velacord_sdk::{
-   Decoration,
-   Event,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+   },
+   past,
+   screen,
 };
 
 const KEPT: usize = 4096;
@@ -85,29 +80,29 @@ const KNOWN: &[(&str, &str)] = &[
    ("nx", "no sexual meaning"),
 ];
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "prefix",
       title = "Tag start",
-      description = "What comes before a tone tag, usually /",
-      default = "/"
+      about = "What comes before a tone tag, usually /",
+      usual = "/"
    )]
    prefix: String,
-   #[setting(
+   #[option(
       key = "custom",
       title = "Your own tags",
-      description = "Extra tags and their meaning, like jk=joking; nf=not forced",
-      default = ""
+      about = "Extra tags and their meaning, like jk=joking; nf=not forced",
+      usual = ""
    )]
    custom: String,
-   #[setting(
+   #[option(
       key = "own",
       title = "Show on my own messages",
-      description = "Also explain the tags in messages you send",
-      default = false
+      about = "Also explain the tags in messages you send",
+      usual = false
    )]
-   own: bool,
+   own:    bool,
 }
 
 struct Rules {
@@ -126,7 +121,10 @@ impl Rules {
          let Some((code, text)) = pair.split_once('=') else {
             continue;
          };
-         let code = code.trim().trim_start_matches(options.prefix.trim()).to_lowercase();
+         let code = code
+            .trim()
+            .trim_start_matches(options.prefix.trim())
+            .to_lowercase();
          let text = text.trim();
          if !code.is_empty() && code.len() <= LONGEST_CODE && !text.is_empty() {
             meaning.insert(code, text.to_owned());
@@ -134,7 +132,11 @@ impl Rules {
       }
       let prefix = options.prefix.trim();
       Self {
-         prefix: if prefix.is_empty() { "/".to_owned() } else { prefix.to_owned() },
+         prefix: if prefix.is_empty() {
+            "/".to_owned()
+         } else {
+            prefix.to_owned()
+         },
          meaning,
          own: options.own,
       }
@@ -146,8 +148,8 @@ struct State {
    found:     HashMap<u64, Vec<(String, String)>>,
    order:     VecDeque<u64>,
    pending:   HashSet<u64>,
-   decorator: Option<Decorator>,
-   updates:   Option<Subscription>,
+   decorator: Option<Marker>,
+   updates:   Option<Listener>,
    rules:     Option<Rules>,
 }
 
@@ -156,7 +158,13 @@ thread_local! {
 }
 
 fn with_rules<T>(read: impl FnOnce(&Rules) -> T) -> T {
-   STATE.with_borrow_mut(|state| read(state.rules.get_or_insert_with(|| Rules::from(&Options::load()))))
+   STATE.with_borrow_mut(|state| {
+      read(
+         state
+            .rules
+            .get_or_insert_with(|| Rules::from(&Options::load())),
+      )
+   })
 }
 
 fn ends_word(tail: &str) -> bool {
@@ -164,7 +172,10 @@ fn ends_word(tail: &str) -> bool {
    match letters.next() {
       None => true,
       Some('.') => letters.next().is_none_or(char::is_whitespace),
-      Some(letter) => letter.is_whitespace() || matches!(letter, ',' | '!' | '?' | ')' | ']' | '"' | '\'' | ':' | ';'),
+      Some(letter) => {
+         letter.is_whitespace()
+            || matches!(letter, ',' | '!' | '?' | ')' | ']' | '"' | '\'' | ':' | ';')
+      },
    }
 }
 
@@ -191,7 +202,8 @@ fn tags_in(content: &str, rules: &Rules) -> Vec<(String, String)> {
             .collect::<String>()
             .to_lowercase();
          let tail = &after[code.len()..];
-         let boundary_before = previous.is_whitespace() || matches!(previous, '(' | '[' | '"' | '\'');
+         let boundary_before =
+            previous.is_whitespace() || matches!(previous, '(' | '[' | '"' | '\'');
          if boundary_before
             && ends_word(tail)
             && !code.is_empty()
@@ -202,7 +214,10 @@ fn tags_in(content: &str, rules: &Rules) -> Vec<(String, String)> {
                found.push((shown, text.clone()));
             }
          }
-         before = rest[..at + rules.prefix.len()].chars().last().unwrap_or(' ');
+         before = rest[..at + rules.prefix.len()]
+            .chars()
+            .last()
+            .unwrap_or(' ');
          rest = &rest[at + rules.prefix.len()..];
       }
    }
@@ -221,14 +236,14 @@ fn remember(id: u64, tags: Vec<(String, String)>) {
          }
       }
       if let Some(decorator) = state.decorator.as_ref() {
-         decorator.invalidate(Some(id));
+         decorator.refresh(Some(id));
       }
    });
 }
 
 fn read(content: &str, author: Option<u64>) -> Vec<(String, String)> {
    with_rules(|rules| {
-      if !rules.own && author.is_some() && author == current_user() {
+      if !rules.own && author.is_some() && author == app::me() {
          return Vec::new();
       }
       tags_in(content, rules)
@@ -238,23 +253,17 @@ fn read(content: &str, author: Option<u64>) -> Vec<(String, String)> {
 struct ToneIndicators;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    description: "Explains tone tags like /j or /srs under the messages that use them",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for ToneIndicators {
-   async fn init() -> Result<(), String> {
-      let decorator = decorate(0, Decoration::MessageContent.name(), 0)
+   async fn start() -> Result<(), String> {
+      let decorator = marks::add(0u32, Place::MessageContent, 0)
          .map_err(|_| "This Discord version has no room under messages for plugins".to_owned())?;
-      let updates = subscribe(0, Event::MessageUpdate.name(), Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      })
-      .ok();
+      let updates = events::listen(0u32, Event::MessageUpdate, Only::ALL).ok();
       STATE.with_borrow_mut(|state| {
          state.decorator = Some(decorator);
          state.updates = updates;
@@ -262,18 +271,18 @@ impl Plugin for ToneIndicators {
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let (Some(id), Some(content)) = (payload.id(), payload.content()) else {
+   async fn heard(_tag: u32, payload: &Heard) {
+      let (Some(id), Some(content)) = (payload.id("id"), payload.content()) else {
          return;
       };
       remember(id, read(&content, payload.author()));
    }
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
+   fn draw(_tag: u32, id: u64) -> Option<Drawing> {
       let known = STATE.with_borrow(|state| state.found.get(&id).cloned());
       let Some(tags) = known else {
          if STATE.with_borrow_mut(|state| state.pending.insert(id)) {
-            defer(0, id);
+            app::later(0u32, id);
          }
          return None;
       };
@@ -285,32 +294,37 @@ impl Plugin for ToneIndicators {
          .map(|(code, meaning)| format!("{code} {meaning}"))
          .collect::<Vec<_>>()
          .join(" · ");
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
             text,
             color: Some(MUTED),
-            icons: Vec::new(),
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn deferred(_tag: u32, id: u64) {
-      let message = find_message(id).await;
-      let author = message.as_ref().and_then(|message| message.author()).and_then(|author| author.id());
-      let content = message.and_then(|message| message.content()).unwrap_or_default();
+   async fn later(_tag: u32, id: u64) {
+      let message = past::message(id).await;
+      let author = message
+         .as_ref()
+         .and_then(|message| message.at("author"))
+         .and_then(|author| author.id("id"));
+      let content = message
+         .and_then(|message| message.content())
+         .unwrap_or_default();
       remember(id, read(&content, author));
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| {
          state.rules = Some(Rules::from(&options));
          state.found.clear();
          state.order.clear();
          if let Some(decorator) = state.decorator.as_ref() {
-            decorator.invalidate(None);
+            decorator.refresh(None);
          }
       });
-      toast("Saved");
+      screen::toast("Saved");
    }
 }

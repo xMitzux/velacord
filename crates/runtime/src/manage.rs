@@ -1,4 +1,5 @@
 use std::{
+   collections::BTreeMap,
    fs,
    sync::Arc,
 };
@@ -32,6 +33,16 @@ fn component(name: &str) -> Option<&'static Host> {
 #[must_use]
 pub fn is_installed(name: &str) -> bool {
    component(name).is_some()
+}
+
+#[must_use]
+pub fn outdated() -> BTreeMap<String, bool> {
+   wasm::host().map(Host::outdated).unwrap_or_default()
+}
+
+#[must_use]
+pub fn is_outdated(name: &str) -> bool {
+   wasm::host().is_some_and(|host| host.is_outdated(name))
 }
 
 #[must_use]
@@ -69,7 +80,8 @@ pub fn code_sha256(name: &str) -> Option<String> {
 
 #[must_use]
 pub fn installed_crc(name: &str) -> Option<u32> {
-   let folder = state().filter(|_| is_installed(name))?.plugins_dir();
+   let here = is_installed(name) || is_outdated(name);
+   let folder = state().filter(|_| here)?.plugins_dir();
    match fs::read(folder.join(format!("{name}.wasm"))) {
       Ok(file) => Some(crc32fast::hash(&file)),
       Err(_) => code_crc(name),
@@ -181,12 +193,16 @@ fn newer_on_disk(name: &str) -> bool {
    }
 
    let _busy = installs::file_lock();
-   let checked = host.check(name, &code).inspect_err(|error| {
-      log::error!("reload {name}: the file on disk does not load: {error}");
+   let checked = wasm::choices(&state.choices_path(), name).and_then(|choices| {
+      let checked = host.check(name, &code, &choices)?;
+      Ok((choices, checked))
    });
-   let choices = wasm::choices(&state.choices_path(), name);
-   let (Ok(checked), Ok(choices)) = (checked, choices) else {
-      return false;
+   let (choices, checked) = match checked {
+      Ok(ready) => ready,
+      Err(error) => {
+         log::error!("reload {name}: the file on disk does not load: {error}");
+         return false;
+      },
    };
    host.load_checked(name, choices, checked, state.storage_path(name));
    plugins_changed();

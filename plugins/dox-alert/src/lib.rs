@@ -2,38 +2,30 @@ mod cache;
 
 use std::cell::RefCell;
 
-use velacord::plugin::{
+use velacord_sdk::{
+   Tree,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      Outcome,
-      register,
+      Form,
    },
-   discord::get,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   data,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
+   rest,
+   screen::{
+      self,
+      Note,
    },
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   types::Place,
-   ui::notify,
+   store,
 };
-use velacord_sdk::Event;
 
 const LOG: &str = "log";
 const MOST_KEPT: usize = 100;
@@ -48,39 +40,39 @@ enum Hook {
    Load,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "account",
       title = "My email and phone number",
-      description = "Watch for the email address and phone number of your Discord account. They are read from Discord and never leave your device",
-      default = true
+      about = "Watch for the email address and phone number of your Discord account. They are read from Discord and never leave your device",
+      usual = true
    )]
    account: bool,
-   #[setting(
+   #[option(
       key = "token",
       title = "My login token",
-      description = "Watch for anything that looks like a login token of your account",
-      default = true
+      about = "Watch for anything that looks like a login token of your account",
+      usual = true
    )]
    token:   bool,
-   #[setting(
+   #[option(
       key = "words",
       title = "Other private details",
-      description = "One per line, like your real name, street, school or workplace. At least 4 letters each",
-      default = "",
-      multiline
+      about = "One per line, like your real name, street, school or workplace. At least 4 letters each",
+      usual = "",
+      lines
    )]
    words:   String,
 }
 
 #[derive(Clone, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Entry {
-   author:  u64,
-   name:    String,
-   what:    String,
-   link:    String,
-   at:      u64,
+   author: u64,
+   name:   String,
+   what:   String,
+   link:   String,
+   at:     u64,
 }
 
 #[derive(Default)]
@@ -93,7 +85,7 @@ struct Mine {
 #[derive(Default)]
 struct State {
    mine:    Mine,
-   hooks:   Vec<Subscription>,
+   hooks:   Vec<Listener>,
    command: Option<Command>,
 }
 
@@ -120,20 +112,27 @@ fn base64(text: &str) -> String {
 }
 
 async fn load_mine() {
-   let prefix = current_user().map(|me| base64(&me.to_string()));
+   let prefix = app::me().map(|me| base64(&me.to_string()));
    let mut mine = Mine {
       prefix,
       ..Mine::default()
    };
-   if let Ok(response) = get("/users/@me".to_owned()).await
+   if let Ok(response) = rest::get("/users/@me".to_owned()).await
       && response.status == 200
-      && let Some(me) = Value::parse(&response.body)
+      && let Some(me) = response.body.tree()
    {
-      mine.email = me.get("email").and_then(|email| email.text()).map(|email| email.to_lowercase()).filter(|email| email.contains('@'));
+      mine.email = me
+         .text("email")
+         .map(|email| email.to_lowercase())
+         .filter(|email| email.contains('@'));
       mine.phone = me
-         .get("phone")
-         .and_then(|phone| phone.text())
-         .map(|phone| phone.chars().filter(char::is_ascii_digit).collect::<String>())
+         .text("phone")
+         .map(|phone| {
+            phone
+               .chars()
+               .filter(char::is_ascii_digit)
+               .collect::<String>()
+         })
          .filter(|digits| digits.len() >= PHONE_TAIL);
    }
    STATE.with_borrow_mut(|state| state.mine = mine);
@@ -147,7 +146,10 @@ fn digit_runs(text: &str) -> Vec<String> {
       if letter.is_ascii_digit() {
          current.push(letter);
          gap = 0;
-      } else if matches!(letter, ' ' | '-' | '/' | '.' | '(' | ')' | '+') && !current.is_empty() && gap == 0 {
+      } else if matches!(letter, ' ' | '-' | '/' | '.' | '(' | ')' | '+')
+         && !current.is_empty()
+         && gap == 0
+      {
          gap += 1;
       } else {
          if !current.is_empty() {
@@ -168,7 +170,11 @@ fn findings(content: &str, options: &Options) -> Vec<&'static str> {
    STATE.with_borrow(|state| {
       let mine = &state.mine;
       if options.account {
-         if mine.email.as_ref().is_some_and(|email| lower.contains(email.as_str())) {
+         if mine
+            .email
+            .as_ref()
+            .is_some_and(|email| lower.contains(email.as_str()))
+         {
             found.push("email address");
          }
          if let Some(phone) = &mine.phone {
@@ -182,9 +188,14 @@ fn findings(content: &str, options: &Options) -> Vec<&'static str> {
          && let Some(prefix) = &mine.prefix
       {
          let cut = prefix.trim_end_matches('=');
-         if content.split(|letter: char| letter.is_whitespace() || letter == '"' || letter == '\'' || letter == '`').any(|token| {
-            token.starts_with(cut) && token.matches('.').count() == 2 && token.len() > 50
-         }) {
+         if content
+            .split(|letter: char| {
+               letter.is_whitespace() || letter == '"' || letter == '\'' || letter == '`'
+            })
+            .any(|token| {
+               token.starts_with(cut) && token.matches('.').count() == 2 && token.len() > 50
+            })
+         {
             found.push("login token");
          }
       }
@@ -202,7 +213,7 @@ fn findings(content: &str, options: &Options) -> Vec<&'static str> {
 }
 
 fn load_log() -> Vec<Entry> {
-   storage::get(LOG).and_then(|text| Vec::<Entry>::parse(&text)).unwrap_or_default()
+   store::load::<Vec<Entry>>(LOG).unwrap_or_default()
 }
 
 fn add_log(entry: Entry) {
@@ -215,8 +226,8 @@ fn add_log(entry: Entry) {
       let extra = log.len() - MOST_KEPT;
       log.drain(..extra);
    }
-   if let Err(err) = storage::set(LOG, &log.to_json()) {
-      write(Level::Warn, &format!("dox-alert: saving: {}", err.name()));
+   if let Err(err) = store::save(LOG, &log) {
+      app::warn(&format!("dox-alert: saving: {}", err.name()));
    }
 }
 
@@ -228,48 +239,64 @@ fn join(found: &[&str]) -> String {
    }
 }
 
-async fn check(json: &Value) {
+async fn check(json: &Tree) {
    let options = Options::load();
-   let Some(author) = json.get("author") else {
+   let Some(author) = json.at("author") else {
       return;
    };
-   let Some(author_id) = author.get("id").and_then(|id| id.unsigned()) else {
+   let Some(author_id) = author.id("id") else {
       return;
    };
-   if Some(author_id) == current_user() {
+   if Some(author_id) == app::me() {
       return;
    }
-   let Some(content) = json.get("content").and_then(|content| content.text()) else {
+   let Some(content) = json.text("content") else {
       return;
    };
    let found = findings(&content, &options);
    if found.is_empty() {
       return;
    }
-   let guild = json.get("guild_id").filter(|guild| guild.kind() != JsonKind::Null).and_then(|guild| guild.unsigned());
-   let channel = json.get("channel_id").and_then(|id| id.unsigned()).unwrap_or(0);
-   let message = json.get("id").and_then(|id| id.unsigned()).unwrap_or(0);
+   let guild = json
+      .at("guild_id")
+      .filter(|guild| guild.sort() != data::Kind::Nothing)
+      .and_then(|guild| guild.as_id());
+   let channel = json.id("channel_id").unwrap_or(0);
+   let message = json.id("id").unwrap_or(0);
    let link = format!(
       "https://discord.com/channels/{}/{channel}/{message}",
       guild.map_or_else(|| "@me".to_owned(), |guild| guild.to_string())
    );
    let name = ["global_name", "username"]
       .into_iter()
-      .find_map(|key| author.get(key)?.text().filter(|name| !name.trim().is_empty()))
+      .find_map(|key| {
+         author
+            .field(key)?
+            .as_text()
+            .filter(|name| !name.trim().is_empty())
+      })
       .unwrap_or_else(|| "Someone".to_owned());
-   let place = if guild.is_some() { cache::place_label(channel, guild).await } else { "a private chat".to_owned() };
+   let place = if guild.is_some() {
+      cache::place_label(channel, guild).await
+   } else {
+      "a private chat".to_owned()
+   };
    let what = join(&found);
    add_log(Entry {
       author: author_id,
       name: name.clone(),
       what: what.clone(),
       link,
-      at: now(),
+      at: app::clock(),
    });
-   notify(
-      "Your private details were posted",
-      Some(&format!("{name} posted your {what} in {place}. Use /doxalerts to jump there and report it")),
-      true,
+   screen::notify(
+      &Note::new(
+         "Your private details were posted",
+         &format!(
+            "{name} posted your {what} in {place}. Use /doxalerts to jump there and report it"
+         ),
+      )
+      .stay(),
    );
 }
 
@@ -278,11 +305,21 @@ fn listing() -> String {
    if log.is_empty() {
       return "Nobody posted your private details while Discord was open.".to_owned();
    }
-   let mut lines = vec![format!("**Your private details were posted** ({})", log.len())];
+   let mut lines = vec![format!(
+      "**Your private details were posted** ({})",
+      log.len()
+   )];
    for entry in log.iter().rev().take(20) {
-      let hours = now().saturating_sub(entry.at) / 3_600_000;
-      let when = if hours < 48 { format!("{hours} h ago") } else { format!("{} days ago", hours / 24) };
-      lines.push(format!("<@{}> {} posted your {} {when}: {}", entry.author, entry.name, entry.what, entry.link));
+      let hours = app::clock().saturating_sub(entry.at) / 3_600_000;
+      let when = if hours < 48 {
+         format!("{hours} h ago")
+      } else {
+         format!("{} days ago", hours / 24)
+      };
+      lines.push(format!(
+         "<@{}> {} posted your {} {when}: {}",
+         entry.author, entry.name, entry.what, entry.link
+      ));
    }
    lines.join("\n")
 }
@@ -291,8 +328,7 @@ struct DoxAlert;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, discord_read],
-   settings: Options,
+   options: Options,
    description: "Warns you right away when someone posts your phone number, email, login token or other private details you list, anywhere you can read",
    warning: "Reads your email and phone number from Discord to look for them. They are only kept while Discord runs. Saves a list of past alerts, with the name and ID of the poster and a message link, on this PC",
    version: "1.0.2",
@@ -300,27 +336,29 @@ struct DoxAlert;
    enabled: false,
 )]
 impl Plugin for DoxAlert {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for (hook, event) in [
          (Hook::Messages, Event::MessageCreate.name()),
          (Hook::Messages, Event::MessageUpdate.name()),
          (Hook::Me, Event::UserUpdate.name()),
       ] {
-         match subscribe(hook.into(), event, all) {
+         match events::listen(hook, event, all) {
             Ok(held) => hooks.push(held),
-            Err(err) => write(Level::Info, &format!("dox-alert: no {event} events: {}", err.name())),
+            Err(err) => app::note(&format!("dox-alert: no {event} events: {}", err.name())),
          }
       }
-      let command = match register(Hook::List.into(), "doxalerts", "List where your private details were posted", None) {
+      let command = match commands::add(
+         Hook::List,
+         "doxalerts",
+         "List where your private details were posted",
+         None,
+         &Form::Words,
+      ) {
          Ok(command) => Some(command),
          Err(err) => {
-            write(Level::Info, &format!("dox-alert: no /doxalerts: {}", err.name()));
+            app::note(&format!("dox-alert: no /doxalerts: {}", err.name()));
             None
          },
       };
@@ -328,33 +366,36 @@ impl Plugin for DoxAlert {
          state.hooks = hooks;
          state.command = command;
       });
-      defer(Hook::Load.into(), 0);
+      app::later(Hook::Load, 0);
       Ok(())
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       match tag {
-         Hook::Messages => check(&payload.json()).await,
+         Hook::Messages => check(payload).await,
          Hook::Me => load_mine().await,
          Hook::List | Hook::Load => {},
       }
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       if tag != Hook::Load {
          return;
       }
       for _ in 0..10 {
          load_mine().await;
-         let ready = STATE.with_borrow(|state| state.mine.prefix.is_some() && (state.mine.email.is_some() || state.mine.phone.is_some()));
+         let ready = STATE.with_borrow(|state| {
+            state.mine.prefix.is_some()
+               && (state.mine.email.is_some() || state.mine.phone.is_some())
+         });
          if ready {
             return;
          }
-         sleep(30_000).await;
+         app::sleep(30_000).await;
       }
    }
 
-   async fn command(_tag: Hook, _args: String, _place: Place) -> Outcome {
-      Outcome::Reply(listing())
+   async fn run(_tag: Hook, _call: Call) -> commands::Answer {
+      commands::Answer::Reply(listing())
    }
 }

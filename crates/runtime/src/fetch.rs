@@ -23,17 +23,17 @@ pub enum FetchError {
 }
 
 pub struct Request {
-   pub method:           String,
-   pub url:              String,
-   pub headers:          Vec<(String, String)>,
-   pub body:             Option<Vec<u8>>,
-   pub follow_redirects: bool,
+   pub method:    String,
+   pub url:       String,
+   pub headers:   Vec<(String, String)>,
+   pub body:      Option<Vec<u8>>,
+   pub redirects: bool,
 }
 
 pub struct Response {
-   pub status:  i32,
-   pub headers: Vec<(String, String)>,
    pub body:    Vec<u8>,
+   pub headers: Vec<(String, String)>,
+   pub status:  i32,
 }
 
 impl Response {
@@ -69,7 +69,7 @@ pub fn get_with(url: &str, headers: Vec<(String, String)>) -> Result<Vec<u8>, Fe
       url: url.to_owned(),
       headers,
       body: None,
-      follow_redirects: true,
+      redirects: true,
    };
    let response = send(&request)?;
    if response.is_success() {
@@ -81,11 +81,11 @@ pub fn get_with(url: &str, headers: Vec<(String, String)>) -> Result<Vec<u8>, Fe
    })
 }
 
-pub fn send_within(
+pub fn send_checked(
    mut request: Request,
    allowed: impl Fn(&str) -> bool,
 ) -> Result<Response, FetchError> {
-   request.follow_redirects = false;
+   request.redirects = false;
    for _ in 0..=MOST_REDIRECTS {
       let response = send(&request)?;
       let forgets_body = match response.status {

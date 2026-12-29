@@ -3,48 +3,38 @@ use std::{
    collections::BTreeSet,
 };
 
-use exports::velacord::plugin::rewrite_handler::Verdict;
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
+use velacord_sdk::{
+   Icon,
+   Tree,
+   app,
+   data::Kind,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::current_user,
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   rewrite::{
-      intercept,
-      set_raw_json,
-   },
-   storage,
-   types::Icon,
-   ui::{
-      Action,
+   menus::{
+      self,
       Choice,
-      MenuAction,
-      MenuTarget,
-      add_menu_action,
-      toast,
+      Entry,
+      On,
+      Row,
    },
+   screen,
+   store,
 };
-use velacord_sdk::Event;
 
 const PICKED_KEY: &str = "picked";
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "users",
       title = "People to silence (user IDs)",
-      description = "User IDs separated by commas. Their messages still show, they just can't ping you. DMs from them still count as unread. You can also right-click someone and pick Silence pings",
-      default = ""
+      about = "User IDs separated by commas. Their messages still show, they just can't ping you. DMs from them still count as unread. You can also right-click someone and pick Silence pings",
+      usual = ""
    )]
    users: String,
 }
@@ -58,8 +48,8 @@ enum Hook {
 #[derive(Default)]
 struct State {
    picked: BTreeSet<u64>,
-   hooks:  Vec<Subscription>,
-   menu:   Option<Action>,
+   hooks:  Vec<Listener>,
+   menu:   Option<Entry>,
 }
 
 thread_local! {
@@ -74,69 +64,78 @@ fn ids_in(text: &str) -> BTreeSet<u64> {
 }
 
 fn load_picked() -> BTreeSet<u64> {
-   storage::get(PICKED_KEY)
-      .and_then(|text| Value::parse(&text))
+   store::load::<Tree>(PICKED_KEY)
       .map(|list| {
          list
             .items()
             .iter()
-            .filter_map(|item| item.text().and_then(|id| id.parse().ok()).or_else(|| item.unsigned()))
+            .filter_map(|item| {
+               item
+                  .as_text()
+                  .and_then(|id| id.parse().ok())
+                  .or_else(|| item.as_id())
+            })
             .collect()
       })
       .unwrap_or_default()
 }
 
 fn save_picked(picked: &BTreeSet<u64>) {
-   let list = picked.iter().map(|id| format!("\"{id}\"")).collect::<Vec<_>>().join(",");
-   if let Err(err) = storage::set(PICKED_KEY, &format!("[{list}]")) {
-      write(Level::Warn, &format!("silence-users: saving failed: {err:?}"));
-      toast("Couldn't save who you silenced");
+   let list = picked
+      .iter()
+      .map(|id| format!("\"{id}\""))
+      .collect::<Vec<_>>()
+      .join(",");
+   if let Err(err) = store::write(PICKED_KEY, &format!("[{list}]")) {
+      app::warn(&format!("silence-users: saving failed: {err:?}"));
+      screen::toast("Couldn't save who you silenced");
    }
 }
 
 fn silenced(user: u64) -> bool {
-   ids_in(&Options::load().users).contains(&user) || STATE.with_borrow(|state| state.picked.contains(&user))
+   ids_in(&Options::load().users).contains(&user)
+      || STATE.with_borrow(|state| state.picked.contains(&user))
 }
 
-fn author_of(message: &Value) -> Option<u64> {
-   let id = message.get("author")?.get("id")?;
-   id.text().and_then(|id| id.parse().ok()).or_else(|| id.unsigned())
+fn author_of(message: &Tree) -> Option<u64> {
+   let id = message.at("author")?.at("id")?;
+   id.as_text()
+      .and_then(|id| id.parse().ok())
+      .or_else(|| id.as_id())
 }
 
-fn has_pings(message: &Value) -> bool {
+fn has_pings(message: &Tree) -> bool {
    let listed = |key: &str| {
       message
-         .get(key)
-         .is_some_and(|list| list.kind() == Kind::Array && !list.items().is_empty())
+         .field(key)
+         .is_some_and(|list| list.sort() == Kind::List && !list.items().is_empty())
    };
-   listed("mentions")
-      || listed("mention_roles")
-      || message.get("mention_everyone").and_then(|flag| flag.boolean()) == Some(true)
+   listed("mentions") || listed("mention_roles") || message.truth("mention_everyone") == Some(true)
 }
 
-fn silence(message: &Value) -> bool {
+fn silence(message: &Tree) -> bool {
    let Some(author) = author_of(message) else {
       return false;
    };
-   if Some(author) == current_user() || !silenced(author) || !has_pings(message) {
+   if Some(author) == app::me() || !silenced(author) || !has_pings(message) {
       return false;
    }
-   message.set("mentions", "[]");
-   message.set("mention_roles", "[]");
-   message.set("mention_everyone", "false");
+   message.change("mentions", "[]");
+   message.change("mention_roles", "[]");
+   message.change("mention_everyone", "false");
    true
 }
 
-fn menu_row() -> MenuAction {
-   MenuAction {
-      row:         Choice {
+fn menu_row() -> Row {
+   Row {
+      face:       Choice {
          label:  "Silence pings".to_owned(),
-         icon:   Some(Icon::Mana("BellSlash".to_owned())),
+         icon:   Some(Icon::Named("BellSlash".to_owned())),
          danger: false,
       },
-      priority:    0,
-      conditional: true,
-      children:    vec![Choice {
+      order:      0,
+      asks_first: true,
+      children:   vec![Choice {
          label:  "Silence their pings".to_owned(),
          icon:   None,
          danger: false,
@@ -147,8 +146,7 @@ fn menu_row() -> MenuAction {
 struct SilenceUsers;
 
 #[velacord_sdk::plugin(
-   grants: [rewrite],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Stops people you pick from pinging you, while their messages still show as normal",
    warning: "Saves the IDs of the people you silence with a right click on this PC. Nothing is sent anywhere",
@@ -157,20 +155,16 @@ struct SilenceUsers;
    enabled: false,
 )]
 impl Plugin for SilenceUsers {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let hooks = vec![
-         intercept(Hook::Message.into(), Event::MessageCreate.name(), all)
+         events::listen_first(Hook::Message, Event::MessageCreate, all)
             .map_err(|err| format!("no message events: {err:?}"))?,
-         intercept(Hook::Message.into(), Event::MessageUpdate.name(), all)
+         events::listen_first(Hook::Message, Event::MessageUpdate, all)
             .map_err(|err| format!("no message events: {err:?}"))?,
       ];
-      let menu = add_menu_action(Hook::Menu.into(), MenuTarget::User, &menu_row())
-         .inspect_err(|err| write(Level::Info, &format!("silence-users: no menu row: {}", err.name())))
+      let menu = menus::add(Hook::Menu, On::Person, &menu_row())
+         .inspect_err(|err| app::note(&format!("silence-users: no menu row: {}", err.name())))
          .ok();
       let picked = load_picked();
       STATE.with_borrow_mut(|state| {
@@ -181,19 +175,16 @@ impl Plugin for SilenceUsers {
       Ok(())
    }
 
-   fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
-      let json = payload.json();
-      if silence(&json) {
-         let _ = set_raw_json(payload, &json.to_text());
-      }
-      Verdict::Keep
+   fn passes(_tag: Hook, payload: &Heard) -> bool {
+      silence(payload);
+      true
    }
 
-   fn menu_action_visible(_tag: Hook, _target: MenuTarget, id: u64) -> bool {
-      Some(id) != current_user()
+   fn row_fits(_tag: Hook, _target: On, id: u64) -> bool {
+      Some(id) != app::me()
    }
 
-   fn menu_children(_tag: Hook, _target: MenuTarget, id: u64) -> Vec<Choice> {
+   fn row_children(_tag: Hook, _target: On, id: u64) -> Vec<Choice> {
       let label = if silenced(id) {
          "Let their pings through again"
       } else {
@@ -206,9 +197,11 @@ impl Plugin for SilenceUsers {
       }]
    }
 
-   async fn menu_action(_tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: Hook, _child: Option<u32>, _target: On, id: u64) {
       if ids_in(&Options::load().users).contains(&id) {
-         toast("This person is in the plugin settings. Remove them there to hear their pings again");
+         screen::toast(
+            "This person is in the plugin settings. Remove them there to hear their pings again",
+         );
          return;
       }
       let now_silenced = STATE.with_borrow_mut(|state| {
@@ -222,9 +215,9 @@ impl Plugin for SilenceUsers {
          added
       });
       if now_silenced {
-         toast("Their pings are silenced. Their messages still show");
+         screen::toast("Their pings are silenced. Their messages still show");
       } else {
-         toast("Their pings come through again");
+         screen::toast("Their pings come through again");
       }
    }
 }

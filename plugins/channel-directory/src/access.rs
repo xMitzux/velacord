@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 
-use crate::{
-   shared::snowflake,
-   velacord::plugin::json::Value,
-};
+use velacord_sdk::Tree;
+
+use crate::shared::snowflake;
 
 pub const ADMINISTRATOR: u64 = 1 << 3;
 pub const VIEW_CHANNEL: u64 = 1 << 10;
@@ -22,48 +21,48 @@ pub struct Overwrite {
    pub deny:   u64,
 }
 
-fn bits(value: Option<Value>) -> u64 {
+fn bits(value: Option<Tree>) -> u64 {
    let Some(value) = value else {
       return 0;
    };
    value
-      .text()
+      .as_text()
       .and_then(|text| text.trim().parse().ok())
-      .or_else(|| value.unsigned())
+      .or_else(|| value.as_id())
       .unwrap_or(0)
 }
 
-pub fn roles_of(guild: &Value) -> Vec<Role> {
+pub fn roles_of(guild: &Tree) -> Vec<Role> {
    guild
-      .get("roles")
-      .map(|list| list.items())
-      .unwrap_or_default()
+      .list("roles")
       .into_iter()
       .filter_map(|role| {
          Some(Role {
-            id:          snowflake(role.get("id"))?,
-            permissions: bits(role.get("permissions")),
+            id:          snowflake(role.at("id"))?,
+            permissions: bits(role.at("permissions")),
          })
       })
       .collect()
 }
 
-pub fn overwrites_of(channel: &Value) -> Vec<Overwrite> {
+pub fn overwrites_of(channel: &Tree) -> Vec<Overwrite> {
    channel
-      .get("permission_overwrites")
-      .map(|list| list.items())
-      .unwrap_or_default()
+      .list("permission_overwrites")
       .into_iter()
       .filter_map(|entry| {
          let kind = entry
-            .get("type")
-            .and_then(|kind| kind.unsigned().or_else(|| kind.text().map(|text| u64::from(text == "member"))))
+            .at("type")
+            .and_then(|kind| {
+               kind
+                  .as_id()
+                  .or_else(|| kind.as_text().map(|text| u64::from(text == "member")))
+            })
             .unwrap_or(0);
          Some(Overwrite {
-            id:     snowflake(entry.get("id"))?,
+            id:     snowflake(entry.at("id"))?,
             member: kind == 1,
-            allow:  bits(entry.get("allow")),
-            deny:   bits(entry.get("deny")),
+            allow:  bits(entry.at("allow")),
+            deny:   bits(entry.at("deny")),
          })
       })
       .collect()
@@ -85,7 +84,10 @@ impl Server {
             .iter()
             .find(|role| role.id == guild)
             .map_or(0, |role| role.permissions),
-         roles: roles.iter().map(|role| (role.id, role.permissions)).collect(),
+         roles: roles
+            .iter()
+            .map(|role| (role.id, role.permissions))
+            .collect(),
       }
    }
 
@@ -100,22 +102,26 @@ impl Server {
       if granted & ADMINISTRATOR != 0 {
          return u64::MAX;
       }
-      if let Some(everyone) = overwrites.iter().find(|entry| !entry.member && entry.id == self.guild) {
+      if let Some(everyone) = overwrites
+         .iter()
+         .find(|entry| !entry.member && entry.id == self.guild)
+      {
          granted &= !everyone.deny;
          granted |= everyone.allow;
       }
       let (mut allow, mut deny) = (0, 0);
-      for entry in overwrites
-         .iter()
-         .filter(|entry| !entry.member && entry.id != self.guild && member_roles.contains(&entry.id))
-      {
+      for entry in overwrites.iter().filter(|entry| {
+         !entry.member && entry.id != self.guild && member_roles.contains(&entry.id)
+      }) {
          allow |= entry.allow;
          deny |= entry.deny;
       }
       granted &= !deny;
       granted |= allow;
       if let Some(user) = user
-         && let Some(personal) = overwrites.iter().find(|entry| entry.member && entry.id == user)
+         && let Some(personal) = overwrites
+            .iter()
+            .find(|entry| entry.member && entry.id == user)
       {
          granted &= !personal.deny;
          granted |= personal.allow;

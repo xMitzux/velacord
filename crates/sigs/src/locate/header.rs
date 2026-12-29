@@ -2,7 +2,7 @@ use crate::{
    Found,
    index::{
       Body,
-      Index,
+      CodeMap,
       Line,
       Value,
       flow::{
@@ -72,7 +72,7 @@ impl MessageHeader {
    }
 }
 
-pub fn message_header(ix: &Index<'_>) -> Found<MessageHeader> {
+pub fn message_header(ix: &CodeMap<'_>) -> Found<MessageHeader> {
    let templates = ix.text(b"\x0fheader-app-tag-\xc0\x00").into_iter();
    let template = templates.single("header app tag template")?;
    let builders = ix.flat_loaders(template..template + 1);
@@ -107,7 +107,7 @@ pub fn message_header(ix: &Index<'_>) -> Found<MessageHeader> {
    })
 }
 
-fn is_child_node(ix: &Index<'_>, func: usize) -> bool {
+fn is_child_node(ix: &CodeMap<'_>, func: usize) -> bool {
    const HEAD: usize = 20;
    const CHILD_IN_LEAF: isize = 8;
    let (Ok(func), Some(child)) = (ix.func(func), ix.isa.arg(1)) else {

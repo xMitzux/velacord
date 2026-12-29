@@ -1,7 +1,4 @@
-use crate::velacord::plugin::host::{
-   local_offset,
-   now,
-};
+use velacord_sdk::app;
 
 const MONTHS: [&str; 12] = [
    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -9,7 +6,7 @@ const MONTHS: [&str; 12] = [
 const DAY_MS: i64 = 86_400_000;
 
 fn shifted(at: u64) -> i64 {
-   let offset = local_offset(at).unwrap_or(0);
+   let offset = app::utc_offset(at).unwrap_or(0);
    i64::try_from(at)
       .unwrap_or(i64::MAX)
       .saturating_add(i64::from(offset) * 1000)
@@ -55,7 +52,7 @@ pub fn time(at: u64) -> String {
 }
 
 pub fn stamp(at: u64) -> String {
-   if day(at) == day(now()) {
+   if day(at) == day(app::clock()) {
       format!("Today, {}", time(at))
    } else {
       format!("{}, {}", date(at), time(at))
@@ -63,7 +60,7 @@ pub fn stamp(at: u64) -> String {
 }
 
 pub fn ago(at: u64) -> String {
-   let gone = now().saturating_sub(at);
+   let gone = app::clock().saturating_sub(at);
    if gone < 60_000 {
       "just now".to_owned()
    } else if gone < 3_600_000 {

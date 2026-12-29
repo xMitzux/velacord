@@ -38,9 +38,9 @@ pub(super) fn decode(
    let words = code.as_chunks::<LEN>().0;
    let mut known = Known::default();
    steps.reserve(words.len());
-   for ((at, insn), word) in arm64::decode_all(code, start).zip(words) {
+   for ((at, insn), word) in arm64::decode_each(code, start).zip(words) {
       let word = Word(u32::from_le_bytes(*word));
-      let (op, writeback) = known.lower(at, insn, word);
+      let (op, moved_base) = known.lower(at, insn, word);
       let writes = word.writes();
       known.pass(insn, op, writes);
       steps.push(Step {
@@ -51,7 +51,7 @@ pub(super) fn decode(
          } else {
             op
          },
-         writeback,
+         moved_base,
          writes,
          native: Native::Arm64(insn),
       });
@@ -104,12 +104,12 @@ impl Known {
                Op::VecLoad {
                   reg,
                   base,
-                  offset,
+                  disp,
                   size,
                } if let Some(page) = self.page(base) => {
                   Op::VecGlobal {
                      reg,
-                     target: page.wrapping_add_signed(offset),
+                     target: page.wrapping_add_signed(disp),
                      size,
                   }
                },
@@ -124,15 +124,15 @@ impl Known {
    }
 
    fn lower_plain(&self, insn: Insn, word: Word) -> Op {
-      let global = |base: Reg, offset: usize, store: bool| {
-         let target = self.page(base)?.wrapping_add(offset);
+      let global = |base: Reg, disp: usize, store: bool| {
+         let target = self.page(base)?.wrapping_add(disp);
          Some(Op::Global { target, store })
       };
       match insn {
          Insn::Bl { target } => Op::Call(target),
          Insn::B { target } => Op::Jump(target),
          Insn::BCond { target, .. } | Insn::Cbz { target, .. } | Insn::Tbz { target, .. } => {
-            Op::Branch(target)
+            Op::Fork(target)
          },
          Insn::Ret => Op::Ret,
          Insn::Adrp {
@@ -151,9 +151,9 @@ impl Known {
                None if imm == 0 => Op::Move { dst: rd, src: rn },
                None => {
                   Op::Offset {
-                     reg:    rd,
-                     base:   rn,
-                     offset: imm.cast_signed(),
+                     reg:  rd,
+                     base: rn,
+                     disp: imm.cast_signed(),
                   }
                },
             }
@@ -161,35 +161,35 @@ impl Known {
          Insn::Load {
             rt,
             rn: base,
-            offset,
+            disp,
             size,
          } if u32::from(rt) != ZERO => {
             let load = Op::Load {
                reg: rt,
                base,
-               offset: offset.cast_signed(),
+               disp: disp.cast_signed(),
                size: size.to_le_bytes()[0],
             };
-            global(base, offset, false).unwrap_or(load)
+            global(base, disp, false).unwrap_or(load)
          },
          Insn::Store {
             rt,
             rn: base,
-            offset,
+            disp,
             size,
          } => {
             let store = Op::Store {
                value: Value::Reg(rt),
                base,
-               offset: offset.cast_signed(),
+               disp: disp.cast_signed(),
                size: size.to_le_bytes()[0],
             };
-            global(base, offset, true).unwrap_or(store)
+            global(base, disp, true).unwrap_or(store)
          },
          Insn::LdAdd { .. } | Insn::Other(_) => {
             Op::Atomic {
-               base:   word.reg(5),
-               offset: 0,
+               base: word.reg(5),
+               disp: 0,
             }
          },
          _ => self.lower_number(insn),
@@ -317,12 +317,12 @@ impl Word {
       const SUB: u32 = 0x5100_0000;
       if self.is(0x7F80_0000, SUB) {
          let by = self.bits(10, 12) << if self.bit(22) { 12 } else { 0 };
-         let offset = -(by.cast_signed() as isize);
+         let disp = -(by.cast_signed() as isize);
          return (
             Op::Offset {
                reg: self.reg(0),
                base: self.reg(5),
-               offset,
+               disp,
             },
             None,
          );
@@ -347,23 +347,23 @@ impl Word {
       let base = self.reg(5);
       let by = self.signed(15, 7) * isize::from(size);
       let moved = (how & BEHIND != 0).then_some((base, by));
-      let offset = if how == BEHIND { 0 } else { by };
+      let disp = if how == BEHIND { 0 } else { by };
       let regs = [self.reg(0), self.reg(10)];
       let op = match (is_vector, loads) {
          (true, _) if how != PLAIN || kind == 3 => Op::Other,
          (true, true) => {
-            Op::VecLoadPair {
+            Op::LoadWidePair {
                regs,
                base,
-               offset,
+               disp,
                size,
             }
          },
          (true, false) => {
-            Op::VecStorePair {
+            Op::StoreWidePair {
                values: regs,
                base,
-               offset,
+               disp,
                size,
             }
          },
@@ -372,7 +372,7 @@ impl Word {
             Op::LoadPair {
                regs,
                base,
-               offset,
+               disp,
                size,
             }
          },
@@ -380,7 +380,7 @@ impl Word {
             Op::StorePair {
                values: regs,
                base,
-               offset,
+               disp,
                size,
             }
          },
@@ -416,12 +416,12 @@ impl Word {
       if self.bit(21) {
          let index = self.reg(16);
          let scale = if self.bit(12) { size } else { 1 };
-         let load = Op::LoadIndexed {
+         let load = Op::LoadAt {
             reg,
             base,
             index,
             scale,
-            offset: 0,
+            disp: 0,
             size,
          };
          return (
@@ -433,14 +433,14 @@ impl Word {
             None,
          );
       }
-      let offset = if how == BEHIND { 0 } else { by };
+      let disp = if how == BEHIND { 0 } else { by };
       let op = match (how, kind) {
          (REGISTER, _) => return (Op::Other, None),
          (_, 0) => {
             Op::Store {
                value: Value::Reg(reg),
                base,
-               offset,
+               disp,
                size,
             }
          },
@@ -448,7 +448,7 @@ impl Word {
             Op::Load {
                reg,
                base,
-               offset,
+               disp,
                size,
             }
          },
@@ -456,26 +456,26 @@ impl Word {
       (op, (how != PLAIN).then_some((base, by)))
    }
 
-   fn vector(self, offset: impl Fn(u8) -> isize) -> Op {
+   fn vector(self, disp: impl Fn(u8) -> isize) -> Op {
       let (kind, scale) = (self.bits(22, 2), self.bits(30, 2));
       let size = match (scale, kind) {
          (0, 2 | 3) => 16,
          (_, 0 | 1) => 1 << scale,
          _ => return Op::Other,
       };
-      let (reg, base, offset) = (self.reg(0), self.reg(5), offset(size));
+      let (reg, base, disp) = (self.reg(0), self.reg(5), disp(size));
       if kind & 1 == 1 {
          Op::VecLoad {
             reg,
             base,
-            offset,
+            disp,
             size,
          }
       } else {
          Op::VecStore {
             value: reg,
             base,
-            offset,
+            disp,
             size,
          }
       }

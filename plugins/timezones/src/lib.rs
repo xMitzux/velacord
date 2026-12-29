@@ -3,55 +3,47 @@ use std::{
    collections::BTreeMap,
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   host::{
-      current_user,
-      defer,
-      local_offset,
-      now,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   types::{
-      Icon,
+use velacord_sdk::{
+   Icon,
+   Spot,
+   Trouble,
+   app,
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
       Place,
    },
-   ui::{
-      Action,
-      Align,
-      Button,
-      ButtonStyle,
+   menus::{
+      self,
       Choice,
-      Component,
-      Decorator,
+      Entry,
+      On,
+      Row,
+   },
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      MenuAction,
-      MenuTarget,
-      Mounted,
+      Shown,
+   },
+   store,
+   view::{
+      Align,
+      Button,
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Piece,
-      Rendered,
-      Select,
-      SelectEntry,
-      Space,
+      Offer,
+      Part,
+      Pick,
       Stack,
-      Text,
-      TextStyle,
-      UiError,
-      add_menu_action,
-      add_profile_section,
-      decorate,
-      open_dialog,
-      toast,
+      Touch,
+      Words,
    },
 };
-use velacord_sdk::Decoration;
 
 const ZONES_KEY: &str = "zones";
 const DAY_MS: u64 = 86_400_000;
@@ -59,34 +51,34 @@ const MINUTE_MS: u64 = 60_000;
 const MUTED: u32 = 0xff94_9ba4;
 const EXTRA_OFFSETS: [i32; 4] = [-570, 345, 525, 765];
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "twenty_four_hours",
       title = "24-hour clock",
-      description = "Show times like 18:30 instead of 6:30 PM",
-      default = true
+      about = "Show times like 18:30 instead of 6:30 PM",
+      usual = true
    )]
    twenty_four_hours: bool,
-   #[setting(
+   #[option(
       key = "message_headers",
       title = "Show in messages",
-      description = "Show each person's local time next to their name in chat",
-      default = true
+      about = "Show each person's local time next to their name in chat",
+      usual = true
    )]
    message_headers:   bool,
-   #[setting(
+   #[option(
       key = "profiles",
       title = "Show in profiles",
-      description = "Show each person's local time in their profile",
-      default = true
+      about = "Show each person's local time in their profile",
+      usual = true
    )]
    profiles:          bool,
-   #[setting(
+   #[option(
       key = "show_own",
       title = "Show my own time",
-      description = "Also show your own local time, taken from this computer",
-      default = false
+      about = "Also show your own local time, taken from this computer",
+      usual = false
    )]
    show_own:          bool,
 }
@@ -105,14 +97,14 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   header:  Option<Decorator>,
-   profile: Option<Decorator>,
-   menu:    Option<Action>,
+   header:  Option<Marker>,
+   profile: Option<Marker>,
+   menu:    Option<Entry>,
    zones:   BTreeMap<String, f64>,
 }
 
 struct Editing {
-   _mounted: Mounted,
+   _mounted: Shown,
    user:     u64,
    picked:   i32,
 }
@@ -123,16 +115,14 @@ thread_local! {
 }
 
 fn load_zones() -> BTreeMap<String, f64> {
-   storage::get(ZONES_KEY)
-      .and_then(|text| BTreeMap::<String, f64>::parse(&text))
-      .unwrap_or_default()
+   store::load::<BTreeMap<String, f64>>(ZONES_KEY).unwrap_or_default()
 }
 
 fn save_zones(zones: &BTreeMap<String, f64>) -> bool {
-   match storage::set(ZONES_KEY, &zones.to_json()) {
+   match store::save(ZONES_KEY, zones) {
       Ok(()) => true,
       Err(err) => {
-         write(Level::Warn, &format!("saving time zones: {err:?}"));
+         app::warn(&format!("saving time zones: {err:?}"));
          false
       },
    }
@@ -150,11 +140,12 @@ fn stored_offset(user: u64) -> Option<i32> {
 }
 
 fn my_offset(at: u64) -> i32 {
-   local_offset(at).unwrap_or(0) / 60
+   app::utc_offset(at).unwrap_or(0) / 60
 }
 
 fn offset_for(user: u64, show_own: bool) -> Option<i32> {
-   stored_offset(user).or_else(|| (show_own && current_user() == Some(user)).then(|| my_offset(now())))
+   stored_offset(user)
+      .or_else(|| (show_own && app::me() == Some(user)).then(|| my_offset(app::clock())))
 }
 
 fn shift(at: u64, minutes: i32) -> u64 {
@@ -199,21 +190,21 @@ fn day_word(their_local: u64, my_local: u64) -> &'static str {
    }
 }
 
-fn rendered(text: String) -> Rendered {
-   Rendered {
+fn rendered(text: String) -> Drawing {
+   Drawing {
       pieces: vec![Piece {
          text,
          color: Some(MUTED),
-         icons: Vec::new(),
+         symbols: Vec::new(),
       }],
-      tint:   None,
+      wash:   None,
    }
 }
 
-fn render_for(tag: Hook, user: u64) -> Option<Rendered> {
+fn render_for(tag: Hook, user: u64) -> Option<Drawing> {
    let options = Options::load();
    let minutes = offset_for(user, options.show_own)?;
-   let current = now();
+   let current = app::clock();
    let theirs = shift(current, minutes);
    let time = clock(theirs, options.twenty_four_hours);
    match tag {
@@ -232,17 +223,17 @@ fn render_for(tag: Hook, user: u64) -> Option<Rendered> {
 
 fn place_decorators(state: &mut State, options: &Options) {
    if options.message_headers && state.header.is_none() {
-      match decorate(Hook::Header.into(), Decoration::AuthorName.name(), 0) {
+      match marks::add(Hook::Header, Place::AuthorName, 0) {
          Ok(decorator) => state.header = Some(decorator),
-         Err(err) => write(Level::Info, &format!("no times in messages: {}", err.name())),
+         Err(err) => app::note(&format!("no times in messages: {}", err.name())),
       }
    } else if !options.message_headers {
       state.header = None;
    }
    if options.profiles && state.profile.is_none() {
-      match add_profile_section(Hook::Profile.into(), "Local time", 0) {
+      match marks::add_section(Hook::Profile, "Local time", 0) {
          Ok(decorator) => state.profile = Some(decorator),
-         Err(err) => write(Level::Info, &format!("no times in profiles: {}", err.name())),
+         Err(err) => app::note(&format!("no times in profiles: {}", err.name())),
       }
    } else if !options.profiles {
       state.profile = None;
@@ -252,7 +243,7 @@ fn place_decorators(state: &mut State, options: &Options) {
 fn refresh(user: Option<u64>) {
    STATE.with_borrow(|state| {
       for decorator in [&state.header, &state.profile].into_iter().flatten() {
-         decorator.invalidate(user);
+         decorator.refresh(user);
       }
    });
 }
@@ -265,13 +256,13 @@ fn offsets() -> Vec<i32> {
    all
 }
 
-fn zone_select(picked: i32) -> Select {
-   let current = now();
-   Select {
-      entries:  offsets()
+fn zone_select(picked: i32) -> Pick {
+   let current = app::clock();
+   Pick {
+      offers: offsets()
          .into_iter()
          .map(|minutes| {
-            SelectEntry {
+            Offer {
                value: minutes.to_string(),
                label: format!(
                   "{} (now {})",
@@ -281,54 +272,61 @@ fn zone_select(picked: i32) -> Select {
             }
          })
          .collect(),
-      selected: Some(picked.to_string()),
+      chosen: Some(picked.to_string()),
    }
 }
 
-fn part(component: &Component) -> Result<Node, UiError> {
-   Node::create(Hook::Dialog.into(), component)
+fn part(component: &Part) -> Result<Node, Trouble> {
+   Node::new(Hook::Dialog.into(), component)
 }
 
 const fn stack(align: Align) -> Stack {
    Stack {
-      gap: Space::Sm,
+      gap: Gap::Small,
       align,
-      wrap: false,
+      wraps: false,
    }
 }
 
-fn button(tag: Hook, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
-   Node::create(
+fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
+   Node::new(
       tag.into(),
-      &Component::Button(Button {
-         label: label.to_owned(),
-         icon: None,
-         style,
-         active: false,
+      &Part::Button(Button {
+         label:    label.to_owned(),
+         icon:     None,
+         look:     style,
+         active:   false,
          disabled: false,
       }),
    )
 }
 
-fn open_editor(user: u64) -> Result<(), UiError> {
+fn open_editor(user: u64) -> Result<(), Trouble> {
    let stored = stored_offset(user);
-   let picked = stored.unwrap_or_else(|| my_offset(now()));
-   let hint = part(&Component::Text(Text {
-      value: "Pick the time zone this person lives in. It is only saved on this computer.".to_owned(),
-      style: TextStyle::Muted,
-      color: None,
+   let picked = stored.unwrap_or_else(|| my_offset(app::clock()));
+   let hint = part(&Part::Words(Words {
+      text:      "Pick the time zone this person lives in. It is only saved on this computer."
+         .to_owned(),
+      lettering: Lettering::Quiet,
+      color:     None,
    }))?;
-   let zones = Node::create_select(Hook::Pick.into(), &zone_select(picked))?;
-   let root = part(&Component::Column(stack(Align::Stretch)))?;
-   root.insert(&hint, None);
-   root.insert(&zones, None);
-   let footer = part(&Component::Row(stack(Align::Center)))?;
+   let zones = Node::new(Hook::Pick.into(), &Part::Dropdown(zone_select(picked)))?;
+   let root = part(&Part::Column(stack(Align::Stretch)))?;
+   root.put(&hint, None);
+   root.put(&zones, None);
+   let footer = part(&Part::Row(stack(Align::Middle)))?;
    if stored.is_some() {
-      footer.insert(&button(Hook::Remove, "Remove time zone", ButtonStyle::Danger)?, None);
+      footer.put(
+         &button(Hook::Remove, "Remove time zone", ButtonLook::Danger)?,
+         None,
+      );
    }
-   footer.insert(&button(Hook::Cancel, "Cancel", ButtonStyle::Secondary)?, None);
-   footer.insert(&button(Hook::Save, "Save time zone", ButtonStyle::Primary)?, None);
-   let mounted = open_dialog(
+   footer.put(&button(Hook::Cancel, "Cancel", ButtonLook::Second)?, None);
+   footer.put(
+      &button(Hook::Save, "Save time zone", ButtonLook::Main)?,
+      None,
+   );
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    "Set time zone".to_owned(),
          subtitle: None,
@@ -366,9 +364,8 @@ fn change_zone(user: u64, minutes: Option<i32>) -> bool {
 struct Timezones;
 
 #[velacord_sdk::plugin(
-   settings: Options,
+   options: Options,
    tags: Hook,
-   grants: [],
    description: "Shows people's local time in chat and in their profile once you set their time zone",
    warning: "Saves the time zones you set for people, with their user IDs, on this PC",
    version: "1.1.3",
@@ -376,53 +373,53 @@ struct Timezones;
    enabled: false,
 )]
 impl Plugin for Timezones {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let options = Options::load();
-      let menu = add_menu_action(Hook::Menu.into(), MenuTarget::User, &MenuAction {
-         row:         Choice {
+      let menu = menus::add(Hook::Menu, On::Person, &Row {
+         face:       Choice {
             label:  "Set time zone".to_owned(),
-            icon:   Some(Icon::Mana("Clock".to_owned())),
+            icon:   Some(Icon::Named("Clock".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: false,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: false,
+         children:   Vec::new(),
       })?;
       STATE.with_borrow_mut(|state| {
          state.zones = load_zones();
          state.menu = Some(menu);
          place_decorators(state, &options);
       });
-      defer(0, 0);
+      app::later(0u32, 0);
       Ok(())
    }
 
-   async fn deferred(_tag: Hook, _id: u64) {
+   async fn later(_tag: Hook, _id: u64) {
       loop {
-         let wait = MINUTE_MS - now() % MINUTE_MS + 50;
-         sleep(u32::try_from(wait).unwrap_or(60_000)).await;
+         let wait = MINUTE_MS - app::clock() % MINUTE_MS + 50;
+         app::sleep(u32::try_from(wait).unwrap_or(60_000)).await;
          refresh(None);
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| place_decorators(state, &options));
       refresh(None);
    }
 
-   fn render(tag: Hook, id: u64) -> Option<Rendered> {
+   fn draw(tag: Hook, id: u64) -> Option<Drawing> {
       render_for(tag, id)
    }
 
-   async fn menu_action(_tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: Hook, _child: Option<u32>, _target: On, id: u64) {
       if open_editor(id).is_err() {
-         toast("Couldn't open the time zone picker");
+         screen::toast("Couldn't open the time zone picker");
       }
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: Place) {
+   async fn touched(tag: Hook, event: Touch, _place: Spot) {
       match (tag, event) {
-         (Hook::Pick, Event::Input(value)) => {
+         (Hook::Pick, Touch::Typed(value)) => {
             if let Ok(minutes) = value.parse::<i32>() {
                EDITING.with_borrow_mut(|editing| {
                   if let Some(editing) = editing {
@@ -431,28 +428,28 @@ impl Plugin for Timezones {
                });
             }
          },
-         (Hook::Save, Event::Press) => {
+         (Hook::Save, Touch::Pressed) => {
             let Some((user, picked)) = EDITING.take().map(|editing| (editing.user, editing.picked))
             else {
                return;
             };
             if change_zone(user, Some(picked)) {
-               toast(&format!("Time zone saved: {}", offset_label(picked)));
+               screen::toast(&format!("Time zone saved: {}", offset_label(picked)));
             } else {
-               toast("Couldn't save the time zone");
+               screen::toast("Couldn't save the time zone");
             }
          },
-         (Hook::Remove, Event::Press) => {
+         (Hook::Remove, Touch::Pressed) => {
             let Some(user) = EDITING.take().map(|editing| editing.user) else {
                return;
             };
             if change_zone(user, None) {
-               toast("Time zone removed");
+               screen::toast("Time zone removed");
             } else {
-               toast("Couldn't remove the time zone");
+               screen::toast("Couldn't remove the time zone");
             }
          },
-         (Hook::Cancel, Event::Press) | (Hook::Dialog, Event::Dismissed) => {
+         (Hook::Cancel, Touch::Pressed) | (Hook::Dialog, Touch::Closed) => {
             EDITING.set(None);
          },
          _ => {},

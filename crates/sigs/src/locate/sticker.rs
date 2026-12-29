@@ -1,12 +1,15 @@
 use std::collections::BTreeSet;
 
-use phoenix_hook::arm64::Insn;
+use phoenix_hook::{
+   arm64::Insn,
+   image::WORD,
+};
 
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Native,
       Op,
@@ -45,7 +48,7 @@ const PICKERS: [Picker; 3] = [
    },
 ];
 
-pub fn sticker_send(ix: &Index<'_>) -> Found<usize> {
+pub fn sticker_send(ix: &CodeMap<'_>) -> Found<usize> {
    const SPAN: &[u8] = b"::chat_send_sticker_now::{{closure}}";
    let mut func = ix.literal(SPAN).one("sticker send span")?;
    for caller in ["sticker send update", "sticker send"] {
@@ -54,7 +57,7 @@ pub fn sticker_send(ix: &Index<'_>) -> Found<usize> {
    Ok(func.start)
 }
 
-pub fn sticker_queue(ix: &Index<'_>) -> Found<usize> {
+pub fn sticker_queue(ix: &CodeMap<'_>) -> Found<usize> {
    let send = sticker_send(ix)?;
    let pick = ix.func(send)?.callers().one("sticker pick")?;
    ix.funcs(pick.calls().into_iter().filter(|&callee| callee != send))
@@ -73,7 +76,7 @@ pub struct PickerClose {
 
 const PICKER_HEAD: usize = 64;
 
-pub fn picker_close(ix: &Index<'_>) -> Found<PickerClose> {
+pub fn picker_close(ix: &CodeMap<'_>) -> Found<PickerClose> {
    let send = sticker_send(ix)?;
    let pick = ix.func(send)?.callers().one("sticker pick")?;
    let steps = ix.func(send)?.steps();
@@ -85,11 +88,11 @@ pub fn picker_close(ix: &Index<'_>) -> Found<PickerClose> {
       .find_map(|step| {
          match step.op {
             Op::CmpMem {
-               offset,
+               disp,
                size: 4,
                value,
                ..
-            } if offset >= 0x100 && value <= 4 => Some((offset, value)),
+            } if disp >= 0x100 && value <= 4 => Some((disp, value)),
             _ => None,
          }
       })
@@ -98,10 +101,10 @@ pub fn picker_close(ix: &Index<'_>) -> Found<PickerClose> {
       .iter()
       .enumerate()
       .find_map(|(at, step)| {
-         let Op::Offset { reg, offset, .. } = step.op else {
+         let Op::Offset { reg, disp, .. } = step.op else {
             return None;
          };
-         if offset != field {
+         if disp != field {
             return None;
          }
          let mut held = reg;
@@ -119,7 +122,7 @@ pub fn picker_close(ix: &Index<'_>) -> Found<PickerClose> {
       })
       .ok_or("the sticker send drops no picker")?;
    let cleared = head.iter().any(|step| {
-      matches!(step.op, Op::Store { value: Value::Imm(imm), offset, size: 8, .. } if offset == field && imm == none)
+      matches!(step.op, Op::Store { value: Value::Imm(imm), disp, size: 8, .. } if disp == field && imm == none)
    });
    if !cleared {
       return Err(format!(
@@ -135,7 +138,7 @@ pub fn picker_close(ix: &Index<'_>) -> Found<PickerClose> {
    })
 }
 
-fn notify_call(ix: &Index<'_>, steps: &[Step]) -> Option<usize> {
+fn notify_call(ix: &CodeMap<'_>, steps: &[Step]) -> Option<usize> {
    let isa = ix.isa;
    let (arg0, arg1, arg2) = (isa.arg(0)?, isa.arg(1)?, isa.arg(2)?);
    let mut found = Vec::new();
@@ -150,9 +153,9 @@ fn notify_call(ix: &Index<'_>, steps: &[Step]) -> Option<usize> {
                Op::Load {
                   reg: dst,
                   base,
-                  offset,
+                  disp,
                   size: got,
-               } if dst == reg => (offset == want && got == size).then_some(base),
+               } if dst == reg => (disp == want && got == size).then_some(base),
                _ if step.writes & 1 << reg != 0 => Some(u8::MAX),
                _ => None,
             }
@@ -182,7 +185,7 @@ const RAIL_ITEM: &[u8] = b"sticker-rail-item";
 const LOCK_HEAD: usize = 12;
 const LOCK_ICON_MIN: u64 = 0x1_0000;
 
-pub fn lock_badges(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
+pub fn lock_badges(ix: &CodeMap<'_>) -> Found<Vec<CodePatch>> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("only x86-64 builds are supported".to_owned());
    }
@@ -236,7 +239,7 @@ pub struct ServerIcons {
    pub from_str: usize,
 }
 
-pub fn server_icons(ix: &Index<'_>) -> Found<ServerIcons> {
+pub fn server_icons(ix: &CodeMap<'_>) -> Found<ServerIcons> {
    let address = ix.literal(ICON_PATH).one("server icon address")?;
    let builders = address
       .callers()
@@ -249,7 +252,7 @@ pub fn server_icons(ix: &Index<'_>) -> Found<ServerIcons> {
          (once && (at + 3..=MOST_CALLS).contains(&calls.len())).then_some((*func, calls, from_str))
       })
       .collect::<Vec<_>>();
-   let width = ix.image.pointer_width;
+   let width = WORD;
    let mut found = Vec::new();
    for (rail, calls, from_str) in &builders {
       let tables = ix
@@ -289,7 +292,7 @@ pub fn server_icons(ix: &Index<'_>) -> Found<ServerIcons> {
 
 const STICKER_GRID: &[u8] = b"sticker-guild-upsell";
 
-fn pack_lock(ix: &Index<'_>, icons: &BTreeSet<u64>) -> Found<CodePatch> {
+fn pack_lock(ix: &CodeMap<'_>, icons: &BTreeSet<u64>) -> Found<CodePatch> {
    let mut sites = BTreeSet::new();
    for hit in ix.text(STICKER_GRID) {
       for grid in ix.loaders(hit..hit + 1).iter() {
@@ -328,11 +331,11 @@ fn pack_lock(ix: &Index<'_>, icons: &BTreeSet<u64>) -> Found<CodePatch> {
    call_to(ix, site, empty)
 }
 
-fn patchable_call(ix: &Index<'_>, site: usize) -> bool {
+fn patchable_call(ix: &CodeMap<'_>, site: usize) -> bool {
    matches!(ix.image.read(site, 2), Some(&[0xE8, _] | &[0xFF, 0x15]))
 }
 
-fn call_to(ix: &Index<'_>, site: usize, target: usize) -> Found<CodePatch> {
+fn call_to(ix: &CodeMap<'_>, site: usize, target: usize) -> Found<CodePatch> {
    match ix.image.read(site, 2) {
       Some(&[0xE8, _]) => {
          let rel = i32::try_from(target as i64 - (site as i64 + 5))
@@ -358,12 +361,12 @@ fn call_to(ix: &Index<'_>, site: usize, target: usize) -> Found<CodePatch> {
    }
 }
 
-fn lock_gate(ix: &Index<'_>, func: &Func<'_>) -> Option<Step> {
+fn lock_gate(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<Step> {
    let steps = func.steps();
    let head = &steps[..steps.len().min(LOCK_HEAD)];
    let at = head.iter().position(|step| {
       matches!(step.op, Op::CmpMem {
-         offset: 0,
+         disp: 0,
          size: 1,
          value: 0 | 1,
          ..
@@ -374,13 +377,12 @@ fn lock_gate(ix: &Index<'_>, func: &Func<'_>) -> Option<Step> {
    };
    let args = [ix.isa.arg(1)?, ix.isa.arg(2)?];
    let branch = *head.get(at + 1)?;
-   (args.contains(&base) && matches!(branch.op, Op::Branch(_)) && skips_on(branch, value))
+   (args.contains(&base) && matches!(branch.op, Op::Fork(_)) && skips_on(branch, value))
       .then_some(branch)
 }
 
 fn skips_on(branch: Step, value: u64) -> bool {
    match branch.native {
-      #[cfg(desktop_locators)]
       Native::X86(mnemonic) => {
          use iced_x86::Mnemonic;
          mnemonic
@@ -411,7 +413,7 @@ fn stored_icons(func: &Func<'_>) -> Vec<u64> {
       .collect()
 }
 
-fn is_near_jump(ix: &Index<'_>, branch: Step) -> Found<bool> {
+fn is_near_jump(ix: &CodeMap<'_>, branch: Step) -> Found<bool> {
    match ix.image.read(branch.at, 2) {
       Some(&[0x0F, 0x80..=0x8F]) => Ok(true),
       Some(&[0x70..=0x7F, _]) => Ok(false),
@@ -419,7 +421,7 @@ fn is_near_jump(ix: &Index<'_>, branch: Step) -> Found<bool> {
    }
 }
 
-fn x86_jump(ix: &Index<'_>, branch: Step) -> Found<CodePatch> {
+fn x86_jump(ix: &CodeMap<'_>, branch: Step) -> Found<CodePatch> {
    if is_near_jump(ix, branch)? {
       CodePatch::at(ix, branch.at, &[0x90, 0xE9])
    } else {
@@ -427,7 +429,7 @@ fn x86_jump(ix: &Index<'_>, branch: Step) -> Found<CodePatch> {
    }
 }
 
-pub fn locked_gates(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
+pub fn locked_gates(ix: &CodeMap<'_>) -> Found<Vec<CodePatch>> {
    let mut seen = BTreeSet::new();
    let mut patches = Vec::new();
    for picker in PICKERS {
@@ -464,12 +466,11 @@ pub fn locked_gates(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
    Ok(patches)
 }
 
-fn always(ix: &Index<'_>, branch: Step) -> Found<CodePatch> {
-   let Op::Branch(target) = branch.op else {
+fn always(ix: &CodeMap<'_>, branch: Step) -> Found<CodePatch> {
+   let Op::Fork(target) = branch.op else {
       return Err(format!("{:#x} is no branch", branch.at));
    };
    match ix.isa {
-      #[cfg(desktop_locators)]
       Isa::X86_64 { .. } => x86_cond(ix, branch, 0x1),
       Isa::Aarch64 => {
          CodePatch::at(
@@ -478,16 +479,13 @@ fn always(ix: &Index<'_>, branch: Step) -> Found<CodePatch> {
             &crate::locate::arm64_b(branch.at, target)?.to_le_bytes(),
          )
       },
-      Isa::Thumb2 => Err("Desktop Phoenix has no Thumb-2 build".into()),
    }
 }
 
-fn never(ix: &Index<'_>, branch: Step) -> Found<CodePatch> {
+fn never(ix: &CodeMap<'_>, branch: Step) -> Found<CodePatch> {
    match ix.isa {
-      #[cfg(desktop_locators)]
       Isa::X86_64 { .. } => x86_cond(ix, branch, 0x0),
       Isa::Aarch64 => CodePatch::at(ix, branch.at, &ARM64_NOP.to_le_bytes()),
-      Isa::Thumb2 => Err("Desktop Phoenix has no Thumb-2 build".into()),
    }
 }
 
@@ -504,26 +502,23 @@ impl FlagTest {
       let (read, after) = steps.split_first()?;
       let (held, branch) = match read.op {
          Op::CmpMem {
-            offset,
+            disp,
             size: 1,
             value: 0,
             ..
-         } if offset == flag => (None, after.first()?),
+         } if disp == flag => (None, after.first()?),
          Op::Load {
-            reg,
-            offset,
-            size: 1,
-            ..
-         } if offset == flag => {
+            reg, disp, size: 1, ..
+         } if disp == flag => {
             let is_over = |step: &&Step| {
-               let leaves = matches!(step.op, Op::Branch(_) | Op::Jump(_) | Op::Call(_) | Op::Ret);
+               let leaves = matches!(step.op, Op::Fork(_) | Op::Jump(_) | Op::Call(_) | Op::Ret);
                leaves || step.sets(reg)
             };
             (Some(reg), after.iter().take(reach).find(is_over)?)
          },
          _ => return None,
       };
-      let Op::Branch(target) = branch.op else {
+      let Op::Fork(target) = branch.op else {
          return None;
       };
       Some(Self {
@@ -535,9 +530,7 @@ impl FlagTest {
 
    const fn branches_if(&self, set: bool) -> bool {
       match (self.branch.native, self.held) {
-         #[cfg(desktop_locators)]
          (Native::X86(iced_x86::Mnemonic::Jne), None) => set,
-         #[cfg(desktop_locators)]
          (Native::X86(iced_x86::Mnemonic::Je), None) => !set,
          (
             Native::Arm64(Insn::Tbz {
@@ -553,7 +546,7 @@ impl FlagTest {
    }
 }
 
-fn gates(ix: &Index<'_>, press: &Func<'_>, picker: Picker) -> Option<[Step; 2]> {
+fn gates(ix: &CodeMap<'_>, press: &Func<'_>, picker: Picker) -> Option<[Step; 2]> {
    let steps = press.steps();
    let reach = if ix.image.has_function_starts() { 1 } else { 2 };
    let spills = |step: &&Step| matches!(step.op, Op::Store { base, .. } if base == ix.isa.sp());
@@ -567,8 +560,7 @@ fn gates(ix: &Index<'_>, press: &Func<'_>, picker: Picker) -> Option<[Step; 2]> 
    })
 }
 
-#[cfg(desktop_locators)]
-fn x86_cond(ix: &Index<'_>, branch: Step, cond: u8) -> Found<CodePatch> {
+fn x86_cond(ix: &CodeMap<'_>, branch: Step, cond: u8) -> Found<CodePatch> {
    if is_near_jump(ix, branch)? {
       CodePatch::at(ix, branch.at + 1, &[0x80 | cond])
    } else {
@@ -584,7 +576,7 @@ const SECTION_HEADER: &[u8] = b"section-header";
 const UPSELL_HEAD: usize = 12;
 const GLOW_REACH: usize = 10;
 
-pub fn picker_upsells(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
+pub fn picker_upsells(ix: &CodeMap<'_>) -> Found<Vec<CodePatch>> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("only x86-64 builds are supported".to_owned());
    }
@@ -608,7 +600,7 @@ pub fn picker_upsells(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
    Ok(patches)
 }
 
-fn sticker_grids<'ix>(ix: &'ix Index<'_>) -> Vec<Func<'ix>> {
+fn sticker_grids<'ix>(ix: &'ix CodeMap<'_>) -> Vec<Func<'ix>> {
    let headers = ix.text(SECTION_HEADER);
    let mut grids: Vec<Func<'ix>> = Vec::new();
    for hit in ix.text(STICKER_GRID) {
@@ -628,7 +620,7 @@ fn sticker_grids<'ix>(ix: &'ix Index<'_>) -> Vec<Func<'ix>> {
    grids
 }
 
-fn frame_glows(ix: &Index<'_>, paint: usize) -> Found<Vec<CodePatch>> {
+fn frame_glows(ix: &CodeMap<'_>, paint: usize) -> Found<Vec<CodePatch>> {
    let identity = identity(ix)?;
    let mut sites = BTreeSet::new();
    for grid in sticker_grids(ix) {
@@ -661,7 +653,7 @@ fn frame_glows(ix: &Index<'_>, paint: usize) -> Found<Vec<CodePatch>> {
       .collect()
 }
 
-fn identity(ix: &Index<'_>) -> Found<usize> {
+fn identity(ix: &CodeMap<'_>) -> Found<usize> {
    let arg0 = ix.isa.arg(0).ok_or("no argument registers")?;
    if arg0 >= 8 {
       return Err("the first argument has no short move".to_owned());
@@ -677,7 +669,7 @@ fn identity(ix: &Index<'_>) -> Found<usize> {
       .ok_or_else(|| "no function hands back its first argument".to_owned())
 }
 
-fn loaded_once<'ix>(ix: &'ix Index<'_>, texts: &[&[u8]], what: &str) -> Found<Func<'ix>> {
+fn loaded_once<'ix>(ix: &'ix CodeMap<'_>, texts: &[&[u8]], what: &str) -> Found<Func<'ix>> {
    let loads = |func: &Func<'_>, text: &[u8]| {
       ix.text(text).into_iter().any(|hit| {
          ix.loaders(hit..hit + 1)
@@ -704,10 +696,10 @@ fn loaded_once<'ix>(ix: &'ix Index<'_>, texts: &[&[u8]], what: &str) -> Found<Fu
    }
 }
 
-fn row_glow(ix: &Index<'_>, steps: &[Step]) -> Option<(Step, usize)> {
+fn row_glow(ix: &CodeMap<'_>, steps: &[Step]) -> Option<(Step, usize)> {
    let mut found = Vec::new();
    for (at, pair) in steps.windows(2).enumerate() {
-      let Op::Branch(target) = pair[1].op else {
+      let Op::Fork(target) = pair[1].op else {
          continue;
       };
       if !is_test(pair[0]) || !is_je(pair[1]) || target <= pair[1].at {
@@ -731,7 +723,7 @@ fn row_glow(ix: &Index<'_>, steps: &[Step]) -> Option<(Step, usize)> {
    }
 }
 
-fn header_color(ix: &Index<'_>) -> Found<CodePatch> {
+fn header_color(ix: &CodeMap<'_>) -> Found<CodePatch> {
    let headers = ix.text(SECTION_HEADER);
    let mut found = Vec::new();
    for grid in sticker_grids(ix) {
@@ -767,16 +759,15 @@ fn header_color(ix: &Index<'_>) -> Found<CodePatch> {
 
 fn is_test(step: Step) -> bool {
    match step.native {
-      #[cfg(desktop_locators)]
       Native::X86(mnemonic) => mnemonic == iced_x86::Mnemonic::Test,
       _ => false,
    }
 }
 
 fn is_je(step: Step) -> bool {
-   matches!(step.op, Op::Branch(_)) && skips_on(step, 0)
+   matches!(step.op, Op::Fork(_)) && skips_on(step, 0)
 }
 
 fn is_jne(step: Step) -> bool {
-   matches!(step.op, Op::Branch(_)) && skips_on(step, 1)
+   matches!(step.op, Op::Fork(_)) && skips_on(step, 1)
 }

@@ -2,30 +2,20 @@ mod words;
 
 use std::cell::RefCell;
 
-use velacord::plugin::{
+use velacord_sdk::{
+   app,
    commands::{
-      Choice,
-      ChoiceValue,
+      self,
+      Call,
       Command,
-      CommandOption,
-      CommandShape,
-      Invocation,
-      OptionKind,
-      OptionValue,
-      Outcome,
-      declare_command,
+      Field,
+      Form,
+      Given,
+      Literal,
+      Offered,
+      Takes,
    },
-   host::now,
-   log::{
-      Level,
-      write,
-   },
-   types::Place,
-   ui::{
-      copy,
-      insert_composer,
-      toast,
-   },
+   screen,
 };
 
 use crate::words::{
@@ -64,24 +54,64 @@ const EFFECTS: [(Effect, &str, &str); 10] = [
 ];
 
 const MORSE: [&str; 36] = [
-   ".-", "-...", "-.-.", "-..", ".", "..-.", "--.", "....", "..", ".---", "-.-", ".-..", "--", "-.", "---", ".--.",
-   "--.-", ".-.", "...", "-", "..-", "...-", ".--", "-..-", "-.--", "--..", "-----", ".----", "..---", "...--",
-   "....-", ".....", "-....", "--...", "---..", "----.",
+   ".-", "-...", "-.-.", "-..", ".", "..-.", "--.", "....", "..", ".---", "-.-", ".-..", "--",
+   "-.", "---", ".--.", "--.-", ".-.", "...", "-", "..-", "...-", ".--", "-..-", "-.--", "--..",
+   "-----", ".----", "..---", "...--", "....-", ".....", "-....", "--...", "---..", "----.",
 ];
 
 const TINY: [char; 26] = [
-   'ᵃ', 'ᵇ', 'ᶜ', 'ᵈ', 'ᵉ', 'ᶠ', 'ᵍ', 'ʰ', 'ⁱ', 'ʲ', 'ᵏ', 'ˡ', 'ᵐ', 'ⁿ', 'ᵒ', 'ᵖ', 'ᑫ', 'ʳ', 'ˢ', 'ᵗ', 'ᵘ', 'ᵛ',
-   'ʷ', 'ˣ', 'ʸ', 'ᶻ',
+   'ᵃ', 'ᵇ', 'ᶜ', 'ᵈ', 'ᵉ', 'ᶠ', 'ᵍ', 'ʰ', 'ⁱ', 'ʲ', 'ᵏ', 'ˡ', 'ᵐ', 'ⁿ', 'ᵒ', 'ᵖ', 'ᑫ', 'ʳ', 'ˢ',
+   'ᵗ', 'ᵘ', 'ᵛ', 'ʷ', 'ˣ', 'ʸ', 'ᶻ',
 ];
 
 const TINY_DIGITS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
 
 const FLIPPED: [(char, char); 45] = [
-   ('a', 'ɐ'), ('b', 'q'), ('c', 'ɔ'), ('d', 'p'), ('e', 'ǝ'), ('f', 'ɟ'), ('g', 'ƃ'), ('h', 'ɥ'), ('i', 'ᴉ'),
-   ('j', 'ɾ'), ('k', 'ʞ'), ('l', 'l'), ('m', 'ɯ'), ('n', 'u'), ('o', 'o'), ('p', 'd'), ('q', 'b'), ('r', 'ɹ'),
-   ('s', 's'), ('t', 'ʇ'), ('u', 'n'), ('v', 'ʌ'), ('w', 'ʍ'), ('x', 'x'), ('y', 'ʎ'), ('z', 'z'), ('1', 'Ɩ'),
-   ('2', 'ᄅ'), ('3', 'Ɛ'), ('4', 'ㄣ'), ('5', 'ϛ'), ('6', '9'), ('7', 'ㄥ'), ('8', '8'), ('9', '6'), ('0', '0'),
-   ('.', '˙'), (',', '\''), ('\'', ','), ('"', '„'), ('!', '¡'), ('?', '¿'), ('(', ')'), (')', '('), ('&', '⅋'),
+   ('a', 'ɐ'),
+   ('b', 'q'),
+   ('c', 'ɔ'),
+   ('d', 'p'),
+   ('e', 'ǝ'),
+   ('f', 'ɟ'),
+   ('g', 'ƃ'),
+   ('h', 'ɥ'),
+   ('i', 'ᴉ'),
+   ('j', 'ɾ'),
+   ('k', 'ʞ'),
+   ('l', 'l'),
+   ('m', 'ɯ'),
+   ('n', 'u'),
+   ('o', 'o'),
+   ('p', 'd'),
+   ('q', 'b'),
+   ('r', 'ɹ'),
+   ('s', 's'),
+   ('t', 'ʇ'),
+   ('u', 'n'),
+   ('v', 'ʌ'),
+   ('w', 'ʍ'),
+   ('x', 'x'),
+   ('y', 'ʎ'),
+   ('z', 'z'),
+   ('1', 'Ɩ'),
+   ('2', 'ᄅ'),
+   ('3', 'Ɛ'),
+   ('4', 'ㄣ'),
+   ('5', 'ϛ'),
+   ('6', '9'),
+   ('7', 'ㄥ'),
+   ('8', '8'),
+   ('9', '6'),
+   ('0', '0'),
+   ('.', '˙'),
+   (',', '\''),
+   ('\'', ','),
+   ('"', '„'),
+   ('!', '¡'),
+   ('?', '¿'),
+   ('(', ')'),
+   (')', '('),
+   ('&', '⅋'),
 ];
 
 thread_local! {
@@ -95,7 +125,11 @@ fn mock(text: &str) -> String {
       .map(|letter| {
          if letter.is_alphabetic() {
             upper = !upper;
-            if upper { letter.to_uppercase().collect::<String>() } else { letter.to_lowercase().collect() }
+            if upper {
+               letter.to_uppercase().collect::<String>()
+            } else {
+               letter.to_lowercase().collect()
+            }
          } else {
             letter.to_string()
          }
@@ -118,7 +152,7 @@ fn upside_down(text: &str) -> String {
 }
 
 fn zalgo(text: &str) -> String {
-   let mut dice = Dice::new(now());
+   let mut dice = Dice::new(app::clock());
    let mut out = String::with_capacity(text.len() * 4);
    for letter in text.chars() {
       out.push(letter);
@@ -146,7 +180,9 @@ fn emoji_letters(text: &str) -> String {
       let lower = letter.to_ascii_lowercase();
       match lower {
          'a'..='z' => {
-            out.extend(char::from_u32(0x1F1E6 + (u32::from(lower) - u32::from('a'))));
+            out.extend(char::from_u32(
+               0x1F1E6 + (u32::from(lower) - u32::from('a')),
+            ));
             out.push('\u{200B}');
          },
          '0'..='9' => {
@@ -223,7 +259,11 @@ fn apply(effect: Effect, text: &str) -> String {
       Effect::Mock => map_words(text, mock),
       Effect::Clap => {
          let words: Vec<&str> = text.split_whitespace().collect();
-         if words.len() < 2 { format!("👏 {} 👏", text.trim()) } else { words.join(" 👏 ") }
+         if words.len() < 2 {
+            format!("👏 {} 👏", text.trim())
+         } else {
+            words.join(" 👏 ")
+         }
       },
       Effect::UpsideDown => upside_down(text),
       Effect::Zalgo => zalgo(text),
@@ -242,36 +282,36 @@ fn apply(effect: Effect, text: &str) -> String {
    }
 }
 
-fn text_of(invocation: &Invocation, name: &str) -> Option<String> {
-   invocation.arguments.iter().find_map(|argument| {
-      match &argument.value {
-         OptionValue::Text(text) if argument.name == name => Some(text.clone()),
+fn text_of(invocation: &Call, name: &str) -> Option<String> {
+   invocation.given.iter().find_map(|argument| {
+      match &argument.1 {
+         Given::Text(text) if argument.0 == name => Some(text.clone()),
          _ => None,
       }
    })
 }
 
-fn shape() -> CommandShape {
-   CommandShape::Options(vec![
-      CommandOption {
+fn shape() -> Form {
+   Form::Fields(vec![
+      Field {
          name: "text".to_owned(),
-         description: "The text to change".to_owned(),
-         kind: OptionKind::Text,
-         required: true,
-         max_length: Some(LONGEST_INPUT as u32),
+         about: "The text to change".to_owned(),
+         takes: Takes::Text,
+         needed: true,
+         longest: Some(LONGEST_INPUT as u32),
          ..Default::default()
       },
-      CommandOption {
+      Field {
          name: "effect".to_owned(),
-         description: "Which effect to use".to_owned(),
-         kind: OptionKind::Text,
-         required: true,
-         choices: EFFECTS
+         about: "Which effect to use".to_owned(),
+         takes: Takes::Text,
+         needed: true,
+         offers: EFFECTS
             .iter()
             .map(|(_, value, label)| {
-               Choice {
+               Offered {
                   name:  (*label).to_owned(),
-                  value: ChoiceValue::Text((*value).to_owned()),
+                  value: Literal::Text((*value).to_owned()),
                }
             })
             .collect(),
@@ -283,47 +323,46 @@ fn shape() -> CommandShape {
 struct TextEffects;
 
 #[velacord_sdk::plugin(
-   grants: [],
    description: "Adds /fx for fun text effects like mOcKiNg case, clapping, upside down, zalgo, emoji letters and Morse code",
    version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for TextEffects {
-   async fn init() -> Result<(), String> {
-      let command = declare_command(0, "fx", "Put a fun effect on text", None, &shape())
+   async fn start() -> Result<(), String> {
+      let command = commands::add(0u32, "fx", "Put a fun effect on text", None, &shape())
          .map_err(|err| format!("no /fx: {err:?}"))?;
       COMMAND.set(Some(command));
       Ok(())
    }
 
-   async fn invoked(_tag: u32, invocation: Invocation, _place: Place) -> Outcome {
+   async fn run(_tag: u32, invocation: Call) -> commands::Answer {
       let Some(text) = text_of(&invocation, "text").filter(|text| !text.trim().is_empty()) else {
-         toast("Type the text you want to change");
-         return Outcome::None;
+         screen::toast("Type the text you want to change");
+         return commands::Answer::Nothing;
       };
       let picked = text_of(&invocation, "effect").unwrap_or_default();
       let Some((effect, _, _)) = EFFECTS.iter().find(|(_, value, _)| *value == picked) else {
-         toast("Pick an effect from the list");
-         return Outcome::None;
+         screen::toast("Pick an effect from the list");
+         return commands::Answer::Nothing;
       };
       let text: String = text.chars().take(LONGEST_INPUT).collect();
       let result = apply(*effect, &text);
       if result.trim().is_empty() {
-         toast("That effect has nothing to show for this text");
-         return Outcome::None;
+         screen::toast("That effect has nothing to show for this text");
+         return commands::Answer::Nothing;
       }
       if result.chars().count() > LONGEST_MESSAGE {
-         toast("That gets too long for one message. Try a shorter text");
-         return Outcome::None;
+         screen::toast("That gets too long for one message. Try a shorter text");
+         return commands::Answer::Nothing;
       }
-      match insert_composer(&result) {
-         Ok(()) => toast("Done, it's in the message box"),
+      match screen::write(&result) {
+         Ok(()) => screen::toast("Done, it's in the message box"),
          Err(err) => {
-            write(Level::Info, &format!("text-effects: insert: {}", err.name()));
-            copy(&result);
-            toast("Copied");
+            app::note(&format!("text-effects: insert: {}", err.name()));
+            screen::copy(&result);
+            screen::toast("Copied");
          },
       }
-      Outcome::None
+      commands::Answer::Nothing
    }
 }

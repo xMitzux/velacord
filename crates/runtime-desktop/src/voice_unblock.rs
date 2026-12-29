@@ -68,12 +68,12 @@ struct WsaBuf {
 
 #[repr(C)]
 struct WsaMsg {
-   name:     *const c_void,
-   name_len: i32,
-   buffers:  *const WsaBuf,
-   count:    u32,
-   control:  WsaBuf,
-   flags:    u32,
+   name:      *const c_void,
+   name_span: i32,
+   buffers:   *const WsaBuf,
+   count:     u32,
+   control:   WsaBuf,
+   flags:     u32,
 }
 
 type SendTo = unsafe extern "system" fn(usize, *const u8, i32, i32, *const c_void, i32) -> i32;
@@ -282,7 +282,7 @@ unsafe extern "system" fn wsa_send_msg_detour(
       let msg_ref = unsafe { &*msg };
       let (size, head) = unsafe { gather(msg_ref.buffers, msg_ref.count) };
       if check(socket, size, || head) {
-         nudge(socket, msg_ref.name, msg_ref.name_len);
+         nudge(socket, msg_ref.name, msg_ref.name_span);
       }
    }
    let original = unsafe {

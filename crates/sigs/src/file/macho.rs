@@ -20,7 +20,7 @@ use phoenix_hook::image::{
    FunctionStarts,
    FunctionTable,
    Image,
-   Segment,
+   MappedPart,
 };
 
 use super::{
@@ -114,8 +114,8 @@ fn load<'a>(path: &str, data: &'a [u8]) -> Result<Binary<'a>, Fault> {
    if let Some(fixups) = fixups {
       loader.fix_up(&fixups)?;
    }
-   if let Some((offset, len)) = starts {
-      loader.functions(offset, len)?;
+   if let Some((disp, len)) = starts {
+      loader.functions(disp, len)?;
    }
    Ok(Binary {
       image: loader.image,
@@ -141,10 +141,10 @@ impl<'a> Loader<'a> {
       let mut mapped = bytes.to_vec();
       mapped.resize(segment.vmsize(endian).try_into()?, 0);
       self.on_disk.push(Some((self.image.segments.len(), bytes)));
-      self.image.segments.push(Segment {
+      self.image.segments.push(MappedPart {
          addr:       segment.vmaddr(endian).try_into()?,
          bytes:      Cow::Owned(mapped),
-         executable: false,
+         holds_code: false,
          writable:   allows(macho::VM_PROT_WRITE),
       });
       Ok(())
@@ -158,10 +158,10 @@ impl<'a> Loader<'a> {
          let start = section.offset(endian) as usize;
          let end = start.checked_add(section.size(endian).try_into()?);
          let bytes = end.and_then(|end| self.data.get(start..end));
-         self.image.segments.push(Segment {
+         self.image.segments.push(MappedPart {
             addr:       section.addr(endian).try_into()?,
             bytes:      Cow::Borrowed(bytes.ok_or(Fault::Truncated)?),
-            executable: section.flags(endian).0 & INSTRUCTIONS != 0,
+            holds_code: section.flags(endian).0 & INSTRUCTIONS != 0,
             writable:   false,
          });
       }
@@ -189,9 +189,9 @@ impl<'a> Loader<'a> {
       Ok(())
    }
 
-   fn functions(&mut self, offset: u32, len: u32) -> Result<(), Fault> {
+   fn functions(&mut self, disp: u32, len: u32) -> Result<(), Fault> {
       let into = self.linkedit.and_then(|(addr, on_disk)| {
-         let into = u64::from(offset).checked_sub(on_disk)?;
+         let into = u64::from(disp).checked_sub(on_disk)?;
          Some(addr + into)
       });
       if let Some(list) = into {

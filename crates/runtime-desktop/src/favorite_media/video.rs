@@ -26,7 +26,7 @@ use crate::{
       function_at,
    },
    gpui::{
-      RawAnyElement,
+      RawElement,
       Scratch,
    },
    host::word_at,
@@ -35,7 +35,7 @@ use crate::{
 type DrawFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize) -> *mut u8;
 type FinishFn = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
 type AddFn =
-   unsafe extern "C" fn(longer: *mut u8, root: *mut u8, child: *mut RawAnyElement) -> *mut u8;
+   unsafe extern "C" fn(longer: *mut u8, root: *mut u8, child: *mut RawElement) -> *mut u8;
 
 static DRAW: Original<DrawFn> = Original::new();
 static FINISH: Original<FinishFn> = Original::new();
@@ -85,7 +85,7 @@ unsafe fn star_on(
    app: usize,
    found: &FavoriteMedia,
    video: &VideoStar,
-) -> Option<RawAnyElement> {
+) -> Option<RawElement> {
    unsafe {
       let place = component.add(video.place.at);
       if place.cast::<u32>().read_unaligned() == video.place.nowhere {
@@ -102,7 +102,7 @@ unsafe fn star_on(
    }
 }
 
-unsafe fn add(root: *mut u8, mut star: RawAnyElement, video: &VideoStar) {
+unsafe fn add(root: *mut u8, mut star: RawElement, video: &VideoStar) {
    let mut longer = Scratch::<VIDEO_DIV_CAP>::zeroed();
    unsafe {
       function_at::<AddFn>(video.add)(longer.as_mut_ptr(), root, &raw mut star);

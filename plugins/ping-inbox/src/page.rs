@@ -1,18 +1,19 @@
 use std::cell::RefCell;
 
-use crate::{
-   kit,
-   velacord::plugin::ui::{
-      Mounted,
+use velacord_sdk::{
+   build,
+   screen::{
+      self,
+      Shown,
+   },
+   view::{
+      Gap,
       Node,
-      Space,
-      open_page,
-      toast,
    },
 };
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    body:     Node,
    content:  Option<Node>,
 }
@@ -28,13 +29,13 @@ pub fn open(title: &str, root_tag: u32) -> bool {
 pub fn open_with(title: &str, root_tag: u32, top: Option<Node>) -> bool {
    PAGE.set(None);
    let opened = (|| {
-      let root = kit::column(root_tag, Space::Md)?;
+      let root = build::column(root_tag, Gap::Medium)?;
       if let Some(top) = top {
-         root.insert(&top, None);
+         root.put(&top, None);
       }
-      let body = kit::scroll()?;
-      root.insert(&body, None);
-      let mounted = open_page(title, &root).ok()?;
+      let body = build::scroll()?;
+      root.put(&body, None);
+      let mounted = screen::open_page(title, &root).ok()?;
       Some(Page {
          _mounted: mounted,
          body,
@@ -47,7 +48,7 @@ pub fn open_with(title: &str, root_tag: u32, top: Option<Node>) -> bool {
          true
       },
       None => {
-         toast("Couldn't open this page");
+         screen::toast("Couldn't open this page");
          false
       },
    }
@@ -62,9 +63,9 @@ pub fn fill(fresh: Option<Node>) {
          return;
       };
       if let Some(old) = page.content.take() {
-         page.body.remove(&old);
+         page.body.take(&old);
       }
-      page.body.insert(&fresh, None);
+      page.body.put(&fresh, None);
       page.content = Some(fresh);
    });
 }

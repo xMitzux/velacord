@@ -3,7 +3,7 @@ use crate::{
    index::{
       BlockCopy,
       Body,
-      Index,
+      CodeMap,
       Place,
       Step,
    },
@@ -32,7 +32,7 @@ pub struct Select {
    pub changed: usize,
 }
 
-pub fn select(ix: &Index<'_>) -> Found<Select> {
+pub fn select(ix: &CodeMap<'_>) -> Found<Select> {
    const BLOB: usize = 0x400;
    let id = Landmark::of(ix, b"devtools-krisp-model-override")?;
    let (page, text) = (&id.func, id.text);
@@ -109,7 +109,12 @@ pub fn select(ix: &Index<'_>) -> Found<Select> {
    })
 }
 
-fn pushed(ix: &Index<'_>, page: &Body, copies: &[BlockCopy], push: usize) -> Option<(Push, usize)> {
+fn pushed(
+   ix: &CodeMap<'_>,
+   page: &Body,
+   copies: &[BlockCopy],
+   push: usize,
+) -> Option<(Push, usize)> {
    const LEN: isize = 0x10;
    let body = ix.func(push).ok()?.flat_body();
    let counts = |step: &Step| {

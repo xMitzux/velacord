@@ -5,17 +5,17 @@ use std::{
 
 use phoenix_runtime::{
    PluginInfo,
-   PluginPlatform,
+   PluginSystems,
    repos::{
       self,
       Fetch,
-      Repo,
+      PluginRepo,
       Sources,
    },
    update::{
       self,
       Catalog,
-      Listed,
+      CatalogPlugin,
    },
 };
 
@@ -65,11 +65,11 @@ impl Support {
       Some(Self::Missing),
    ];
 
-   pub(super) fn of(name: &str, platform: &PluginPlatform) -> Self {
+   pub(super) fn of(name: &str, platform: &PluginSystems) -> Self {
       const PARTIAL: [&str; 2] = ["hide-composer-buttons", "reviewdb"];
       if !platform.supported() {
          Self::Missing
-      } else if matches!(platform, PluginPlatform::All) && PARTIAL.contains(&name) {
+      } else if matches!(platform, PluginSystems::All) && PARTIAL.contains(&name) {
          Self::Partial
       } else {
          Self::Full
@@ -109,10 +109,10 @@ pub(super) fn draw(ui: &Ui, root: RawDiv, all: &[PluginInfo], search: Option<Pag
    let from_repos = added.iter().filter_map(|repo| {
       match &repo.state {
          Fetch::Loaded(items) => Some(items),
-         Fetch::Unfetched | Fetch::Loading | Fetch::Failed(_) => None,
+         Fetch::Unasked | Fetch::Loading | Fetch::Failed(_) => None,
       }
    });
-   let mut items: Vec<&Listed> = official.iter().chain(from_repos.flatten()).collect();
+   let mut items: Vec<&CatalogPlugin> = official.iter().chain(from_repos.flatten()).collect();
    if items.is_empty() {
       return root;
    }
@@ -144,7 +144,7 @@ struct Installed<'a> {
 }
 
 impl Installed<'_> {
-   fn has(&self, item: &Listed) -> bool {
+   fn has(&self, item: &CatalogPlugin) -> bool {
       self.names.contains(item.name.as_str()) && self.sources.get(&item.name) == item.repo.as_ref()
    }
 }
@@ -196,12 +196,12 @@ const fn message_card(line: f32) -> Card {
    }
 }
 
-fn official(ui: &Ui) -> (Vec<Listed>, Option<RawDiv>) {
+fn official(ui: &Ui) -> (Vec<CatalogPlugin>, Option<RawDiv>) {
    let catalog = update::catalog();
    let message = match catalog {
       Catalog::Loaded(items) => return (items, None),
-      Catalog::Unfetched | Catalog::Loading => {
-         if matches!(catalog, Catalog::Unfetched) {
+      Catalog::Unasked | Catalog::Loading => {
+         if matches!(catalog, Catalog::Unasked) {
             update::fetch_catalog();
          }
          ui.card(&message_card(0.18)).with(ui.kit.text_block(
@@ -230,7 +230,7 @@ fn official(ui: &Ui) -> (Vec<Listed>, Option<RawDiv>) {
    (Vec::new(), Some(message))
 }
 
-fn repositories(ui: &Ui, added: &[Repo]) -> RawDiv {
+fn repositories(ui: &Ui, added: &[PluginRepo]) -> RawDiv {
    let card = ui.card(&Card {
       gap:   10.0,
       pad:   14.0,
@@ -248,9 +248,9 @@ fn repositories(ui: &Ui, added: &[Repo]) -> RawDiv {
    card.with(about).with_all(rows)
 }
 
-fn repository(ui: &Ui, number: usize, repo: &Repo) -> RawDiv {
+fn repository(ui: &Ui, number: usize, repo: &PluginRepo) -> RawDiv {
    let (status, color) = match &repo.state {
-      Fetch::Unfetched | Fetch::Loading => ("Loading...".to_owned(), ui.colors.muted),
+      Fetch::Unasked | Fetch::Loading => ("Loading...".to_owned(), ui.colors.muted),
       Fetch::Loaded(items) => {
          (
             words::plural(items.len(), "plugin", "plugins"),
@@ -278,7 +278,7 @@ fn repository(ui: &Ui, number: usize, repo: &Repo) -> RawDiv {
    ui.buttons(ui.spread_row(12.0).with(text), [remove.critical()])
 }
 
-fn card(ui: &Ui, item: &Listed, installed: bool) -> RawDiv {
+fn card(ui: &Ui, item: &CatalogPlugin, installed: bool) -> RawDiv {
    let mut about = item.description.clone();
    if let Some(note) = item.warning.as_deref().filter(|note| !note.is_empty()) {
       about.push_str(" · Note: ");
@@ -323,7 +323,7 @@ mod tests {
    #[test]
    fn the_same_name_from_another_place_is_not_installed() {
       let item = |repo: Option<&str>| {
-         Listed {
+         CatalogPlugin {
             name: "one".to_owned(),
             repo: repo.map(str::to_owned),
             ..serde_json::from_str(r#"{"name":"one","description":""}"#).expect("a listed plugin")
@@ -346,7 +346,7 @@ mod tests {
 
    #[test]
    fn only_known_plugins_partly_work() {
-      let everywhere = PluginPlatform::All;
+      let everywhere = PluginSystems::All;
       assert_eq!(Support::of("reviewdb", &everywhere), Support::Partial);
       assert_eq!(Support::of("message-logger", &everywhere), Support::Full);
    }

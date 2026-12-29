@@ -9,7 +9,7 @@ use misstep::{
    Result,
    bail,
 };
-use phoenix_runtime::MountSlot;
+use phoenix_runtime::ButtonSpot;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -151,7 +151,7 @@ pub fn buttons(shell: Shell<'_>) -> Result<Report> {
    let mut pressed = 0;
    for plugin in shell.plugins()?.into_iter().filter(|plugin| plugin.enabled) {
       let path = format!("/plugins/{}/buttons", plugin.name);
-      for slot in shell.get::<Vec<MountSlot>>(&path)? {
+      for slot in shell.get::<Vec<ButtonSpot>>(&path)? {
          pressed += 1;
          if let Err(err) = shell.post(&path, &json!({ "slot": slot })) {
             report.fail(format!("{} did not take a press: {err}", plugin.name));

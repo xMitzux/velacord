@@ -46,14 +46,14 @@ use crate::{
    gpui::{
       self,
       Make2,
-      RawAnyElement,
       RawDiv,
+      RawElement,
       Scratch,
    },
    host::Parts,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    notices,
    picker,
@@ -74,13 +74,9 @@ type DrawOverlays = unsafe extern "C" fn(
    usize,
    usize,
 ) -> *mut Parts;
-type DrawSettings = unsafe extern "C" fn(
-   *mut RawAnyElement,
-   *mut c_void,
-   *mut c_void,
-   *mut c_void,
-) -> *mut RawAnyElement;
-type AddLayer = unsafe extern "C" fn(*mut Parts, *mut RawAnyElement);
+type DrawSettings =
+   unsafe extern "C" fn(*mut RawElement, *mut c_void, *mut c_void, *mut c_void) -> *mut RawElement;
+type AddLayer = unsafe extern "C" fn(*mut Parts, *mut RawElement);
 type Layer = fn(*mut c_void, *mut c_void) -> Option<RawDiv>;
 
 const MOST_ARGS: usize = 12;
@@ -276,7 +272,7 @@ unsafe fn add(list: *mut Parts, layer: RawDiv) {
    }
 }
 
-fn raised(layer: RawAnyElement) -> RawAnyElement {
+fn raised(layer: RawElement) -> RawElement {
    const ABOVE_THE_PAGE: usize = 0x3FF;
    let Some((found, caller)) = DEFERRED.get().zip(gpui::caller_loc()) else {
       return layer;
@@ -284,9 +280,8 @@ fn raised(layer: RawAnyElement) -> RawAnyElement {
    let mut raw = Scratch::<0x40>::zeroed();
    raw.put(0, layer);
    raw.put(found.priority, ABOVE_THE_PAGE);
-   let finish: Make2<RawAnyElement, *mut Scratch<0x40>, *const c_void> =
-      function_at(found.into_any);
-   RawAnyElement::built(|out| unsafe { finish(out, &raw mut raw, caller) })
+   let finish: Make2<RawElement, *mut Scratch<0x40>, *const c_void> = function_at(found.into_any);
+   RawElement::built(|out| unsafe { finish(out, &raw mut raw, caller) })
 }
 
 pub fn settings_drawn_after(ms: u64) -> bool {
@@ -310,11 +305,11 @@ fn are_settings_open() -> bool {
 }
 
 unsafe extern "C" fn draw_settings(
-   out: *mut RawAnyElement,
+   out: *mut RawElement,
    layer: *mut c_void,
    window: *mut c_void,
    context: *mut c_void,
-) -> *mut RawAnyElement {
+) -> *mut RawElement {
    let app = unsafe { app_of(context) };
    seen(window, app);
    let theirs = SETTINGS.function();
@@ -332,7 +327,7 @@ unsafe extern "C" fn draw_settings(
 }
 
 unsafe fn draw_above(
-   settings: *mut RawAnyElement,
+   settings: *mut RawElement,
    window: *mut c_void,
    app: *mut c_void,
    is_open: bool,
@@ -353,7 +348,7 @@ unsafe fn draw_above(
    }
 }
 
-fn find_deferred(ix: &LazyIndex<'_>) {
+fn find_deferred(ix: &LazyMap<'_>) {
    let wrapped = |found: Deferred| -> Found<Deferred> {
       Ok(Deferred {
          into_any: sret_wrap(found.into_any)?,
@@ -368,7 +363,7 @@ fn find_deferred(ix: &LazyIndex<'_>) {
    }
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>, found: &Modal) -> bool {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>, found: &Modal) -> bool {
    find_deferred(ix);
    let args = match Args::new(found.overlay.args, found.overlay.scope) {
       Ok(args) => args,
@@ -390,7 +385,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>, found: &Modal) -> boo
    true
 }
 
-fn install_settings(image: &Image<'static>, ix: &LazyIndex<'_>) {
+fn install_settings(image: &Image<'static>, ix: &LazyMap<'_>) {
    match located::get("settings::settings_layer", || settings::settings_layer(ix)) {
       Ok(target) => {
          let what = "desktop modal: Settings layer hook failed";
@@ -410,7 +405,7 @@ mod tests {
 
    #[test]
    fn a_window_stays_as_it_is_without_the_deferred_element() {
-      let layer = RawAnyElement([7; ANY_ELEMENT]);
+      let layer = RawElement([7; ANY_ELEMENT]);
       assert_eq!(raised(layer).0, [7; ANY_ELEMENT]);
    }
 

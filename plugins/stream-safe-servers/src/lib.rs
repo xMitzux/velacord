@@ -3,35 +3,29 @@ use std::{
    collections::BTreeSet,
 };
 
-use exports::velacord::plugin::ui_handler::Event as UiEvent;
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Spot,
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::current_user,
-   json::Value,
    lists::{
-      Rules,
-      SideList,
-      abilities,
-      rules_for,
+      self,
+      RuleSet,
+      Which,
    },
-   log::{
-      Level,
-      write,
+   screen::{
+      self,
+      Keys,
+      Shown,
    },
-   types::Place,
-   ui::{
-      Mounted,
-      Shortcut,
-      add_shortcut,
-      toast,
-   },
+   view,
 };
-use velacord_sdk::Event;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
@@ -39,28 +33,28 @@ enum Hook {
    Shortcut,
 }
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "servers",
       title = "Private servers",
-      description = "These servers leave your server list while you stream",
-      default = "",
+      about = "These servers leave your server list while you stream",
+      usual = "",
       ids = "servers"
    )]
    servers:  String,
-   #[setting(
+   #[option(
       key = "auto",
       title = "Hide them while you stream",
-      description = "Turn off to hide them only with the shortcut",
-      default = true
+      about = "Turn off to hide them only with the shortcut",
+      usual = true
    )]
    auto:     bool,
-   #[setting(
+   #[option(
       key = "shortcut",
       title = "Hide or show with Ctrl+Alt+H",
-      description = "While Discord is focused",
-      default = true
+      about = "While Discord is focused",
+      usual = true
    )]
    shortcut: bool,
 }
@@ -73,9 +67,9 @@ struct State {
    manual:       bool,
    shown_anyway: bool,
    published:    Vec<u64>,
-   rules:        Option<Rules>,
-   hooks:        Vec<Subscription>,
-   shortcut:     Option<Mounted>,
+   rules:        Option<RuleSet>,
+   hooks:        Vec<Listener>,
+   shortcut:     Option<Shown>,
 }
 
 impl State {
@@ -118,7 +112,7 @@ fn publish() -> bool {
             true
          },
          Err(err) => {
-            write(Level::Warn, &format!("stream-safe-servers: hiding: {}", err.name()));
+            app::warn(&format!("stream-safe-servers: hiding: {}", err.name()));
             false
          },
       }
@@ -129,15 +123,14 @@ fn showing_something() -> bool {
    STATE.with_borrow(|state| !state.published.is_empty())
 }
 
-fn voice_changed(json: &Value) {
-   let Some(me) = current_user() else {
+fn voice_changed(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
-   if json.get("user_id").and_then(|id| id.unsigned()) != Some(me) {
+   if json.id("user_id") != Some(me) {
       return;
    }
-   let streaming = json.get("channel_id").and_then(|id| id.unsigned()).is_some()
-      && json.get("self_stream").and_then(|flag| flag.boolean()) == Some(true);
+   let streaming = json.id("channel_id").is_some() && json.truth("self_stream") == Some(true);
    let changed = STATE.with_borrow_mut(|state| {
       let changed = state.streaming != streaming;
       state.streaming = streaming;
@@ -154,20 +147,21 @@ fn voice_changed(json: &Value) {
       return;
    }
    match (before, showing_something()) {
-      (false, true) => toast("Private servers hidden while you stream"),
-      (true, false) => toast("Private servers are back"),
+      (false, true) => screen::toast("Private servers hidden while you stream"),
+      (true, false) => screen::toast("Private servers are back"),
       _ => {},
    }
 }
 
 fn toggle_by_hand() {
-   let (ready, empty) = STATE.with_borrow(|state| (state.rules.is_some(), state.servers.is_empty()));
+   let (ready, empty) =
+      STATE.with_borrow(|state| (state.rules.is_some(), state.servers.is_empty()));
    if !ready {
-      toast("This Discord version can't hide servers");
+      screen::toast("This Discord version can't hide servers");
       return;
    }
    if empty {
-      toast("Pick your private servers in the plugin settings first");
+      screen::toast("Pick your private servers in the plugin settings first");
       return;
    }
    let hide = STATE.with_borrow_mut(|state| {
@@ -181,10 +175,10 @@ fn toggle_by_hand() {
       }
    });
    if !publish() {
-      toast("Couldn't change the server list, please try again");
+      screen::toast("Couldn't change the server list, please try again");
       return;
    }
-   toast(if hide {
+   screen::toast(if hide {
       "Private servers hidden"
    } else {
       "Private servers are back"
@@ -199,15 +193,15 @@ fn sync_shortcut(on: bool) {
    if STATE.with_borrow(|state| state.shortcut.is_some()) {
       return;
    }
-   let shortcut = Shortcut {
+   let shortcut = Keys {
       key:   "h".to_owned(),
       ctrl:  true,
       shift: false,
       alt:   true,
    };
-   match add_shortcut(Hook::Shortcut.into(), &shortcut) {
+   match screen::shortcut(Hook::Shortcut, &shortcut) {
       Ok(held) => STATE.with_borrow_mut(|state| state.shortcut = Some(held)),
-      Err(err) => write(Level::Info, &format!("stream-safe-servers: no shortcut: {}", err.name())),
+      Err(err) => app::note(&format!("stream-safe-servers: no shortcut: {}", err.name())),
    }
 }
 
@@ -215,8 +209,7 @@ struct StreamSafeServers;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    description: "Hides the servers you pick from your server list while you go live on Discord. Only the list changes: notifications, search and the quick switcher are not covered",
    version: "1.0.1",
    author: "Velacord",
@@ -224,23 +217,19 @@ struct StreamSafeServers;
    enabled: false,
 )]
 impl Plugin for StreamSafeServers {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let options = Options::load();
       STATE.with_borrow_mut(|state| {
          state.servers = ids_in(&options.servers);
          state.auto = options.auto;
       });
-      if !abilities(SideList::Servers).hide {
-         write(Level::Info, "stream-safe-servers: this Discord build cannot hide servers");
+      if !lists::powers(Which::Servers).hide {
+         app::note("stream-safe-servers: this Discord build cannot hide servers");
          return Ok(());
       }
-      let rules = rules_for(SideList::Servers).map_err(|err| err.name().to_owned())?;
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let hook = subscribe(Hook::Voice.into(), Event::VoiceStateUpdate.name(), all)
+      let rules = lists::rules(Which::Servers).map_err(|err| err.name().to_owned())?;
+      let all = Only::ALL;
+      let hook = events::listen(Hook::Voice, Event::VoiceStateUpdate, all)
          .map_err(|err| format!("voice events are not available: {}", err.name()))?;
       STATE.with_borrow_mut(|state| {
          state.rules = Some(rules);
@@ -250,19 +239,19 @@ impl Plugin for StreamSafeServers {
       Ok(())
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       if tag == Hook::Voice {
-         voice_changed(&payload.json());
+         voice_changed(payload);
       }
    }
 
-   async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
-      if tag == Hook::Shortcut && matches!(event, UiEvent::Press) {
+   async fn touched(tag: Hook, event: view::Touch, _place: Spot) {
+      if tag == Hook::Shortcut && matches!(event, view::Touch::Pressed) {
          toggle_by_hand();
       }
    }
 
-   async fn setting_changed(key: OptionsKey, options: Options) {
+   async fn changed(key: OptionsKey, options: Options) {
       match key {
          OptionsKey::Shortcut => sync_shortcut(options.shortcut),
          OptionsKey::Servers | OptionsKey::Auto => {

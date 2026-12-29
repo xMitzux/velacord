@@ -1,12 +1,12 @@
 use phoenix_runtime::{
-   Decoration,
+   Decoration as Spot,
    wasm_decorate,
    wasm_decorates,
 };
 
 use super::{
    item::{
-      BodyColor,
+      NameInk,
       RenderedAccessory,
       last,
    },
@@ -17,12 +17,12 @@ use crate::{
    headers,
 };
 
-const PLACES: [Decoration; 5] = [
-   Decoration::MessageContentAbove,
-   Decoration::MessageContent,
-   Decoration::MessageHeader,
-   Decoration::MessageContentMarkup,
-   Decoration::MessageText,
+const PLACES: [Spot; 5] = [
+   Spot::MessageContentAbove,
+   Spot::MessageContent,
+   Spot::MessageHeader,
+   Spot::MessageContentMarkup,
+   Spot::MessageText,
 ];
 
 static ITEMS: Answers<Vec<RenderedAccessory>> = Answers::new("velacord-msg-acc", ask_plugins);
@@ -94,8 +94,8 @@ pub fn cached_tint(message: u64) -> Option<u32> {
       .flatten()
 }
 
-pub fn body_color(message: u64) -> Option<BodyColor> {
-   ITEMS.peek(message, |items| BodyColor::of(items)).flatten()
+pub fn body_color(message: u64) -> Option<NameInk> {
+   ITEMS.peek(message, |items| NameInk::of(items)).flatten()
 }
 
 #[cfg(x86_desktop)]

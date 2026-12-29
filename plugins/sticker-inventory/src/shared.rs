@@ -1,11 +1,7 @@
-use crate::velacord::plugin::{
-   host::{
-      local_offset,
-   },
-   json::{
-      Kind,
-      Value,
-   },
+use velacord_sdk::{
+   Tree,
+   app,
+   data::Kind,
 };
 
 pub const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
@@ -36,7 +32,7 @@ pub fn created_ms(id: u64) -> u64 {
 }
 
 fn shifted(at: u64) -> i64 {
-   let offset = local_offset(at).unwrap_or(0);
+   let offset = app::utc_offset(at).unwrap_or(0);
    i64::try_from(at)
       .unwrap_or(i64::MAX)
       .saturating_add(i64::from(offset) * 1000)
@@ -96,22 +92,22 @@ pub fn more_line(hidden: usize) -> String {
    format!("and {hidden} more")
 }
 
-pub fn snowflake(value: Option<Value>) -> Option<u64> {
+pub fn snowflake(value: Option<Tree>) -> Option<u64> {
    let value = value?;
-   match value.kind() {
-      Kind::Text => value.text()?.trim().parse().ok(),
-      _ => value.unsigned(),
+   match value.sort() {
+      Kind::Text => value.as_text()?.trim().parse().ok(),
+      _ => value.as_id(),
    }
    .filter(|id| *id != 0)
 }
 
-pub fn word(value: &Value, key: &str) -> Option<String> {
+pub fn word(value: &Tree, key: &str) -> Option<String> {
    value
-      .get(key)
-      .and_then(|field| field.text())
+      .field(key)
+      .and_then(|field| field.as_text())
       .filter(|text| !text.trim().is_empty())
 }
 
-pub fn number(value: &Value, key: &str) -> Option<u64> {
-   value.get(key).and_then(|field| field.unsigned())
+pub fn number(value: &Tree, key: &str) -> Option<u64> {
+   value.field(key).and_then(|field| field.as_id())
 }

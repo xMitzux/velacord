@@ -1,41 +1,38 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::messages_handler::Verdict;
-use velacord::plugin::{
-   log::{
-      Level,
-      write,
+use velacord_sdk::{
+   Spot,
+   Verdict,
+   app,
+   pattern::{
+      Matcher,
+      Mode,
    },
-   messages::{
-      SendHook,
-      hook_send,
+   screen,
+   typing::{
+      self,
+      Moment,
    },
-   regex::{
-      Pattern,
-      PatternFlags,
-   },
-   types::Place,
-   ui::toast,
 };
 
 const OUTGOING: u32 = 1;
 const ARROW: &str = "=>";
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "rules",
       title = "Rules",
-      description = "One rule per line: what you type, then =>, then what gets sent. Between slashes, like /colou?r/gi=>hue, the first part is a regex. A rule can't add a link to another site",
-      default = "",
-      multiline
+      about = "One rule per line: what you type, then =>, then what gets sent. Between slashes, like /colou?r/gi=>hue, the first part is a regex. A rule can't add a link to another site",
+      usual = "",
+      lines
    )]
    rules: String,
 }
 
 enum Search {
    Exact(String),
-   Regex(Pattern),
+   Regex(Matcher),
 }
 
 struct Rule {
@@ -64,7 +61,7 @@ impl Rule {
    fn apply(&self, text: &str) -> String {
       match &self.search {
          Search::Exact(typed) => text.replace(typed, &self.replacement),
-         Search::Regex(pattern) => pattern.replace(text, &self.replacement),
+         Search::Regex(pattern) => pattern.swap(text, &self.replacement),
       }
    }
 }
@@ -72,7 +69,7 @@ impl Rule {
 #[derive(Default)]
 struct State {
    rules: Vec<Rule>,
-   hook:  Option<SendHook>,
+   hook:  Option<typing::Watch>,
 }
 
 thread_local! {
@@ -86,19 +83,23 @@ fn between_slashes(typed: &str) -> Option<(&str, &str)> {
       .filter(|(source, _)| !source.is_empty())
 }
 
-fn compile(source: &str, letters: &str) -> Result<Pattern, String> {
-   let mut flags = PatternFlags::empty();
+fn compile(source: &str, letters: &str) -> Result<Matcher, String> {
+   let mut flags = Mode::empty();
    for letter in letters.trim().chars() {
       flags |= match letter {
-         'g' => PatternFlags::GLOBAL,
-         'i' => PatternFlags::IGNORE_CASE,
-         'm' => PatternFlags::MULTILINE,
-         's' => PatternFlags::DOT_ALL,
-         'u' => PatternFlags::UNICODE,
-         other => return Err(format!("the letter {other} after the last slash is not known")),
+         'g' => Mode::EVERY,
+         'i' => Mode::ANY_CASE,
+         'm' => Mode::BY_LINE,
+         's' => Mode::DOT_IS_ALL,
+         'u' => Mode::UNICODE,
+         other => {
+            return Err(format!(
+               "the letter {other} after the last slash is not known"
+            ));
+         },
       };
    }
-   Pattern::parse(source, flags)
+   Matcher::new(source, flags)
 }
 
 fn load_rules(options: &Options) -> usize {
@@ -109,7 +110,10 @@ fn load_rules(options: &Options) -> usize {
          Some(Ok(rule)) => rules.push(rule),
          Some(Err(reason)) => {
             broken += 1;
-            write(Level::Warn, &format!("text-replace: rule in line {} is skipped: {reason}", index + 1));
+            app::warn(&format!(
+               "text-replace: rule in line {} is skipped: {reason}",
+               index + 1
+            ));
          },
          None => {},
       }
@@ -121,21 +125,21 @@ fn load_rules(options: &Options) -> usize {
 struct TextReplace;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [messages],
+   options: Options,
    description: "Swaps words in your messages for others when you send them, following your own list of rules",
    version: "0.3.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for TextReplace {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       load_rules(&Options::load());
-      STATE.with_borrow_mut(|state| state.hook = Some(hook_send(OUTGOING)));
+      let hook = typing::follow(OUTGOING, Moment::Send)?;
+      STATE.with_borrow_mut(|state| state.hook = Some(hook));
       Ok(())
    }
 
-   fn send(_tag: u32, text: String, _place: Place) -> Verdict {
+   fn before_send(_tag: u32, text: String, _place: Spot) -> Verdict {
       let replaced = STATE.with_borrow(|state| {
          state
             .rules
@@ -145,14 +149,14 @@ impl Plugin for TextReplace {
       if replaced == text {
          Verdict::Keep
       } else {
-         Verdict::Replace(replaced)
+         Verdict::Swap(replaced)
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       let broken = load_rules(&options);
       if broken > 0 {
-         toast(&format!("{broken} rule(s) have an invalid regex"));
+         screen::toast(&format!("{broken} rule(s) have an invalid regex"));
       }
    }
 }

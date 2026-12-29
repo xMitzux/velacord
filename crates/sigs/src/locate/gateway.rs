@@ -2,8 +2,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Op,
       Place,
       Step,
@@ -20,20 +20,20 @@ const LIST_LEN: isize = 0x18;
 const HEAD: usize = 24;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct DispatchObservers {
+pub struct DispatchWatch {
    pub register: usize,
    pub lock:     isize,
 }
 
-pub fn dispatch_observers(ix: &Index<'_>) -> Found<DispatchObservers> {
+pub fn dispatch_watch(ix: &CodeMap<'_>) -> Found<DispatchWatch> {
    let locks = observer_locks(ix)?;
    let lock_of = |step: &Step| {
-      let offset = match step.op {
-         Op::Offset { offset, .. } | Op::Load { offset, .. } => offset,
+      let disp = match step.op {
+         Op::Offset { disp, .. } | Op::Load { disp, .. } => disp,
          Op::Imm { value, .. } => isize::try_from(value).ok()?,
          _ => return None,
       };
-      locks.contains(&offset).then_some(offset)
+      locks.contains(&disp).then_some(disp)
    };
    let opens = ix.heads(HEAD, |head| head.iter().any(|step| lock_of(step).is_some()));
    let pushes = opens.iter().filter_map(|func| {
@@ -59,10 +59,10 @@ pub fn dispatch_observers(ix: &Index<'_>) -> Found<DispatchObservers> {
    }
    let (register, lock) = found.into_iter().single("dispatch observer registration")?;
    entry_hookable(ix, register)?;
-   Ok(DispatchObservers { register, lock })
+   Ok(DispatchWatch { register, lock })
 }
 
-fn observer_locks(ix: &Index<'_>) -> Found<Vec<isize>> {
+fn observer_locks(ix: &CodeMap<'_>) -> Found<Vec<isize>> {
    const PANIC: &[u8] = b"dispatch observer panicked";
    let texts = ix.text(PANIC).into_iter();
    let ends = |at: &usize| {
@@ -105,38 +105,38 @@ fn list_locks(steps: &[Step]) -> Vec<isize> {
    for (step, next) in steps.iter().zip(steps.iter().skip(1)) {
       let loads = step.op.load().zip(next.op.load());
       if let Some(((data, ptr), (_, len))) = loads {
-         let lock = ptr.offset - LIST_PTR;
+         let lock = ptr.disp - LIST_PTR;
          let list = ptr == Place::word(ptr.base, lock + LIST_PTR)
             && len == Place::word(ptr.base, lock + LIST_LEN);
          if list && lock > 0 && data != ptr.base && named.contains(&lock) {
             locks.push(lock);
          }
       }
-      if let Op::Offset { offset, .. } | Op::Load { offset, .. } = step.op {
-         named.push(offset);
+      if let Op::Offset { disp, .. } | Op::Load { disp, .. } = step.op {
+         named.push(disp);
       }
    }
    locks
 }
 
-fn behind_client(ix: &Index<'_>, func: &Func<'_>) -> Option<isize> {
+fn behind_client(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<isize> {
    let body = Body::given(ix, func.steps(), &[(ix.isa.arg(0)?, 0)]);
    let (mut locks, mut stores) = (Vec::new(), Vec::new());
    for line in body.lines() {
-      let (base, offset, list) = match (line.op(), line.op().store()) {
-         (Op::Atomic { base, offset }, _) => (base, offset, &mut locks),
-         (_, Some((_, place))) if place.size == 8 => (place.base, place.offset, &mut stores),
+      let (base, disp, list) = match (line.op(), line.op().store()) {
+         (Op::Atomic { base, disp }, _) => (base, disp, &mut locks),
+         (_, Some((_, place))) if place.size == 8 => (place.base, place.disp, &mut stores),
          _ => continue,
       };
       if let Some((0, field)) = line.reg(base).read_from_given() {
-         list.push(field + offset);
+         list.push(field + disp);
       }
    }
    let lock = locks.into_iter().settled().into_iter().lone()?;
    (lock > 0 && stores.contains(&(lock + LIST_LEN)) && registers_many(ix, func)).then_some(lock)
 }
 
-fn registers_many(ix: &Index<'_>, register: &Func<'_>) -> bool {
+fn registers_many(ix: &CodeMap<'_>, register: &Func<'_>) -> bool {
    const REACH: usize = 16;
    const LEAST: usize = 10;
    let Some(table) = ix.isa.arg(2) else {
@@ -160,7 +160,7 @@ pub struct GatewaySend {
 
 const START_SEND: usize = 4 * 8;
 
-pub fn send(ix: &Index<'_>) -> Found<GatewaySend> {
+pub fn send(ix: &CodeMap<'_>) -> Found<GatewaySend> {
    let (vtable, start_send_fn, ok_tag) = socket_sink(ix)?;
    let slots = ix.image.pointers_to(start_send_fn).into_iter();
    let shared = slots.filter(|slot| {
@@ -174,10 +174,7 @@ pub fn send(ix: &Index<'_>) -> Found<GatewaySend> {
    })
 }
 
-fn socket_sink(ix: &Index<'_>) -> Found<(usize, usize, u64)> {
-   if ix.isa.word() != 8 {
-      return Err("the gateway socket is only known on 64-bit builds".to_owned());
-   }
+fn socket_sink(ix: &CodeMap<'_>) -> Found<(usize, usize, u64)> {
    let texts = ix
       .text(b"gateway connect adopted the early socket")
       .into_iter();
@@ -200,7 +197,7 @@ fn socket_sink(ix: &Index<'_>) -> Found<(usize, usize, u64)> {
    sinks.into_iter().single("SocketSink vtable")
 }
 
-fn ok_tag(ix: &Index<'_>, send: &Func<'_>) -> Option<u64> {
+fn ok_tag(ix: &CodeMap<'_>, send: &Func<'_>) -> Option<u64> {
    const FIRST_NICHE: u64 = u64::MAX - 1;
    let body = Body::given(ix, send.steps(), &[(ix.isa.sret(), 0)]);
    body.lines().find_map(|line| {
@@ -210,7 +207,7 @@ fn ok_tag(ix: &Index<'_>, send: &Func<'_>) -> Option<u64> {
    })
 }
 
-fn sink_send(ix: &Index<'_>, table: usize) -> Option<usize> {
+fn sink_send(ix: &CodeMap<'_>, table: usize) -> Option<usize> {
    const MOST_ALIGN: usize = 64;
    let layout = ix.vtable(table).filter(|_| table.is_multiple_of(8))?;
    if !(0x20..=0x2000).contains(&layout.size) || layout.align > MOST_ALIGN {

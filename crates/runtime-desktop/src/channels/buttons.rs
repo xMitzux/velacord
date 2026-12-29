@@ -33,7 +33,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    members::MIN_SNOWFLAKE,
 };
@@ -51,7 +51,7 @@ thread_local! {
    static ENDING: Cell<Option<Ending>> = const { Cell::new(None) };
 }
 
-fn locate(ix: &LazyIndex<'_>) -> Result<ChannelButtons, String> {
+fn locate(ix: &LazyMap<'_>) -> Result<ChannelButtons, String> {
    let found = located::get("channel_line::channel_buttons", || {
       channel_line::channel_buttons(ix)
    })?;
@@ -65,7 +65,7 @@ fn locate(ix: &LazyIndex<'_>) -> Result<ChannelButtons, String> {
    }
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let buttons = match locate(ix) {
       Ok(buttons) => BUTTONS.get_or_init(|| buttons),
       Err(err) => {

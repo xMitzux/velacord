@@ -1,5 +1,8 @@
 use std::{
-   cell::Cell,
+   cell::{
+      Cell,
+      RefCell,
+   },
    collections::{
       BTreeSet,
       HashMap,
@@ -28,32 +31,35 @@ use phoenix_sigs::locate::mention_color::{
    ComposerMention,
    ITEM_BYTES,
    ITEM_TAIL,
-   MOST_AVATAR_COPIES,
-   MOST_ITEM_BYTES,
-   MemberGroup,
-   MentionAvatar,
-   PictureScale,
-   TextCopy,
-   member_group,
-   mention_avatar,
-   composer_mention,
    LINK_BYTES,
    LINK_ID,
    LINK_TAG,
    LINKS_LEN,
    LINKS_PTR,
+   MOST_AVATAR_COPIES,
+   MOST_ITEM_BYTES,
    MOST_ROLE_COLORS,
+   MemberGroup,
+   MentionAvatar,
    MentionColor,
+   PictureScale,
    ROLE_COLORS_LEN,
    RoleGradient,
+   TextCopy,
    TextRun,
    USER_LINK,
+   composer_mention,
+   member_group,
+   mention_avatar,
    mention_color,
 };
 
-use crate::cache::{
-   Drawn,
-   batch,
+use crate::{
+   cache::{
+      Drawn,
+      batch,
+   },
+   soon::Queue,
 };
 
 type ColorFn = unsafe extern "C" fn(*mut u8, *const u8, *const u8, *const u8, *const u8) -> *mut u8;
@@ -135,7 +141,9 @@ impl Looks {
       if *round != asked {
          return false;
       }
-      let changed = shown.as_ref().map_or(look != Look::default(), |shown| *shown != look);
+      let changed = shown
+         .as_ref()
+         .map_or(look != Look::default(), |shown| *shown != look);
       self.entries.insert(user, Entry::Ready(look));
       changed
    }
@@ -162,11 +170,15 @@ impl Looks {
    fn ask_shown_again(&mut self, now: Instant) -> Vec<u64> {
       let shown = self.drawn.lately(now);
       let known = self.entries.keys().copied().collect::<Vec<_>>();
-      let (asked, waiting): (Vec<_>, Vec<_>) = known.into_iter().partition(|user| shown.contains(user));
+      let (asked, waiting): (Vec<_>, Vec<_>) =
+         known.into_iter().partition(|user| shown.contains(user));
       for user in waiting {
          self.outdate(user);
       }
-      asked.into_iter().filter(|&user| self.ask_again(user)).collect()
+      asked
+         .into_iter()
+         .filter(|&user| self.ask_again(user))
+         .collect()
    }
 }
 
@@ -178,7 +190,7 @@ static LAYOUT: OnceLock<MentionColor> = OnceLock::new();
 static PAIR: OnceLock<PairFn> = OnceLock::new();
 static USER_MENTION: OnceLock<UserMentionFn> = OnceLock::new();
 static CACHE: LazyLock<Mutex<Looks>> = LazyLock::new(Mutex::default);
-static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
+static ASKED: Queue = Queue::new("velacord-mention-colors", render_requests);
 static SETTLED: Condvar = Condvar::new();
 static REDRAW: AtomicBool = AtomicBool::new(false);
 const ROLE_FILL: f32 = 0.15;
@@ -194,7 +206,7 @@ thread_local! {
    static HEADER_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    let found = match crate::located::get("mention_color::text_color", || mention_color(ix)) {
       Ok(found) => found,
       Err(err) => {
@@ -207,7 +219,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    match (found.span_at, found.run) {
       (Some(span_at), _) => install_text(image, found.func, span_at),
       (None, Some(run)) => install_runs(image, found.func, run, found.gradient),
-      (None, None) => log::warn!("mention colors: the span lookup is inlined, mentions keep their own text color"),
+      (None, None) => {
+         log::warn!(
+            "mention colors: the span lookup is inlined, mentions keep their own text color"
+         )
+      },
    }
    install_groups(image, ix);
    install_composer(image, ix);
@@ -244,7 +260,11 @@ fn install_runs(image: &Image<'static>, func: usize, run: TextRun, gradient: Opt
    };
    let _ = RUN_STYLE.set((original, run));
    if install_color(image, func) {
-      log::info!("mention colors: hooked @ {func:#x}, text runs @ {:#x}, fill {:x?}", run.style, run.fill);
+      log::info!(
+         "mention colors: hooked @ {func:#x}, text runs @ {:#x}, fill {:x?}",
+         run.style,
+         run.fill
+      );
       install_gradient(image, gradient);
    }
 }
@@ -267,7 +287,9 @@ fn install_gradient(image: &Image<'static>, found: Option<RoleGradient>) {
       .zip(usize::try_from(found.colors).ok())
       .is_some_and(|(kind, colors)| kind + 4 <= FAKE_SPAN_BYTES && colors + 16 <= FAKE_SPAN_BYTES);
    if !fits {
-      log::warn!("mention colors: role gradients have an unknown layout, user mentions keep one color");
+      log::warn!(
+         "mention colors: role gradients have an unknown layout, user mentions keep one color"
+      );
       return;
    }
    let Some(original) = (unsafe {
@@ -306,7 +328,11 @@ fn gradient_colors(span: *const u8) -> Option<Vec<u32>> {
 unsafe extern "C" fn gradient_detour(out: *mut u8, cx: *const u8, span: *const u8) -> *mut u8 {
    let (original, found) = GRADIENT.get().copied().expect("mention gradient original");
    let result = unsafe { original(out, cx, span) };
-   if out.is_null() || span.is_null() || !active() || unsafe { read::<usize>(out as usize, 0) } != NO_GRADIENT {
+   if out.is_null()
+      || span.is_null()
+      || !active()
+      || unsafe { read::<usize>(out as usize, 0) } != NO_GRADIENT
+   {
       return result;
    }
    let (Some(colors), Some(layout)) = (gradient_colors(span), LAYOUT.get()) else {
@@ -337,8 +363,20 @@ fn install_color(image: &Image<'static>, func: usize) -> bool {
    ORIGINAL.set(original).is_ok()
 }
 
-type GroupFn =
-   unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
+type GroupFn = unsafe extern "C" fn(
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+) -> usize;
 type ThemeFn = unsafe extern "C" fn(usize) -> usize;
 
 static GROUP: OnceLock<GroupFn> = OnceLock::new();
@@ -362,7 +400,7 @@ fn redraw_groups(changed: impl IntoIterator<Item = u64>) {
    }
 }
 
-fn install_groups(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+fn install_groups(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    let colors = match crate::located::get("mention_color::composer", || composer_mention(ix)) {
       Ok(found) => found.colors,
       Err(err) => {
@@ -370,15 +408,21 @@ fn install_groups(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
-   let found = match crate::located::get("mention_color::member_header", || member_group(ix, colors)) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("mention colors: member groups: {err}");
-         return;
-      },
-   };
+   let found =
+      match crate::located::get("mention_color::member_header", || member_group(ix, colors)) {
+         Ok(found) => found,
+         Err(err) => {
+            log::warn!("mention colors: member groups: {err}");
+            return;
+         },
+      };
    let Some(original) = (unsafe {
-      crate::hook::<GroupFn>(image, found.header, group_detour as *const () as usize, "mention colors: group hook failed")
+      crate::hook::<GroupFn>(
+         image,
+         found.header,
+         group_detour as *const () as usize,
+         "mention colors: group hook failed",
+      )
    }) else {
       return;
    };
@@ -447,31 +491,45 @@ unsafe extern "C" fn group_detour(
    }
 }
 
-fn install_composer(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found: ComposerMention = match crate::located::get("mention_color::composer", || composer_mention(ix)) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("mention colors: composer: {err}");
-         return;
-      },
-   };
+fn install_composer(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
+   let found: ComposerMention =
+      match crate::located::get("mention_color::composer", || composer_mention(ix)) {
+         Ok(found) => found,
+         Err(err) => {
+            log::warn!("mention colors: composer: {err}");
+            return;
+         },
+      };
    let Some(user) = found.user else {
       log::info!("mention colors: a mention keeps its normal color while it is typed");
       return;
    };
    let Some(pair) = (unsafe {
-      crate::hook::<PairFn>(image, found.colors, pair_detour as *const () as usize, "mention colors: composer colors hook failed")
+      crate::hook::<PairFn>(
+         image,
+         found.colors,
+         pair_detour as *const () as usize,
+         "mention colors: composer colors hook failed",
+      )
    }) else {
       return;
    };
    let _ = PAIR.set(pair);
    let Some(original) = (unsafe {
-      crate::hook::<UserMentionFn>(image, user, user_mention_detour as *const () as usize, "mention colors: composer mention hook failed")
+      crate::hook::<UserMentionFn>(
+         image,
+         user,
+         user_mention_detour as *const () as usize,
+         "mention colors: composer mention hook failed",
+      )
    }) else {
       return;
    };
    let _ = USER_MENTION.set(original);
-   log::info!("mention colors: composer hooked @ {user:#x}, colors @ {:#x}", found.colors);
+   log::info!(
+      "mention colors: composer hooked @ {user:#x}, colors @ {:#x}",
+      found.colors
+   );
 }
 
 fn redraw() {
@@ -497,25 +555,28 @@ fn active() -> bool {
 pub fn redecorate(user: Option<u64>) {
    if let Some(user) = user
       && active()
-      && let Some(worker) = worker()
+      && ASKED.is_running()
    {
-      let asked = CACHE.lock().unwrap_or_else(PoisonError::into_inner).ask_again(user);
+      let asked = CACHE
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .ask_again(user);
       if asked {
-         let _ = worker.send(user);
+         ASKED.send(user);
       }
       return;
    }
-   if user.is_none()
-      && active()
-      && let Some(worker) = worker()
-   {
-      let asked = CACHE.lock().unwrap_or_else(PoisonError::into_inner).ask_shown_again(Instant::now());
+   if user.is_none() && active() && ASKED.is_running() {
+      let asked = CACHE
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .ask_shown_again(Instant::now());
       if !asked.is_empty() {
          #[cfg(x86_desktop)]
          crate::members::rows_cache::mark_groups();
          REDRAW.store(true, Ordering::Release);
          for user in asked {
-            let _ = worker.send(user);
+            ASKED.send(user);
          }
          return;
       }
@@ -537,61 +598,61 @@ pub fn redecorate(user: Option<u64>) {
    redraw();
 }
 
-fn worker() -> Option<&'static mpsc::Sender<u64>> {
-   if let Some(tx) = WORKER.get() {
-      return Some(tx);
+fn render_requests(first: u64, waiting: &mpsc::Receiver<u64>) {
+   let mut changed = Vec::new();
+   let mut busy = Vec::new();
+   for user in batch(first, waiting) {
+      if !active() {
+         break;
+      }
+      match render(user) {
+         Outcome::Same => {},
+         Outcome::Changed => changed.push(user),
+         Outcome::Busy => busy.push(user),
+      }
    }
-   let (tx, rx) = mpsc::channel::<u64>();
-   let spawned = std::thread::Builder::new()
-      .name("velacord-mention-colors".to_owned())
-      .spawn(move || render_requests(&rx));
-   if let Err(err) = spawned {
-      log::warn!("mention colors: no thread to render on: {err}");
-      return None;
+   SETTLED.notify_all();
+   let wanted = REDRAW.swap(false, Ordering::AcqRel);
+   if wanted || !changed.is_empty() {
+      redraw_groups(changed);
+      redraw();
    }
-   let _ = WORKER.set(tx);
-   WORKER.get()
+   if !busy.is_empty() {
+      ask_again(busy);
+   }
 }
 
-fn render_requests(rx: &mpsc::Receiver<u64>) {
-   let mut tries = HashMap::<u64, u8>::new();
-   while let Ok(user) = rx.recv() {
-      let mut changed = Vec::new();
-      let mut retry = Vec::new();
-      for user in batch(user, rx) {
-         if !active() {
-            break;
-         }
-         let Some(round) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).round_of(user) else {
-            continue;
-         };
-         let (rendered, busy) = phoenix_runtime::wasm_decorate_tried(Decoration::MentionName, user);
-         if busy {
-            let tried = tries.entry(user).or_insert(0);
-            *tried += 1;
-            if *tried <= MOST_RETRIES {
-               retry.push(user);
-               continue;
-            }
-         }
-         tries.remove(&user);
-         if CACHE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .answer(user, round, look_from(&rendered))
-         {
-            changed.push(user);
-         }
+enum Outcome {
+   Same,
+   Changed,
+   Busy,
+}
+
+fn render(user: u64) -> Outcome {
+   thread_local! {
+      static TRIES: RefCell<HashMap<u64, u8>> = RefCell::new(HashMap::new());
+   }
+
+   let looks = || CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+   let Some(round) = looks().round_of(user) else {
+      return Outcome::Same;
+   };
+   let (rendered, is_busy) = phoenix_runtime::wasm_decorate_tried(Decoration::MentionName, user);
+   let is_early = TRIES.with_borrow_mut(|tries| {
+      let tried = tries.remove(&user).unwrap_or(0);
+      let is_early = is_busy && tried < MOST_RETRIES;
+      if is_early {
+         tries.insert(user, tried + 1);
       }
-      SETTLED.notify_all();
-      let wanted = REDRAW.swap(false, Ordering::AcqRel);
-      if wanted || !changed.is_empty() {
-         redraw_groups(changed);
-         redraw();
-      }
-      if !retry.is_empty() {
-         ask_again(retry);
-      }
+      is_early
+   });
+   if is_early {
+      return Outcome::Busy;
+   }
+   if looks().answer(user, round, look_from(&rendered)) {
+      Outcome::Changed
+   } else {
+      Outcome::Same
    }
 }
 
@@ -600,11 +661,9 @@ fn ask_again(users: Vec<u64>) {
       .name("velacord-mention-colors-retry".to_owned())
       .spawn(move || {
          std::thread::sleep(RETRY_BUSY);
-         if let Some(tx) = WORKER.get() {
-            for user in users {
-               if tx.send(user).is_err() {
-                  return;
-               }
+         for user in users {
+            if !ASKED.send(user) {
+               return;
             }
          }
       });
@@ -659,14 +718,16 @@ fn look_of(user: u64) -> Option<Look> {
       cache.drawn.note(user, Instant::now());
       cache.ask(user)
    };
-   if ask && let Some(tx) = worker() {
-      let _ = tx.send(user);
+   if ask {
+      ASKED.send(user);
    }
    shown
 }
 
 fn header_deadline(last: Option<Instant>, now: Instant) -> Instant {
-   last.filter(|&last| now < last + HEADER_REST).unwrap_or(now + HEADER_WAIT)
+   last
+      .filter(|&last| now < last + HEADER_REST)
+      .unwrap_or(now + HEADER_WAIT)
 }
 
 fn color_now(id: u64) -> Option<u32> {
@@ -678,7 +739,9 @@ fn color_now(id: u64) -> Option<u32> {
    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
    loop {
       match cache.entries.get(&id) {
-         Some(Entry::Pending { shown: Some(look), .. }) => return look.tint,
+         Some(Entry::Pending {
+            shown: Some(look), ..
+         }) => return look.tint,
          Some(Entry::Pending { .. }) => {},
          Some(Entry::Ready(look)) => return look.tint,
          Some(Entry::Old(_)) | None => return None,
@@ -687,7 +750,10 @@ fn color_now(id: u64) -> Option<u32> {
       if left.is_zero() {
          return None;
       }
-      cache = SETTLED.wait_timeout(cache, left).unwrap_or_else(PoisonError::into_inner).0;
+      cache = SETTLED
+         .wait_timeout(cache, left)
+         .unwrap_or_else(PoisonError::into_inner)
+         .0;
    }
 }
 
@@ -701,12 +767,14 @@ unsafe fn link_at(model: usize, pos: usize, wanted: u32) -> Option<usize> {
    if list == 0 || len > MAX_LINKS {
       return None;
    }
-   (0..len).map(|index| list + index * LINK_BYTES).find(|&link| {
-      let start: usize = unsafe { read(link, 0) };
-      let end: usize = unsafe { read(link, 8) };
-      let tag: u32 = unsafe { read(link, LINK_TAG) };
-      start <= pos && pos < end && tag == wanted
-   })
+   (0..len)
+      .map(|index| list + index * LINK_BYTES)
+      .find(|&link| {
+         let start: usize = unsafe { read(link, 0) };
+         let end: usize = unsafe { read(link, 8) };
+         let tag: u32 = unsafe { read(link, LINK_TAG) };
+         start <= pos && pos < end && tag == wanted
+      })
 }
 
 unsafe fn mentioned_user(model: usize, pos: usize) -> Option<u64> {
@@ -749,7 +817,12 @@ unsafe extern "C" fn detour(
    };
    let mut converted = [0u32; 8];
    unsafe {
-      rgb(converted.as_mut_ptr().cast(), context, 1, color & 0x00FF_FFFF);
+      rgb(
+         converted.as_mut_ptr().cast(),
+         context,
+         1,
+         color & 0x00FF_FFFF,
+      );
       if converted[0] != 0 {
          std::ptr::copy_nonoverlapping(converted.as_ptr().add(1).cast::<u8>(), out, 16);
          COLORED.set(Some(out.cast::<[u8; 16]>().read_unaligned()));
@@ -761,10 +834,23 @@ unsafe extern "C" fn detour(
 fn convert(color: u32, context: *const u8) -> Option<[u8; 16]> {
    let rgb = RGB.get().copied()?;
    let mut converted = [0u32; 8];
-   unsafe { rgb(converted.as_mut_ptr().cast(), context, 1, color & 0x00FF_FFFF) };
+   unsafe {
+      rgb(
+         converted.as_mut_ptr().cast(),
+         context,
+         1,
+         color & 0x00FF_FFFF,
+      )
+   };
    (converted[0] != 0).then(|| {
       let mut hsla = [0u8; 16];
-      unsafe { std::ptr::copy_nonoverlapping(converted.as_ptr().add(1).cast::<u8>(), hsla.as_mut_ptr(), 16) };
+      unsafe {
+         std::ptr::copy_nonoverlapping(
+            converted.as_ptr().add(1).cast::<u8>(),
+            hsla.as_mut_ptr(),
+            16,
+         )
+      };
       hsla
    })
 }
@@ -777,7 +863,12 @@ fn faded(mut hsla: [u8; 16], strength: f32) -> [u8; 16] {
 unsafe fn fill_behind(out: *mut u8, fill: isize, color: [u8; 16]) {
    let drawn = unsafe { out.offset(fill) };
    if unsafe { drawn.cast::<u32>().read_unaligned() } == 1 {
-      unsafe { drawn.add(4).cast::<[u8; 16]>().write_unaligned(faded(color, ROLE_FILL)) };
+      unsafe {
+         drawn
+            .add(4)
+            .cast::<[u8; 16]>()
+            .write_unaligned(faded(color, ROLE_FILL))
+      };
    }
 }
 
@@ -801,7 +892,10 @@ unsafe extern "C" fn user_mention_detour(
    a10: usize,
    a11: usize,
 ) -> *mut u8 {
-   let original = USER_MENTION.get().copied().expect("composer mention original");
+   let original = USER_MENTION
+      .get()
+      .copied()
+      .expect("composer mention original");
    let previous = COMPOSER_USER.with(|user| user.replace(a2 as u64));
    let result = unsafe { original(out, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
    COMPOSER_USER.with(|user| user.set(previous));
@@ -832,12 +926,21 @@ unsafe extern "C" fn pair_detour(out: *mut u8, cx: *const u8) -> *mut u8 {
 }
 
 unsafe extern "C" fn span_at_detour(out: *mut u8, model: *const u8, pos: usize) -> *mut u8 {
-   let original = SPAN_AT.get().copied().expect("mention colors span original");
+   let original = SPAN_AT
+      .get()
+      .copied()
+      .expect("mention colors span original");
    LAST.with(|last| last.set((out as usize, model as usize, pos)));
    unsafe { original(out, model, pos) }
 }
 
-unsafe extern "C" fn run_style_detour(out: *mut u8, span: *const u8, flat: usize, theme: usize, fallback: usize) -> usize {
+unsafe extern "C" fn run_style_detour(
+   out: *mut u8,
+   span: *const u8,
+   flat: usize,
+   theme: usize,
+   fallback: usize,
+) -> usize {
    let (original, run) = RUN_STYLE.wait();
    if !span.is_null() {
       let held = |offset: isize| unsafe { span.offset(offset).cast::<usize>().read_unaligned() };
@@ -854,7 +957,8 @@ unsafe extern "C" fn run_style_detour(out: *mut u8, span: *const u8, flat: usize
    result
 }
 
-type ExtrasFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize, usize, usize, usize) -> *mut u8;
+type ExtrasFn =
+   unsafe extern "C" fn(*mut u8, *mut u8, usize, usize, usize, usize, usize) -> *mut u8;
 type InlineFn = unsafe extern "C" fn(*mut u8, *mut u8, *const u8) -> *mut u8;
 type SourceFn = unsafe extern "C" fn(*mut u8, *mut [usize; 3], u8, f32) -> *mut u8;
 type ScaleFn = unsafe extern "C" fn(f32) -> f32;
@@ -868,7 +972,8 @@ const ROLE_LINK: u32 = 7;
 const ROLE_ID: usize = 32;
 const AVATAR_ID: &str = "mention-avatar";
 
-static EXTRAS: [OnceLock<ExtrasFn>; MOST_AVATAR_COPIES] = [const { OnceLock::new() }; MOST_AVATAR_COPIES];
+static EXTRAS: [OnceLock<ExtrasFn>; MOST_AVATAR_COPIES] =
+   [const { OnceLock::new() }; MOST_AVATAR_COPIES];
 static AVATAR_LAYOUTS: OnceLock<Vec<MentionAvatar>> = OnceLock::new();
 const EXTRAS_DETOURS: [ExtrasFn; MOST_AVATAR_COPIES] = [
    extras_detour::<0>,
@@ -896,8 +1001,9 @@ const fn fits(layout: &MentionAvatar) -> bool {
       && layout.item - layout.tail == ITEM_BYTES - ITEM_TAIL
 }
 
-fn install_avatars(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("mention_color::avatar_extras_all", || mention_avatar(ix)) {
+fn install_avatars(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
+   let found = match crate::located::get("mention_color::avatar_extras_all", || mention_avatar(ix))
+   {
       Ok(found) => found,
       Err(err) => {
          log::warn!("mention colors: avatars: {err}");
@@ -905,7 +1011,10 @@ fn install_avatars(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       },
    };
    if found.is_empty() || found.len() > MOST_AVATAR_COPIES || !found.iter().all(fits) {
-      log::warn!("mention colors: avatars: {} mention extras with an unknown layout", found.len());
+      log::warn!(
+         "mention colors: avatars: {} mention extras with an unknown layout",
+         found.len()
+      );
       return;
    }
    let _ = AVATAR_LAYOUTS.set(found.clone());
@@ -944,7 +1053,12 @@ fn owned_string(text: &str) -> Option<[usize; 3]> {
 unsafe fn scaled(scale: PictureScale, font: f32) -> f32 {
    match scale {
       PictureScale::Whole(func) => unsafe { std::mem::transmute::<usize, ScaleFn>(func)(font) },
-      PictureScale::Parts { fixed, read, screen, zoom } => {
+      PictureScale::Parts {
+         fixed,
+         read,
+         screen,
+         zoom,
+      } => {
          let read = unsafe { std::mem::transmute::<usize, ReadScaleFn>(read) };
          let size = font * unsafe { read(screen) };
          if unsafe { std::mem::transmute::<usize, FixedFn>(fixed)() } {
@@ -981,7 +1095,12 @@ unsafe fn avatar_item(
    let mut source_url = owned_string(url)?;
    unsafe {
       let source = std::mem::transmute::<usize, SourceFn>(layout.source);
-      source(item.as_mut_ptr(), &raw mut source_url, 6, scaled(layout.scale, font));
+      source(
+         item.as_mut_ptr(),
+         &raw mut source_url,
+         6,
+         scaled(layout.scale, font),
+      );
       copy_text(layout.convert, item.as_mut_ptr().add(32), url)?;
       let put = |at: usize, bytes: &[u8], item: &mut [u8; MOST_ITEM_BYTES]| {
          item[shift + at..shift + at + bytes.len()].copy_from_slice(bytes);
@@ -996,7 +1115,11 @@ unsafe fn avatar_item(
       put(136, &after.to_le_bytes(), &mut item);
       put(140, &before.to_le_bytes(), &mut item);
       put(144, &3.2f32.to_le_bytes(), &mut item);
-      put(148, &(if round { font * 0.25 } else { 0.0 }).to_le_bytes(), &mut item);
+      put(
+         148,
+         &(if round { font * 0.25 } else { 0.0 }).to_le_bytes(),
+         &mut item,
+      );
    }
    Some(item)
 }
@@ -1010,19 +1133,27 @@ unsafe extern "C" fn extras_detour<const COPY: usize>(
    theme: usize,
    font: usize,
 ) -> *mut u8 {
-   let original = EXTRAS[COPY].get().copied().expect("mention extras original");
+   let original = EXTRAS[COPY]
+      .get()
+      .copied()
+      .expect("mention extras original");
    let picture = (model != 0 && font != 0 && active())
       .then(|| unsafe {
          mentioned_user(model, start)
             .map(|user| (user, 0, true))
-            .or_else(|| mentioned_role(model, start).map(|role| (role, end.saturating_sub(start), false)))
+            .or_else(|| {
+               mentioned_role(model, start).map(|role| (role, end.saturating_sub(start), false))
+            })
       })
       .flatten();
-   if let (Some((id, at, round)), Some(layout)) = (picture, AVATAR_LAYOUTS.get().and_then(|all| all.get(COPY)))
+   if let (Some((id, at, round)), Some(layout)) =
+      (picture, AVATAR_LAYOUTS.get().and_then(|all| all.get(COPY)))
       && let Some(url) = avatar_of(id)
    {
       let size: f32 = unsafe { read(font, 0x10) };
-      if size.is_finite() && size > 0.0 && size < 200.0
+      if size.is_finite()
+         && size > 0.0
+         && size < 200.0
          && let Some(item) = unsafe { avatar_item(layout, &url, size, at, round) }
       {
          unsafe {
@@ -1059,7 +1190,13 @@ mod tests {
       };
       assert_eq!(drawn(0), [0; 12]);
       let run = drawn(1);
-      assert_eq!(run[7..12], [1, 0.5f32.to_bits(), 0.6f32.to_bits(), 0.7f32.to_bits(), ROLE_FILL.to_bits()]);
+      assert_eq!(run[7..12], [
+         1,
+         0.5f32.to_bits(),
+         0.6f32.to_bits(),
+         0.7f32.to_bits(),
+         ROLE_FILL.to_bits()
+      ]);
       assert_eq!(run[..7], [0; 7]);
    }
 
@@ -1086,7 +1223,10 @@ mod tests {
       let start = Instant::now();
       let first = header_deadline(None, start);
       assert_eq!(first, start + HEADER_WAIT);
-      assert_eq!(header_deadline(Some(first), start + Duration::from_millis(40)), first);
+      assert_eq!(
+         header_deadline(Some(first), start + Duration::from_millis(40)),
+         first
+      );
       let later = start + Duration::from_secs(1);
       assert_eq!(header_deadline(Some(first), later), later + HEADER_WAIT);
    }

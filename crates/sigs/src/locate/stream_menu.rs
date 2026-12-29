@@ -9,7 +9,7 @@ use super::menu::TargetMenu;
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Isa,
       Op,
       Value,
@@ -47,23 +47,8 @@ pub struct StreamMenus {
    pub camera:  Found<TargetMenu>,
 }
 
-fn loader(ix: &Index<'_>, what: &str, needles: &[&[u8]]) -> Found<usize> {
-   let mut kept: Option<Vec<usize>> = None;
-   for needle in needles {
-      let mut found = ix
-         .text(needle)
-         .into_iter()
-         .flat_map(|hit| ix.loads_of(hit..hit + 1))
-         .filter_map(|(site, _)| Some(ix.function(site)?.start))
-         .collect::<Vec<_>>();
-      found.sort_unstable();
-      found.dedup();
-      kept = Some(match kept {
-         Some(kept) => kept.into_iter().filter(|at| found.contains(at)).collect(),
-         None => found,
-      });
-   }
-   let at = one(what, &kept.unwrap_or_default())?;
+fn loader(ix: &CodeMap<'_>, what: &str, needles: &[&[u8]]) -> Found<usize> {
+   let at = one(what, &ix.loading_every(needles))?;
    super::hookable(ix, at)?;
    if super::stack_arity(ix, &ix.func(at)?).is_some_and(|args| args > MOST_STACK_ARGS) {
       return Err(format!("{what} takes too many arguments"));
@@ -71,7 +56,7 @@ fn loader(ix: &Index<'_>, what: &str, needles: &[&[u8]]) -> Found<usize> {
    Ok(at)
 }
 
-fn checked_at(ix: &Index<'_>, props_new: usize) -> Found<usize> {
+fn checked_at(ix: &CodeMap<'_>, props_new: usize) -> Found<usize> {
    let checked = ix.isa.arg(3).ok_or("no fourth argument register")?;
    let found = ix
       .func(props_new)?
@@ -81,10 +66,10 @@ fn checked_at(ix: &Index<'_>, props_new: usize) -> Found<usize> {
          match step.op {
             Op::Store {
                value: Value::Reg(value),
-               offset,
+               disp,
                size: 1,
                ..
-            } if value == checked => usize::try_from(offset).ok(),
+            } if value == checked => usize::try_from(disp).ok(),
             _ => None,
          }
       })
@@ -92,7 +77,7 @@ fn checked_at(ix: &Index<'_>, props_new: usize) -> Found<usize> {
    one("the mark of a picked menu row", &found)
 }
 
-fn quality(ix: &Index<'_>, props_new: usize) -> Found<QualityMenu> {
+fn quality(ix: &CodeMap<'_>, props_new: usize) -> Found<QualityMenu> {
    let rows = loader(ix, "the stream quality menu", &[
       b"STREAM_FPS_OPTION",
       b"STREAM_RESOLUTION",
@@ -109,7 +94,7 @@ fn quality(ix: &Index<'_>, props_new: usize) -> Found<QualityMenu> {
    })
 }
 
-fn boxes_vec(ix: &Index<'_>, at: usize) -> bool {
+fn boxes_vec(ix: &CodeMap<'_>, at: usize) -> bool {
    let (Some(vec), Ok(func)) = (ix.isa.slot(), ix.func(at)) else {
       return false;
    };
@@ -120,7 +105,7 @@ fn boxes_vec(ix: &Index<'_>, at: usize) -> bool {
    let len_read = steps
       .iter()
       .take_while(|step| !matches!(step.op, Op::Call(_)))
-      .any(|step| matches!(step.op, Op::Load { base, offset: 0x10, size: 8, .. } if base == vec));
+      .any(|step| matches!(step.op, Op::Load { base, disp: 0x10, size: 8, .. } if base == vec));
    len_read
       && steps.iter().any(|step| {
          matches!(step.op, Op::Imm {
@@ -130,7 +115,7 @@ fn boxes_vec(ix: &Index<'_>, at: usize) -> bool {
       })
 }
 
-fn start(ix: &Index<'_>) -> Found<StartMenu> {
+fn start(ix: &CodeMap<'_>) -> Found<StartMenu> {
    let build = loader(ix, "the menu before a stream starts", &[
       b"stream-option-mute",
       b"advanced-items",
@@ -141,15 +126,14 @@ fn start(ix: &Index<'_>) -> Found<StartMenu> {
       .into_iter()
       .filter(|&at| boxes_vec(ix, at))
       .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
+   crate::distinct(&mut found);
    Ok(StartMenu {
       build,
       boxed: one("the rows of the menu before a stream starts", &found)?,
    })
 }
 
-fn takes_vec(ix: &Index<'_>, at: usize, item_size: usize) -> bool {
+fn takes_vec(ix: &CodeMap<'_>, at: usize, item_size: usize) -> bool {
    let Some(vec) = ix.isa.slot_arg(0) else {
       return false;
    };
@@ -174,7 +158,7 @@ fn takes_vec(ix: &Index<'_>, at: usize, item_size: usize) -> bool {
       && super::hookable(ix, at).is_ok()
 }
 
-fn camera(ix: &Index<'_>, item_size: usize) -> Found<TargetMenu> {
+fn camera(ix: &CodeMap<'_>, item_size: usize) -> Found<TargetMenu> {
    let build = loader(ix, "the camera menu", &[b"video-settings"])?;
    let mut steps = ix
       .func(build)?
@@ -182,8 +166,7 @@ fn camera(ix: &Index<'_>, item_size: usize) -> Found<TargetMenu> {
       .into_iter()
       .filter(|&at| takes_vec(ix, at, item_size))
       .collect::<Vec<_>>();
-   steps.sort_unstable();
-   steps.dedup();
+   crate::distinct(&mut steps);
    Ok(TargetMenu {
       build,
       rows: one("the camera menu rows step", &steps)?,
@@ -192,7 +175,7 @@ fn camera(ix: &Index<'_>, item_size: usize) -> Found<TargetMenu> {
    })
 }
 
-pub fn stream_menus(ix: &Index<'_>, item_size: usize, props_new: usize) -> Found<StreamMenus> {
+pub fn stream_menus(ix: &CodeMap<'_>, item_size: usize, props_new: usize) -> Found<StreamMenus> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("stream menus are x86-64 only".to_owned());
    }

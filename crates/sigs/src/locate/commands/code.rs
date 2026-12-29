@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use super::{
-   BuiltinTable,
    Callee,
+   CommandTable,
    at_most,
    reached_arity,
    reads_x8,
@@ -15,8 +15,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Op,
       Place,
       Reg,
@@ -48,7 +48,7 @@ pub struct CommandRecord {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct BuiltinCode {
+pub struct CommandCode {
    pub collect: Callee,
    pub convert: Converter,
    pub matcher: Matcher,
@@ -56,7 +56,7 @@ pub struct BuiltinCode {
    pub command: CommandRecord,
 }
 
-pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> {
+pub fn command_code(ix: &CodeMap<'_>, table: &CommandTable) -> Found<CommandCode> {
    let listing = listing(ix, table)?;
    let collect = *listing
       .calls()
@@ -83,7 +83,7 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
    at_most(ix, matcher.start, expected, "matcher")?;
    at_most(ix, by_id.start, LOOKUP_ARGS, "lookup by id")?;
    let matcher = Callee::of(ix, &matcher);
-   Ok(BuiltinCode {
+   Ok(CommandCode {
       collect: Callee::of(ix, &collect),
       convert: Converter {
          call:        Callee::of(ix, &convert),
@@ -101,7 +101,7 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
    })
 }
 
-fn takes_state(ix: &Index<'_>, convert: &Func<'_>, key_at: usize) -> Found<bool> {
+fn takes_state(ix: &CodeMap<'_>, convert: &Func<'_>, key_at: usize) -> Found<bool> {
    const APART: isize = 1 << 30;
    let first = usize::from(!reads_x8(ix, convert));
    let given = [(ix.isa.takes(first)?, 0), (ix.isa.takes(first + 1)?, APART)];
@@ -113,7 +113,7 @@ fn takes_state(ix: &Index<'_>, convert: &Func<'_>, key_at: usize) -> Found<bool>
    let read = loads.collect::<HashSet<_>>();
    let reads_key = |entry: isize| {
       let key = entry.checked_add_unsigned(key_at);
-      let words = key.map(|key| [key, key + ix.isa.word()]);
+      let words = key.map(|key| [key, key + WORD]);
       words.is_some_and(|words| words.iter().all(|word| read.contains(word)))
    };
    match [0, APART].map(reads_key) {
@@ -127,8 +127,8 @@ fn takes_state(ix: &Index<'_>, convert: &Func<'_>, key_at: usize) -> Found<bool>
    }
 }
 
-fn id_at(ix: &Index<'_>, matcher: Callee, command_size: usize) -> Found<usize> {
-   let word = ix.isa.word();
+fn id_at(ix: &CodeMap<'_>, matcher: Callee, command_size: usize) -> Found<usize> {
+   let word = WORD;
    let slot = matcher.slot(ix)?;
    let mut ids = Vec::new();
    for caller in ix.funcs(ix.call_sites(matcher.at)).iter() {
@@ -138,7 +138,7 @@ fn id_at(ix: &Index<'_>, matcher: Callee, command_size: usize) -> Found<usize> {
          let (before, after) = (&steps[..at], &steps[at + 1..]);
          let out = before.iter().rev().find_map(|step| {
             match step.op {
-               Op::Offset { reg, base, offset } if reg == slot => Some((base, offset)),
+               Op::Offset { reg, base, disp } if reg == slot => Some((base, disp)),
                _ => None,
             }
          });
@@ -149,7 +149,7 @@ fn id_at(ix: &Index<'_>, matcher: Callee, command_size: usize) -> Found<usize> {
          let loads = after.filter_map(|step| step.op.loads().next());
          let fields = loads
             .filter(|(_, from)| from.base == base)
-            .map(|(_, from)| from.offset - out);
+            .map(|(_, from)| from.disp - out);
          let first = fields
             .filter(|&field| field >= word && field.cast_unsigned() < command_size)
             .min();
@@ -170,15 +170,15 @@ fn command_size(steps: &[Step]) -> Found<usize> {
    let stores = steps.iter().filter_map(|step| Some(step.op.store()?.1));
    let stores = stores.collect::<Vec<_>>();
    let flags = stores.iter().filter(|into| {
-      let word = |by: isize| stores.contains(&Place::word(into.base, into.offset + by));
+      let word = |by: isize| stores.contains(&Place::word(into.base, into.disp + by));
       into.size == 1
-         && into.offset > SECTION
-         && named.contains(&into.offset)
-         && named.contains(&(into.offset - SECTION))
+         && into.disp > SECTION
+         && named.contains(&into.disp)
+         && named.contains(&(into.disp - SECTION))
          && word(WORD)
          && word(2 * WORD)
    });
-   let mut sizes = flags.map(|into| into.offset - SECTION).settled();
+   let mut sizes = flags.map(|into| into.disp - SECTION).settled();
    if sizes.is_empty() {
       sizes = inlined_sizes(steps);
    }
@@ -187,35 +187,35 @@ fn command_size(steps: &[Step]) -> Found<usize> {
 }
 
 fn inlined_sizes(steps: &[Step]) -> Vec<isize> {
-   let stores = |base: Reg, offset: isize| {
+   let stores = |base: Reg, disp: isize| {
       steps.iter().any(|step| {
          let word = step.op.store().map(|(_, into)| into);
          let lanes = step.op.lanes().filter(|lane| lane.writes);
          let mut lanes = lanes.map(|lane| (lane.place, step.op.vectors()));
-         word.is_some_and(|into| (into.base, into.offset) == (base, offset))
+         word.is_some_and(|into| (into.base, into.disp) == (base, disp))
             || lanes.any(|(into, vectors)| {
                let is_pair = matches!(vectors, Some((_, 2, _)));
-               let end = into.offset + if is_pair { isize::from(into.size) } else { 1 };
-               into.base == base && (into.offset..end).contains(&offset)
+               let end = into.disp + if is_pair { isize::from(into.size) } else { 1 };
+               into.base == base && (into.disp..end).contains(&disp)
             })
       })
    };
    let flags = steps.iter().enumerate().filter_map(|(at, step)| {
       let (_, flag) = step.op.store().filter(|(_, into)| into.size == 1)?;
-      let words = Place::word(flag.base, flag.offset + WORD);
+      let words = Place::word(flag.base, flag.disp + WORD);
       let mut after = steps[at + 1..].iter();
       let has_pair = after.any(|step| {
-         matches!(step.op, Op::StorePair { base, offset, size: 8, .. }
-            if Place::word(base, offset) == words)
+         matches!(step.op, Op::StorePair { base, disp, size: 8, .. }
+            if Place::word(base, disp) == words)
       });
-      let size = flag.offset - SECTION;
-      let filled = size > 0 && stores(flag.base, size) && stores(flag.base, flag.offset - WORD);
+      let size = flag.disp - SECTION;
+      let filled = size > 0 && stores(flag.base, size) && stores(flag.base, flag.disp - WORD);
       (has_pair && filled).then_some(size)
    });
    flags.settled()
 }
 
-pub fn submit(ix: &Index<'_>) -> Found<Callee> {
+pub fn submit(ix: &CodeMap<'_>) -> Found<Callee> {
    const WHAT: &str = "composer submit";
    let compose = ix.source("expressions/src/compose.rs");
    let submit = ix.source("client/src/ops/submit.rs").filter(|func| {

@@ -12,34 +12,28 @@ use fold::{
    fold,
    usable,
 };
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Tree,
+   app,
+   data::Kind,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-   },
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   stores::{
+   past::{
+      self,
       Cell,
-      Rows,
-      sql,
+      Table,
    },
-   ui::notify,
+   screen::{
+      self,
+      Note,
+   },
+   store,
 };
-use velacord_sdk::Event;
 
 const FRIEND: u64 = 1;
 const BLOCKED: u64 = 2;
@@ -47,27 +41,27 @@ const INCOMING_REQUEST: u64 = 3;
 const NOTIFIED_KEY: &str = "notified";
 const NOTIFIED_LIMIT: usize = 500;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "messages",
       title = "New direct messages",
-      description = "Check people who message you and are not blocked",
-      default = true
+      about = "Check people who message you and are not blocked",
+      usual = true
    )]
    messages: bool,
-   #[setting(
+   #[option(
       key = "requests",
       title = "Friend requests",
-      description = "Check people who send you a friend request",
-      default = true
+      about = "Check people who send you a friend request",
+      usual = true
    )]
    requests: bool,
-   #[setting(
+   #[option(
       key = "pictures",
       title = "Same profile picture",
-      description = "Also warn when someone uses the exact same profile picture as a person you blocked",
-      default = true
+      about = "Also warn when someone uses the exact same profile picture as a person you blocked",
+      usual = true
    )]
    pictures: bool,
 }
@@ -95,7 +89,7 @@ struct State {
    friends:  HashSet<u64>,
    blocked:  HashMap<u64, Person>,
    notified: Vec<u64>,
-   hooks:    Vec<Subscription>,
+   hooks:    Vec<Listener>,
 }
 
 thread_local! {
@@ -108,29 +102,37 @@ enum Contact {
    Request,
 }
 
-fn snowflake(value: &Value) -> Option<u64> {
-   match value.kind() {
-      Kind::Text => value.text()?.trim().parse().ok(),
-      _ => value.unsigned(),
+fn snowflake(value: &Tree) -> Option<u64> {
+   match value.sort() {
+      Kind::Text => value.as_text()?.trim().parse().ok(),
+      _ => value.as_id(),
    }
    .filter(|id| *id != 0)
 }
 
-fn cell_text(rows: &Rows, row: usize, column: usize) -> Option<String> {
+fn cell_text(rows: &Table, row: usize, column: usize) -> Option<String> {
    match rows.rows.get(row)?.get(column)? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Integer(number) => Some(number.to_string()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Real(_) | Cell::Null => None,
+      Cell::Whole(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Number(_) | Cell::Nothing => None,
    }
 }
 
 fn key_id(key: &str) -> Option<u64> {
-   key.rsplit(':').next()?.trim().parse().ok().filter(|id| *id != 0)
+   key.rsplit(':')
+      .next()?
+      .trim()
+      .parse()
+      .ok()
+      .filter(|id| *id != 0)
 }
 
 fn label(username: Option<&str>, display: Option<&str>, id: u64) -> String {
-   match (display.filter(|name| !name.is_empty()), username.filter(|name| !name.is_empty())) {
+   match (
+      display.filter(|name| !name.is_empty()),
+      username.filter(|name| !name.is_empty()),
+   ) {
       (Some(display), Some(username)) if display != username => format!("{display} (@{username})"),
       (_, Some(username)) => format!("@{username}"),
       (Some(display), None) => display.to_owned(),
@@ -138,7 +140,12 @@ fn label(username: Option<&str>, display: Option<&str>, id: u64) -> String {
    }
 }
 
-fn person(username: Option<String>, display: Option<String>, avatar: Option<String>, id: u64) -> Person {
+fn person(
+   username: Option<String>,
+   display: Option<String>,
+   avatar: Option<String>,
+   id: u64,
+) -> Person {
    let names = [&username, &display]
       .into_iter()
       .flatten()
@@ -152,14 +159,13 @@ fn person(username: Option<String>, display: Option<String>, avatar: Option<Stri
    }
 }
 
-fn person_from_json(user: &Value, id: u64) -> Person {
-   let text = |key: &str| user.get(key).and_then(|value| value.text());
+fn person_from_json(user: &Tree, id: u64) -> Person {
+   let text = |key: &str| user.field(key).and_then(|value| value.as_text());
    person(text("username"), text("global_name"), text("avatar"), id)
 }
 
 fn load_notified() -> Vec<u64> {
-   storage::get(NOTIFIED_KEY)
-      .and_then(|json| Value::parse(&json))
+   store::load::<Tree>(NOTIFIED_KEY)
       .map(|list| list.items().iter().filter_map(snowflake).collect())
       .unwrap_or_default()
 }
@@ -167,15 +173,19 @@ fn load_notified() -> Vec<u64> {
 fn save_notified(list: &[u64]) {
    let json = format!(
       "[{}]",
-      list.iter().map(|id| format!("\"{id}\"")).collect::<Vec<_>>().join(",")
+      list
+         .iter()
+         .map(|id| format!("\"{id}\""))
+         .collect::<Vec<_>>()
+         .join(",")
    );
-   if let Err(err) = storage::set(NOTIFIED_KEY, &json) {
-      write(Level::Warn, &format!("saving notified list: {}", err.name()));
+   if let Err(err) = store::write(NOTIFIED_KEY, &json) {
+      app::warn(&format!("saving notified list: {}", err.name()));
    }
 }
 
 async fn load() {
-   let rows = match sql(
+   let rows = match past::ask(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.user_id'), json_extract(CAST(v AS TEXT), '$.type') \
        FROM relationships"
          .to_owned(),
@@ -185,7 +195,7 @@ async fn load() {
    {
       Ok(rows) => rows,
       Err(err) => {
-         write(Level::Warn, &format!("could not read relationships: {err}"));
+         app::warn(&format!("could not read relationships: {err}"));
          return;
       },
    };
@@ -209,7 +219,7 @@ async fn load() {
    let mut blocked = HashMap::new();
    for chunk in blocked_ids.chunks(200) {
       let marks = vec!["?"; chunk.len()].join(",");
-      let users = sql(
+      let users = past::ask(
          format!(
             "SELECT k, json_extract(CAST(v AS TEXT), '$.username'), \
              json_extract(CAST(v AS TEXT), '$.global_name'), \
@@ -235,7 +245,9 @@ async fn load() {
       }
    }
    for id in blocked_ids {
-      blocked.entry(id).or_insert_with(|| person(None, None, None, id));
+      blocked
+         .entry(id)
+         .or_insert_with(|| person(None, None, None, id));
    }
    STATE.with_borrow_mut(|state| {
       state.friends = friends;
@@ -247,7 +259,11 @@ async fn load() {
 fn matching(candidate: &Person, pictures: bool) -> Option<(String, bool)> {
    STATE.with_borrow(|state| {
       for blocked in state.blocked.values() {
-         if candidate.names.iter().any(|name| blocked.names.contains(name)) {
+         if candidate
+            .names
+            .iter()
+            .any(|name| blocked.names.contains(name))
+         {
             return Some((blocked.label.clone(), false));
          }
       }
@@ -302,43 +318,37 @@ fn check(id: u64, candidate: &Person, contact: Contact) {
    } else {
       format!("Their name matches {blocked}, who you blocked.")
    };
-   notify(
+   screen::notify(&Note::new(
       "Someone you blocked may be back",
-      Some(&format!(
+      &format!(
          "{} {did}. {reason} It may be a new account made to get around your block.",
          candidate.label
-      )),
-      false,
-   );
+      ),
+   ));
 }
 
-fn relationship_user(json: &Value) -> Option<u64> {
+fn relationship_user(json: &Tree) -> Option<u64> {
    json
-      .get("id")
+      .at("id")
       .as_ref()
       .and_then(snowflake)
-      .or_else(|| json.get("user_id").as_ref().and_then(snowflake))
-      .or_else(|| json.get("user").and_then(|user| snowflake(&user.get("id")?)))
+      .or_else(|| json.at("user_id").as_ref().and_then(snowflake))
+      .or_else(|| json.at("user").and_then(|user| snowflake(&user.at("id")?)))
 }
 
 struct BlockEvasionAlert;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   settings: Options,
-   grants: [gateway],
+   options: Options,
    description: "Warns you when someone who messages you or sends a friend request looks like a person you blocked",
    version: "1.0.1",
    author: "Velacord",
    warning: "Keeps the IDs of people it already warned you about on this PC",
 )]
 impl Plugin for BlockEvasionAlert {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for (hook, event) in [
          (Hook::Messages, Event::MessageCreate),
@@ -346,41 +356,43 @@ impl Plugin for BlockEvasionAlert {
          (Hook::RelationshipUpdate, Event::RelationshipUpdate),
          (Hook::RelationshipRemove, Event::RelationshipRemove),
       ] {
-         match subscribe(hook.into(), event.name(), all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Info, &format!("{} is not tracked: {}", event.name(), err.name())),
+            Err(err) => app::note(&format!("{} is not tracked: {}", event.name(), err.name())),
          }
       }
       let notified = load_notified();
       STATE.with_borrow_mut(|state| {
-         state.me = current_user();
+         state.me = app::me();
          state.hooks = hooks;
          state.notified = notified;
       });
-      defer(Hook::Load.into(), 0);
+      app::later(Hook::Load, 0);
       Ok(())
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       if tag == Hook::Load {
          load().await;
       }
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       match tag {
          Hook::Messages => {
-            if payload.guild().is_some() || json.get("guild_id").as_ref().and_then(snowflake).is_some() {
+            if payload.guild().is_some()
+               || json.at("guild_id").as_ref().and_then(snowflake).is_some()
+            {
                return;
             }
-            let Some(author) = json.get("author") else {
+            let Some(author) = json.at("author") else {
                return;
             };
-            let Some(id) = author.get("id").as_ref().and_then(snowflake) else {
+            let Some(id) = author.at("id").as_ref().and_then(snowflake) else {
                return;
             };
-            if author.get("bot").and_then(|bot| bot.boolean()) == Some(true) {
+            if author.truth("bot") == Some(true) {
                return;
             }
             check(id, &person_from_json(&author, id), Contact::Message);
@@ -389,8 +401,8 @@ impl Plugin for BlockEvasionAlert {
             let Some(id) = relationship_user(&json) else {
                return;
             };
-            let kind = json.get("type").and_then(|kind| kind.unsigned());
-            let user = json.get("user");
+            let kind = json.id("type");
+            let user = json.at("user");
             match kind {
                Some(BLOCKED) => {
                   let known = STATE.with_borrow(|state| state.blocked.get(&id).cloned());
@@ -414,7 +426,9 @@ impl Plugin for BlockEvasionAlert {
                   STATE.with_borrow_mut(|state| {
                      state.blocked.remove(&id);
                   });
-                  if tag == Hook::RelationshipAdd && let Some(user) = user {
+                  if tag == Hook::RelationshipAdd
+                     && let Some(user) = user
+                  {
                      check(id, &person_from_json(&user, id), Contact::Request);
                   }
                },

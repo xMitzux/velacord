@@ -3,32 +3,22 @@ use std::cell::{
    RefCell,
 };
 
-use velacord::plugin::{
-   audio::{
-      AudioError,
-      Sound,
-      play,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-      sleep,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   ui::toast,
-};
 use velacord_sdk::{
-   Event,
+   Tree,
+   Trouble,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   screen,
+   sound::{
+      self,
+      Clip,
+   },
    tone::{
       Note,
       melody,
@@ -44,27 +34,27 @@ enum Hook {
    Remind,
 }
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "minutes",
       title = "Remind me every",
-      description = "Minutes between reminders, at least 1",
-      default = 5.0
+      about = "Minutes between reminders, at least 1",
+      usual = 5.0
    )]
    minutes:  f64,
-   #[setting(
+   #[option(
       key = "deafened",
       title = "Also while deafened",
-      description = "Remind you too while your sound is off, not just your microphone",
-      default = false
+      about = "Remind you too while your sound is off, not just your microphone",
+      usual = false
    )]
    deafened: bool,
-   #[setting(
+   #[option(
       key = "volume",
       title = "Volume",
-      description = "From 0 to 100",
-      default = 50.0
+      about = "From 0 to 100",
+      usual = 50.0
    )]
    volume:   f64,
 }
@@ -88,15 +78,23 @@ impl Seat {
          return None;
       }
       if self.deafened {
-         return if deafened_too { Some(Reminder::Deafened) } else { None };
+         return if deafened_too {
+            Some(Reminder::Deafened)
+         } else {
+            None
+         };
       }
-      if self.muted { Some(Reminder::Muted) } else { None }
+      if self.muted {
+         Some(Reminder::Muted)
+      } else {
+         None
+      }
    }
 }
 
 thread_local! {
    static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    static SEAT: Flag<Seat> = Flag::new(Seat::default());
    static ROUND: Flag<u64> = const { Flag::new(0) };
    static WARNED: Flag<bool> = const { Flag::new(false) };
@@ -125,24 +123,32 @@ fn volume(options: &Options) -> u8 {
    reason = "clamped to 1..=240 minutes first"
 )]
 fn wait_ms(options: &Options) -> u32 {
-   let minutes = if options.minutes.is_finite() { options.minutes } else { 5.0 };
+   let minutes = if options.minutes.is_finite() {
+      options.minutes
+   } else {
+      5.0
+   };
    (minutes.clamp(1.0, LONGEST_WAIT_MINUTES) * MINUTE_MS).round() as u32
 }
 
 fn double_tone() -> Vec<u8> {
    melody(
-      &[Note::new(587.33, 140), Note::rest(90), Note::new(587.33, 140)],
+      &[
+         Note::new(587.33, 140),
+         Note::rest(90),
+         Note::new(587.33, 140),
+      ],
       0.5,
    )
 }
 
-fn flag(json: &Value, key: &str) -> bool {
-   json.get(key).and_then(|value| value.boolean()) == Some(true)
+fn flag(json: &Tree, key: &str) -> bool {
+   json.field(key).and_then(|value| value.as_truth()) == Some(true)
 }
 
-fn seat_of(json: &Value) -> Seat {
+fn seat_of(json: &Tree) -> Seat {
    Seat {
-      channel:  json.get("channel_id").and_then(|id| id.unsigned()),
+      channel:  json.id("channel_id"),
       muted:    flag(json, "self_mute"),
       deafened: flag(json, "self_deaf"),
    }
@@ -152,32 +158,34 @@ fn restart() {
    let round = ROUND.get() + 1;
    ROUND.set(round);
    if SEAT.get().reminder(options().deafened).is_some() {
-      defer(Hook::Remind.into(), round);
+      app::later(Hook::Remind, round);
    }
 }
 
-fn voice_changed(json: &Value) {
-   let Some(me) = current_user() else {
+fn voice_changed(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
-   if json.get("user_id").and_then(|id| id.unsigned()) != Some(me) {
+   if json.id("user_id") != Some(me) {
       return;
    }
    let fresh = seat_of(json);
    let before = SEAT.replace(fresh);
    let deafened_too = options().deafened;
-   if before.channel != fresh.channel || before.reminder(deafened_too) != fresh.reminder(deafened_too) {
+   if before.channel != fresh.channel
+      || before.reminder(deafened_too) != fresh.reminder(deafened_too)
+   {
       restart();
    }
 }
 
 async fn chime(options: &Options) {
-   match play(Sound::Bytes(double_tone()), volume(options)).await {
-      Ok(()) | Err(AudioError::Busy) => {},
+   match sound::play(Clip::Bytes(double_tone()), volume(options)).await {
+      Ok(()) | Err(Trouble::Busy) => {},
       Err(err) => {
-         write(Level::Warn, &format!("mute-reminder: play: {}", err.name()));
+         app::warn(&format!("mute-reminder: play: {}", err.name()));
          if !WARNED.replace(true) {
-            toast("Mute Reminder can't play sounds on this computer");
+            screen::toast("Mute Reminder can't play sounds on this computer");
          }
       },
    }
@@ -185,14 +193,14 @@ async fn chime(options: &Options) {
 
 async fn remind(round: u64) {
    loop {
-      sleep(wait_ms(&options())).await;
+      app::sleep(wait_ms(&options())).await;
       if ROUND.get() != round {
          return;
       }
       let options = options();
       match SEAT.get().reminder(options.deafened) {
-         Some(Reminder::Muted) => toast("You are still muted"),
-         Some(Reminder::Deafened) => toast("You are still deafened"),
+         Some(Reminder::Muted) => screen::toast("You are still muted"),
+         Some(Reminder::Deafened) => screen::toast("You are still deafened"),
          None => return,
       }
       chime(&options).await;
@@ -203,8 +211,7 @@ struct MuteReminder;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, audio],
-   settings: Options,
+   options: Options,
    description: "Reminds you with a soft tone every few minutes while you sit muted in a voice channel",
    version: "1.0.0",
    author: "Velacord",
@@ -212,31 +219,27 @@ struct MuteReminder;
    enabled: false,
 )]
 impl Plugin for MuteReminder {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let hook = subscribe(Hook::Voice.into(), Event::VoiceStateUpdate.name(), all)
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
+      let hook = events::listen(Hook::Voice, Event::VoiceStateUpdate, all)
          .map_err(|err| format!("voice events are not available: {}", err.name()))?;
       HOOKS.set(vec![hook]);
       Ok(())
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       if tag == Hook::Remind {
          remind(id).await;
       }
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       if tag == Hook::Voice {
-         voice_changed(&payload.json());
+         voice_changed(payload);
       }
    }
 
-   async fn setting_changed(key: OptionsKey, options: Options) {
+   async fn changed(key: OptionsKey, options: Options) {
       OPTIONS.set(Some(options));
       if matches!(key, OptionsKey::Minutes | OptionsKey::Deafened) {
          restart();
@@ -262,7 +265,21 @@ mod tests {
       assert_eq!(muted.reminder(false), Some(Reminder::Muted));
       assert_eq!(deaf.reminder(false), None);
       assert_eq!(deaf.reminder(true), Some(Reminder::Deafened));
-      assert_eq!(Seat { channel: None, ..muted }.reminder(true), None);
-      assert_eq!(Seat { muted: false, ..muted }.reminder(true), None);
+      assert_eq!(
+         Seat {
+            channel: None,
+            ..muted
+         }
+         .reminder(true),
+         None
+      );
+      assert_eq!(
+         Seat {
+            muted: false,
+            ..muted
+         }
+         .reminder(true),
+         None
+      );
    }
 }

@@ -15,13 +15,13 @@ use crate::{
    },
    discord_update::{
       self,
-      Distro,
+      DiscordRelease,
       State,
    },
    modal::{
       self,
-      ChoiceOption,
-      ModalSection,
+      ChoiceRow,
+      DialogSection,
    },
    notices::{
       self,
@@ -49,12 +49,12 @@ pub fn ask(title: &str, body: &str, buttons: &[&str]) -> Answer {
    if !window_opens() {
       return Answer::NotShown;
    }
-   let text = ModalSection::Text {
+   let text = DialogSection::Text {
       title: None,
       text:  body.to_owned(),
    };
    let option = |label: &&str| {
-      ChoiceOption {
+      ChoiceRow {
          label:  (*label).to_owned(),
          danger: false,
       }
@@ -85,17 +85,17 @@ pub fn follow() {
    FOLLOWED.turn(true);
 }
 
-pub fn fetch(distro: Distro) {
-   let version = &distro.version;
+pub fn fetch(new_discord: DiscordRelease) {
+   let version = &new_discord.version;
    log::info!("discord update: downloading Discord {version} for Velacord");
    follow();
-   if !discord_update::download_distro(distro) {
+   if !discord_update::download_release(new_discord) {
       FOLLOWED.turn(false);
    }
 }
 
-pub fn offer(distro: &Distro) {
-   let version = &distro.version;
+pub fn offer(new_discord: &DiscordRelease) {
+   let version = &new_discord.version;
    if !window_opens() || !once_per_pin(ASKED, version) {
       return;
    }
@@ -103,7 +103,7 @@ pub fn offer(distro: &Distro) {
    let body = format!(
       "Discord {version} is ready to download ({:.0} MB). Velacord is tested with this build, and \
        the next restart installs it.",
-      distro.mb()
+      new_discord.mb()
    );
    match ask(&title, &body, &["Download", "Later"]) {
       Answer::Pressed(0) => {
@@ -159,7 +159,7 @@ fn offer_restart(title: &str) {
 
 fn tell(title: &str, body: &str) {
    let mut notice = Notice::plain("Velacord", title, Some(body));
-   notice.duration = None;
+   notice.stays_for = None;
    if notices::show(notice).is_none() {
       phoenix_ui_desktop::notify(title, Some(body));
    }

@@ -20,9 +20,9 @@ use crate::{
    edge_scroll,
    gpui::{
       self,
-      RawAnyElement,
       RawDiv,
-      SharedString,
+      RawElement,
+      TextRef,
    },
    host::{
       Parts,
@@ -30,13 +30,13 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    switches::locked,
 };
 
 type Selection = [usize; 3];
-type IntoAny = unsafe extern "C" fn(*mut RawAnyElement, *mut u8) -> *mut RawAnyElement;
+type IntoAny = unsafe extern "C" fn(*mut RawElement, *mut u8) -> *mut RawElement;
 
 static FOUND: OnceLock<Selectable> = OnceLock::new();
 static COPY: OnceLock<usize> = OnceLock::new();
@@ -68,7 +68,7 @@ impl Room {
    }
 }
 
-pub fn install(ix: &LazyIndex<'_>) {
+pub fn install(ix: &LazyMap<'_>) {
    match located::SELECTABLE.get(ix) {
       Ok(found) if Room::holds(&found) => {
          log::info!("selectable text: text_into_any @ {:#x}", found.text.finish);
@@ -100,16 +100,16 @@ pub unsafe fn copy(app: *mut c_void) -> bool {
    open.is_some_and(|(_, selection)| unsafe { function_at::<Copy>(copy)(selection.as_ptr(), app) })
 }
 
-pub fn text(text: &str, key: u64) -> Option<RawAnyElement> {
-   type IntoAny = unsafe extern "C" fn(*mut RawAnyElement, *mut u8, usize) -> *mut RawAnyElement;
+pub fn text(text: &str, key: u64) -> Option<RawElement> {
+   type IntoAny = unsafe extern "C" fn(*mut RawElement, *mut u8, usize) -> *mut RawElement;
 
    let found = FOUND.get()?;
    let mut room = Room::empty();
    let at = found.text.places;
    room.put(at.keyed, 1_u64);
    room.put(at.key, key);
-   room.put(at.highlights, Parts::empty(WORD));
-   room.put(at.text, SharedString::from_str(text));
+   room.put(at.marks_at, Parts::empty(WORD));
+   room.put(at.text, TextRef::from_str(text));
    room.put(at.caller, found.caller);
    let into_any: IntoAny = function_at(found.text.finish);
    let mut any = MaybeUninit::uninit();
@@ -146,7 +146,7 @@ fn selection_on(page: u64, new: impl FnOnce() -> Selection) -> Selection {
    selection
 }
 
-pub fn region(child: RawAnyElement, page: u64, key: u64) -> RawAnyElement {
+pub fn region(child: RawElement, page: u64, key: u64) -> RawElement {
    type Wrap = unsafe extern "C" fn(*mut u8, *const Selection, *mut u8) -> *mut u8;
 
    let Some(found) = FOUND.get() else {
@@ -174,7 +174,7 @@ pub fn region(child: RawAnyElement, page: u64, key: u64) -> RawAnyElement {
    }
 }
 
-pub fn code_box(mut code: RawDiv, id: &str, page: u64, key: u64) -> RawAnyElement {
+pub fn code_box(mut code: RawDiv, id: &str, page: u64, key: u64) -> RawElement {
    edge_scroll::attach(&mut code, id, page);
    let mut any = MaybeUninit::uninit();
    gpui::write_any(code, any.as_mut_ptr());
@@ -186,9 +186,9 @@ mod tests {
    use phoenix_sigs::locate::{
       parts::Element,
       selectable::{
-         ScopeLayout,
          SelectableText,
          SelectionHandle,
+         SpanLayout,
          TextLayout,
       },
    };
@@ -210,19 +210,19 @@ mod tests {
             text:   SelectableText {
                finish: 0,
                places: TextLayout {
-                  bytes:      text,
-                  keyed:      0,
-                  key:        0,
-                  highlights: 0,
-                  text:       0,
-                  caller:     0,
+                  bytes:    text,
+                  keyed:    0,
+                  key:      0,
+                  marks_at: 0,
+                  text:     0,
+                  caller:   0,
                },
             },
             handle: SelectionHandle {
                make:  0,
                shape: Handle::Pair,
             },
-            scope:  ScopeLayout {
+            scope:  SpanLayout {
                bytes:  scope,
                child:  0,
                handle: 0,

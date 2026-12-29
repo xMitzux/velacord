@@ -1,37 +1,36 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   entities::Message,
-   types::Icon,
-   ui::{
-      Action,
+use velacord_sdk::{
+   Icon,
+   Message,
+   menus::{
+      self,
       Choice,
-      MessageAction,
-      add_message_action,
-      choose,
-      copy,
-      toast,
+      Entry,
+      Menu,
+      Row,
    },
+   screen,
 };
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
 enum Format {
    #[default]
-   #[choice(value = "code", label = "Emoji code, like <:wave:123>")]
+   #[offer(value = "code", label = "Emoji code, like <:wave:123>")]
    Code,
-   #[choice(value = "link", label = "Picture link")]
+   #[offer(value = "link", label = "Picture link")]
    Link,
-   #[choice(value = "name", label = "Just the name, like :wave:")]
+   #[offer(value = "name", label = "Just the name, like :wave:")]
    Name,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "format",
       title = "What to copy",
-      description = "The emoji code works in any message, the picture link opens anywhere",
-      default = Format::Code
+      about = "The emoji code works in any message, the picture link opens anywhere",
+      usual = Format::Code
    )]
    format: Format,
 }
@@ -52,7 +51,10 @@ impl Emoji {
          },
          Format::Link => {
             let kind = if self.animated { "gif" } else { "png" };
-            format!("https://cdn.discordapp.com/emojis/{}.{kind}?size=128", self.id)
+            format!(
+               "https://cdn.discordapp.com/emojis/{}.{kind}?size=128",
+               self.id
+            )
          },
          Format::Name => format!(":{}:", self.name),
       }
@@ -60,7 +62,7 @@ impl Emoji {
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
 }
 
 fn parse_one(inside: &str) -> Option<Emoji> {
@@ -71,7 +73,9 @@ fn parse_one(inside: &str) -> Option<Emoji> {
    let (name, id) = rest.split_once(':')?;
    let valid_name = !name.is_empty()
       && name.len() <= 32
-      && name.chars().all(|letter| letter.is_ascii_alphanumeric() || letter == '_');
+      && name
+         .chars()
+         .all(|letter| letter.is_ascii_alphanumeric() || letter == '_');
    if !valid_name {
       return None;
    }
@@ -113,16 +117,18 @@ async fn pick(emojis: &[Emoji]) -> Option<Vec<Emoji>> {
    rows.extend(emojis.iter().map(|emoji| {
       Choice {
          label:  format!(":{}:", emoji.name),
-         icon:   Some(Icon::Url(Emoji {
-            animated: emoji.animated,
-            name:     emoji.name.clone(),
-            id:       emoji.id,
-         }
-         .text(Format::Link))),
+         icon:   Some(Icon::Linked(
+            Emoji {
+               animated: emoji.animated,
+               name:     emoji.name.clone(),
+               id:       emoji.id,
+            }
+            .text(Format::Link),
+         )),
          danger: false,
       }
    }));
-   let picked = choose(
+   let picked = screen::ask(
       Some("Copy which emoji?".to_owned()),
       Some("Pick one, or copy every emoji in the message".to_owned()),
       rows,
@@ -137,43 +143,42 @@ async fn pick(emojis: &[Emoji]) -> Option<Vec<Emoji>> {
 struct CopyEmojiMarkdown;
 
 #[velacord_sdk::plugin(
-   grants: [],
-   settings: Options,
+   options: Options,
    description: "Copies the custom emojis in a message as emoji codes you can paste anywhere",
    version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for CopyEmojiMarkdown {
-   async fn init() -> Result<(), String> {
-      let action = add_message_action(0, &MessageAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let action = menus::add(0u32, Menu::Message, &Row {
+         face:       Choice {
             label:  "Copy emoji code".to_owned(),
-            icon:   Some(Icon::Mana("EmojiGrinningFaceWithBigEyes".to_owned())),
+            icon:   Some(Icon::Named("EmojiGrinningFaceWithBigEyes".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       })?;
       ACTION.set(Some(action));
       Ok(())
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       !emojis_of(message).is_empty()
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       let emojis = emojis_of(message);
       let chosen = match emojis.len() {
          0 => {
-            toast("This message has no custom emojis");
+            screen::toast("This message has no custom emojis");
             return;
          },
          1 => emojis,
          _ => {
             let Some(chosen) = pick(&emojis).await else {
-               toast("Nothing copied");
+               screen::toast("Nothing copied");
                return;
             };
             chosen
@@ -185,10 +190,10 @@ impl Plugin for CopyEmojiMarkdown {
          .map(|emoji| emoji.text(format))
          .collect::<Vec<_>>()
          .join(if format == Format::Link { "\n" } else { " " });
-      copy(&text);
+      screen::copy(&text);
       match chosen.as_slice() {
-         [single] => toast(&format!("Copied :{}:", single.name)),
-         many => toast(&format!("Copied {} emojis", many.len())),
+         [single] => screen::toast(&format!("Copied :{}:", single.name)),
+         many => screen::toast(&format!("Copied {} emojis", many.len())),
       }
    }
 }

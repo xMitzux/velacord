@@ -2,8 +2,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       Place,
@@ -17,7 +17,7 @@ use crate::{
 pub const SHIPPED: u8 = 3;
 const TAKEN: u64 = SHIPPED as u64;
 
-pub fn quick_reaction_take(ix: &Index<'_>) -> Found<usize> {
+pub fn quick_reaction_take(ix: &CodeMap<'_>) -> Found<usize> {
    let called = |source: &str| {
       let source = ix.source(source);
       source.iter().flat_map(Func::calls).settled()
@@ -70,7 +70,7 @@ pub fn with_count(isa: Isa, code: [u8; 4], count: u8) -> [u8; 4] {
    word.to_le_bytes()
 }
 
-fn take_site(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+fn take_site(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<usize> {
    const REACH: usize = 10;
    let steps = func.steps();
    let tests = steps
@@ -111,16 +111,14 @@ fn take_code(isa: Isa, near: &[Step], at: usize) -> Option<usize> {
    let start = passed_start(isa, near, store, field)?;
    let own = |step: &Step| {
       let (_, place) = step.op.stores().next()?;
-      (place.base == field.base).then_some(place.offset)
+      (place.base == field.base).then_some(place.disp)
    };
    let before = near[..at].iter().rev().map_while(own).collect::<Vec<_>>();
-   let inside = before
-      .iter()
-      .all(|offset| (start..field.offset).contains(offset));
+   let inside = before.iter().all(|disp| (start..field.disp).contains(disp));
    let mut own = before
       .into_iter()
       .chain(near[at..store].iter().filter_map(own));
-   (inside && own.any(|offset| offset == start)).then_some(code)
+   (inside && own.any(|disp| disp == start)).then_some(code)
 }
 
 fn passed_start(isa: Isa, near: &[Step], store: usize, field: Place) -> Option<isize> {
@@ -140,21 +138,21 @@ fn passed_start(isa: Isa, near: &[Step], store: usize, field: Place) -> Option<i
    } else {
       let mut before = near[..call].iter().rev();
       match before.find(|step| step.sets(taker))?.op {
-         Op::Offset { reg, base, offset } if reg == taker && base == field.base => offset,
+         Op::Offset { reg, base, disp } if reg == taker && base == field.base => disp,
          _ => return None,
       }
    };
-   (start < field.offset).then_some(start)
+   (start < field.disp).then_some(start)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ReactionPoll {
+pub struct ReactionCheck {
    pub poll:  usize,
    pub state: isize,
    pub burst: isize,
 }
 
-pub fn reaction_polls(ix: &Index<'_>) -> Found<Vec<ReactionPoll>> {
+pub fn reaction_checks(ix: &CodeMap<'_>) -> Found<Vec<ReactionCheck>> {
    let futures = ix.spelled(b"super reactions need Nitro");
    let polls = futures.iter().filter_map(|func| reaction_poll(ix, func));
    let polls = polls.collect::<Vec<_>>();
@@ -164,7 +162,7 @@ pub fn reaction_polls(ix: &Index<'_>) -> Found<Vec<ReactionPoll>> {
    Ok(polls)
 }
 
-fn reaction_poll(ix: &Index<'_>, func: &Func<'_>) -> Option<ReactionPoll> {
+fn reaction_poll(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<ReactionCheck> {
    const HEAD: usize = 32;
    let body = Body::given(ix, func.flat_steps(), &[(ix.isa.slot_arg(0)?, 0)]);
    let bases = body.from_given();
@@ -175,11 +173,11 @@ fn reaction_poll(ix: &Index<'_>, func: &Func<'_>) -> Option<ReactionPoll> {
    let state = head
       .filter_map(|(op, base)| Some((op.load()?.1, (*base)?)))
       .find(|(place, _)| place.size == 1)
-      .map(|(place, base)| base + place.offset)?;
+      .map(|(place, base)| base + place.disp)?;
 
    let fields = || ops().filter_map(|(op, base)| Some((op, (*base)?)));
    let covers = |base: isize, place: Place| {
-      let start = base + place.offset;
+      let start = base + place.disp;
       start..start + isize::from(place.size)
    };
    let is_read = |byte: isize| {
@@ -187,25 +185,25 @@ fn reaction_poll(ix: &Index<'_>, func: &Func<'_>) -> Option<ReactionPoll> {
          let read = match op {
             Op::Load {
                base: reg,
-               offset,
+               disp,
                size: size @ 1..=2,
                ..
             }
             | Op::CmpMem {
                base: reg,
-               offset,
+               disp,
                size: size @ 1,
                ..
             }
             | Op::TestMem {
                base: reg,
-               offset,
+               disp,
                size: size @ 1,
                ..
             } => {
                Place {
                   base: reg,
-                  offset,
+                  disp,
                   size,
                }
             },
@@ -218,7 +216,7 @@ fn reaction_poll(ix: &Index<'_>, func: &Func<'_>) -> Option<ReactionPoll> {
    let mut written =
       fields().flat_map(|(op, base)| op.stores().map(move |(_, place)| covers(base, place)));
    let is_written = written.any(|bytes| bytes.start < burst + 2 && burst < bytes.end);
-   (is_read(burst) && is_read(burst + 1) && !is_written).then_some(ReactionPoll {
+   (is_read(burst) && is_read(burst + 1) && !is_written).then_some(ReactionCheck {
       poll: func.start,
       state,
       burst,
@@ -226,12 +224,12 @@ fn reaction_poll(ix: &Index<'_>, func: &Func<'_>) -> Option<ReactionPoll> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct BurstEntry {
+pub struct SuperEntry {
    pub entry:       usize,
    pub has_reacted: usize,
 }
 
-pub fn burst_entry(ix: &Index<'_>, polls: &[ReactionPoll]) -> Found<BurstEntry> {
+pub fn super_entry(ix: &CodeMap<'_>, polls: &[ReactionCheck]) -> Found<SuperEntry> {
    let pane = ix.source("chat/pane_reactions.rs");
    let colors = ix.source("burst_colors.rs");
    let entries = pane.iter().filter(|func| {
@@ -243,8 +241,7 @@ pub fn burst_entry(ix: &Index<'_>, polls: &[ReactionPoll]) -> Found<BurstEntry> 
    });
    let entry = entries.single("pane reaction entry")?.start;
 
-   let mut queries = Vec::new();
-   let mut checks = Vec::new();
+   let [mut queries, mut checks] = [const { Vec::new() }; 2];
    for poll in polls {
       let poll = ix.func(poll.poll)?;
       let callees = poll
@@ -260,16 +257,16 @@ pub fn burst_entry(ix: &Index<'_>, polls: &[ReactionPoll]) -> Found<BurstEntry> 
       checks.extend(tasks.iter().flat_map(Func::calls).filter(is_check));
    }
    let has_reacted = checks.into_iter().agreed("has-reacted check")?;
-   Ok(BurstEntry { entry, has_reacted })
+   Ok(SuperEntry { entry, has_reacted })
 }
 
-fn takes_eight(ix: &Index<'_>, func: &Func<'_>) -> bool {
+fn takes_eight(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
    const ARGS: usize = 8;
    let fits_registers = || ix.isa.arg(ARGS - 1).is_some();
    stack_arity(ix, func).map_or_else(fits_registers, |args| args == ARGS)
 }
 
-fn checks_burst(ix: &Index<'_>, func: &Func<'_>, queries: &[usize]) -> bool {
+fn checks_burst(ix: &CodeMap<'_>, func: &Func<'_>, queries: &[usize]) -> bool {
    const LARGEST: usize = 0x100;
    const KEY: [isize; 2] = [0, 8];
    const BURST: isize = 0x18;
@@ -277,9 +274,9 @@ fn checks_burst(ix: &Index<'_>, func: &Func<'_>, queries: &[usize]) -> bool {
       return false;
    };
    let steps = func.steps();
-   let word = |offset: isize| {
+   let word = |disp: isize| {
       let mut loads = steps.iter().flat_map(|step| step.op.loads());
-      let found = loads.find(|&(_, place)| place == Place::word(args, offset));
+      let found = loads.find(|&(_, place)| place == Place::word(args, disp));
       found.map(|(reg, _)| reg)
    };
    let reads_flag = word(BURST).is_some_and(|flag| {
@@ -287,6 +284,6 @@ fn checks_burst(ix: &Index<'_>, func: &Func<'_>, queries: &[usize]) -> bool {
       loads.any(|(_, place)| place == Place::byte(flag, 0))
    });
    reads_flag
-      && KEY.into_iter().all(|offset| word(offset).is_some())
+      && KEY.into_iter().all(|disp| word(disp).is_some())
       && func.calls().iter().any(|query| queries.contains(query))
 }

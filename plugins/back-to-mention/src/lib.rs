@@ -3,46 +3,37 @@ use std::{
    collections::BTreeSet,
 };
 
-use exports::velacord::plugin::ui_handler::Event as UiEvent;
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   Tree,
+   Trouble,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      Outcome,
-      register,
+      Form,
    },
-   discord::get as discord_get,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      now,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   navigation::{
-      NavigationError,
-      open_message,
-   },
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
-   types::Place,
-   ui::{
-      Mounted,
-      Shortcut,
-      add_shortcut,
-      toast,
+   rest,
+   screen::{
+      self,
+      Keys,
+      Shown,
    },
+   travel,
+   view,
 };
-use velacord_sdk::Event;
 
 const KEPT: usize = 200;
 const FETCHED: u32 = 25;
@@ -57,20 +48,20 @@ enum Hook {
    Shortcut,
 }
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "shortcut",
       title = "Jump with Ctrl+Alt+M",
-      description = "Press it again within 10 seconds to go one mention further back",
-      default = true
+      about = "Press it again within 10 seconds to go one mention further back",
+      usual = true
    )]
    shortcut: bool,
-   #[setting(
+   #[option(
       key = "roles",
       title = "Count role and @everyone pings",
-      description = "Also jump to messages that pinged a role you have, @everyone or @here",
-      default = false
+      about = "Also jump to messages that pinged a role you have, @everyone or @here",
+      usual = false
    )]
    roles:    bool,
 }
@@ -96,9 +87,9 @@ struct State {
    fetched:    bool,
    step:       usize,
    last_press: u64,
-   hooks:      Vec<Subscription>,
+   hooks:      Vec<Listener>,
    command:    Option<Command>,
-   shortcut:   Option<Mounted>,
+   shortcut:   Option<Shown>,
    roles:      bool,
 }
 
@@ -106,33 +97,35 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-fn number(value: &Value) -> Option<u64> {
-   value.unsigned().or_else(|| value.text()?.trim().parse().ok())
+fn number(value: &Tree) -> Option<u64> {
+   value
+      .as_id()
+      .or_else(|| value.as_text()?.trim().parse().ok())
 }
 
-fn id_at(json: &Value, key: &str) -> Option<u64> {
-   number(&json.get(key)?)
+fn id_at(json: &Tree, key: &str) -> Option<u64> {
+   number(&json.field(key)?)
 }
 
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
    .filter(|text| !text.trim().is_empty())
 }
 
-fn author_name(json: &Value) -> String {
-   let author = json.get("author");
+fn author_name(json: &Tree) -> String {
+   let author = json.at("author");
    ["global_name", "username"]
       .into_iter()
       .find_map(|key| {
          author
             .as_ref()?
-            .get(key)?
-            .text()
+            .field(key)?
+            .as_text()
             .filter(|name| !name.trim().is_empty())
       })
       .unwrap_or_else(|| "Someone".to_owned())
@@ -141,7 +134,11 @@ fn author_name(json: &Value) -> String {
 fn add(found: Vec<Mention>) {
    STATE.with_borrow_mut(|state| {
       for mention in found {
-         if !state.mentions.iter().any(|kept| kept.message == mention.message) {
+         if !state
+            .mentions
+            .iter()
+            .any(|kept| kept.message == mention.message)
+         {
             state.mentions.push(mention);
          }
       }
@@ -151,7 +148,7 @@ fn add(found: Vec<Mention>) {
 }
 
 async fn my_roles(guild: u64, me: u64) -> BTreeSet<u64> {
-   let rows = sql(
+   let rows = past::ask(
       "SELECT CAST(v AS TEXT) FROM members WHERE k = ? LIMIT 1".to_owned(),
       vec![format!("{guild:020}:{me:020}")],
    )
@@ -159,33 +156,31 @@ async fn my_roles(guild: u64, me: u64) -> BTreeSet<u64> {
    rows
       .ok()
       .and_then(|rows| cell_text(rows.rows.first()?.first()))
-      .and_then(|text| Value::parse(&text))
-      .and_then(|member| member.get("roles"))
+      .and_then(|text| Tree::parse(&text))
+      .and_then(|member| member.at("roles"))
       .map(|roles| roles.items().iter().filter_map(number).collect())
       .unwrap_or_default()
 }
 
-fn pings_you(json: &Value, me: u64) -> bool {
+fn pings_you(json: &Tree, me: u64) -> bool {
    let direct = json
-      .get("mentions")
-      .map(|list| list.items())
-      .unwrap_or_default()
+      .list("mentions")
       .iter()
       .any(|user| id_at(user, "id") == Some(me));
    let reply = json
-      .get("referenced_message")
-      .and_then(|message| message.get("author"))
+      .at("referenced_message")
+      .and_then(|message| message.at("author"))
       .and_then(|author| id_at(&author, "id"))
       == Some(me);
    direct || reply
 }
 
-async fn pings_your_roles(json: &Value, me: u64, guild: Option<u64>) -> bool {
-   if json.get("mention_everyone").and_then(|flag| flag.boolean()) == Some(true) {
+async fn pings_your_roles(json: &Tree, me: u64, guild: Option<u64>) -> bool {
+   if json.truth("mention_everyone") == Some(true) {
       return true;
    }
    let roles = json
-      .get("mention_roles")
+      .at("mention_roles")
       .map(|list| list.items().iter().filter_map(number).collect::<Vec<_>>())
       .unwrap_or_default();
    let Some(guild) = guild.filter(|_| !roles.is_empty()) else {
@@ -195,17 +190,17 @@ async fn pings_your_roles(json: &Value, me: u64, guild: Option<u64>) -> bool {
    roles.iter().any(|role| mine.contains(role))
 }
 
-async fn created(payload: &Payload) {
-   let Some(me) = current_user() else {
+async fn created(payload: &Heard) {
+   let Some(me) = app::me() else {
       return;
    };
-   let (Some(message), Some(channel)) = (payload.id(), payload.channel()) else {
+   let (Some(message), Some(channel)) = (payload.id("id"), payload.channel()) else {
       return;
    };
    if payload.author().is_none_or(|author| author == me) {
       return;
    }
-   let json = payload.json();
+   let json = payload;
    let guild = payload.guild();
    let direct = pings_you(&json, me);
    if direct || pings_your_roles(&json, me, guild).await {
@@ -219,30 +214,33 @@ async fn created(payload: &Payload) {
    }
 }
 
-fn deleted(payload: &Payload) {
-   if let Some(message) = payload.id() {
+fn deleted(payload: &Heard) {
+   if let Some(message) = payload.id("id") {
       STATE.with_borrow_mut(|state| state.mentions.retain(|kept| kept.message != message));
    }
 }
 
 async fn fetch() {
-   let Some(me) = current_user() else {
+   let Some(me) = app::me() else {
       return;
    };
    let path = format!("/users/@me/mentions?limit={FETCHED}&roles=true&everyone=true");
-   let response = match discord_get(path).await {
+   let response = match rest::get(path).await {
       Ok(response) if (200..300).contains(&response.status) => response,
       Ok(response) => {
-         write(Level::Warn, &format!("back-to-mention: mentions returned {}", response.status));
+         app::warn(&format!(
+            "back-to-mention: mentions returned {}",
+            response.status
+         ));
          return;
       },
       Err(err) => {
-         write(Level::Warn, &format!("back-to-mention: mentions failed: {}", err.name()));
+         app::warn(&format!("back-to-mention: mentions failed: {}", err.name()));
          return;
       },
    };
-   let Some(list) = Value::parse(&response.body) else {
-      write(Level::Warn, "back-to-mention: mentions were not readable");
+   let Some(list) = response.body.tree() else {
+      app::warn("back-to-mention: mentions were not readable");
       return;
    };
    let found = list
@@ -252,7 +250,8 @@ async fn fetch() {
          Some(Mention {
             message: id_at(message, "id")?,
             channel: id_at(message, "channel_id")?,
-            guild:   id_at(message, "guild_id").map_or(Guild::Unknown, |guild| Guild::Known(Some(guild))),
+            guild:   id_at(message, "guild_id")
+               .map_or(Guild::Unknown, |guild| Guild::Known(Some(guild))),
             author:  author_name(message),
             direct:  pings_you(message, me),
          })
@@ -263,7 +262,7 @@ async fn fetch() {
 }
 
 async fn guild_of(channel: u64) -> Result<Option<u64>, ()> {
-   let stored = sql(
+   let stored = past::ask(
       "SELECT substr(k, 1, 20) FROM channels WHERE k LIKE ? LIMIT 1".to_owned(),
       vec![format!("%:{channel:020}")],
    )
@@ -274,16 +273,18 @@ async fn guild_of(channel: u64) -> Result<Option<u64>, ()> {
    if let Some(guild) = stored {
       return Ok((guild != DM_GUILD).then_some(guild));
    }
-   let response = discord_get(format!("/channels/{channel}")).await.map_err(|_| ())?;
+   let response = rest::get(format!("/channels/{channel}"))
+      .await
+      .map_err(|_| ())?;
    if !(200..300).contains(&response.status) {
       return Err(());
    }
-   let json = Value::parse(&response.body).ok_or(())?;
+   let json = response.body.tree().ok_or(())?;
    Ok(id_at(&json, "guild_id"))
 }
 
 fn next_step() -> usize {
-   let at = now();
+   let at = app::clock();
    STATE.with_borrow_mut(|state| {
       state.step = if at.saturating_sub(state.last_press) < AGAIN_WITHIN_MS {
          state.step + 1
@@ -315,7 +316,7 @@ async fn jump() {
    }
    let Some(mention) = found else {
       STATE.with_borrow_mut(|state| state.last_press = 0);
-      toast(if step == 0 {
+      screen::toast(if step == 0 {
          "No mentions found"
       } else {
          "No older mentions found"
@@ -328,17 +329,17 @@ async fn jump() {
          if let Ok(guild) = guild_of(mention.channel).await {
             guild
          } else {
-            toast("Couldn't open that mention");
+            screen::toast("Couldn't open that mention");
             return;
          }
       },
    };
-   match open_message(guild, mention.channel, mention.message) {
-      Ok(()) => toast(&format!("Jumping to {}'s mention", mention.author)),
-      Err(NavigationError::TooFast) => toast("One moment, still jumping"),
+   match travel::to_message(guild, mention.channel, mention.message) {
+      Ok(()) => screen::toast(&format!("Jumping to {}'s mention", mention.author)),
+      Err(Trouble::TooSoon) => screen::toast("One moment, still jumping"),
       Err(err) => {
-         write(Level::Warn, &format!("back-to-mention: open: {}", err.name()));
-         toast("Couldn't open that mention");
+         app::warn(&format!("back-to-mention: open: {}", err.name()));
+         screen::toast("Couldn't open that mention");
       },
    }
 }
@@ -351,15 +352,15 @@ fn sync_shortcut(on: bool) {
    if STATE.with_borrow(|state| state.shortcut.is_some()) {
       return;
    }
-   let shortcut = Shortcut {
+   let shortcut = Keys {
       key:   "m".to_owned(),
       ctrl:  true,
       shift: false,
       alt:   true,
    };
-   match add_shortcut(Hook::Shortcut.into(), &shortcut) {
+   match screen::shortcut(Hook::Shortcut, &shortcut) {
       Ok(held) => STATE.with_borrow_mut(|state| state.shortcut = Some(held)),
-      Err(err) => write(Level::Info, &format!("back-to-mention: no shortcut: {}", err.name())),
+      Err(err) => app::note(&format!("back-to-mention: no shortcut: {}", err.name())),
    }
 }
 
@@ -367,8 +368,7 @@ struct BackToMention;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, discord_read, navigation],
-   settings: Options,
+   options: Options,
    description: "Adds /lastmention and Ctrl+Alt+M to jump back to the newest message that mentioned you",
    version: "1.0.0",
    author: "Velacord",
@@ -376,32 +376,33 @@ struct BackToMention;
    enabled: false,
 )]
 impl Plugin for BackToMention {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let options = Options::load();
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let mut hooks = Vec::new();
-      for (hook, event) in [(Hook::Created, Event::MessageCreate), (Hook::Deleted, Event::MessageDelete)] {
-         match subscribe(hook.into(), event.name(), all) {
+      for (hook, event) in [
+         (Hook::Created, Event::MessageCreate),
+         (Hook::Deleted, Event::MessageDelete),
+      ] {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
             Err(err) => {
-               write(
-                  Level::Info,
-                  &format!("back-to-mention: {} is not followed: {}", event.name(), err.name()),
-               );
+               app::note(&format!(
+                  "back-to-mention: {} is not followed: {}",
+                  event.name(),
+                  err.name()
+               ));
             },
          }
       }
-      let command = register(
-         Hook::Command.into(),
+      let command = commands::add(
+         Hook::Command,
          "lastmention",
          "Jump to the newest message that mentioned you, run again to go further back",
          None,
+         &Form::Words,
       )
-      .inspect_err(|err| write(Level::Info, &format!("back-to-mention: no command: {}", err.name())))
+      .inspect_err(|err| app::note(&format!("back-to-mention: no command: {}", err.name())))
       .ok();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
@@ -412,7 +413,7 @@ impl Plugin for BackToMention {
       Ok(())
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       match tag {
          Hook::Created => created(payload).await,
          Hook::Deleted => deleted(payload),
@@ -420,18 +421,18 @@ impl Plugin for BackToMention {
       }
    }
 
-   async fn command(_tag: Hook, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: Hook, _call: Call) -> commands::Answer {
       jump().await;
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
-      if tag == Hook::Shortcut && matches!(event, UiEvent::Press) {
+   async fn touched(tag: Hook, event: view::Touch, _place: Spot) {
+      if tag == Hook::Shortcut && matches!(event, view::Touch::Pressed) {
          jump().await;
       }
    }
 
-   async fn setting_changed(key: OptionsKey, options: Options) {
+   async fn changed(key: OptionsKey, options: Options) {
       match key {
          OptionsKey::Shortcut => sync_shortcut(options.shortcut),
          OptionsKey::Roles => {

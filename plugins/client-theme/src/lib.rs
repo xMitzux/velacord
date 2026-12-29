@@ -1,42 +1,39 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   appearance::{
+use velacord_sdk::{
+   app,
+   looks::{
+      self,
       Look,
-      LookError,
-      theme_css,
+      LookTrouble,
    },
-   log::{
-      Level,
-      write,
-   },
-   ui::toast,
+   screen,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Strength {
-   #[choice(value = "subtle", label = "Subtle")]
+   #[offer(value = "subtle", label = "Subtle")]
    Subtle,
-   #[choice(value = "medium", label = "Medium")]
+   #[offer(value = "medium", label = "Medium")]
    Medium,
-   #[choice(value = "strong", label = "Strong")]
+   #[offer(value = "strong", label = "Strong")]
    Strong,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "color",
       title = "Theme color",
-      description = "A color code like #5865f2. Discord's backgrounds and buttons take on this color",
-      default = "#5865f2"
+      about = "A color code like #5865f2. Discord's backgrounds and buttons take on this color",
+      usual = "#5865f2"
    )]
    color:    String,
-   #[setting(
+   #[option(
       key = "strength",
       title = "Tint strength",
-      description = "How strongly the backgrounds are tinted",
-      default = Strength::Medium
+      about = "How strongly the backgrounds are tinted",
+      usual = Strength::Medium
    )]
    strength: Strength,
 }
@@ -158,7 +155,11 @@ fn css(base: Hsl, strength: Strength) -> String {
          .collect::<String>();
       format!("{selector} {{{body} }}")
    };
-   format!("{} {}", block(".theme-dark", true), block(".theme-light", false))
+   format!(
+      "{} {}",
+      block(".theme-dark", true),
+      block(".theme-light", false)
+   )
 }
 
 enum Applied {
@@ -173,14 +174,14 @@ fn apply(options: &Options) -> Applied {
       return Applied::BadColor;
    };
    LOOK.set(None);
-   match theme_css(&css(to_hsl(rgb), options.strength)) {
+   match looks::style(&css(to_hsl(rgb), options.strength)) {
       Ok(look) => {
          LOOK.set(Some(look));
          Applied::Done
       },
-      Err(LookError::NotOnThisPlatform) => Applied::Unsupported,
-      Err(LookError::Failed(reason)) => {
-         write(Level::Warn, &format!("client-theme: {reason}"));
+      Err(LookTrouble::OtherSystem) => Applied::Unsupported,
+      Err(LookTrouble::Failed(reason)) => {
+         app::warn(&format!("client-theme: {reason}"));
          Applied::Failed
       },
    }
@@ -190,30 +191,35 @@ struct ClientTheme;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   settings: Options,
-   grants: [],
+   options: Options,
    description: "Colors Discord with any accent color you pick, without Nitro",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for ClientTheme {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       match apply(&Options::load()) {
-         Applied::BadColor => toast("Client theme: the color is not valid. Use a code like #5865f2"),
-         Applied::Unsupported => toast("Client theme does not work in this Discord version"),
-         Applied::Failed => toast("Client theme could not be applied"),
+         Applied::BadColor => {
+            screen::toast("Client theme: the color is not valid. Use a code like #5865f2")
+         },
+         Applied::Unsupported => {
+            screen::toast("Client theme does not work in this Discord version")
+         },
+         Applied::Failed => screen::toast("Client theme could not be applied"),
          Applied::Done => {},
       }
       Ok(())
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       match apply(&options) {
-         Applied::Done => toast("Theme color updated"),
-         Applied::BadColor => toast("That is not a color. Use a code like #5865f2"),
-         Applied::Unsupported => toast("Client theme does not work in this Discord version"),
-         Applied::Failed => toast("Could not update the theme color"),
+         Applied::Done => screen::toast("Theme color updated"),
+         Applied::BadColor => screen::toast("That is not a color. Use a code like #5865f2"),
+         Applied::Unsupported => {
+            screen::toast("Client theme does not work in this Discord version")
+         },
+         Applied::Failed => screen::toast("Could not update the theme color"),
       }
    }
 }

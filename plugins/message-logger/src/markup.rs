@@ -15,7 +15,15 @@ const MONTHS: [&str; 12] = [
    "November",
    "December",
 ];
-const WEEKDAYS: [&str; 7] = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"];
+const WEEKDAYS: [&str; 7] = [
+   "Thursday",
+   "Friday",
+   "Saturday",
+   "Sunday",
+   "Monday",
+   "Tuesday",
+   "Wednesday",
+];
 const PAGES: [(&str, &str); 4] = [
    ("customize", "Channels & Roles"),
    ("browse", "Browse Channels"),
@@ -61,22 +69,31 @@ pub fn plain(text: &str, names: &impl Known, clock: Clock) -> String {
       link: None,
    };
    reader.read();
-   reader.out.into_iter().fold(String::with_capacity(text.len()), |mut plain, part| {
-      match part {
-         Part::Text(text) => plain.push_str(&text),
-         Part::Marks { mark, count } => plain.extend(std::iter::repeat_n(mark, count)),
-      }
-      plain
-   })
+   reader
+      .out
+      .into_iter()
+      .fold(String::with_capacity(text.len()), |mut plain, part| {
+         match part {
+            Part::Text(text) => plain.push_str(&text),
+            Part::Marks { mark, count } => plain.extend(std::iter::repeat_n(mark, count)),
+         }
+         plain
+      })
 }
 
 fn tag(text: &str) -> Option<&str> {
    let end = text.find(['>', '\n'])?;
-   text[..end].strip_prefix('<').filter(|_| text[end..].starts_with('>'))
+   text[..end]
+      .strip_prefix('<')
+      .filter(|_| text[end..].starts_with('>'))
 }
 
 fn number(text: &str) -> Option<u64> {
-   text.bytes().all(|byte| byte.is_ascii_digit()).then(|| text.parse().ok()).flatten()
+   text
+      .bytes()
+      .all(|byte| byte.is_ascii_digit())
+      .then(|| text.parse().ok())
+      .flatten()
 }
 
 fn mention(tag: &str) -> Option<Mention> {
@@ -168,10 +185,12 @@ impl<'text, N: Known> Reader<'text, N> {
          self.at += sign.len();
       }
       let heading = HEADINGS.iter().find(|sign| {
-         self
-            .rest()
-            .strip_prefix(**sign)
-            .is_some_and(|title| title.lines().next().is_some_and(|title| !title.trim().is_empty()))
+         self.rest().strip_prefix(**sign).is_some_and(|title| {
+            title
+               .lines()
+               .next()
+               .is_some_and(|title| !title.trim().is_empty())
+         })
       });
       if let Some(sign) = heading {
          self.at += sign.len();
@@ -179,14 +198,20 @@ impl<'text, N: Known> Reader<'text, N> {
       }
       let indent = self.rest().bytes().take_while(|byte| *byte == b' ').count();
       let item = self.at + indent;
-      if let Some(sign) = BULLETS.iter().find(|sign| self.text[item..].starts_with(**sign)) {
+      if let Some(sign) = BULLETS
+         .iter()
+         .find(|sign| self.text[item..].starts_with(**sign))
+      {
          self.say(&format!("{:indent$}\u{2022} ", ""));
          self.at = item + sign.len();
       }
    }
 
    fn escaped(&mut self) -> Option<usize> {
-      let sign = self.rest()[1..].chars().next().filter(char::is_ascii_punctuation)?;
+      let sign = self.rest()[1..]
+         .chars()
+         .next()
+         .filter(char::is_ascii_punctuation)?;
       self.say(sign.encode_utf8(&mut [0; 4]));
       Some(1 + sign.len_utf8())
    }
@@ -197,7 +222,9 @@ impl<'text, N: Known> Reader<'text, N> {
 
    fn code_block(&mut self) -> Option<usize> {
       let inside = self.rest().strip_prefix(FENCE)?;
-      let end = inside.find(FENCE).filter(|end| !inside[..*end].trim().is_empty())?;
+      let end = inside
+         .find(FENCE)
+         .filter(|end| !inside[..*end].trim().is_empty())?;
       let whole = &inside[..end];
       let code = match whole.split_once('\n') {
          Some((language, code)) if is_language(language) && !code.trim().is_empty() => code,
@@ -266,7 +293,9 @@ impl<'text, N: Known> Reader<'text, N> {
          return None;
       }
       let end = rest
-         .find(|sign: char| sign.is_whitespace() || matches!(sign, '<' | '>' | '*' | '|' | '~' | '`' | ']' | ')'))
+         .find(|sign: char| {
+            sign.is_whitespace() || matches!(sign, '<' | '>' | '*' | '|' | '~' | '`' | ']' | ')')
+         })
          .unwrap_or(rest.len());
       let address = rest[..end].trim_end_matches('_');
       self.say(address);
@@ -282,7 +311,11 @@ impl<'text, N: Known> Reader<'text, N> {
             .iter()
             .all(|side| side.is_some_and(char::is_alphanumeric));
       let touches = |side: Option<char>| side.is_some_and(|side| !side.is_whitespace());
-      let left = if before.is_none() { count } else { self.close(mark, count, touches(before) && !inside_word) };
+      let left = if before.is_none() {
+         count
+      } else {
+         self.close(mark, count, touches(before) && !inside_word)
+      };
       let tight = touches(after) && !inside_word;
       if left > 0 {
          if after.is_some() && (left > 1 || tight) {
@@ -338,7 +371,9 @@ fn is_language(line: &str) -> bool {
 }
 
 fn is_address(text: &str) -> bool {
-   ["https://", "http://"].iter().any(|start| text.starts_with(start))
+   ["https://", "http://"]
+      .iter()
+      .any(|start| text.starts_with(start))
 }
 
 fn closing_bracket(target: &str) -> Option<usize> {
@@ -511,7 +546,10 @@ mod tests {
          ("<@9> <#9> <@&9>", "@unknown-user #unknown @deleted-role"),
          ("<:blob:123> <a:party:456>", ":blob: :party:"),
          ("</ban user:789>", "/ban user"),
-         ("<id:customize> <id:linked-roles> <id:else>", "Channels & Roles Linked Roles <id:else>"),
+         (
+            "<id:customize> <id:linked-roles> <id:else>",
+            "Channels & Roles Linked Roles <id:else>",
+         ),
          ("<https://example.com/a>", "https://example.com/a"),
          ("a < b > c", "a < b > c"),
       ]);
@@ -551,7 +589,10 @@ mod tests {
       check(&[
          ("**bold** *it* _it_ __u__ ~~s~~ ||sp||", "bold it it u s sp"),
          ("***both***", "both"),
-         ("snake_case_name 2*3*4 a * b * c", "snake_case_name 234 a * b * c"),
+         (
+            "snake_case_name 2*3*4 a * b * c",
+            "snake_case_name 234 a * b * c",
+         ),
          ("**unclosed", "**unclosed"),
          ("**a*", "*a"),
          ("~one~ |two| ~~~", "~one~ |two| ~~~"),
@@ -581,9 +622,15 @@ mod tests {
          ("[site](https://example.com) [x](y)", "site [x](y)"),
          ("[**a**](https://example.com/b_(c)) d", "a d"),
          ("[a [b](<https://example.com>)", "[a b"),
-         ("# Title\n## Two\n### Three\n-# small\n#not", "Title\nTwo\nThree\nsmall\n#not"),
+         (
+            "# Title\n## Two\n### Three\n-# small\n#not",
+            "Title\nTwo\nThree\nsmall\n#not",
+         ),
          ("> quote\n>>> # big", "quote\nbig"),
-         ("- item\n  * item\n-no", "\u{2022} item\n  \u{2022} item\n-no"),
+         (
+            "- item\n  * item\n-no",
+            "\u{2022} item\n  \u{2022} item\n-no",
+         ),
          ("a # b > c - d", "a # b > c - d"),
          ("# ", "# "),
       ]);
@@ -623,7 +670,9 @@ mod tests {
    #[test]
    fn thousands_of_open_marks_stay_fast() {
       let started = std::time::Instant::now();
-      for piece in ["*a ", "_a ", "**a *b ", "~~a ||b ", "`a ``b ", "[a", "<a", "a* "] {
+      for piece in [
+         "*a ", "_a ", "**a *b ", "~~a ||b ", "`a ``b ", "[a", "<a", "a* ",
+      ] {
          let text = piece.repeat(4000);
          let letters = |text: &str| text.matches('a').count();
          assert_eq!(letters(&shown(&text)), letters(&text), "{piece}");

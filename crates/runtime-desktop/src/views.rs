@@ -3,7 +3,7 @@ use std::{
    sync::OnceLock,
 };
 
-use phoenix_sigs::locate::views::ViewEntry;
+use phoenix_sigs::locate::views::ViewSpot;
 
 use crate::{
    detour::{
@@ -12,12 +12,12 @@ use crate::{
    },
    gpui::{
       self,
-      RawAnyElement,
+      RawElement,
       gpui_px,
    },
    host::word_at,
    located::{
-      LazyIndex,
+      LazyMap,
       VIEWS,
    },
    shape::{
@@ -28,11 +28,11 @@ use crate::{
 };
 
 type DrawFn = unsafe extern "C" fn(
-   drawn: *mut RawAnyElement,
+   drawn: *mut RawElement,
    view: usize,
    window: usize,
    app: usize,
-) -> *mut RawAnyElement;
+) -> *mut RawElement;
 
 const VEIL_RADIUS: f32 = 9999.0;
 const VEIL: u32 = 0xFF4E_5058;
@@ -43,7 +43,7 @@ static AVATARS: OnceLock<Vec<usize>> = OnceLock::new();
 static COVERED: Flag = Flag::off();
 static DRAW: [Original<DrawFn>; MAX_AVATARS] = [const { Original::new() }; MAX_AVATARS];
 
-pub fn install(ix: &LazyIndex<'_>) {
+pub fn install(ix: &LazyMap<'_>) {
    let entries = match VIEWS.get(ix) {
       Ok(found) => found.named,
       Err(err) => return log::warn!("views: {err}, avatars cannot be covered"),
@@ -52,7 +52,7 @@ pub fn install(ix: &LazyIndex<'_>) {
    AVATARS.get_or_init(|| avatars(&entries));
 }
 
-fn avatars(entries: &[ViewEntry]) -> Vec<usize> {
+fn avatars(entries: &[ViewSpot]) -> Vec<usize> {
    let avatars = entries.iter().filter(|entry| entry.name == AVATAR);
    avatars.map(|entry| entry.render).collect()
 }
@@ -112,11 +112,11 @@ fn hook_avatars() -> Result<(), String> {
 }
 
 unsafe extern "C" fn drawn<const PLACE: usize>(
-   element: *mut RawAnyElement,
+   element: *mut RawElement,
    view: usize,
    window: usize,
    app: usize,
-) -> *mut RawAnyElement {
+) -> *mut RawElement {
    let drawn = unsafe { DRAW[PLACE].function()(element, view, window, app) };
    #[cfg(any(x86_desktop, target_os = "macos"))]
    if let Some(&avatar) = found().get(PLACE) {
@@ -129,7 +129,7 @@ unsafe extern "C" fn drawn<const PLACE: usize>(
    drawn
 }
 
-fn cover(out: *mut RawAnyElement) {
+fn cover(out: *mut RawElement) {
    let Some(mut veil) = veil() else {
       return;
    };
@@ -149,7 +149,7 @@ fn cover(out: *mut RawAnyElement) {
    gpui::write_any(column, out);
 }
 
-fn veil() -> Option<RawAnyElement> {
+fn veil() -> Option<RawElement> {
    let veil = styled(gpui::raw_div()?, |style| {
       style.set(style.at.position, ABSOLUTE);
       style.lengths(&style.at.inset, gpui_px(0.0));
@@ -166,7 +166,7 @@ struct Boxed {
 }
 
 impl Boxed {
-   unsafe fn of(element: *const RawAnyElement) -> Self {
+   unsafe fn of(element: *const RawElement) -> Self {
       let [data, table] = [1, 2].map(|word| unsafe { word_at(element.cast(), word * 8) });
       Self { data, table }
    }
@@ -201,7 +201,7 @@ impl Shape {
    }
 }
 
-unsafe fn children_of(element: *const RawAnyElement) -> Option<*mut u8> {
+unsafe fn children_of(element: *const RawElement) -> Option<*mut u8> {
    let div = Shape::of_a_div()?;
    let Boxed { data, table } = unsafe { Boxed::of(element) };
    let is_div = table == div.table && data != 0;
@@ -212,8 +212,8 @@ unsafe fn children_of(element: *const RawAnyElement) -> Option<*mut u8> {
 mod tests {
    use super::*;
 
-   fn entry(name: &str, render: usize) -> ViewEntry {
-      ViewEntry {
+   fn entry(name: &str, render: usize) -> ViewSpot {
+      ViewSpot {
          name: name.to_owned(),
          entity: false,
          render,

@@ -1,37 +1,27 @@
+use velacord_sdk::ToJson as _;
 mod blocklist;
 
 use std::cell::RefCell;
 
 use blocklist::Blocklist;
-use exports::velacord::plugin::rewrite_handler::Verdict;
-use velacord::plugin::{
-   discord::{
-      Interceptor,
+use velacord_sdk::{
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   rest::{
+      self,
+      Endpoint,
       Method,
       Request,
-      Response,
       Route,
-      get,
    },
-   discord_write::intercept_responses,
-   entities::Body,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-   },
-   host::current_user,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   rewrite::intercept,
-   ui::toast,
-};
-use velacord_sdk::{
-   Api,
-   Event,
+   screen,
 };
 
 const MOST_REFILLS: usize = 5;
@@ -43,32 +33,32 @@ enum Hook {
    History,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "blockedWords",
       title = "Blocked words",
-      description = "One word or phrase per line. Commas separate them too, except when they are regular expressions",
-      default = "",
-      multiline
+      about = "One word or phrase per line. Commas separate them too, except when they are regular expressions",
+      usual = "",
+      lines
    )]
    blocked_words:        String,
-   #[setting(
+   #[option(
       key = "useRegex",
       title = "Treat entries as regular expressions",
-      description = "Each line is one pattern and matches anywhere in a message, also inside words",
-      default = false
+      about = "Each line is one pattern and matches anywhere in a message, also inside words",
+      usual = false
    )]
    use_regex:            bool,
-   #[setting(key = "caseSensitive", title = "Case sensitive", default = false)]
+   #[option(key = "caseSensitive", title = "Case sensitive", usual = false)]
    case_sensitive:       bool,
-   #[setting(key = "checkEmbeds", title = "Also check embeds", default = true)]
+   #[option(key = "checkEmbeds", title = "Also check embeds", usual = true)]
    check_embeds:         bool,
-   #[setting(
+   #[option(
       key = "notifyInvalidRegex",
       title = "Warn on invalid regular expressions",
-      description = "Tells you when a pattern has a mistake and is skipped",
-      default = true
+      about = "Tells you when a pattern has a mistake and is skipped",
+      usual = true
    )]
    notify_invalid_regex: bool,
 }
@@ -76,8 +66,8 @@ struct Options {
 #[derive(Default)]
 struct State {
    blocklist:     Blocklist,
-   subscriptions: Vec<Subscription>,
-   interceptor:   Option<Interceptor>,
+   subscriptions: Vec<Listener>,
+   interceptor:   Option<rest::Watch>,
 }
 
 thread_local! {
@@ -103,7 +93,7 @@ impl Window {
       })
    }
 
-   fn edge(&self, messages: &[Value]) -> Option<u64> {
+   fn edge(&self, messages: &[Tree]) -> Option<u64> {
       let ids = messages.iter().filter_map(|message| id_in(message));
       if self.newer { ids.max() } else { ids.min() }
    }
@@ -113,7 +103,7 @@ impl Window {
       format!("/channels/{channel}/messages?{side}={edge}&limit={REFILL_SIZE}")
    }
 
-   fn extend(&self, kept: &mut Vec<Value>, mut visible: Vec<Value>) {
+   fn extend(&self, kept: &mut Vec<Tree>, mut visible: Vec<Tree>) {
       let missing = self.limit.saturating_sub(kept.len());
       let spare = visible.len().saturating_sub(missing);
       if self.newer {
@@ -126,17 +116,17 @@ impl Window {
    }
 }
 
-fn id_in(object: &Value) -> Option<u64> {
-   let id = object.get("id")?;
-   id.unsigned().or_else(|| id.text()?.parse().ok())
+fn id_in(object: &Tree) -> Option<u64> {
+   let id = object.at("id")?;
+   id.as_id().or_else(|| id.as_text()?.parse().ok())
 }
 
-fn is_mine(message: &Value) -> bool {
-   let author = message.get("author").as_ref().and_then(id_in);
-   author.is_some() && author == current_user()
+fn is_mine(message: &Tree) -> bool {
+   let author = message.at("author").as_ref().and_then(id_in);
+   author.is_some() && author == app::me()
 }
 
-fn is_blocked(message: &Value) -> bool {
+fn is_blocked(message: &Tree) -> bool {
    STATE.with_borrow(|state| state.blocklist.hides(message)) && !is_mine(message)
 }
 
@@ -144,29 +134,43 @@ fn apply(options: &Options) {
    let (blocklist, broken) = Blocklist::from_options(options);
    STATE.with_borrow_mut(|state| state.blocklist = blocklist);
    for (line, reason) in &broken {
-      write(Level::Warn, &format!("block-keywords: the pattern in line {line} is skipped: {reason}"));
+      app::warn(&format!(
+         "block-keywords: the pattern in line {line} is skipped: {reason}"
+      ));
    }
    if options.notify_invalid_regex && !broken.is_empty() {
-      let what = if broken.len() == 1 { "1 pattern has" } else { "Some patterns have" };
-      toast(&format!("Block Keywords: {what} a mistake and won't hide anything"));
+      let what = if broken.len() == 1 {
+         "1 pattern has"
+      } else {
+         "Some patterns have"
+      };
+      screen::toast(&format!(
+         "Block Keywords: {what} a mistake and won't hide anything"
+      ));
    }
 }
 
-async fn load(path: String) -> Option<Vec<Value>> {
-   match get(path).await {
-      Ok(response) if response.status == 200 => Value::parse(&response.body).map(|list| list.items()),
+async fn load(path: String) -> Option<Vec<Tree>> {
+   match rest::get(path).await {
+      Ok(response) if response.status == 200 => response.body.tree().map(|list| list.items()),
       Ok(response) => {
-         write(Level::Warn, &format!("block-keywords: loading more messages answered {}", response.status));
+         app::warn(&format!(
+            "block-keywords: loading more messages answered {}",
+            response.status
+         ));
          None
       },
       Err(err) => {
-         write(Level::Warn, &format!("block-keywords: loading more messages failed: {}", err.name()));
+         app::warn(&format!(
+            "block-keywords: loading more messages failed: {}",
+            err.name()
+         ));
          None
       },
    }
 }
 
-async fn refill(channel: u64, window: &Window, edge: u64, kept: &mut Vec<Value>) {
+async fn refill(channel: u64, window: &Window, edge: u64, kept: &mut Vec<Tree>) {
    let mut next = Some(edge);
    for _ in 0..MOST_REFILLS {
       let Some(from) = next.filter(|_| kept.len() < window.limit) else {
@@ -189,8 +193,7 @@ struct BlockKeywords;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   settings: Options,
-   grants: [rewrite, discord_write],
+   options: Options,
    description: "Keeps messages with words you don't want to read out of your chats",
    version: "1.0.5",
    author: "Velacord",
@@ -198,20 +201,16 @@ struct BlockKeywords;
    restart: true,
 )]
 impl Plugin for BlockKeywords {
-   async fn init() -> Result<(), String> {
-      let everywhere = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let everywhere = Only::ALL;
       let subscriptions = vec![
-         intercept(Hook::Live.into(), Event::MessageCreate.name(), everywhere)?,
-         intercept(Hook::Live.into(), Event::MessageUpdate.name(), everywhere)?,
+         events::listen_first(Hook::Live, Event::MessageCreate, everywhere)?,
+         events::listen_first(Hook::Live, Event::MessageUpdate, everywhere)?,
       ];
-      let interceptor = intercept_responses(Hook::History.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Api::Messages.into(),
-      });
+      let interceptor = rest::hold_answers(
+         Hook::History,
+         &Route::to(Endpoint::Messages).only(Method::Get),
+      );
       STATE.with_borrow_mut(|state| {
          state.subscriptions = subscriptions;
          state.interceptor = Some(interceptor);
@@ -220,19 +219,15 @@ impl Plugin for BlockKeywords {
       Ok(())
    }
 
-   fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
-      if is_blocked(&payload.json()) {
-         Verdict::Drop
-      } else {
-         Verdict::Keep
-      }
+   fn passes(_tag: Hook, payload: &Heard) -> bool {
+      if is_blocked(payload) { false } else { true }
    }
 
-   async fn discord_rewrite_response(_tag: Hook, request: Request, status: u16, body: &Body) -> Option<Response> {
+   async fn held(_tag: Hook, request: Request, status: u16, body: &Tree) -> Option<(u16, String)> {
       if !(200..300).contains(&status) || STATE.with_borrow(|state| state.blocklist.is_empty()) {
          return None;
       }
-      let loaded = body.json()?.items();
+      let loaded = body.at("")?.items();
       let count = loaded.len();
       let full_page = Window::of(&request.query)
          .filter(|window| count >= window.limit)
@@ -247,13 +242,10 @@ impl Plugin for BlockKeywords {
       if let (Some(channel), Some((edge, window))) = (request.channel, &full_page) {
          refill(channel, window, *edge, &mut kept).await;
       }
-      Some(Response {
-         status,
-         body: kept.to_json(),
-      })
+      Some((status, kept.to_json()))
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       apply(&options);
    }
 }

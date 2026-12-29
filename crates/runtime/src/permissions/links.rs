@@ -21,12 +21,12 @@ fn before(text: &str, stop: impl Fn(char) -> bool) -> &str {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum UrlHost {
+pub enum LinkHost {
    Named(String),
    Unreadable,
 }
 
-impl fmt::Display for UrlHost {
+impl fmt::Display for LinkHost {
    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
       f.write_str(match self {
          Self::Named(name) => name,
@@ -35,7 +35,7 @@ impl fmt::Display for UrlHost {
    }
 }
 
-impl UrlHost {
+impl LinkHost {
    fn read(address: &str) -> Option<Self> {
       let host = before(address, |ch| ch == ':');
       if host.is_empty() || host.contains(char::is_whitespace) {
@@ -50,7 +50,7 @@ impl UrlHost {
    }
 }
 
-fn hosts_behind(scheme: &str) -> BTreeSet<UrlHost> {
+fn hosts_behind(scheme: &str) -> BTreeSet<LinkHost> {
    let address = scheme.trim_start_matches(|ch| ch == '/' || ch == '\\' || VANISHING.contains(&ch));
    let whole = before(address, |ch| matches!(ch, '/' | '?' | '#'));
    let short = before(whole, |ch| ch == '\\');
@@ -59,14 +59,14 @@ fn hosts_behind(scheme: &str) -> BTreeSet<UrlHost> {
    let mut hosts = BTreeSet::new();
    for address in [whole, short, word, &joined] {
       let after = |at: Option<usize>| at.map_or(address, |at| &address[at + 1..]);
-      hosts.extend(UrlHost::read(after(address.find('@'))));
-      hosts.extend(UrlHost::read(after(address.rfind('@'))));
+      hosts.extend(LinkHost::read(after(address.find('@'))));
+      hosts.extend(LinkHost::read(after(address.rfind('@'))));
    }
    hosts
 }
 
 #[must_use]
-pub fn url_hosts(url: &str) -> Option<BTreeSet<UrlHost>> {
+pub fn url_hosts(url: &str) -> Option<BTreeSet<LinkHost>> {
    let (scheme, rest) = url.split_once(':')?;
    let is_web = ["https", "http"]
       .iter()
@@ -81,8 +81,8 @@ pub fn url_host(url: &str) -> Option<String> {
    let hosts = url_hosts(url)?.into_iter();
    let mut names = hosts.filter_map(|host| {
       match host {
-         UrlHost::Named(name) => Some(name),
-         UrlHost::Unreadable => None,
+         LinkHost::Named(name) => Some(name),
+         LinkHost::Unreadable => None,
       }
    });
    names.next()
@@ -179,7 +179,7 @@ fn lost_its_query(url: &str, original: &str) -> bool {
 
 #[derive(Default)]
 pub struct Links {
-   found: BTreeMap<String, BTreeSet<UrlHost>>,
+   found: BTreeMap<String, BTreeSet<LinkHost>>,
 }
 
 impl Links {
@@ -252,11 +252,11 @@ impl Links {
       self.found.keys().map(String::as_str)
    }
 
-   pub(super) fn each(&self) -> impl Iterator<Item = (&str, &BTreeSet<UrlHost>)> {
+   pub(super) fn each(&self) -> impl Iterator<Item = (&str, &BTreeSet<LinkHost>)> {
       self.found.iter().map(|(url, hosts)| (url.as_str(), hosts))
    }
 
-   pub(super) fn hosts(&self) -> impl Iterator<Item = &UrlHost> {
+   pub(super) fn hosts(&self) -> impl Iterator<Item = &LinkHost> {
       self.found.values().flatten()
    }
 

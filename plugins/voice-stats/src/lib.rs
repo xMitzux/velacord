@@ -3,38 +3,26 @@ use std::{
    collections::HashMap,
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Tree,
+   app,
+   data,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-      local_offset,
-      now,
-      sleep,
-   },
-   json::{
-      Kind as JsonKind,
-      Value as Json,
-   },
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   ui::{
-      Decorator,
+   marks::{
+      self,
+      Drawing,
+      Marker,
       Piece,
-      Rendered,
-      add_profile_section,
-      toast,
    },
+   screen,
+   store,
 };
-use velacord_sdk::Event;
 
 const TICK_MS: u32 = 30_000;
 const LONGEST_GAP_MS: u64 = 120_000;
@@ -44,20 +32,20 @@ const MONTHS: [&str; 12] = [
    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "countCalls",
       title = "Count private calls",
-      description = "Also count time in DM and group calls, not only server voice channels",
-      default = true
+      about = "Also count time in DM and group calls, not only server voice channels",
+      usual = true
    )]
    count_calls: bool,
-   #[setting(
+   #[option(
       key = "shortest",
       title = "Shortest time to show (minutes)",
-      description = "Profiles only show the time once you have been together at least this long",
-      default = 1.0
+      about = "Profiles only show the time once you have been together at least this long",
+      usual = 1.0
    )]
    shortest:    f64,
 }
@@ -97,14 +85,14 @@ struct State {
    flushed_at: u64,
    dirty:      bool,
    ticking:    bool,
-   section:    Option<Decorator>,
-   hooks:      Vec<Subscription>,
+   section:    Option<Marker>,
+   hooks:      Vec<Listener>,
 }
 
 #[derive(Clone, Copy)]
 struct Cached {
-   count_calls:  bool,
-   shortest_ms:  u64,
+   count_calls: bool,
+   shortest_ms: u64,
 }
 
 thread_local! {
@@ -118,7 +106,11 @@ fn cached_from(options: &Options) -> Cached {
    } else {
       1.0
    };
-   #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped above")]
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "clamped above"
+   )]
    let shortest_ms = (minutes * 60_000.0) as u64;
    Cached {
       count_calls: options.count_calls,
@@ -135,7 +127,7 @@ fn storage_key(owner: u64) -> String {
 }
 
 fn shifted(at: u64) -> i64 {
-   let offset = local_offset(at).unwrap_or(0);
+   let offset = app::utc_offset(at).unwrap_or(0);
    i64::try_from(at)
       .unwrap_or(i64::MAX)
       .saturating_add(i64::from(offset) * 1000)
@@ -204,7 +196,7 @@ fn label(together: Together) -> String {
 fn invalidate(user: Option<u64>) {
    STATE.with_borrow(|state| {
       if let Some(section) = state.section.as_ref() {
-         section.invalidate(user);
+         section.refresh(user);
       }
    });
 }
@@ -215,13 +207,13 @@ fn load_for(owner: u64) {
    }
    flush(true);
    let mut totals = HashMap::new();
-   if let Some(saved) = storage::get(&storage_key(owner)).and_then(|text| Json::parse(&text)) {
+   if let Some(saved) = store::load::<Tree>(&storage_key(owner)) {
       for (key, entry) in saved.entries() {
          let Ok(user) = key.parse::<u64>() else {
             continue;
          };
-         let ms = entry.get("ms").and_then(|ms| ms.unsigned()).unwrap_or(0);
-         let last = entry.get("last").and_then(|last| last.unsigned()).unwrap_or(0);
+         let ms = entry.id("ms").unwrap_or(0);
+         let last = entry.id("last").unwrap_or(0);
          totals.insert(user, Together { ms, last });
       }
    }
@@ -234,7 +226,7 @@ fn load_for(owner: u64) {
       state.totals = totals;
       state.labels = labels;
       state.voices.clear();
-      state.counted_at = now();
+      state.counted_at = app::clock();
       state.dirty = false;
    });
    invalidate(None);
@@ -246,7 +238,7 @@ fn flush(force: bool) {
       if !state.dirty {
          return None;
       }
-      let at = now();
+      let at = app::clock();
       if !force && at.saturating_sub(state.flushed_at) < FLUSH_EVERY_MS {
          return None;
       }
@@ -266,18 +258,18 @@ fn flush(force: bool) {
       Some((storage_key(owner), format!("{{{body}}}")))
    });
    if let Some((key, json)) = saved
-      && let Err(err) = storage::set(&key, &json)
+      && let Err(err) = store::write(&key, &json)
    {
-      write(Level::Warn, &format!("voice time was not saved: {err:?}"));
+      app::warn(&format!("voice time was not saved: {err:?}"));
    }
 }
 
 fn account() {
-   let Some(me) = current_user() else {
+   let Some(me) = app::me() else {
       return;
    };
    let count_calls = options().count_calls;
-   let at = now();
+   let at = app::clock();
    let touched = STATE.with_borrow_mut(|state| {
       let gap = at.saturating_sub(state.counted_at).min(LONGEST_GAP_MS);
       state.counted_at = at;
@@ -326,11 +318,11 @@ fn account() {
    }
 }
 
-fn id(json: &Json, key: &str) -> Option<u64> {
-   json.get(key)?.unsigned()
+fn id(json: &Tree, key: &str) -> Option<u64> {
+   json.field(key)?.as_id()
 }
 
-fn apply(state: &Json, guild: Option<u64>) {
+fn apply(state: &Tree, guild: Option<u64>) {
    let Some(user) = id(state, "user_id") else {
       return;
    };
@@ -348,24 +340,24 @@ fn apply(state: &Json, guild: Option<u64>) {
    });
 }
 
-fn collect(json: &Json, guild: Option<u64>, found: &mut Vec<(Json, Option<u64>)>) {
-   match json.kind() {
-      JsonKind::Array => {
+fn collect(json: &Tree, guild: Option<u64>, found: &mut Vec<(Tree, Option<u64>)>) {
+   match json.sort() {
+      data::Kind::List => {
          for item in json.items() {
             collect(&item, guild, found);
          }
       },
-      JsonKind::Object => {
+      data::Kind::Object => {
          let guild = id(json, "guild_id").or(guild);
-         if json.get("user_id").is_some() {
-            if let Some(copy) = Json::parse(&json.to_text()) {
-               found.push((copy, guild));
+         if json.at("user_id").is_some() {
+            if let Some(state) = json.at("") {
+               found.push((state, guild));
             }
             return;
          }
          let inner = id(json, "id").or(guild);
          for key in ["voice_states", "guilds"] {
-            if let Some(list) = json.get(key) {
+            if let Some(list) = json.field(key) {
                collect(&list, if key == "guilds" { None } else { inner }, found);
             }
          }
@@ -374,7 +366,7 @@ fn collect(json: &Json, guild: Option<u64>, found: &mut Vec<(Json, Option<u64>)>
    }
 }
 
-fn seed(json: &Json, guild: Option<u64>) {
+fn seed(json: &Tree, guild: Option<u64>) {
    let mut found = Vec::new();
    collect(json, guild, &mut found);
    for (state, guild) in found {
@@ -386,8 +378,7 @@ struct VoiceStats;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   settings: Options,
-   grants: [gateway],
+   options: Options,
    description: "Shows on someone's profile how long you have spent in voice together",
    warning: "Saves how long you were in voice with each person, on this PC",
    version: "1.0.2",
@@ -395,16 +386,12 @@ struct VoiceStats;
    enabled: false,
 )]
 impl Plugin for VoiceStats {
-   async fn init() -> Result<(), String> {
-      let section = add_profile_section(Hook::Section.into(), "Time in voice together", 0)
+   async fn start() -> Result<(), String> {
+      let section = marks::add_section(Hook::Section, "Time in voice together", 0)
          .map_err(|_| "This Discord version has no room on profiles for plugins".to_owned())?;
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let mut hooks = vec![
-         subscribe(Hook::Voice.into(), Event::VoiceStateUpdate.name(), all)
+         events::listen(Hook::Voice, Event::VoiceStateUpdate, all)
             .map_err(|_| "This Discord version does not report voice changes".to_owned())?,
       ];
       for (hook, event) in [
@@ -415,26 +402,27 @@ impl Plugin for VoiceStats {
          (Hook::GuildCreate, Event::GuildCreate),
          (Hook::CallCreate, Event::CallCreate),
       ] {
-         match subscribe(hook.into(), event.name(), all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Info, &format!("{} is not followed: {err:?}", event.name())),
+            Err(err) => app::note(&format!("{} is not followed: {err:?}", event.name())),
          }
       }
       STATE.with_borrow_mut(|state| {
          state.section = Some(section);
          state.hooks = hooks;
-         state.counted_at = now();
-         state.flushed_at = now();
+         state.counted_at = app::clock();
+         state.flushed_at = app::clock();
       });
-      if let Some(me) = current_user() {
+      if let Some(me) = app::me() {
          load_for(me);
       }
-      defer(Hook::Tick.into(), 0);
+      app::later(Hook::Tick, 0);
       Ok(())
    }
 
-   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
-      let shortest = OPTIONS.with_borrow(|cached| cached.map_or(60_000, |cached| cached.shortest_ms));
+   fn draw(_tag: Hook, id: u64) -> Option<Drawing> {
+      let shortest =
+         OPTIONS.with_borrow(|cached| cached.map_or(60_000, |cached| cached.shortest_ms));
       let text = STATE.with_borrow(|state| {
          if state.owner == Some(id) {
             return None;
@@ -445,17 +433,17 @@ impl Plugin for VoiceStats {
          }
          state.labels.get(&id).cloned()
       })?;
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
             text,
             color: None,
-            icons: Vec::new(),
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       if !matches!(tag, Hook::Tick) {
          return;
       }
@@ -464,29 +452,29 @@ impl Plugin for VoiceStats {
       }
       let _ = options();
       loop {
-         sleep(TICK_MS).await;
+         app::sleep(TICK_MS).await;
          account();
          flush(false);
       }
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       match tag {
          Hook::Ready => {
-            if let Some(me) = current_user() {
+            if let Some(me) = app::me() {
                load_for(me);
             }
             STATE.with_borrow_mut(|state| {
                state.voices.clear();
-               state.counted_at = now();
+               state.counted_at = app::clock();
             });
             seed(&json, None);
          },
          Hook::Voice => {
             account();
             apply(&json, None);
-            if id(&json, "user_id") == current_user() && id(&json, "channel_id").is_none() {
+            if id(&json, "user_id") == app::me() && id(&json, "channel_id").is_none() {
                flush(true);
             }
          },
@@ -498,23 +486,19 @@ impl Plugin for VoiceStats {
          Hook::Passive => {
             account();
             let guild = id(&json, "guild_id");
-            for state in json
-               .get("updated_voice_states")
-               .map(|list| list.items())
-               .unwrap_or_default()
-            {
+            for state in json.list("updated_voice_states") {
                apply(&state, guild);
             }
-            for user in json
-               .get("removed_voice_states")
-               .map(|list| list.items())
-               .unwrap_or_default()
-            {
-               let Some(user) = user.unsigned() else {
+            for user in json.list("removed_voice_states") {
+               let Some(user) = user.as_id() else {
                   continue;
                };
                STATE.with_borrow_mut(|state| {
-                  if state.voices.get(&user).is_some_and(|spot| spot.guild == guild) {
+                  if state
+                     .voices
+                     .get(&user)
+                     .is_some_and(|spot| spot.guild == guild)
+                  {
                      state.voices.remove(&user);
                   }
                });
@@ -524,14 +508,14 @@ impl Plugin for VoiceStats {
       }
    }
 
-   async fn account_switched(user: u64) {
+   async fn account(user: u64) {
       account();
       load_for(user);
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       OPTIONS.set(Some(cached_from(&options)));
       invalidate(None);
-      toast("Saved");
+      screen::toast("Saved");
    }
 }

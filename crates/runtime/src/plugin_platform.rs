@@ -34,7 +34,7 @@ fn runs_on(target: &str, os: &str, arch: &str) -> bool {
 
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(untagged)]
-pub enum PluginPlatform {
+pub enum PluginSystems {
    #[default]
    #[serde(skip)]
    All,
@@ -42,7 +42,7 @@ pub enum PluginPlatform {
    AnyOf(Vec<String>),
 }
 
-impl PluginPlatform {
+impl PluginSystems {
    fn matches(&self, os: &str, arch: &str) -> bool {
       let targets = match self {
          Self::All => return true,
@@ -91,7 +91,7 @@ mod tests {
          ("Windows", [false; 4]),
          ("", [false; 4]),
       ] {
-         let found = systems.map(|(os, arch)| PluginPlatform::One(target.into()).matches(os, arch));
+         let found = systems.map(|(os, arch)| PluginSystems::One(target.into()).matches(os, arch));
          assert_eq!(found, runs, "{target}");
       }
    }
@@ -100,12 +100,12 @@ mod tests {
    fn a_plugin_without_targets_runs_everywhere() {
       let of = |targets: &[&str]| {
          let targets = targets.iter().map(|target| (*target).to_owned());
-         PluginPlatform::AnyOf(targets.collect())
+         PluginSystems::AnyOf(targets.collect())
       };
       let named = of(&["android", "linux-x86_64"]);
       assert!(named.matches("android", "aarch64") && named.matches("linux", "x86_64"));
       assert!(!named.matches("linux", "aarch64") && !named.unrestricted());
-      let everywhere = PluginPlatform::default();
+      let everywhere = PluginSystems::default();
       assert!(everywhere.supported() && everywhere.unrestricted());
       assert!(!of(&[]).supported());
    }

@@ -1,20 +1,13 @@
 use std::collections::BTreeMap;
 
-use crate::{
-   ToJson,
-   velacord::plugin::{
-      host::current_user,
-      json::Value,
-      log::{
-         Level,
-         write,
-      },
-      storage,
-      stores::{
-         Cell,
-         sql,
-      },
+use velacord_sdk::{
+   Tree,
+   app,
+   past::{
+      self,
+      Cell,
    },
+   store,
 };
 
 const CDN: &str = "https://cdn.discordapp.com";
@@ -105,11 +98,17 @@ pub struct Saved {
 }
 
 fn filled(text: Option<String>) -> Option<String> {
-   text.map(|text| text.trim().to_owned())
+   text
+      .map(|text| text.trim().to_owned())
       .filter(|text| !text.is_empty())
 }
 
-pub fn person(id: u64, display: Option<String>, username: Option<String>, avatar: Option<String>) -> Entry {
+pub fn person(
+   id: u64,
+   display: Option<String>,
+   username: Option<String>,
+   avatar: Option<String>,
+) -> Entry {
    let name = match (filled(display), filled(username)) {
       (Some(display), Some(username)) => format!("{display} (@{username})"),
       (Some(name), None) | (None, Some(name)) => name,
@@ -144,23 +143,25 @@ pub fn group(id: u64, name: Option<String>, icon: Option<String>, people: Option
 fn text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Integer(number) => Some(number.to_string()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Null | Cell::Real(_) => None,
+      Cell::Whole(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Nothing | Cell::Number(_) => None,
    }
 }
 
 async fn rows(query: &str) -> Option<Vec<Vec<Option<String>>>> {
-   match sql(query.to_owned(), Vec::new()).await {
-      Ok(found) => Some(
-         found
-            .rows
-            .iter()
-            .map(|row| row.iter().map(|cell| text(Some(cell))).collect())
-            .collect(),
-      ),
+   match past::ask(query.to_owned(), Vec::new()).await {
+      Ok(found) => {
+         Some(
+            found
+               .rows
+               .iter()
+               .map(|row| row.iter().map(|cell| text(Some(cell))).collect())
+               .collect(),
+         )
+      },
       Err(err) => {
-         write(Level::Info, &format!("Discord's lists can't be read yet: {err}"));
+         app::note(&format!("Discord's lists can't be read yet: {err}"));
          None
       },
    }
@@ -168,9 +169,7 @@ async fn rows(query: &str) -> Option<Vec<Vec<Option<String>>>> {
 
 async fn owner() -> Option<u64> {
    let me = rows("SELECT CAST(v AS TEXT) FROM meta WHERE k = 'me'").await?;
-   Value::parse(me.first()?.first()?.as_deref()?)?
-      .get("id")?
-      .unsigned()
+   Tree::parse(me.first()?.first()?.as_deref()?)?.id("id")
 }
 
 impl Lists {
@@ -230,7 +229,7 @@ impl Lists {
          let before = owner().await?;
          let lists = Self::read_once().await?;
          if owner().await == Some(before) {
-            return (current_user() == Some(before)).then_some((before, lists));
+            return (app::me() == Some(before)).then_some((before, lists));
          }
       }
       None
@@ -251,31 +250,28 @@ impl Lists {
          servers: names(Kind::Server),
          groups: names(Kind::Group),
       };
-      if let Err(err) = storage::set(&format!("{SNAPSHOT}{me}"), &snapshot.to_json()) {
-         write(
-            Level::Warn,
-            &format!("your lists can't be saved: {}", err.name()),
-         );
+      if let Err(err) = store::save(&format!("{SNAPSHOT}{me}"), &snapshot) {
+         app::warn(&format!("your lists can't be saved: {}", err.name()));
       }
    }
 }
 
 impl Saved {
    pub fn load(me: u64) -> Option<Self> {
-      let saved = Value::parse(&storage::get(&format!("{SNAPSHOT}{me}"))?)?;
-      let owner = saved.get("owner").and_then(|owner| owner.unsigned());
+      let saved = Tree::parse(&store::read(&format!("{SNAPSHOT}{me}"))?)?;
+      let owner = saved.id("owner");
       if owner.is_some_and(|owner| owner != me) {
          return None;
       }
       let entries = |key: &str| {
          saved
-            .get(key)
+            .field(key)
             .map(|list| list.entries())
             .unwrap_or_default()
             .into_iter()
             .filter_map(|(id, name)| {
                let entry = Entry {
-                  name:    name.text()?,
+                  name:    name.as_text()?,
                   picture: None,
                };
                Some((id.parse().ok()?, entry))
@@ -283,7 +279,7 @@ impl Saved {
             .collect::<Entries>()
       };
       Some(Self {
-         at:    saved.get("at")?.unsigned()?,
+         at:    saved.id("at")?,
          lists: Lists {
             friends:  entries("friends"),
             requests: Entries::new(),

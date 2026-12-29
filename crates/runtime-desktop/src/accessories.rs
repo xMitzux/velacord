@@ -14,7 +14,7 @@ use crate::{
    gpui,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    modal,
    soon::Soon,
@@ -49,7 +49,7 @@ pub use self::{
    },
 };
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    if !gpui::supports_accessories() {
       log::warn!("desktop accessories: GPUI text/push primitives unavailable, skipping");
       return;

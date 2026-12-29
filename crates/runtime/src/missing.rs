@@ -4,19 +4,99 @@ use std::{
    time::Duration,
 };
 
-use crate::ChoiceSpec;
+use crate::RowLook;
 
 const DECLINED: &str = "missing-plugins-declined.json";
 
 const SETTLE: Duration = Duration::from_secs(20);
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+const LONGEST_UPDATE: u32 = 180;
 
 pub fn offer() {
    std::thread::spawn(|| {
       std::thread::sleep(SETTLE);
-      if let Err(err) = ask() {
-         log::info!("missing plugins: {err}");
+      for _ in 0..LONGEST_UPDATE {
+         if !crate::update::busy() {
+            break;
+         }
+         std::thread::sleep(LOOK_AGAIN);
+      }
+      for look in [ask_for_outdated, ask] {
+         if let Err(err) = look() {
+            log::info!("missing plugins: {err}");
+         }
       }
    });
+}
+
+fn ask_for_outdated() -> Result<(), String> {
+   let mut outdated = crate::outdated();
+   outdated.retain(|_, wanted| *wanted);
+   if outdated.is_empty() || crate::update::test_build() {
+      return Ok(());
+   }
+   let update = crate::update::check_blocking().inspect_err(|_| {
+      crate::toast(
+         "Your plugins need their new version, but the update server can't be reached. Check your \
+          connection.",
+      );
+   })?;
+   let newer = update.map(|update| update.plugins).unwrap_or_default();
+   let site = crate::update::Site::fetch()?;
+   let (ready, unknown) = sort_out(outdated.into_keys(), &newer, |name| site.lists(name));
+   let platform = crate::platform().ok_or("no platform")?;
+   if !ready.is_empty() {
+      log::info!("outdated plugins: {} have a new version", ready.join(", "));
+      let message = format!(
+         "Velacord has a new plugin system, and these plugins need their new version for it: \
+          {}.\n\nYour settings and saved data are still there.",
+         in_words(&ready)
+      );
+      let answers = [
+         RowLook::new("Get them now", false),
+         RowLook::new("Later", false),
+      ];
+      let picked = platform
+         .choose(
+            Some("Your plugins need an update"),
+            Some(&message),
+            &answers,
+         )
+         .map_err(|err| format!("couldn't ask: {err:?}"))?;
+      if picked == Some(0) {
+         crate::update::apply();
+      }
+   }
+   if !unknown.is_empty() && crate::first_time("outdated-plugins", &unknown.join("\n")) {
+      log::info!(
+         "outdated plugins: {} have no new version",
+         unknown.join(", ")
+      );
+      let message = format!(
+         "These plugins were made for an older Velacord and can't run anymore: {}.\n\nOnly the \
+          person who made them can build a new version. Your settings are still there.",
+         in_words(&unknown)
+      );
+      let answers = [RowLook::new("OK", false)];
+      platform
+         .choose(Some("Some plugins are too old"), Some(&message), &answers)
+         .map_err(|err| format!("couldn't tell: {err:?}"))?;
+   }
+   Ok(())
+}
+
+fn sort_out(
+   outdated: impl Iterator<Item = String>,
+   newer: &[String],
+   listed: impl Fn(&str) -> bool,
+) -> (Vec<String>, Vec<String>) {
+   let known = outdated.filter(|name| newer.contains(name) || !listed(name));
+   known.partition(|name| newer.contains(name))
+}
+
+fn in_words(names: &[String]) -> String {
+   let names = names.iter().map(|name| crate::display::display_name(name));
+   names.collect::<Vec<_>>().join(", ")
 }
 
 fn ask() -> Result<(), String> {
@@ -24,6 +104,7 @@ fn ask() -> Result<(), String> {
    let loaded: BTreeSet<String> = crate::plugins()
       .into_iter()
       .map(|plugin| plugin.name)
+      .chain(crate::outdated().into_keys())
       .collect();
    let declined = names(&state.home.join(DECLINED), None);
    let candidates = names(&state.choices_path(), Some("enabled"));
@@ -44,11 +125,7 @@ fn ask() -> Result<(), String> {
       missing.join(", ")
    );
    let platform = crate::platform().ok_or("no platform")?;
-   let shown = missing
-      .iter()
-      .map(|name| crate::display::display_name(name))
-      .collect::<Vec<_>>()
-      .join(", ");
+   let shown = in_words(&missing);
    let picked = platform
       .choose(
          Some("Some of your plugins didn't load"),
@@ -58,8 +135,8 @@ fn ask() -> Result<(), String> {
              there."
          )),
          &[
-            ChoiceSpec::new("Install them again", false),
-            ChoiceSpec::new("Leave them out", false),
+            RowLook::new("Install them again", false),
+            RowLook::new("Leave them out", false),
          ],
       )
       .map_err(|err| format!("couldn't ask: {err:?}"))?;
@@ -143,6 +220,15 @@ mod tests {
       let loaded = BTreeSet::from(["calc".to_owned()]);
       let declined = ["spotify".to_owned()];
       assert_eq!(gone(&candidates, &loaded, &declined), ["notes"]);
+   }
+
+   #[test]
+   fn a_plugin_nobody_offers_is_told_apart_from_one_with_a_new_version() {
+      let outdated = ["calc", "mine", "notes"].map(str::to_owned);
+      let newer = ["calc".to_owned(), "spotify".to_owned()];
+      let (ready, unknown) = sort_out(outdated.into_iter(), &newer, |name| name != "mine");
+      assert_eq!(ready, ["calc"]);
+      assert_eq!(unknown, ["mine"]);
    }
 
    #[test]

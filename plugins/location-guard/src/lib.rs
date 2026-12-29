@@ -1,24 +1,13 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::messages_handler::Verdict;
-use velacord::plugin::{
-   host::{
-      defer,
-      now,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
-   messages::{
-      SendHook,
-      hook_send,
-   },
-   types::Place,
-   ui::{
-      insert_composer,
-      toast,
+use velacord_sdk::{
+   Spot,
+   Verdict,
+   app,
+   screen,
+   typing::{
+      self,
+      Moment,
    },
 };
 
@@ -26,34 +15,34 @@ const CONFIRM_MS: u64 = 60_000;
 const RESTORE: u32 = 1;
 const RESTORE_DELAY_MS: u32 = 300;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "coordinates",
       title = "GPS coordinates",
-      description = "Hold back messages with a pair of map coordinates, like 52.52003, 13.40495",
-      default = true
+      about = "Hold back messages with a pair of map coordinates, like 52.52003, 13.40495",
+      usual = true
    )]
    coordinates: bool,
-   #[setting(
+   #[option(
       key = "maps",
       title = "Map links",
-      description = "Hold back links to a place on Google Maps, Apple Maps, OpenStreetMap, Bing Maps or Waze",
-      default = true
+      about = "Hold back links to a place on Google Maps, Apple Maps, OpenStreetMap, Bing Maps or Waze",
+      usual = true
    )]
    maps:        bool,
-   #[setting(
+   #[option(
       key = "words",
       title = "what3words addresses",
-      description = "Hold back three word addresses like ///filled.count.soap, which point to a spot of 3 by 3 meters",
-      default = true
+      about = "Hold back three word addresses like ///filled.count.soap, which point to a spot of 3 by 3 meters",
+      usual = true
    )]
    words:       bool,
-   #[setting(
+   #[option(
       key = "dms",
       title = "Also in DMs",
-      description = "Check messages in direct messages and group chats too, not only in servers",
-      default = false
+      about = "Check messages in direct messages and group chats too, not only in servers",
+      usual = false
    )]
    dms:         bool,
 }
@@ -82,7 +71,7 @@ struct Held {
 }
 
 thread_local! {
-   static HOOK: RefCell<Option<SendHook>> = const { RefCell::new(None) };
+   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
    static RESTORING: RefCell<Option<String>> = const { RefCell::new(None) };
 }
@@ -105,7 +94,10 @@ fn number_at(text: &[u8], start: usize) -> Option<(f64, usize, usize)> {
       at += 1;
    }
    let decimals = at - fraction;
-   let value = std::str::from_utf8(&text[start..at]).ok()?.parse::<f64>().ok()?;
+   let value = std::str::from_utf8(&text[start..at])
+      .ok()?
+      .parse::<f64>()
+      .ok()?;
    Some((value, decimals, at))
 }
 
@@ -114,7 +106,10 @@ fn has_coordinates(text: &str) -> bool {
    let mut at = 0;
    while at < bytes.len() {
       let starts = (bytes[at].is_ascii_digit() || bytes[at] == b'-')
-         && (at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'.' || bytes[at - 1] == b'/'));
+         && (at == 0
+            || !(bytes[at - 1].is_ascii_alphanumeric()
+               || bytes[at - 1] == b'.'
+               || bytes[at - 1] == b'/'));
       if starts && let Some((lat, lat_decimals, after)) = number_at(bytes, at) {
          let mut next = after;
          while next < bytes.len() && bytes[next] == b' ' {
@@ -126,7 +121,8 @@ fn has_coordinates(text: &str) -> bool {
                next += 1;
             }
             if let Some((lng, lng_decimals, end)) = number_at(bytes, next) {
-               let clean_end = end >= bytes.len() || !(bytes[end].is_ascii_digit() || bytes[end] == b'.');
+               let clean_end =
+                  end >= bytes.len() || !(bytes[end].is_ascii_digit() || bytes[end] == b'.');
                if lat_decimals >= 4
                   && lng_decimals >= 4
                   && clean_end
@@ -148,13 +144,18 @@ fn has_coordinates(text: &str) -> bool {
 
 fn has_map_link(lower: &str) -> bool {
    let pinned = |marker: &str| lower.contains(marker);
-   let google = (lower.contains("google.") && lower.contains("/maps") && (pinned("/@") || pinned("/place/") || pinned("?q=") || pinned("&q=") || pinned("ll=")))
+   let google = (lower.contains("google.")
+      && lower.contains("/maps")
+      && (pinned("/@") || pinned("/place/") || pinned("?q=") || pinned("&q=") || pinned("ll=")))
       || lower.contains("maps.app.goo.gl/")
       || lower.contains("goo.gl/maps/")
       || lower.contains("maps.google.");
-   let apple = lower.contains("maps.apple.com/") && (pinned("ll=") || pinned("q=") || pinned("address=") || pinned("/place"));
+   let apple = lower.contains("maps.apple.com/")
+      && (pinned("ll=") || pinned("q=") || pinned("address=") || pinned("/place"));
    let osm = (lower.contains("openstreetmap.org/") || lower.contains("osm.org/"))
-      && ["mlat=", "#map=", "/node/", "/way/"].into_iter().any(pinned);
+      && ["mlat=", "#map=", "/node/", "/way/"]
+         .into_iter()
+         .any(pinned);
    let others = lower.contains("bing.com/maps") && (pinned("cp=") || pinned("where1="))
       || lower.contains("waze.com/ul") && pinned("ll=")
       || lower.contains("here.com/") && pinned("map=")
@@ -169,10 +170,16 @@ fn has_three_words(text: &str) -> bool {
    }
    lower.match_indices("///").any(|(at, _)| {
       let rest = &lower[at + 3..];
-      let token = rest.split(|letter: char| letter.is_whitespace() || letter == ',' || letter == ')').next().unwrap_or_default();
+      let token = rest
+         .split(|letter: char| letter.is_whitespace() || letter == ',' || letter == ')')
+         .next()
+         .unwrap_or_default();
       let token = token.trim_end_matches(['.', '!', '?']);
       let parts = token.split('.').collect::<Vec<_>>();
-      parts.len() == 3 && parts.iter().all(|part| part.chars().count() >= 2 && part.chars().all(char::is_alphabetic))
+      parts.len() == 3
+         && parts
+            .iter()
+            .all(|part| part.chars().count() >= 2 && part.chars().all(char::is_alphabetic))
    })
 }
 
@@ -202,9 +209,11 @@ fn listing(found: &[Found]) -> String {
 
 fn confirmed(text: &str, channel: Option<u64>) -> bool {
    HELD.with_borrow_mut(|held| {
-      let again = held
-         .as_ref()
-         .is_some_and(|held| held.text == text && held.channel == channel && now().saturating_sub(held.at) < CONFIRM_MS);
+      let again = held.as_ref().is_some_and(|held| {
+         held.text == text
+            && held.channel == channel
+            && app::clock().saturating_sub(held.at) < CONFIRM_MS
+      });
       if again {
          *held = None;
       }
@@ -215,20 +224,19 @@ fn confirmed(text: &str, channel: Option<u64>) -> bool {
 struct LocationGuard;
 
 #[velacord_sdk::plugin(
-   grants: [messages],
-   settings: Options,
+   options: Options,
    description: "Holds back a message for a second look when it gives away an exact place, like GPS coordinates, a map pin link or a what3words address",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for LocationGuard {
-   async fn init() -> Result<(), String> {
-      HOOK.set(Some(hook_send(0)));
+   async fn start() -> Result<(), String> {
+      HOOK.set(Some(typing::follow(0u32, Moment::Send)?));
       Ok(())
    }
 
-   fn send(_tag: u32, text: String, place: Place) -> Verdict {
+   fn before_send(_tag: u32, text: String, place: Spot) -> Verdict {
       let options = Options::load();
       if place.guild.is_none() && !options.dms {
          return Verdict::Keep;
@@ -241,30 +249,33 @@ impl Plugin for LocationGuard {
          return Verdict::Keep;
       }
       HELD.set(Some(Held {
-         text: text.clone(),
+         text:    text.clone(),
          channel: place.channel,
-         at: now(),
+         at:      app::clock(),
       }));
       RESTORING.set(Some(text));
-      defer(RESTORE, 0);
-      toast(&format!(
+      app::later(RESTORE, 0);
+      screen::toast(&format!(
          "Not sent yet: this shows {}. Press Enter again to send it anyway",
          listing(&found)
       ));
       Verdict::Drop
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag != RESTORE {
          return;
       }
-      sleep(RESTORE_DELAY_MS).await;
+      app::sleep(RESTORE_DELAY_MS).await;
       let Some(text) = RESTORING.take() else {
          return;
       };
-      if let Err(err) = insert_composer(&text) {
-         write(Level::Warn, &format!("location-guard: putting the text back: {}", err.name()));
-         toast("Your message was held back. Type it again to send it anyway");
+      if let Err(err) = screen::write(&text) {
+         app::warn(&format!(
+            "location-guard: putting the text back: {}",
+            err.name()
+         ));
+         screen::toast("Your message was held back. Type it again to send it anyway");
       }
    }
 }

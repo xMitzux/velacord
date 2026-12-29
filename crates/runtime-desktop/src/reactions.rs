@@ -10,14 +10,14 @@ use phoenix_sigs::{
 
 use crate::located::{
    self,
-   LazyIndex,
+   LazyMap,
 };
 
 pub const MOST: u8 = 20;
 
 static SHOWN: OnceLock<usize> = OnceLock::new();
 
-pub fn install(ix: &LazyIndex<'_>) {
+pub fn install(ix: &LazyMap<'_>) {
    match located::get("reactions::quick_reaction_take", || {
       reactions::quick_reaction_take(ix)
    }) {

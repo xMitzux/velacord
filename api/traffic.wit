@@ -1,0 +1,208 @@
+package velacord:api@1.0.0;
+
+interface events {
+   use base.{id, trouble};
+
+   record only {
+      author: option<id>,
+      channel: option<id>,
+      guild: option<id>,
+   }
+
+   resource listener;
+
+   listen: func(tag: u32, event: string, only: only) -> result<listener, trouble>;
+}
+
+interface on-event {
+   use data.{tree};
+
+   heard: async func(tag: u32, event: string, data: tree);
+}
+
+interface events-edit {
+   use base.{trouble};
+   use events.{listener, only};
+
+   listen-first: func(tag: u32, event: string, only: only) -> result<listener, trouble>;
+   feed: func(event: string, json: string) -> result<_, trouble>;
+}
+
+interface on-event-first {
+   use data.{tree};
+
+   passes: func(tag: u32, event: string, data: tree) -> bool;
+}
+
+interface rest {
+   use base.{id, trouble};
+   use data.{packed, tree};
+
+   enum method { get, post, put, patch, delete }
+
+   variant target {
+      named(string),
+      path(string),
+      around(tuple<string, string>),
+   }
+
+   record route {
+      target: target,
+      method: option<method>,
+   }
+
+   record request {
+      method: method,
+      path: string,
+      query: list<tuple<string, string>>,
+      endpoint: option<string>,
+      guild: option<id>,
+      channel: option<id>,
+      message: option<id>,
+      user: option<id>,
+   }
+
+   resource body {
+      text: func() -> string;
+      tree: func() -> option<tree>;
+      pull: func(shape: string) -> option<packed>;
+   }
+
+   record answer {
+      status: u16,
+      body: body,
+   }
+
+   record saved-gif {
+      url: string,
+      src: string,
+      width: u32,
+      height: u32,
+   }
+
+   resource watch;
+
+   get: async func(path: string) -> result<answer, trouble>;
+   saved-gifs: async func() -> result<list<saved-gif>, trouble>;
+   follow: func(tag: u32, route: route) -> watch;
+}
+
+interface on-answer {
+   use data.{tree};
+   use rest.{request};
+
+   answered: async func(tag: u32, request: request, status: u16, body: tree);
+}
+
+interface rest-edit {
+   use base.{id, trouble};
+   use rest.{answer, method, route, watch};
+
+   record parcel {
+      path: string,
+      fields: list<tuple<string, string>>,
+      file: tuple<string, list<u8>>,
+      file-field: string,
+      file-kind: string,
+   }
+
+   send: async func(method: method, path: string, json: option<string>) -> result<answer, trouble>;
+   upload: async func(parcel: parcel) -> result<answer, trouble>;
+   call: async func(name: string, input: string) -> result<string, string>;
+   authorize: async func(app: id, back-to: string, scopes: list<string>) -> result<string, string>;
+   hold-requests: func(tag: u32, route: route) -> watch;
+   hold-answers: func(tag: u32, route: route) -> watch;
+   answer-instead: func(status: u16, body: string);
+}
+
+interface on-request {
+   use base.{verdict};
+   use data.{tree};
+   use rest.{request};
+
+   asked: func(tag: u32, request: request, body: tree) -> verdict;
+}
+
+interface on-held-answer {
+   use data.{tree};
+   use rest.{request};
+
+   held: async func(tag: u32, request: request, status: u16, body: tree) -> option<tuple<u16, string>>;
+}
+
+interface typing {
+   use base.{id, trouble};
+
+   enum moment { send, key, paste, emoji, sticker }
+
+   record stroke {
+      key: string,
+      text: option<string>,
+      ctrl: bool,
+      alt: bool,
+      shift: bool,
+   }
+
+   variant input {
+      send(string),
+      key(stroke),
+      paste(string),
+      emoji(id),
+      sticker(id),
+   }
+
+   resource watch;
+
+   follow: func(tag: u32, moment: moment) -> result<watch, trouble>;
+}
+
+interface on-typing {
+   use base.{spot, verdict};
+   use typing.{input};
+
+   before: func(tag: u32, input: input, spot: spot) -> verdict;
+}
+
+interface wire {
+   use base.{trouble};
+
+   enum state { presence, voice }
+
+   resource watch;
+
+   follow: func(tag: u32, op: u32) -> result<watch, trouble>;
+   repeat: func(state: state) -> result<_, trouble>;
+}
+
+interface on-wire {
+   use base.{verdict};
+
+   leaving: func(tag: u32, op: u32, json: string) -> verdict;
+}
+
+interface web {
+   enum method { get, head, post, put, patch, delete }
+
+   variant web-trouble {
+      bad-url,
+      too-slow,
+      too-big,
+      broken(string),
+   }
+
+   record request {
+      url: string,
+      method: method,
+      body: option<list<u8>>,
+      headers: list<tuple<string, string>>,
+   }
+
+   record answer {
+      status: u16,
+      body: list<u8>,
+      headers: list<tuple<string, string>>,
+   }
+
+   needed: func();
+   fetch: async func(request: request) -> result<answer, web-trouble>;
+}

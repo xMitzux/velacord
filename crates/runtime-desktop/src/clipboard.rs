@@ -45,7 +45,7 @@ pub enum Read {
    Unavailable,
 }
 
-pub fn install(ix: &crate::located::LazyIndex<'_>) {
+pub fn install(ix: &crate::located::LazyMap<'_>) {
    let found = match crate::located::LINUX_CLIPBOARD.get(ix) {
       Ok(found) => found,
       Err(err) => {
@@ -104,8 +104,7 @@ unsafe fn text_of(item: &Item, stride: usize) -> Option<String> {
    let mut text = String::new();
    for index in 0..len {
       let entry = ptr::with_exposed_provenance::<usize>(entries + index * stride);
-      let (room, bytes, size) =
-         unsafe { (entry.read(), entry.add(1).read(), entry.add(2).read()) };
+      let (room, bytes, size) = unsafe { (entry.read(), entry.add(1).read(), entry.add(2).read()) };
       if room > isize::MAX.cast_unsigned() || size > room {
          return None;
       }
@@ -140,7 +139,11 @@ pub unsafe fn read(app: *mut c_void) -> Read {
       if room != 0
          && let (_, Some(dealloc)) = crate::discord::host_allocator()
       {
-         dealloc(ptr::with_exposed_provenance_mut(entries), room * stride, WORD);
+         dealloc(
+            ptr::with_exposed_provenance_mut(entries),
+            room * stride,
+            WORD,
+         );
       }
    }
    text.map_or(Read::Other, Read::Text)

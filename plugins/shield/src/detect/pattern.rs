@@ -20,7 +20,10 @@ impl Pattern {
    }
 
    pub fn test(&self, text: &str) -> bool {
-      self.0.as_ref().is_some_and(|regex| regex.find(text).is_some())
+      self
+         .0
+         .as_ref()
+         .is_some_and(|regex| regex.find(text).is_some())
    }
 
    pub fn first<'text>(&self, text: &'text str, group: usize) -> Option<&'text str> {

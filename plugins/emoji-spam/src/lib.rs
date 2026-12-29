@@ -2,48 +2,44 @@ mod emojis;
 
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   discord_write::{
-      Write,
-      WriteMethod,
-      send,
-   },
-   entities::Message,
-   host::sleep,
-   log::{
-      Level,
-      write,
-   },
-   types::Icon,
-   ui::{
-      Action,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Trouble,
+   app,
+   menus::{
+      self,
       Choice,
-      MessageAction,
-      UiError,
-      add_message_action,
-      toast,
+      Entry,
+      Menu,
+      Row,
    },
+   rest::{
+      self,
+      Method,
+   },
+   screen,
 };
 
 const REACT: u32 = 1;
 const PAUSE_MS: u32 = 400;
 const MOST_REACTIONS: usize = 20;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "series",
       title = "Series",
-      description = "One row per line: a name, a colon, then the emojis. Start the line with ! to send them as super reactions",
-      default = "Fire: 🔥💀😭\nHype: 🔥💯🚀🙌\nSad: 😭💔🥀\nClown: 🤡🎪🎈",
-      multiline
+      about = "One row per line: a name, a colon, then the emojis. Start the line with ! to send them as super reactions",
+      usual = "Fire: 🔥💀😭\nHype: 🔥💯🚀🙌\nSad: 😭💔🥀\nClown: 🤡🎪🎈",
+      lines
    )]
    series: String,
-   #[setting(
+   #[option(
       key = "words",
       title = "Words to spell",
-      description = "Short words with commas between them. They are written in letter emojis",
-      default = "W, L, OK, YES, NO"
+      about = "Short words with commas between them. They are written in letter emojis",
+      usual = "W, L, OK, YES, NO"
    )]
    words:  String,
 }
@@ -58,7 +54,9 @@ struct Series {
 impl Series {
    fn read(line: &str) -> Option<Self> {
       let line = line.trim();
-      let (burst, line) = line.strip_prefix('!').map_or((false, line), |rest| (true, rest));
+      let (burst, line) = line
+         .strip_prefix('!')
+         .map_or((false, line), |rest| (true, rest));
       let (name, typed) = line.split_once(':')?;
       let mut emojis = emojis::split(typed);
       emojis.truncate(MOST_REACTIONS);
@@ -86,7 +84,7 @@ impl Series {
 #[derive(Default)]
 struct State {
    series: Vec<Series>,
-   row:    Option<Action>,
+   row:    Option<Entry>,
 }
 
 thread_local! {
@@ -96,12 +94,12 @@ thread_local! {
 fn choice(label: &str, icon: Option<&str>) -> Choice {
    Choice {
       label:  label.to_owned(),
-      icon:   icon.map(|name| Icon::Mana(name.to_owned())),
+      icon:   icon.map(|name| Icon::Named(name.to_owned())),
       danger: false,
    }
 }
 
-fn offer(options: &Options) -> Result<(), UiError> {
+fn offer(options: &Options) -> Result<(), Trouble> {
    let series = options
       .series
       .lines()
@@ -112,11 +110,14 @@ fn offer(options: &Options) -> Result<(), UiError> {
    let row = if series.is_empty() {
       None
    } else {
-      Some(add_message_action(REACT, &MessageAction {
-         row:         choice("Add Reaction Series", Some("ReactionPlus")),
-         priority:    0,
-         conditional: false,
-         children:    series.iter().map(|series| choice(&series.label, None)).collect(),
+      Some(menus::add(REACT, Menu::Message, &Row {
+         face:       choice("Add Reaction Series", Some("ReactionPlus")),
+         order:      0,
+         asks_first: false,
+         children:   series
+            .iter()
+            .map(|series| choice(&series.label, None))
+            .collect(),
       })?)
    };
    STATE.with_borrow_mut(|state| {
@@ -140,16 +141,23 @@ fn escaped(emoji: &str) -> String {
 
 async fn react(channel: u64, message: u64, emoji: &str, burst: bool) -> Result<(), String> {
    let kind = if burst { "?type=1" } else { "" };
-   let request = Write {
-      method: WriteMethod::Put,
-      path:   format!("/channels/{channel}/messages/{message}/reactions/{}/@me{kind}", escaped(emoji)),
-      body:   None,
-   };
-   match send(request).await {
+   match rest::send(
+      Method::Put,
+      format!(
+         "/channels/{channel}/messages/{message}/reactions/{}/@me{kind}",
+         escaped(emoji)
+      ),
+      None,
+   )
+   .await
+   {
       Ok(response) if (200..300).contains(&response.status) => Ok(()),
       Ok(response) => Err(format!("HTTP {}", response.status)),
       Err(err) => {
-         write(Level::Warn, &format!("emoji-spam: Discord was not reached: {}", err.name()));
+         app::warn(&format!(
+            "emoji-spam: Discord was not reached: {}",
+            err.name()
+         ));
          Err("Discord could not be reached".to_owned())
       },
    }
@@ -158,10 +166,14 @@ async fn react(channel: u64, message: u64, emoji: &str, burst: bool) -> Result<(
 async fn react_with_all(channel: u64, message: u64, series: &Series) {
    for (index, emoji) in series.emojis.iter().enumerate() {
       if index > 0 {
-         sleep(PAUSE_MS).await;
+         app::sleep(PAUSE_MS).await;
       }
       if let Err(reason) = react(channel, message, emoji, series.burst).await {
-         toast(&format!("Stopped at {} of {}: {reason}", index + 1, series.emojis.len()));
+         screen::toast(&format!(
+            "Stopped at {} of {}: {reason}",
+            index + 1,
+            series.emojis.len()
+         ));
          return;
       }
    }
@@ -170,35 +182,37 @@ async fn react_with_all(channel: u64, message: u64, series: &Series) {
 struct EmojiSpam;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [discord_write],
+   options: Options,
    description: "Adds a whole row of reactions to a message with one click, or writes a short word with letter emojis",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for EmojiSpam {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       offer(&Options::load())?;
       Ok(())
    }
 
-   async fn message_action(_tag: u32, child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, child: Option<u32>, message: &Message) {
       let picked = child.and_then(|index| usize::try_from(index).ok());
       let series = STATE.with_borrow(|state| state.series.get(picked?).cloned());
       let Some(series) = series else {
-         toast("Pick a row from the list");
+         screen::toast("Pick a row from the list");
          return;
       };
-      match (message.channel(), message.id()) {
+      match (message.channel(), message.id("id")) {
          (Some(channel), Some(id)) => react_with_all(channel, id, &series).await,
-         _ => toast("Reactions can't be added to this message"),
+         _ => screen::toast("Reactions can't be added to this message"),
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       if let Err(err) = offer(&options) {
-         write(Level::Warn, &format!("emoji-spam: the new rows are not in the menu: {}", err.name()));
+         app::warn(&format!(
+            "emoji-spam: the new rows are not in the menu: {}",
+            err.name()
+         ));
       }
    }
 }

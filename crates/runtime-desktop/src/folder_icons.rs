@@ -30,14 +30,14 @@ use crate::{
    },
    gpui::{
       self,
-      RawAnyElement,
       RawDiv,
+      RawElement,
       W_FULL,
       gpui_px,
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    server_list,
    shape::{
@@ -68,12 +68,12 @@ type Grid = unsafe extern "C" fn(
    *const u8,
    usize,
    *mut c_void,
-) -> RawAnyElement;
+) -> RawElement;
 
 static GRID: Original<Grid> = Original::new();
 static FOUND: OnceLock<(FolderGrid, ElementId)> = OnceLock::new();
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = located::FOLDER_GRID.get(ix).and_then(|grid| {
       let id = grid.check(Isa::HOST, || {
          let fade = located::SCALE_FADE.get(ix)?;
@@ -173,7 +173,7 @@ fn picture_of(id: *const u8) -> Option<Arc<str>> {
 
 struct Cover {
    whole:   RawDiv,
-   picture: RawAnyElement,
+   picture: RawElement,
 }
 
 impl Cover {
@@ -196,7 +196,7 @@ impl Cover {
       })
    }
 
-   fn over(mut self, mut folder: RawAnyElement) -> RawAnyElement {
+   fn over(mut self, mut folder: RawElement) -> RawElement {
       if !gpui::push_any(&mut self.whole, &mut folder) {
          return folder;
       }
@@ -215,9 +215,9 @@ unsafe extern "C" fn on_grid(
    a6: usize,
    a7: usize,
    name: *const u8,
-   name_len: usize,
+   name_span: usize,
    app: *mut c_void,
-) -> RawAnyElement {
+) -> RawElement {
    let cover = guarded(|| {
       let url = picture_of(id)?;
       gpui::with_app(app, || Cover::new(&url, slide))
@@ -226,7 +226,7 @@ unsafe extern "C" fn on_grid(
    let count = if cover.is_some() { 0 } else { count };
    let folder = unsafe {
       GRID.function()(
-         id, color, servers, count, badge, slide, a6, a7, name, name_len, app,
+         id, color, servers, count, badge, slide, a6, a7, name, name_span, app,
       )
    };
    match cover {
@@ -303,17 +303,17 @@ mod tests {
          _: usize,
          _: usize,
          _: *const u8,
-         name_len: usize,
+         name_span: usize,
          app: *mut c_void,
-      ) -> RawAnyElement {
-         assert_eq!((count, name_len, app.addr()), (3, 4, PASSED));
+      ) -> RawElement {
+         assert_eq!((count, name_span, app.addr()), (3, 4, PASSED));
          assert!((slide - 2.5).abs() < f32::EPSILON);
-         RawAnyElement([9; ANY_ELEMENT])
+         RawElement([9; ANY_ELEMENT])
       }
 
       #[repr(C)]
       struct Caller {
-         drawn: MaybeUninit<RawAnyElement>,
+         drawn: MaybeUninit<RawElement>,
          kept:  [u8; 512],
       }
 

@@ -15,8 +15,8 @@ use phoenix_sigs::locate::{
    rows::{
       self,
       DmRow,
-      MemberName,
-      MemberRow,
+      NameSpot,
+      PersonRow,
       Recipient,
    },
 };
@@ -32,7 +32,7 @@ use crate::{
    host::word_at,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    redraw::{
       self,
@@ -67,21 +67,21 @@ fn seen_from(image: &Image<'_>, frame: Frame, argument: usize) -> Vec<u8> {
    frame.island(Abi::of(image).arg(argument))
 }
 
-pub fn install_member(image: &Image<'static>, row: &MemberRow) {
+pub fn install_member(image: &Image<'static>, row: &PersonRow) {
    const WHAT: &str = "desktop members: member name hook failed";
 
    let (sites, frame, closure, user) = match &row.name {
-      MemberName::Calls {
+      NameSpot::Calls {
          sites,
          frame,
          closure_slot,
          env,
       } => (sites, *frame, *closure_slot, *env),
-      MemberName::Closure { .. } => {
+      NameSpot::Closure { .. } => {
          log::warn!("desktop members: the member row hooks no name calls, skipping");
          return;
       },
-      MemberName::Builder { .. } => return,
+      NameSpot::Builder { .. } => return,
    };
    NAME.get_or_init(|| NamePlace { closure, user });
    let island = seen_from(image, frame, 3);
@@ -95,10 +95,10 @@ pub fn install_member(image: &Image<'static>, row: &MemberRow) {
 unsafe extern "C" fn add_name(
    out: *mut c_void,
    div: *mut c_void,
-   child: *mut c_void,
+   inner: *mut c_void,
    frame: *const u8,
 ) -> *mut c_void {
-   let row = unsafe { ADD_NAME.function()(out, div, child) };
+   let row = unsafe { ADD_NAME.function()(out, div, inner) };
    if !row.is_null()
       && is_drawn_on(SideList::Members)
       && let Some(user) = unsafe { named_in(frame) }
@@ -147,10 +147,10 @@ pub fn install_dm(image: &Image<'static>, row: &DmRow) {
 unsafe extern "C" fn add_dm(
    out: *mut c_void,
    div: *mut c_void,
-   child: *mut c_void,
+   inner: *mut c_void,
    frame: *const u8,
 ) -> *mut c_void {
-   let row = unsafe { ADD_DM.function()(out, div, child) };
+   let row = unsafe { ADD_DM.function()(out, div, inner) };
    let Some(place) = DM.get().filter(|_| !frame.is_null()) else {
       return row;
    };
@@ -168,10 +168,10 @@ unsafe extern "C" fn add_dm(
 static ADD_PLAIN: Original<AddNode> = Original::new();
 static PLAIN_USER: OnceLock<usize> = OnceLock::new();
 
-pub fn install_plain_rows(image: &Image<'static>, ix: &LazyIndex<'_>, member: &MemberRow) {
+pub fn install_plain_rows(image: &Image<'static>, ix: &LazyMap<'_>, member: &PersonRow) {
    const WHAT: &str = "desktop members: plain member name hook failed";
 
-   if !matches!(member.name, MemberName::Calls { .. }) {
+   if !matches!(member.name, NameSpot::Calls { .. }) {
       return;
    }
    let row = match located::get("rows::node_row", || rows::node_row(ix, member.func)) {
@@ -192,11 +192,11 @@ pub fn install_plain_rows(image: &Image<'static>, ix: &LazyIndex<'_>, member: &M
 }
 
 unsafe extern "C" fn add_plain(
-   row: *mut c_void,
-   name: *mut c_void,
+   node: *mut c_void,
+   label: *mut c_void,
    frame: *const u8,
 ) -> *mut c_void {
-   let row = unsafe { ADD_PLAIN.function()(row, name) };
+   let row = unsafe { ADD_PLAIN.function()(node, label) };
    match PLAIN_USER.get() {
       Some(&user) if !frame.is_null() => {
          append_to_node(row, unsafe { word_at(frame, user) } as u64)
@@ -217,12 +217,12 @@ thread_local! {
    static BUILT_FOR: Cell<u64> = const { Cell::new(0) };
 }
 
-pub fn install_builder(image: &Image<'static>, row: &MemberRow) {
+pub fn install_builder(image: &Image<'static>, row: &PersonRow) {
    const PASSED: usize = 8;
    const WHAT: &str = "desktop members: member name builder hook failed";
    const ADD: &str = "desktop members: member name add hook failed";
 
-   let MemberName::Builder {
+   let NameSpot::Builder {
       sites,
       stack_args,
       adds,

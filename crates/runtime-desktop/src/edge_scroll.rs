@@ -25,12 +25,12 @@ use phoenix_sigs::locate::scroll::{
 use crate::{
    detour::function_at,
    gpui::{
+      ClosureTable,
       RawDiv,
-      RcFnVtbl,
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    modal,
    os,
@@ -47,9 +47,9 @@ struct Found {
 
 static FOUND: OnceLock<Found> = OnceLock::new();
 static BOXES: LazyLock<Mutex<HashMap<String, &'static ScrollBox>>> = LazyLock::new(Mutex::default);
-static DRAGGED: RcFnVtbl = RcFnVtbl::zst(dragged as *const c_void);
+static DRAGGED: ClosureTable = ClosureTable::zst(dragged as *const c_void);
 
-pub fn install(ix: &LazyIndex<'_>) {
+pub fn install(ix: &LazyMap<'_>) {
    let scroll = located::get("scroll::scroll_handle", || scroll::scroll_handle(ix));
    let mouse = located::get("scroll::mouse_move", || scroll::mouse_move(ix));
    let found = scroll.and_then(|scroll| {
@@ -261,14 +261,14 @@ pub fn attach(div: &mut RawDiv, id: &str, page: u64) {
    }
 }
 
-unsafe fn listen(found: &Found, target: *mut u8, data: *mut u8, own: &'static RcFnVtbl) {
+unsafe fn listen(found: &Found, target: *mut u8, data: *mut u8, own: &'static ClosureTable) {
    unsafe {
       let listeners = target.byte_add(found.mouse.listeners.at);
       modal::push_listener(found.mouse.listeners.push, listeners.cast(), data, own);
    }
 }
 
-pub fn listen_moves(div: &mut RawDiv, data: *mut u8, own: &'static RcFnVtbl) -> bool {
+pub fn listen_moves(div: &mut RawDiv, data: *mut u8, own: &'static ClosureTable) -> bool {
    let place = FOUND.get().zip(modal::interactivity(div));
    if let Some((found, target)) = place {
       unsafe { listen(found, target, data, own) };
@@ -280,9 +280,9 @@ pub fn knows_bounds() -> bool {
    FOUND.get().is_some()
 }
 
-pub unsafe fn hitbox_bounds(hitbox: *const u8) -> Option<[f32; 4]> {
-   let at = FOUND.get().filter(|_| !hitbox.is_null())?.mouse.bounds;
-   Some(unsafe { hitbox.byte_add(at).cast::<[f32; 4]>().read_unaligned() })
+pub unsafe fn hitbox_bounds(hit_area: *const u8) -> Option<[f32; 4]> {
+   let at = FOUND.get().filter(|_| !hit_area.is_null())?.mouse.bounds;
+   Some(unsafe { hit_area.byte_add(at).cast::<[f32; 4]>().read_unaligned() })
 }
 
 pub unsafe fn moved(event: *const u8) -> Option<([f32; 2], bool)> {
@@ -301,7 +301,7 @@ unsafe fn dragged(
    this: *const ScrollBox,
    event: *const u8,
    phase: u8,
-   hitbox: *const u8,
+   hit_area: *const u8,
    window: *mut c_void,
    app: *mut c_void,
 ) {
@@ -309,7 +309,7 @@ unsafe fn dragged(
       return;
    }
    let handled = panic::catch_unwind(|| unsafe {
-      let (Some((point, held)), Some(bounds)) = (moved(event), hitbox_bounds(hitbox)) else {
+      let (Some((point, held)), Some(bounds)) = (moved(event), hitbox_bounds(hit_area)) else {
          return;
       };
       let starts = {

@@ -79,8 +79,8 @@ fn number(text: &str) -> usize {
       return big(2 + digits(&text[2..], radix));
    }
    let whole = digits(text, 10);
-   let fraction = text[whole..].strip_prefix('.');
-   let end = fraction.map_or(whole, |fraction| whole + 1 + digits(fraction, 10));
+   let share_done = text[whole..].strip_prefix('.');
+   let end = share_done.map_or(whole, |share_done| whole + 1 + digits(share_done, 10));
    if let Some(power) = text[end..].strip_prefix(['e', 'E']) {
       let power = power.strip_prefix(['+', '-']).unwrap_or(power);
       let length = digits(power, 10);
@@ -88,7 +88,7 @@ fn number(text: &str) -> usize {
          return text.len() - power.len() + length;
       }
    }
-   if fraction.is_some() { end } else { big(end) }
+   if share_done.is_some() { end } else { big(end) }
 }
 
 fn in_word(ch: char) -> bool {

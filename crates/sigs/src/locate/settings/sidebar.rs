@@ -7,8 +7,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Isa,
       Native,
       Op,
@@ -83,14 +83,14 @@ pub struct Sidebar<'ix> {
 impl<'ix> Sidebar<'ix> {
    const LOG_OUT: &'static [u8] = b"us-logout";
 
-   pub fn find(ix: &'ix Index<'ix>) -> Found<Self> {
+   pub fn find(ix: &'ix CodeMap<'ix>) -> Found<Self> {
       let sidebars = ix.literal(Self::LOG_OUT);
       sidebars
          .iter()
          .decoded("sidebar render", |func| Self::read(ix, func))
    }
 
-   fn read(ix: &Index<'_>, func: &Func<'ix>) -> Found<Self> {
+   fn read(ix: &CodeMap<'_>, func: &Func<'ix>) -> Found<Self> {
       const LEAST: usize = 3;
       let steps = func.steps();
       let names_log_out = |step: &Step| {
@@ -123,7 +123,7 @@ impl<'ix> Sidebar<'ix> {
    }
 }
 
-pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<SidebarRows> {
+pub fn settings_sidebar_rows(ix: &CodeMap<'_>, page_offset: usize) -> Found<SidebarRows> {
    const CLICK: usize = 8;
    let sidebar = Sidebar::find(ix)?;
    let bytes = entry_size(&ix.func(sidebar.push)?)?;
@@ -163,11 +163,11 @@ fn entry_size(push: &Func<'_>) -> Found<usize> {
    largest.ok_or_else(|| format!("{push:?} copies no entry of a fixed size"))
 }
 
-fn push_kind(ix: &Index<'_>, sidebar: &Sidebar<'_>, entry_size: usize) -> Found<Push> {
+fn push_kind(ix: &CodeMap<'_>, sidebar: &Sidebar<'_>, entry_size: usize) -> Found<Push> {
    let push = sidebar.push;
    let steps = ix.func(push)?.flat_steps();
    let mut stores = steps.iter().filter_map(|step| step.op.store());
-   if stores.any(|(_, into)| into.offset == LIST_LEN && into.size == 8) {
+   if stores.any(|(_, into)| into.disp == LIST_LEN && into.size == 8) {
       return Ok(Push::Call(push));
    }
    let body = Body::new(ix, sidebar.steps.clone());
@@ -177,7 +177,7 @@ fn push_kind(ix: &Index<'_>, sidebar: &Sidebar<'_>, entry_size: usize) -> Found<
    Ok(Push::Inline { grow: push })
 }
 
-fn click_handler(ix: &Index<'_>, row: usize) -> Found<RowClick> {
+fn click_handler(ix: &CodeMap<'_>, row: usize) -> Found<RowClick> {
    const SCATTERED: usize = 6;
    let steps = ix.func(row)?.flat_steps();
    let is_merged = ix.isa == Isa::Aarch64 && !ix.image.has_function_starts();
@@ -201,7 +201,7 @@ fn click_handler(ix: &Index<'_>, row: usize) -> Found<RowClick> {
       .ok_or_else(|| format!("the log out row {row:#x} stores no click handler"))
 }
 
-fn selected_page(ix: &Index<'_>, steps: &[Step], page_offset: usize) -> Found<SelectedPage> {
+fn selected_page(ix: &CodeMap<'_>, steps: &[Step], page_offset: usize) -> Found<SelectedPage> {
    let first = ix.isa.takes(0)?;
    let is_windows_arm = ix.isa == Isa::Aarch64 && ix.image.format == Format::Pe;
    let reach = if is_windows_arm { 4 } else { 2 };
@@ -235,7 +235,7 @@ fn selected_page(ix: &Index<'_>, steps: &[Step], page_offset: usize) -> Found<Se
    maps.into_iter().single("sidebar selected-page map")
 }
 
-fn call_slot(ix: &Index<'_>, step: &Step) -> Option<usize> {
+fn call_slot(ix: &CodeMap<'_>, step: &Step) -> Option<usize> {
    if !matches!(step.native, Native::X86(iced_x86::Mnemonic::Call)) {
       return None;
    }
@@ -245,7 +245,7 @@ fn call_slot(ix: &Index<'_>, step: &Step) -> Option<usize> {
    usize::try_from(insn.ip_rel_memory_address()).ok()
 }
 
-pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<SidebarGroup> {
+pub fn settings_sidebar_group(ix: &CodeMap<'_>, rows: &SidebarRows) -> Found<SidebarGroup> {
    const LONGEST: usize = 0x1000;
    const REACH: usize = 8;
    const ICONS: [&str; 5] = [
@@ -332,7 +332,7 @@ fn pushed_tag(
    u32::try_from(tag).ok()
 }
 
-fn category_load(ix: &Index<'_>, body: &Body, key: &str) -> Found<(usize, usize)> {
+fn category_load(ix: &CodeMap<'_>, body: &Body, key: &str) -> Found<(usize, usize)> {
    let mut loads = body.lines().filter_map(|line| {
       let (_, category) = line.op().address()?;
       category_kind(ix, category, key).map(|_| (line.at, category))
@@ -342,7 +342,7 @@ fn category_load(ix: &Index<'_>, body: &Body, key: &str) -> Found<(usize, usize)
       .ok_or_else(|| format!("the sidebar never loads the category {key}"))
 }
 
-fn category_kind(ix: &Index<'_>, at: usize, key: &str) -> Option<usize> {
+fn category_kind(ix: &CodeMap<'_>, at: usize, key: &str) -> Option<usize> {
    const WORD: usize = size_of::<usize>();
    let [kind, text, len] = [0, 1, 2].map(|word| ix.image.read_usize(at + word * WORD));
    let kind = kind.filter(|&kind| kind <= 1 && len == Some(key.len()))?;
@@ -356,7 +356,7 @@ struct InlinePush {
 }
 
 fn inline_pushes(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    sidebar: &Func<'_>,
    body: &Body,
    grow: usize,

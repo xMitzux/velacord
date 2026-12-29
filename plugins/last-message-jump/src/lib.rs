@@ -1,33 +1,24 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   entities::Message,
-   host::current_user,
-   log::{
-      Level,
-      write,
-   },
-   navigation::{
-      NavigationError,
-      open_message,
-   },
-   stores::{
-      Cell,
-      sql,
-   },
-   types::Icon,
-   ui::{
-      Action,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Trouble,
+   app,
+   menus::{
+      self,
       Choice,
-      MenuAction,
-      MenuTarget,
-      UiError,
-      add_menu_action,
-      add_message_action,
-      copy,
-      current_place,
-      toast,
+      Entry,
+      Menu,
+      On,
+      Row,
    },
+   past::{
+      self,
+      Cell,
+   },
+   screen,
+   travel,
 };
 
 const JUMP: u32 = 1;
@@ -40,24 +31,24 @@ struct Found {
 }
 
 thread_local! {
-   static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+   static ACTIONS: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
 }
 
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
-      Cell::Real(_) | Cell::Null => None,
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
+      Cell::Number(_) | Cell::Nothing => None,
    }
    .filter(|text| !text.is_empty())
 }
 
 async fn newest_key(query: &str, args: Vec<String>) -> Option<String> {
-   match sql(query.to_owned(), args).await {
+   match past::ask(query.to_owned(), args).await {
       Ok(found) => cell_text(found.rows.first()?.first()),
       Err(err) => {
-         write(Level::Warn, &format!("last-message-jump: reading the cache: {err}"));
+         app::warn(&format!("last-message-jump: reading the cache: {err}"));
          None
       },
    }
@@ -69,7 +60,7 @@ fn split_key(key: &str) -> Option<(u64, u64)> {
 }
 
 async fn last_message(user: u64) -> Option<Found> {
-   let place = current_place();
+   let place = screen::here();
    let author = user.to_string();
    if let Some(guild) = place.guild {
       let key = newest_key(
@@ -104,63 +95,65 @@ async fn last_message(user: u64) -> Option<Found> {
 }
 
 fn nowhere_open() -> bool {
-   let place = current_place();
+   let place = screen::here();
    place.guild.is_none() && place.channel.is_none()
 }
 
 async fn jump(user: u64) {
    if nowhere_open() {
-      toast("Open a server or chat first");
+      screen::toast("Open a server or chat first");
       return;
    }
    let Some(found) = last_message(user).await else {
-      toast("No recent message from them is loaded here");
+      screen::toast("No recent message from them is loaded here");
       return;
    };
-   match open_message(found.guild, found.channel, found.message) {
-      Ok(()) => toast("Jumping to their last message"),
-      Err(NavigationError::TooFast) => toast("One moment, still jumping"),
-      Err(NavigationError::NotOnThisPlatform) => toast("Jumping is not available on this device"),
+   match travel::to_message(found.guild, found.channel, found.message) {
+      Ok(()) => screen::toast("Jumping to their last message"),
+      Err(Trouble::TooSoon) => screen::toast("One moment, still jumping"),
+      Err(Trouble::OtherSystem) => screen::toast("Jumping is not available on this device"),
       Err(err) => {
-         write(Level::Warn, &format!("last-message-jump: jump: {}", err.name()));
-         toast("Their last message could not be opened");
+         app::warn(&format!("last-message-jump: jump: {}", err.name()));
+         screen::toast("Their last message could not be opened");
       },
    }
 }
 
 async fn copy_link(user: u64) {
    if nowhere_open() {
-      toast("Open a server or chat first");
+      screen::toast("Open a server or chat first");
       return;
    }
    let Some(found) = last_message(user).await else {
-      toast("No recent message from them is loaded here");
+      screen::toast("No recent message from them is loaded here");
       return;
    };
-   let guild = found.guild.map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
-   copy(&format!(
+   let guild = found
+      .guild
+      .map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
+   screen::copy(&format!(
       "https://discord.com/channels/{guild}/{}/{}",
       found.channel, found.message
    ));
-   toast("Link copied");
+   screen::toast("Link copied");
 }
 
-fn entry(label: &str, icon: &str) -> MenuAction {
-   MenuAction {
-      row:         Choice {
+fn entry(label: &str, icon: &str) -> Row {
+   Row {
+      face:       Choice {
          label:  label.to_owned(),
-         icon:   Some(Icon::Mana(icon.to_owned())),
+         icon:   Some(Icon::Named(icon.to_owned())),
          danger: false,
       },
-      priority:    0,
-      conditional: true,
-      children:    Vec::new(),
+      order:      0,
+      asks_first: true,
+      children:   Vec::new(),
    }
 }
 
-fn place_row(tag: u32, row: &MenuAction) -> Result<Action, UiError> {
-   match add_menu_action(tag, MenuTarget::User, row) {
-      Err(UiError::NotOnThisPlatform) => add_message_action(tag, row),
+fn place_row(tag: u32, row: &Row) -> Result<Entry, Trouble> {
+   match menus::add(tag, On::Person, row) {
+      Err(Trouble::OtherSystem) => menus::add(tag, Menu::Message, row),
       placed => placed,
    }
 }
@@ -168,30 +161,29 @@ fn place_row(tag: u32, row: &MenuAction) -> Result<Action, UiError> {
 struct LastMessageJump;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, navigation],
    description: "Adds a user menu row that jumps to the newest message that person wrote in the server or chat you have open",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for LastMessageJump {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let jump_row = place_row(JUMP, &entry("Their last message here", "ScreenArrow"))
          .map_err(|err| err.name().to_owned())?;
       let mut held = vec![jump_row];
       match place_row(COPY_LINK, &entry("Copy link to their last message", "Link")) {
          Ok(action) => held.push(action),
-         Err(err) => write(Level::Info, &format!("last-message-jump: no copy row: {}", err.name())),
+         Err(err) => app::note(&format!("last-message-jump: no copy row: {}", err.name())),
       }
       ACTIONS.set(held);
       Ok(())
    }
 
-   fn menu_action_visible(_tag: u32, target: MenuTarget, id: u64) -> bool {
-      matches!(target, MenuTarget::User) && Some(id) != current_user()
+   fn row_fits(_tag: u32, target: On, id: u64) -> bool {
+      matches!(target, On::Person) && Some(id) != app::me()
    }
 
-   async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(tag: u32, _child: Option<u32>, _target: On, id: u64) {
       if tag == COPY_LINK {
          copy_link(id).await;
       } else {
@@ -199,16 +191,15 @@ impl Plugin for LastMessageJump {
       }
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       message
          .author()
-         .and_then(|author| author.id())
-         .is_some_and(|author| Some(author) != current_user())
+         .is_some_and(|author| Some(author) != app::me())
    }
 
-   async fn message_action(tag: u32, _child: Option<u32>, message: &Message) {
-      let Some(author) = message.author().and_then(|author| author.id()) else {
-         toast("The author of this message is not known");
+   async fn message_chosen(tag: u32, _child: Option<u32>, message: &Message) {
+      let Some(author) = message.author() else {
+         screen::toast("The author of this message is not known");
          return;
       };
       if tag == COPY_LINK {

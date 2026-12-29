@@ -7,7 +7,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_runtime::TapModifiers;
+use phoenix_runtime::TapKeys;
 use windows_sys::{
    Wdk::System::SystemServices::RtlGetVersion,
    Win32::{
@@ -47,12 +47,12 @@ use windows_sys::{
 
 use crate::{
    host::peek,
-   located::LazyIndex,
+   located::LazyMap,
 };
 
 pub static FORCE_UPDATE_MESSAGE: AtomicU32 = AtomicU32::new(WM_USER + 5);
 
-pub const fn install(_: &Image<'static>, _: &LazyIndex<'_>) {}
+pub const fn install(_: &Image<'static>, _: &LazyMap<'_>) {}
 
 fn each_window<V: FnMut(HWND)>(mut visit: V) {
    unsafe extern "system" fn visitor<V: FnMut(HWND)>(window: HWND, visit: LPARAM) -> BOOL {
@@ -113,9 +113,9 @@ const fn is_down(state: i16) -> bool {
    state < 0
 }
 
-pub fn tap_modifiers() -> TapModifiers {
+pub fn tap_modifiers() -> TapKeys {
    let held = |key: u16| is_down(unsafe { GetKeyState(key.into()) });
-   TapModifiers {
+   TapKeys {
       ctrl:  held(VK_CONTROL),
       shift: held(VK_SHIFT),
    }

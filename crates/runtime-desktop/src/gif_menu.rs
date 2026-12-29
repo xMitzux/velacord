@@ -13,20 +13,20 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
-   IconSpec,
+   Denied,
+   GifRow,
+   IconChoice,
    PickedGif,
-   UiRefusal,
-   WasmGifAction,
 };
 use phoenix_sigs::locate::{
    favorite_media::tile::GifFields,
    gif_menu::{
-      ENTRY_CAP,
+      ENTRY_BYTES,
       GifItem,
       GifMenu,
-      ICON_CAP,
-      ITEM_CAP,
-      MENU_CAP,
+      ICON_BYTES,
+      MENU_BYTES,
+      ROW_BYTES,
    },
 };
 
@@ -40,10 +40,10 @@ use crate::{
    },
    gpui::{
       self,
-      RcFnVtbl,
+      ClosureTable,
       RcInner,
       Scratch,
-      SharedString,
+      TextRef,
    },
    host::{
       Parts,
@@ -52,7 +52,7 @@ use crate::{
    located::{
       GIF_ITEM,
       GIF_MENU,
-      LazyIndex,
+      LazyMap,
    },
    switches::{
       Flag,
@@ -65,15 +65,15 @@ type CopyFn = unsafe extern "C" fn(copy: *mut u8, gif: *const u8) -> *mut u8;
 type NewItemFn = unsafe extern "C" fn(
    item: *mut u8,
    id: *const u8,
-   id_len: usize,
-   label: *const SharedString,
+   id_length: usize,
+   label: *const TextRef,
 ) -> *mut u8;
 type AddIconFn = unsafe extern "C" fn(with: *mut u8, item: *mut u8, icon: *const u8) -> *mut u8;
 type ListenFn = unsafe extern "C" fn(
    listening: *mut u8,
    entry: *mut u8,
    data: *mut RcInner,
-   listener: *const RcFnVtbl,
+   listener: *const ClosureTable,
 ) -> *mut u8;
 type AddItemFn = unsafe extern "C" fn(longer: *mut u8, menu: *mut u8, item: *mut u8) -> *mut u8;
 
@@ -89,21 +89,21 @@ static ROWS: Mutex<Vec<Row>> = Mutex::new(Vec::new());
 static HAS_ROWS: Flag = Flag::off();
 static SEEN: Mutex<Seen> = Mutex::new(Seen::none());
 
-static CLICK: RcFnVtbl = RcFnVtbl {
+static CLICK: ClosureTable = ClosureTable {
    drop_in_place: forget_click as *const c_void,
-   ..RcFnVtbl::for_u64(clicked as *const c_void)
+   ..ClosureTable::for_u64(clicked as *const c_void)
 };
 
 #[derive(Clone)]
 struct Row {
-   action: u64,
-   label:  String,
    icon:   Option<String>,
+   label:  String,
+   action: u64,
 }
 
 struct Click {
-   action: u64,
    gif:    Arc<PickedGif>,
+   action: u64,
 }
 
 struct Seen(BTreeMap<String, PickedGif>);
@@ -138,7 +138,7 @@ impl Seen {
    }
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    if !X86_CODE {
       return;
    }
@@ -163,19 +163,19 @@ pub fn ready() -> bool {
    MENU.get().is_some()
 }
 
-pub fn added(action: &WasmGifAction) -> Result<(), UiRefusal> {
+pub fn added(action: &GifRow) -> Result<(), Denied> {
    if !OPEN.is_hooked() || !gpui::located() {
-      return Err(UiRefusal::NotFoundInThisBuild);
+      return Err(Denied::NotFoundInThisBuild);
    }
    let mut rows = locked(&ROWS);
    if rows.len() >= MOST_ROWS {
-      return Err(UiRefusal::Failed);
+      return Err(Denied::Failed);
    }
    rows.push(Row {
       action: action.id,
       label:  action.row.label.clone(),
       icon:   match &action.row.icon {
-         Some(IconSpec::Mana(name)) => Some(name.clone()),
+         Some(IconChoice::Mana(name)) => Some(name.clone()),
          _ => None,
       },
    });
@@ -263,7 +263,7 @@ pub fn push_row(
    label: &str,
    icon: Option<&str>,
    data: *mut RcInner,
-   listener: &'static RcFnVtbl,
+   listener: &'static ClosureTable,
 ) {
    let Some(found) = MENU.get() else {
       return;
@@ -273,14 +273,14 @@ pub fn push_row(
    let add_item = function_at::<AddItemFn>(found.push);
 
    let id = gpui::intern_str(id);
-   let label = SharedString::from_str(label);
-   let mut item = Scratch::<ITEM_CAP>::zeroed();
+   let label = TextRef::from_str(label);
+   let mut item = Scratch::<ROW_BYTES>::zeroed();
    unsafe { new_item(item.as_mut_ptr(), id.as_ptr(), id.len(), &raw const label) };
    if let Some(icon) = context_menu::map_icon(icon) {
       item = unsafe { with_icon(found, item, icon) };
    }
-   let mut listening = Scratch::<ENTRY_CAP>::zeroed();
-   let mut longer = Scratch::<MENU_CAP>::zeroed();
+   let mut listening = Scratch::<ENTRY_BYTES>::zeroed();
+   let mut longer = Scratch::<MENU_BYTES>::zeroed();
    unsafe {
       let entry = item.as_mut_ptr().add(found.click.entry.at);
       listen(listening.as_mut_ptr(), entry, data, listener);
@@ -290,9 +290,13 @@ pub fn push_row(
    }
 }
 
-unsafe fn with_icon(found: &GifMenu, mut item: Scratch<ITEM_CAP>, icon: u16) -> Scratch<ITEM_CAP> {
+unsafe fn with_icon(
+   found: &GifMenu,
+   mut item: Scratch<ROW_BYTES>,
+   icon: u16,
+) -> Scratch<ROW_BYTES> {
    let add_icon = function_at::<AddIconFn>(found.icon.add);
-   let mut picture = Scratch::<ICON_CAP>::zeroed();
+   let mut picture = Scratch::<ICON_BYTES>::zeroed();
    picture.put(0, found.icon.tag);
    picture.put(found.icon.id, icon);
    let mut with = Scratch::zeroed();
@@ -305,12 +309,12 @@ unsafe extern "C" fn forget_click(data: *mut *mut Click) {
 }
 
 unsafe extern "C" fn clicked(
-   data: *const *const Click,
-   _event: *const c_void,
+   kept: *const *const Click,
+   _: *const c_void,
    window: *mut c_void,
    app: *mut c_void,
 ) {
-   let Click { action, gif } = unsafe { &*data.read() };
+   let Click { action, gif } = unsafe { &*kept.read() };
    let (action, gif) = (*action, PickedGif::clone(gif));
    let tell = move || phoenix_runtime::wasm_gif_press(action, gif);
    if !unsafe { close_picker(window, app) } {

@@ -3,37 +3,32 @@ use std::{
    collections::BTreeMap,
 };
 
-use crate::velacord::plugin::{
+use velacord_sdk::{
+   app,
    lists::{
-      Mark,
-      Marked,
-      Rules,
-      SideList,
-      abilities,
-      rules_for,
+      self,
+      Label,
+      RuleSet,
+      Which,
    },
-   log::{
-      Level,
-      write,
-   },
-   ui::{
-      Decorator,
+   marks::{
+      self,
+      Drawing,
+      Marker,
       Piece,
-      Rendered,
-      decorate,
    },
 };
 
 const MOST_MARKS: usize = 400;
 
 struct Shelf {
-   rules: Rules,
+   rules: RuleSet,
    shown: Vec<(u64, String)>,
 }
 
 #[derive(Default)]
 struct Marks {
-   decorator: Option<Decorator>,
+   decorator: Option<Marker>,
    shelves:   Vec<Shelf>,
    people:    BTreeMap<u64, (String, u32)>,
 }
@@ -42,21 +37,25 @@ thread_local! {
    static MARKS: RefCell<Marks> = RefCell::default();
 }
 
-pub fn start(tag: u32, chat: Option<&str>, lists: &[SideList]) {
-   let decorator = chat.and_then(|place| match decorate(tag, place, 0) {
-      Ok(decorator) => Some(decorator),
-      Err(err) => {
-         write(Level::Info, &format!("no {place} decoration: {}", err.name()));
-         None
-      },
+pub fn start(tag: u32, chat: Option<&str>, lists: &[Which]) {
+   let decorator = chat.and_then(|place| {
+      match marks::add(tag, place, 0) {
+         Ok(decorator) => Some(decorator),
+         Err(err) => {
+            app::note(&format!("no {place} decoration: {}", err.name()));
+            None
+         },
+      }
    });
    let shelves = lists
       .iter()
-      .filter(|list| abilities(**list).mark)
-      .filter_map(|list| rules_for(*list).ok())
-      .map(|rules| Shelf {
-         rules,
-         shown: Vec::new(),
+      .filter(|list| lists::powers(**list).mark)
+      .filter_map(|list| lists::rules(*list).ok())
+      .map(|rules| {
+         Shelf {
+            rules,
+            shown: Vec::new(),
+         }
       })
       .collect();
    MARKS.with_borrow_mut(|marks| {
@@ -73,7 +72,7 @@ pub fn stop_chat() {
 pub fn stop_lists() {
    MARKS.with_borrow_mut(|marks| {
       for shelf in &marks.shelves {
-         shelf.rules.clear();
+         shelf.rules.reset();
       }
       marks.shelves.clear();
    });
@@ -87,24 +86,28 @@ fn publish() {
          .take(MOST_MARKS)
          .map(|(user, (text, _))| (*user, text.clone()))
          .collect::<Vec<_>>();
-      let colors = marks.people.iter().map(|(user, (_, color))| (*user, *color)).collect::<BTreeMap<_, _>>();
+      let colors = marks
+         .people
+         .iter()
+         .map(|(user, (_, color))| (*user, *color))
+         .collect::<BTreeMap<_, _>>();
       for shelf in &mut marks.shelves {
          if wanted == shelf.shown {
             continue;
          }
          let list = wanted
             .iter()
-            .map(|(user, text)| Marked {
-               id:   *user,
-               mark: Mark {
+            .map(|(user, text)| {
+               Label {
+                  about: *user,
                   text:  text.clone(),
                   color: colors.get(user).copied(),
-               },
+               }
             })
             .collect::<Vec<_>>();
-         match shelf.rules.mark(&list) {
+         match shelf.rules.label(&list) {
             Ok(()) => shelf.shown.clone_from(&wanted),
-            Err(err) => write(Level::Info, &format!("marking people: {}", err.name())),
+            Err(err) => app::note(&format!("marking people: {}", err.name())),
          }
       }
    });
@@ -113,7 +116,7 @@ fn publish() {
 fn refresh(user: Option<u64>) {
    MARKS.with_borrow(|marks| {
       if let Some(decorator) = &marks.decorator {
-         decorator.invalidate(user);
+         decorator.refresh(user);
       }
    });
    publish();
@@ -151,14 +154,14 @@ pub fn set_many(found: Vec<(u64, String, u32)>) {
    }
 }
 
-pub fn render(user: u64) -> Option<Rendered> {
+pub fn render(user: u64) -> Option<Drawing> {
    let (text, color) = MARKS.with_borrow(|marks| marks.people.get(&user).cloned())?;
-   Some(Rendered {
+   Some(Drawing {
       pieces: vec![Piece {
          text,
          color: Some(color),
-         icons: Vec::new(),
+         symbols: Vec::new(),
       }],
-      tint:   None,
+      wash:   None,
    })
 }

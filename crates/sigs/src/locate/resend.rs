@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       flow,
@@ -12,7 +12,8 @@ use crate::{
 };
 
 const GATEWAY_SEND: &[u8] = b"op 3 presence update";
-const JOIN_SKIPPED: &[u8] = b"voice: another account took the voice slot during the join; not sending it";
+const JOIN_SKIPPED: &[u8] =
+   b"voice: another account took the voice slot during the join; not sending it";
 const PRESENCE_FAILED: &[u8] = b"presence failed";
 const MOST_VOICE: usize = 0x300;
 const MOST_PRESENCE: usize = 0x400;
@@ -29,7 +30,7 @@ pub struct Resend {
    pub presence_drop: usize,
 }
 
-pub fn resend(ix: &Index<'_>) -> Found<Resend> {
+pub fn resend(ix: &CodeMap<'_>) -> Found<Resend> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("state resends are only located in x86-64 builds".to_owned());
    }
@@ -45,7 +46,7 @@ pub fn resend(ix: &Index<'_>) -> Found<Resend> {
    })
 }
 
-fn voice(ix: &Index<'_>, send: &Func<'_>) -> Found<(usize, usize, usize)> {
+fn voice(ix: &CodeMap<'_>, send: &Func<'_>) -> Found<(usize, usize, usize)> {
    let join = ix.literal(JOIN_SKIPPED).one("voice join send")?;
    if !join.calls().contains(&send.start) {
       return Err("the voice join does not send a gateway command".to_owned());
@@ -82,11 +83,16 @@ fn voice(ix: &Index<'_>, send: &Func<'_>) -> Found<(usize, usize, usize)> {
    match resends[..] {
       [one] => Ok(one),
       [] => Err(missed.unwrap_or_else(|| "voice state resend matched 0 times".to_owned())),
-      _ => Err(format!("voice state resend matched {} times", resends.len())),
+      _ => {
+         Err(format!(
+            "voice state resend matched {} times",
+            resends.len()
+         ))
+      },
    }
 }
 
-fn handle_arg(ix: &Index<'_>, func: &Func<'_>) -> Found<usize> {
+fn handle_arg(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<usize> {
    let mut written = 0_u32;
    let mut read = BTreeSet::new();
    for step in func.steps() {
@@ -101,7 +107,10 @@ fn handle_arg(ix: &Index<'_>, func: &Func<'_>) -> Found<usize> {
       }
       written |= step.writes;
    }
-   crate::one("voice state resend handle", &read.into_iter().collect::<Vec<_>>())
+   crate::one(
+      "voice state resend handle",
+      &read.into_iter().collect::<Vec<_>>(),
+   )
 }
 
 fn locked_states(func: &Func<'_>) -> BTreeSet<isize> {
@@ -112,11 +121,11 @@ fn locked_states(func: &Func<'_>) -> BTreeSet<isize> {
          match step.op {
             Op::Load {
                base,
-               offset,
+               disp,
                size: 8,
                ..
             }
-            | Op::Offset { base, offset, .. } => Some((base, offset)),
+            | Op::Offset { base, disp, .. } => Some((base, disp)),
             _ => None,
          }
       })
@@ -125,7 +134,7 @@ fn locked_states(func: &Func<'_>) -> BTreeSet<isize> {
       .iter()
       .filter_map(|step| {
          match step.op {
-            Op::Atomic { base, offset, .. } => Some((base, offset)),
+            Op::Atomic { base, disp, .. } => Some((base, disp)),
             _ => None,
          }
       })
@@ -136,7 +145,7 @@ fn locked_states(func: &Func<'_>) -> BTreeSet<isize> {
       .collect()
 }
 
-fn only_called_by(ix: &Index<'_>, callee: usize, wanted: &[usize]) -> bool {
+fn only_called_by(ix: &CodeMap<'_>, callee: usize, wanted: &[usize]) -> bool {
    let Ok(func) = ix.func(callee) else {
       return false;
    };
@@ -152,20 +161,26 @@ fn state_offset(func: &Func<'_>) -> Found<usize> {
    let steps = func.steps();
    let locks = steps
       .iter()
-      .filter_map(|step| match step.op {
-         Op::Offset { reg, base, offset } if reg != base => Some(offset),
-         _ => None,
+      .filter_map(|step| {
+         match step.op {
+            Op::Offset { reg, base, disp } if reg != base => Some(disp),
+            _ => None,
+         }
       })
       .collect::<BTreeSet<_>>();
    let states = steps
       .iter()
-      .filter_map(|step| match step.op {
-         Op::Offset { reg, base, offset }
-            if reg == base && (LEAST_STATE..MOST_STATE).contains(&offset) && locks.contains(&(offset - 8)) =>
-         {
-            usize::try_from(offset).ok()
-         },
-         _ => None,
+      .filter_map(|step| {
+         match step.op {
+            Op::Offset { reg, base, disp }
+               if reg == base
+                  && (LEAST_STATE..MOST_STATE).contains(&disp)
+                  && locks.contains(&(disp - 8)) =>
+            {
+               usize::try_from(disp).ok()
+            },
+            _ => None,
+         }
       })
       .collect::<BTreeSet<_>>()
       .into_iter()
@@ -180,7 +195,7 @@ fn state_offset(func: &Func<'_>) -> Found<usize> {
    crate::one("voice state field", &states)
 }
 
-fn presence(ix: &Index<'_>, send: &Func<'_>) -> Found<(usize, usize)> {
+fn presence(ix: &CodeMap<'_>, send: &Func<'_>) -> Found<(usize, usize)> {
    let wrapper = ix.literal(PRESENCE_FAILED).one("presence sync wrapper")?;
    if wrapper.size() > MOST_PRESENCE {
       return Err(format!(
@@ -194,7 +209,10 @@ fn presence(ix: &Index<'_>, send: &Func<'_>) -> Found<(usize, usize)> {
       .into_iter()
       .collect::<BTreeSet<_>>()
       .into_iter()
-      .filter(|&callee| ix.func(callee).is_ok_and(|func| func.calls().contains(&send.start)))
+      .filter(|&callee| {
+         ix.func(callee)
+            .is_ok_and(|func| func.calls().contains(&send.start))
+      })
       .collect::<Vec<_>>();
    let sync = crate::one("presence sync", &syncs)?;
    let logging = send.calls().into_iter().collect::<BTreeSet<_>>();

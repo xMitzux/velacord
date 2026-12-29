@@ -6,46 +6,31 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   discord::get,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   stores::{
-      Cell,
-      Rows,
-      sql,
-   },
-   ui::{
-      Decorator,
-      Piece,
-      Rendered,
-      current_place,
-      decorate,
-      place_moved,
-      toast,
-   },
-};
 use velacord_sdk::{
-   Decoration,
-   Event,
+   Tree,
+   app,
+   data::Kind,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+   },
+   past::{
+      self,
+      Cell,
+      Table,
+   },
+   rest,
+   screen,
 };
 
 const FRIEND: u64 = 1;
@@ -61,13 +46,13 @@ const MAX_RETRY_MS: f64 = 60_000.0;
 const NEW_COLOR: u32 = 0xFFF0_B232;
 const PLAIN_COLOR: u32 = 0xFF94_9BA4;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "onlyStandsOut",
       title = "Only when something stands out",
-      description = "Hide the line for older accounts you share servers and friends with",
-      default = true
+      about = "Hide the line for older accounts you share servers and friends with",
+      usual = true
    )]
    only_stands_out: bool,
 }
@@ -107,8 +92,8 @@ struct State {
    queued:    HashSet<u64>,
    pending:   Vec<u64>,
    watching:  bool,
-   decorator: Option<Decorator>,
-   hooks:     Vec<Subscription>,
+   decorator: Option<Marker>,
+   hooks:     Vec<Listener>,
 }
 
 thread_local! {
@@ -122,31 +107,36 @@ fn stands_out(user: u64, clock: u64, info: Info) -> bool {
    days < YOUNG_ACCOUNT_DAYS || info.mutual_servers == Some(0) || info.mutual_friends == Some(0)
 }
 
-fn snowflake(value: &Value) -> Option<u64> {
-   match value.kind() {
-      Kind::Text => value.text()?.trim().parse().ok(),
-      _ => value.unsigned(),
+fn snowflake(value: &Tree) -> Option<u64> {
+   match value.sort() {
+      Kind::Text => value.as_text()?.trim().parse().ok(),
+      _ => value.as_id(),
    }
    .filter(|id| *id != 0)
 }
 
-fn cell_text(rows: &Rows, row: usize, column: usize) -> Option<String> {
+fn cell_text(rows: &Table, row: usize, column: usize) -> Option<String> {
    match rows.rows.get(row)?.get(column)? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Integer(number) => Some(number.to_string()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Real(_) | Cell::Null => None,
+      Cell::Whole(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Number(_) | Cell::Nothing => None,
    }
 }
 
 fn key_id(key: &str) -> Option<u64> {
-   key.rsplit(':').next()?.trim().parse().ok().filter(|id| *id != 0)
+   key.rsplit(':')
+      .next()?
+      .trim()
+      .parse()
+      .ok()
+      .filter(|id| *id != 0)
 }
 
 fn invalidate(user: Option<u64>) {
    STATE.with_borrow(|state| {
       if let Some(decorator) = &state.decorator {
-         decorator.invalidate(user);
+         decorator.refresh(user);
       }
    });
 }
@@ -168,7 +158,7 @@ fn age(days: u64) -> String {
    }
 }
 
-fn line(user: u64, clock: u64, info: Info) -> Rendered {
+fn line(user: u64, clock: u64, info: Info) -> Drawing {
    let created = (user >> 22) + DISCORD_EPOCH_MS;
    let days = clock.saturating_sub(created) / DAY_MS;
    let all = !ONLY_STANDS_OUT.get();
@@ -181,7 +171,13 @@ fn line(user: u64, clock: u64, info: Info) -> Rendered {
    {
       parts.push(match servers {
          0 => "no shared servers".to_owned(),
-         _ => plural(u64::try_from(servers).unwrap_or(u64::MAX), "shared server", "shared servers"),
+         _ => {
+            plural(
+               u64::try_from(servers).unwrap_or(u64::MAX),
+               "shared server",
+               "shared servers",
+            )
+         },
       });
    }
    if let Some(friends) = info.mutual_friends
@@ -192,18 +188,22 @@ fn line(user: u64, clock: u64, info: Info) -> Rendered {
          _ => plural(friends, "shared friend", "shared friends"),
       });
    }
-   Rendered {
+   Drawing {
       pieces: vec![Piece {
-         text:  parts.join(" · "),
-         color: Some(if days < NEW_ACCOUNT_DAYS { NEW_COLOR } else { PLAIN_COLOR }),
-         icons: Vec::new(),
+         text:    parts.join(" · "),
+         color:   Some(if days < NEW_ACCOUNT_DAYS {
+            NEW_COLOR
+         } else {
+            PLAIN_COLOR
+         }),
+         symbols: Vec::new(),
       }],
-      tint:   None,
+      wash:   None,
    }
 }
 
 async fn load_friends() {
-   let rows = match sql(
+   let rows = match past::ask(
       "SELECT json_extract(CAST(v AS TEXT), '$.user_id'), k FROM relationships \
        WHERE json_extract(CAST(v AS TEXT), '$.type') = CAST(? AS INTEGER)"
          .to_owned(),
@@ -213,7 +213,7 @@ async fn load_friends() {
    {
       Ok(rows) => rows,
       Err(err) => {
-         write(Level::Warn, &format!("could not read friends: {err}"));
+         app::warn(&format!("could not read friends: {err}"));
          return;
       },
    };
@@ -224,13 +224,13 @@ async fn load_friends() {
             .or_else(|| cell_text(&rows, row, 1).and_then(|key| key_id(&key)))
       })
       .collect();
-   write(Level::Info, &format!("{} friends known", friends.len()));
+   app::note(&format!("{} friends known", friends.len()));
    STATE.with_borrow_mut(|state| state.friends = friends);
    invalidate(None);
 }
 
 async fn learn_peer(channel: u64, me: Option<u64>) {
-   let rows = sql(
+   let rows = past::ask(
       "SELECT json_extract(CAST(v AS TEXT), '$.type'), json_extract(CAST(v AS TEXT), '$.recipient_ids') \
        FROM channels WHERE k LIKE ? LIMIT 1"
          .to_owned(),
@@ -242,7 +242,7 @@ async fn learn_peer(channel: u64, me: Option<u64>) {
       if kind != DIRECT_MESSAGE {
          return None;
       }
-      let recipients = Value::parse(&cell_text(&rows, 0, 1)?)?;
+      let recipients = Tree::parse(&cell_text(&rows, 0, 1)?)?;
       recipients
          .items()
          .iter()
@@ -265,12 +265,12 @@ async fn watch() {
       return;
    }
    loop {
-      let place = current_place();
+      let place = screen::here();
       let spot = Spot {
          guild:   place.guild,
          channel: place.channel,
       };
-      let clock = now();
+      let clock = app::clock();
       let (moved, unknown, me) = STATE.with_borrow_mut(|state| {
          state.clock = clock;
          let moved = state.spot != Some(spot);
@@ -287,40 +287,45 @@ async fn watch() {
       if moved {
          invalidate(None);
       }
-      place_moved(WATCH_MS).await;
+      screen::moved(WATCH_MS).await;
    }
 }
 
 async fn fetch(user: u64) -> Info {
-   let path = format!("/users/{user}/profile?with_mutual_guilds=true&with_mutual_friends_count=true");
+   let path =
+      format!("/users/{user}/profile?with_mutual_guilds=true&with_mutual_friends_count=true");
    let failed = Info {
       hidden:         false,
       mutual_servers: None,
       mutual_friends: None,
    };
    for _ in 0..2 {
-      let response = match get(path.clone()).await {
+      let response = match rest::get(path.clone()).await {
          Ok(response) => response,
          Err(err) => {
-            write(Level::Warn, &format!("profile of {user}: {}", err.name()));
+            app::warn(&format!("profile of {user}: {}", err.name()));
             return failed;
          },
       };
-      let body = Value::parse(&response.body);
+      let body = response.body.tree();
       if response.status == 429 {
          let wait = body
             .as_ref()
-            .and_then(|body| body.get("retry_after")?.number())
+            .and_then(|body| body.number("retry_after"))
             .unwrap_or(5.0);
          let wait_ms = (wait * 1000.0).clamp(1000.0, MAX_RETRY_MS);
-         write(Level::Info, &format!("profiles are rate limited for {wait_ms} ms"));
-         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped above")]
+         app::note(&format!("profiles are rate limited for {wait_ms} ms"));
+         #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped above"
+         )]
          let pause = wait_ms as u32;
-         sleep(pause).await;
+         app::sleep(pause).await;
          continue;
       }
       if !(200..300).contains(&response.status) {
-         write(Level::Warn, &format!("profile of {user}: HTTP {}", response.status));
+         app::warn(&format!("profile of {user}: HTTP {}", response.status));
          return failed;
       }
       let Some(body) = body else {
@@ -328,14 +333,14 @@ async fn fetch(user: u64) -> Info {
       };
       let flag = |key: &str| {
          body
-            .get("user")
-            .and_then(|account| account.get(key)?.boolean())
+            .at("user")
+            .and_then(|account| account.field(key)?.as_truth())
             .unwrap_or(false)
       };
       return Info {
          hidden:         flag("bot") || flag("system"),
-         mutual_servers: body.get("mutual_guilds").map(|list| list.items().len()),
-         mutual_friends: body.get("mutual_friends_count").and_then(|count| count.unsigned()),
+         mutual_servers: body.at("mutual_guilds").map(|list| list.items().len()),
+         mutual_friends: body.id("mutual_friends_count"),
       };
    }
    failed
@@ -362,10 +367,8 @@ async fn fetch_pending() {
 struct StrangerInfo;
 
 #[velacord_sdk::plugin(
-   min_velacord: "2026.12.23.1200",
    tags: Hook,
-   settings: Options,
-   grants: [gateway, discord_read],
+   options: Options,
    description: "In direct messages with someone who is not your friend, shows how old their account is and what you have in common",
    warning: "Asks Discord for the profile of people who are not your friends, to count servers and friends you share. Nothing is saved",
    version: "1.0.3",
@@ -373,37 +376,33 @@ struct StrangerInfo;
    enabled: false,
 )]
 impl Plugin for StrangerInfo {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for (hook, event) in [
          (Hook::RelationshipAdd, Event::RelationshipAdd),
          (Hook::RelationshipUpdate, Event::RelationshipUpdate),
          (Hook::RelationshipRemove, Event::RelationshipRemove),
       ] {
-         match subscribe(hook.into(), event.name(), all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Info, &format!("{} is not tracked: {}", event.name(), err.name())),
+            Err(err) => app::note(&format!("{} is not tracked: {}", event.name(), err.name())),
          }
       }
-      let decorator = decorate(Hook::Author.into(), Decoration::AuthorName.name(), 0).map_err(|err| err.name())?;
+      let decorator = marks::add(Hook::Author, Place::AuthorName, 0).map_err(|err| err.name())?;
       ONLY_STANDS_OUT.set(Options::load().only_stands_out);
       STATE.with_borrow_mut(|state| {
-         state.me = current_user();
-         state.clock = now();
+         state.me = app::me();
+         state.clock = app::clock();
          state.hooks = hooks;
          state.decorator = Some(decorator);
       });
-      defer(Hook::Friends.into(), 0);
-      defer(Hook::Watch.into(), 0);
+      app::later(Hook::Friends, 0);
+      app::later(Hook::Watch, 0);
       Ok(())
    }
 
-   fn render(tag: Hook, id: u64) -> Option<Rendered> {
+   fn draw(tag: Hook, id: u64) -> Option<Drawing> {
       if tag != Hook::Author {
          return None;
       }
@@ -422,7 +421,7 @@ impl Plugin for StrangerInfo {
             None => {
                if state.queued.insert(id) {
                   state.pending.push(id);
-                  defer(Hook::Fetch.into(), id);
+                  app::later(Hook::Fetch, id);
                }
                None
             },
@@ -430,7 +429,7 @@ impl Plugin for StrangerInfo {
       })
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       match tag {
          Hook::Watch => watch().await,
          Hook::Fetch => fetch_pending().await,
@@ -439,13 +438,13 @@ impl Plugin for StrangerInfo {
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       ONLY_STANDS_OUT.set(options.only_stands_out);
       invalidate(None);
-      toast("Saved");
+      screen::toast("Saved");
    }
 
-   async fn gateway_event(tag: Hook, _payload: &Payload) {
+   async fn heard(tag: Hook, _payload: &Heard) {
       if matches!(
          tag,
          Hook::RelationshipAdd | Hook::RelationshipUpdate | Hook::RelationshipRemove

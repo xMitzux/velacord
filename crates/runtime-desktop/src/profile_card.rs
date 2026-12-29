@@ -16,7 +16,7 @@ use phoenix_sigs::locate::profile_card::{
    ProfileCard,
 };
 
-use crate::gpui::RcFnVtbl;
+use crate::gpui::ClosureTable;
 
 const NAME: &str = "Workspace";
 const NO_SOURCES: usize = align_of::<&str>();
@@ -64,8 +64,14 @@ struct Env {
 }
 
 type OpenFn = unsafe extern "C" fn(*mut c_void, *mut OpenCard, *mut c_void, *mut Context);
-type UpdateFn =
-   unsafe extern "C" fn(*mut c_void, *const Workspace, *const u8, usize, *mut c_void, *const RcFnVtbl);
+type UpdateFn = unsafe extern "C" fn(
+   *mut c_void,
+   *const Workspace,
+   *const u8,
+   usize,
+   *mut c_void,
+   *const ClosureTable,
+);
 
 struct Calls {
    open:        OpenFn,
@@ -75,11 +81,17 @@ struct Calls {
 
 static CALLS: OnceLock<Calls> = OnceLock::new();
 static COUNTS: AtomicUsize = AtomicUsize::new(0);
-static OPEN_VTBL: RcFnVtbl = RcFnVtbl::sized(open_in as *const c_void, size_of::<Env>(), align_of::<Env>());
+static OPEN_VTBL: ClosureTable = ClosureTable::sized(
+   open_in as *const c_void,
+   size_of::<Env>(),
+   align_of::<Env>(),
+);
 
-pub fn install(ix: &crate::located::LazyIndex<'_>) {
-   let found = crate::located::get("profile_card::profile_card", || profile_card::profile_card(ix))
-      .and_then(|found| Ok((found, crate::located::TEXT_FIELDS.get(ix)?.write.update)));
+pub fn install(ix: &crate::located::LazyMap<'_>) {
+   let found = crate::located::get("profile_card::profile_card", || {
+      profile_card::profile_card(ix)
+   })
+   .and_then(|found| Ok((found, crate::located::TEXT_FIELDS.get(ix)?.write.update)));
    match found {
       Ok((ProfileCard { open, window_kind }, update)) => {
          let calls = unsafe {
@@ -103,11 +115,19 @@ pub fn ready() -> bool {
 
 pub unsafe fn remember(context: *const c_void) {
    if CALLS.get().is_some() && !context.is_null() {
-      COUNTS.store(unsafe { (*context.cast::<Context>()).workspace.counts }, Ordering::Relaxed);
+      COUNTS.store(
+         unsafe { (*context.cast::<Context>()).workspace.counts },
+         Ordering::Relaxed,
+      );
    }
 }
 
-pub unsafe fn open(person: Person, [left, top, width, height]: [f32; 4], window: *mut c_void, app: *mut c_void) {
+pub unsafe fn open(
+   person: Person,
+   [left, top, width, height]: [f32; 4],
+   window: *mut c_void,
+   app: *mut c_void,
+) {
    let Some(calls) = CALLS.get() else {
       return;
    };
@@ -120,11 +140,7 @@ pub unsafe fn open(person: Person, [left, top, width, height]: [f32; 4], window:
       log::warn!("profile card: Discord's window was not found, the card stays closed");
       return;
    };
-   let workspace = Workspace {
-      id,
-      counts,
-      kind,
-   };
+   let workspace = Workspace { id, counts, kind };
    let maybe = |id: Option<u64>| {
       Maybe {
          some:  u64::from(id.is_some()),
@@ -159,7 +175,12 @@ pub unsafe fn open(person: Person, [left, top, width, height]: [f32; 4], window:
    }
 }
 
-unsafe extern "C" fn open_in(env: *mut Env, workspace: *mut c_void, _methods: *const c_void, app: *mut c_void) {
+unsafe extern "C" fn open_in(
+   env: *mut Env,
+   workspace: *mut c_void,
+   _methods: *const c_void,
+   app: *mut c_void,
+) {
    if env.is_null() || workspace.is_null() || app.is_null() {
       return;
    }
@@ -168,7 +189,14 @@ unsafe extern "C" fn open_in(env: *mut Env, workspace: *mut c_void, _methods: *c
       app,
       workspace: env.workspace,
    };
-   unsafe { (env.open)(workspace, ptr::from_mut(&mut env.card), env.window, &raw mut context) };
+   unsafe {
+      (env.open)(
+         workspace,
+         ptr::from_mut(&mut env.card),
+         env.window,
+         &raw mut context,
+      )
+   };
 }
 
 #[cfg(test)]

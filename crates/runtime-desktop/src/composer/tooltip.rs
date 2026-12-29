@@ -22,22 +22,22 @@ use crate::{
    },
    gpui::{
       self,
-      RawAnyElement,
       RawDiv,
+      RawElement,
       Scratch,
-      SharedString,
+      TextRef,
       intern_str,
       push_any,
       write_any,
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
-type NewFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *mut SharedString) -> *mut u8;
-type IntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut u8) -> *mut RawAnyElement;
+type NewFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *mut TextRef) -> *mut u8;
+type IntoAnyFn = unsafe extern "C" fn(*mut RawElement, *mut u8) -> *mut RawElement;
 
 const ROOM: usize = 0x400;
 const ABOVE: u8 = 0;
@@ -45,7 +45,7 @@ const UNSET: u8 = 0xFF;
 
 static CLICKABLE: OnceLock<Clickable> = OnceLock::new();
 
-pub fn install(ix: &LazyIndex<'_>) {
+pub fn install(ix: &LazyMap<'_>) {
    let found = located::get("clickable::clickable", || clickable(ix));
    match found.and_then(usable) {
       Ok(found) => {
@@ -81,17 +81,17 @@ fn fits(found: &Clickable, div: Option<usize>) -> bool {
       && !inner.contains(&found.tooltip)
 }
 
-pub fn wrap(cell: RawDiv, id: &str, tip: &str) -> Result<RawAnyElement, RawDiv> {
+pub fn wrap(cell: RawDiv, id: &str, tip: &str) -> Result<RawElement, RawDiv> {
    let Some(found) = CLICKABLE.get() else {
       return Err(cell);
    };
    let id = intern_str(id);
    let new = function_at::<NewFn>(found.element.make);
    let into_any = function_at::<IntoAnyFn>(found.element.finish);
-   let mut tip = SharedString::from_str(tip);
+   let mut tip = TextRef::from_str(tip);
    let mut clickable = Scratch::<ROOM>::zeroed();
-   let mut content = MaybeUninit::<RawAnyElement>::uninit();
-   let mut wrapped = MaybeUninit::<RawAnyElement>::uninit();
+   let mut content = MaybeUninit::<RawElement>::uninit();
+   let mut wrapped = MaybeUninit::<RawElement>::uninit();
    write_any(cell, content.as_mut_ptr());
    unsafe {
       new(clickable.as_mut_ptr(), id.as_ptr(), id.len(), &raw mut tip);

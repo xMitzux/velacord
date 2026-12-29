@@ -54,7 +54,7 @@ pub fn hooked() -> bool {
    NAME.get().is_some()
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    let found = crate::located::get("channel_line::channel_line", || {
       channel_line::channel_line(ix)
    })

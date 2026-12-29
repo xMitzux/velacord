@@ -1,17 +1,17 @@
-use crate::velacord::plugin::json::Value;
+use velacord_sdk::Tree;
 
-pub fn snowflake(value: Option<Value>) -> Option<u64> {
+pub fn snowflake(value: Option<Tree>) -> Option<u64> {
    let value = value?;
    value
-      .text()
+      .as_text()
       .and_then(|text| text.trim().parse().ok())
-      .or_else(|| value.unsigned())
+      .or_else(|| value.as_id())
 }
 
-pub fn word(value: &Value, key: &str) -> Option<String> {
+pub fn word(value: &Tree, key: &str) -> Option<String> {
    value
-      .get(key)?
-      .text()
+      .field(key)?
+      .as_text()
       .map(|text| text.trim().to_owned())
       .filter(|text| !text.is_empty())
 }

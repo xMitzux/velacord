@@ -9,8 +9,8 @@ use std::{
 use crate::{
    detour::guarded,
    gpui::{
+      ClosureTable,
       RawDiv,
-      RcFnVtbl,
    },
    modal,
    soon::worker,
@@ -48,7 +48,7 @@ pub trait OnPress {
 }
 
 pub fn listen<P: OnPress>(div: &mut RawDiv, held: u64) -> bool {
-   let listener = const { &RcFnVtbl::zst(mouse_down::<P> as *const c_void) };
+   let listener = const { &ClosureTable::zst(mouse_down::<P> as *const c_void) };
    modal::listen_mouse_down(div, held as *mut u8, listener)
 }
 
@@ -56,12 +56,12 @@ unsafe fn mouse_down<P: OnPress>(
    held: *const u8,
    _event: *mut u8,
    phase: u8,
-   hitbox: *const c_void,
+   hit_area: *const c_void,
    window: *const c_void,
    _app: *mut u8,
 ) {
    let is_done = guarded(|| {
-      if phase == modal::PHASE_BUBBLE && modal::hovered(hitbox, window) {
+      if phase == modal::PHASE_BUBBLE && modal::hovered(hit_area, window) {
          P::press(held as u64);
       }
    });

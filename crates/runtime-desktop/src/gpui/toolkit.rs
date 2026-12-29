@@ -22,12 +22,12 @@ use phoenix_sigs::{
 use super::{
    raw::{
       Handler,
-      RawAnyElement,
       RawButton,
       RawDiv,
+      RawElement,
       RcInner,
       Scratch,
-      SharedString,
+      TextRef,
       intern_str,
    },
    style::Style,
@@ -37,7 +37,7 @@ use crate::{
    located::{
       GPUI,
       GPUI_LAYOUTS,
-      LazyIndex,
+      LazyMap,
    },
    sret_wrap,
 };
@@ -46,14 +46,14 @@ pub type Make1<T, A> = unsafe extern "C" fn(*mut T, A) -> *mut T;
 pub type Make2<T, A, B> = unsafe extern "C" fn(*mut T, A, B) -> *mut T;
 pub type Make3<T, A, B, C> = unsafe extern "C" fn(*mut T, A, B, C) -> *mut T;
 type StyleFn = unsafe extern "C" fn(*mut RawDiv) -> *mut u8;
-type PushFn = unsafe extern "C" fn(*mut c_void, *mut RawAnyElement);
+type PushFn = unsafe extern "C" fn(*mut c_void, *mut RawElement);
 type AllocFn = unsafe extern "C" fn(align: usize, bytes: usize) -> *mut u8;
 
-type RawSwitch = Scratch<{ layout::SCRATCH_CAP }>;
+type RawSwitch = Scratch<{ layout::SCRATCH_BYTES }>;
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
-pub enum BtnVariant {
+pub enum ButtonKind {
    Primary   = 0,
    Secondary = 1,
    Critical  = 3,
@@ -83,7 +83,7 @@ pub fn located() -> bool {
    toolkit().is_some()
 }
 
-pub fn locate(ix: &LazyIndex<'_>) -> bool {
+pub fn locate(ix: &LazyMap<'_>) -> bool {
    if located() {
       return true;
    }
@@ -118,7 +118,7 @@ pub struct Widget<T: 'static> {
 }
 
 impl<T: Copy + fmt::Debug> Widget<T> {
-   const ROOM: usize = layout::SCRATCH_CAP;
+   const ROOM: usize = layout::SCRATCH_BYTES;
 
    pub fn keep(&self, slot: &OnceLock<T>, found: Found<Option<T>>) {
       let Self { name, without, .. } = self;
@@ -145,7 +145,7 @@ impl<T: Copy + fmt::Debug> Widget<T> {
 }
 
 impl Toolkit {
-   fn find(ix: &LazyIndex<'_>) -> Found<Self> {
+   fn find(ix: &LazyMap<'_>) -> Found<Self> {
       let mut builders = GPUI.get(ix)?;
       let layout = GPUI_LAYOUTS.get(ix)?;
       callable([
@@ -171,7 +171,7 @@ impl Toolkit {
    }
 
    #[cfg(x86_desktop)]
-   fn hover(ix: &LazyIndex<'_>, builders: &Gpui, layout: &GpuiLayout) -> Option<HoverStyle> {
+   fn hover(ix: &LazyMap<'_>, builders: &Gpui, layout: &GpuiLayout) -> Option<HoverStyle> {
       let found = crate::located::get("gpui::hover_style", || hover_style(ix, builders, layout));
       found
          .inspect_err(|err| log::warn!("desktop gpui: {err}, leaving hover styling off"))
@@ -237,7 +237,7 @@ impl Toolkit {
       RawDiv::built(|out| unsafe { join(out, &raw mut parent, &raw mut button) })
    }
 
-   pub unsafe fn push_into(&self, list: *mut c_void, element: &mut RawAnyElement) -> bool {
+   pub unsafe fn push_into(&self, list: *mut c_void, element: &mut RawElement) -> bool {
       let Some(push) = self.builders.div.push else {
          return false;
       };
@@ -245,37 +245,37 @@ impl Toolkit {
       true
    }
 
-   pub unsafe fn push(&self, div: *mut RawDiv, element: &mut RawAnyElement) -> bool {
+   pub unsafe fn push(&self, div: *mut RawDiv, element: &mut RawElement) -> bool {
       unsafe {
          let list = div.cast::<u8>().add(self.layout.div.children);
          self.push_into(list.cast(), element)
       }
    }
 
-   pub unsafe fn finish(&self, mut div: RawDiv, out: *mut RawAnyElement) {
-      let finish: Make1<RawAnyElement, *mut RawDiv> = function_at(self.builders.div.finish);
+   pub unsafe fn finish(&self, mut div: RawDiv, out: *mut RawElement) {
+      let finish: Make1<RawElement, *mut RawDiv> = function_at(self.builders.div.finish);
       unsafe { finish(out, &raw mut div) };
    }
 
-   pub fn element(&self, div: RawDiv) -> RawAnyElement {
-      RawAnyElement::built(|out| {
+   pub fn element(&self, div: RawDiv) -> RawElement {
+      RawElement::built(|out| {
          unsafe { self.finish(div, out) };
          out
       })
    }
 
-   pub fn text(&self, text: &str) -> Option<RawAnyElement> {
-      let finish: Make1<RawAnyElement, *mut SharedString> = function_at(self.builders.text.finish?);
-      let mut text = SharedString::from_str(text);
-      Some(RawAnyElement::built(|out| unsafe {
+   pub fn text(&self, text: &str) -> Option<RawElement> {
+      let finish: Make1<RawElement, *mut TextRef> = function_at(self.builders.text.finish?);
+      let mut text = TextRef::from_str(text);
+      Some(RawElement::built(|out| unsafe {
          finish(out, &raw mut text)
       }))
    }
 
    pub fn text_block(&self, title: &str, text: &str) -> RawDiv {
-      let new: Make2<RawDiv, *const SharedString, *const SharedString> =
+      let new: Make2<RawDiv, *const TextRef, *const TextRef> =
          function_at(self.builders.text.block);
-      let [title, text] = [title, text].map(SharedString::from_str);
+      let [title, text] = [title, text].map(TextRef::from_str);
       RawDiv::built(|out| unsafe { new(out, &raw const title, &raw const text) })
    }
 
@@ -283,14 +283,14 @@ impl Toolkit {
       &self,
       id: &str,
       label: &str,
-      look: (BtnVariant, BtnSize),
+      look: (ButtonKind, BtnSize),
       on_click: Handler,
    ) -> RawButton {
-      let new: Make3<RawButton, *const u8, usize, *const SharedString> =
+      let new: Make3<RawButton, *const u8, usize, *const TextRef> =
          function_at(self.builders.button.make);
       let at = &self.layout.button;
       let id = intern_str(id);
-      let label = SharedString::from_str(label);
+      let label = TextRef::from_str(label);
       let mut button =
          RawButton::built(|out| unsafe { new(out, id.as_ptr(), id.len(), &raw const label) });
       button.put(at.look, look.0 as u8);
@@ -300,9 +300,9 @@ impl Toolkit {
    }
 
    pub fn action_row(&self, title: &str, text: &str, mut button: RawButton) -> RawDiv {
-      let new: Make3<RawDiv, *const SharedString, *const SharedString, *mut RawButton> =
+      let new: Make3<RawDiv, *const TextRef, *const TextRef, *mut RawButton> =
          function_at(self.builders.row);
-      let [title, text] = [title, text].map(SharedString::from_str);
+      let [title, text] = [title, text].map(TextRef::from_str);
       RawDiv::built(|out| unsafe { new(out, &raw const title, &raw const text, &raw mut button) })
    }
 
@@ -320,9 +320,9 @@ impl Toolkit {
       let id = intern_str(id);
       let mut switch =
          RawSwitch::built(|out| unsafe { new(out, id.as_ptr(), id.len(), on.into()) });
-      switch.put(at.label, SharedString::from_str(label));
+      switch.put(at.label, TextRef::from_str(label));
       if let Some(about) = about.filter(|about| !about.is_empty()) {
-         switch.put(at.about, SharedString::from_str(about));
+         switch.put(at.about, TextRef::from_str(about));
       }
       switch.put(at.changed, on_change);
       RawDiv::built(|out| unsafe { finish(out, &raw mut switch) })

@@ -3,39 +3,30 @@ mod trackers;
 
 use std::cell::RefCell;
 
-use exports::velacord::plugin::{
-   messages_handler::Verdict as SendVerdict,
-   rewrite_handler::Verdict,
+use velacord_sdk::{
+   Spot,
+   Verdict,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   typing::{
+      self,
+      Moment,
+   },
 };
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-   },
-   log::{
-      Level,
-      write,
-   },
-   messages::{
-      SendHook,
-      hook_send,
-   },
-   rewrite::{
-      intercept,
-      set_content,
-   },
-   types::Place,
-};
-use velacord_sdk::Event;
 
 const OUTGOING: u32 = 1;
 const INCOMING: u32 = 2;
 
 #[derive(Default)]
 struct State {
-   outgoing: Option<SendHook>,
-   incoming: Vec<Subscription>,
+   outgoing: Option<typing::Watch>,
+   incoming: Vec<Listener>,
 }
 
 thread_local! {
@@ -45,40 +36,39 @@ thread_local! {
 struct ClearUrls;
 
 #[velacord_sdk::plugin(
-   grants: [rewrite, messages],
    description: "Cuts the part for tracking off links, in the messages you send and in the ones you get",
    version: "0.4.3",
    author: "Velacord",
 )]
 impl Plugin for ClearUrls {
-   async fn init() -> Result<(), String> {
-      let everywhere = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let everywhere = Only::ALL;
       let incoming = vec![
-         intercept(INCOMING, Event::MessageCreate.name(), everywhere)?,
-         intercept(INCOMING, Event::MessageUpdate.name(), everywhere)?,
+         events::listen_first(INCOMING, Event::MessageCreate, everywhere)?,
+         events::listen_first(INCOMING, Event::MessageUpdate, everywhere)?,
       ];
+      let hook = typing::follow(OUTGOING, Moment::Send)?;
       STATE.with_borrow_mut(|state| {
-         state.outgoing = Some(hook_send(OUTGOING));
+         state.outgoing = Some(hook);
          state.incoming = incoming;
       });
       Ok(())
    }
 
-   fn send(_tag: u32, text: String, _place: Place) -> SendVerdict {
-      links::cleaned(&text).map_or(SendVerdict::Keep, SendVerdict::Replace)
+   fn before_send(_tag: u32, text: String, _place: Spot) -> Verdict {
+      links::cleaned(&text).map_or(Verdict::Keep, Verdict::Swap)
    }
 
-   fn rewrite(_tag: u32, payload: &Payload) -> Verdict {
+   fn passes(_tag: u32, payload: &Heard) -> bool {
       let short = payload.content().and_then(|text| links::cleaned(&text));
       if let Some(short) = short
-         && let Err(err) = set_content(payload, &short)
+         && let Err(err) = payload.put_text("content", &short)
       {
-         write(Level::Info, &format!("clear-urls: a message kept its long link: {}", err.name()));
+         app::note(&format!(
+            "clear-urls: a message kept its long link: {}",
+            err.name()
+         ));
       }
-      Verdict::Keep
+      true
    }
 }

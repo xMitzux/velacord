@@ -129,7 +129,7 @@ fn answer(question: Question) {
    if locked(&MEMORY).waits_for(&option, &typed).is_none() {
       return;
    }
-   let Some(values) = commands::suggest(&option, &typed, channel) else {
+   let Some(values) = commands::hints_for(&option, &typed, channel) else {
       return;
    };
    if let Some(asked) = locked(&MEMORY).waits_for(&option, &typed) {

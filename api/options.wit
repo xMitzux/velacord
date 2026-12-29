@@ -1,0 +1,69 @@
+package velacord:api@1.0.0;
+
+interface options {
+   use base.{icon};
+
+   record offer {
+      value: string,
+      label: string,
+   }
+
+   record choice {
+      usual: string,
+      offers: list<offer>,
+   }
+
+   variant while-on {
+      tweak(string),
+      hide(string),
+   }
+
+   record switch {
+      on: bool,
+      holds: option<while-on>,
+   }
+
+   variant control {
+      switch(switch),
+      choice(choice),
+      number(f64),
+      line(string),
+      lines(string),
+      secret(string),
+      button(option<icon>),
+   }
+
+   record option-row {
+      key: string,
+      title: string,
+      about: option<string>,
+      control: control,
+   }
+
+   enum id-kind { people, channels, servers, anything }
+
+   record id-row {
+      key: string,
+      kind: id-kind,
+   }
+
+   variant value {
+      nothing,
+      switch(bool),
+      number(f64),
+      text(string),
+   }
+
+   show: func(rows: list<option-row>);
+   show-ids: func(rows: list<id-row>);
+   read: func(key: string) -> value;
+   change: func(key: string, value: value) -> bool;
+   needs-restart: func(needed: bool);
+}
+
+interface on-options {
+   use options.{value};
+
+   changed: async func(key: string, value: value);
+   pressed: async func(key: string);
+}

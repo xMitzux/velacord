@@ -1,8 +1,8 @@
 use phoenix_runtime::{
    CoverLook,
+   Denied,
    ShortcutSpec,
    StreamRefusal,
-   UiRefusal,
 };
 
 #[cfg(windows)]
@@ -26,9 +26,9 @@ mod windows {
 
    use phoenix_runtime::{
       CoverLook,
+      Denied,
       ShortcutSpec,
       StreamRefusal,
-      UiRefusal,
    };
 
    const WM_DESTROY: u32 = 0x0002;
@@ -141,11 +141,24 @@ mod windows {
       fn DestroyWindow(hwnd: isize) -> i32;
       fn DefWindowProcW(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> isize;
       fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
-      fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+      fn SetWindowPos(
+         hwnd: isize,
+         after: isize,
+         x: i32,
+         y: i32,
+         cx: i32,
+         cy: i32,
+         flags: u32,
+      ) -> i32;
       fn GetWindowRect(hwnd: isize, rect: *mut [i32; 4]) -> i32;
       fn GetClientRect(hwnd: isize, rect: *mut Rect) -> i32;
       fn IsWindow(hwnd: isize) -> i32;
-      fn SetTimer(hwnd: isize, id: usize, elapsed: u32, proc: Option<unsafe extern "system" fn(isize, u32, usize, u32)>) -> usize;
+      fn SetTimer(
+         hwnd: isize,
+         id: usize,
+         elapsed: u32,
+         proc: Option<unsafe extern "system" fn(isize, u32, usize, u32)>,
+      ) -> usize;
       fn KillTimer(hwnd: isize, id: usize) -> i32;
       fn InvalidateRect(hwnd: isize, rect: *const c_void, erase: i32) -> i32;
       fn BeginPaint(hwnd: isize, paint: *mut Paint) -> isize;
@@ -181,7 +194,15 @@ mod windows {
          x_end: i32,
          y_end: i32,
       ) -> i32;
-      fn RoundRect(hdc: isize, left: i32, top: i32, right: i32, bottom: i32, width: i32, height: i32) -> i32;
+      fn RoundRect(
+         hdc: isize,
+         left: i32,
+         top: i32,
+         right: i32,
+         bottom: i32,
+         width: i32,
+         height: i32,
+      ) -> i32;
       fn SetBkMode(hdc: isize, mode: i32) -> i32;
       fn SetTextColor(hdc: isize, color: u32) -> u32;
       fn CreateFontW(
@@ -202,7 +223,17 @@ mod windows {
       ) -> isize;
       fn CreateCompatibleDC(hdc: isize) -> isize;
       fn CreateCompatibleBitmap(hdc: isize, width: i32, height: i32) -> isize;
-      fn BitBlt(dst: isize, x: i32, y: i32, cx: i32, cy: i32, src: isize, sx: i32, sy: i32, rop: u32) -> i32;
+      fn BitBlt(
+         dst: isize,
+         x: i32,
+         y: i32,
+         cx: i32,
+         cy: i32,
+         src: isize,
+         sx: i32,
+         sy: i32,
+         rop: u32,
+      ) -> i32;
       fn DeleteDC(hdc: isize) -> i32;
    }
 
@@ -321,7 +352,12 @@ mod windows {
          }
          if msg.hwnd == 0 && msg.message == WM_HOTKEY {
             let hotkey = i32::try_from(msg.wparam).unwrap_or(-1);
-            let id = KEYS.with_borrow(|keys| keys.iter().find(|(key, _)| *key == hotkey).map(|(_, id)| *id));
+            let id = KEYS.with_borrow(|keys| {
+               keys
+                  .iter()
+                  .find(|(key, _)| *key == hotkey)
+                  .map(|(_, id)| *id)
+            });
             if let Some(id) = id {
                phoenix_runtime::wasm_button_pressed(id);
             }
@@ -352,7 +388,12 @@ mod windows {
             let _ = reply.send(show_cover(id, look));
          },
          Command::CloseCover(id) => {
-            let hwnd = COVERS.with_borrow(|covers| covers.iter().find(|cover| cover.id == id).map(|cover| cover.hwnd));
+            let hwnd = COVERS.with_borrow(|covers| {
+               covers
+                  .iter()
+                  .find(|cover| cover.id == id)
+                  .map(|cover| cover.hwnd)
+            });
             if let Some(hwnd) = hwnd {
                unsafe { DestroyWindow(hwnd) };
             }
@@ -365,7 +406,11 @@ mod windows {
       let hotkey = NEXT_KEY.with_borrow_mut(|next| {
          for _ in FIRST_HOTKEY..=LAST_HOTKEY {
             let candidate = *next;
-            *next = if candidate >= LAST_HOTKEY { FIRST_HOTKEY } else { candidate + 1 };
+            *next = if candidate >= LAST_HOTKEY {
+               FIRST_HOTKEY
+            } else {
+               candidate + 1
+            };
             if !used.contains(&candidate) {
                return Some(candidate);
             }
@@ -417,8 +462,8 @@ mod windows {
       })
    }
 
-   pub fn add_global_shortcut(id: u64, shortcut: &ShortcutSpec) -> Result<(), UiRefusal> {
-      let vk = virtual_key(&shortcut.key).ok_or(UiRefusal::Failed)?;
+   pub fn add_global_shortcut(id: u64, shortcut: &ShortcutSpec) -> Result<(), Denied> {
+      let vk = virtual_key(&shortcut.key).ok_or(Denied::Failed)?;
       let mut modifiers = 0;
       if shortcut.ctrl {
          modifiers |= MOD_CONTROL;
@@ -435,13 +480,13 @@ mod windows {
          keys: (modifiers, vk),
          reply,
       }) {
-         return Err(UiRefusal::Failed);
+         return Err(Denied::Failed);
       }
       match answer.recv_timeout(Duration::from_secs(2)) {
          Ok(true) => Ok(()),
          _ => {
             post(Command::RemoveKey(id));
-            Err(UiRefusal::Failed)
+            Err(Denied::Failed)
          },
       }
    }
@@ -452,16 +497,16 @@ mod windows {
       }
    }
 
-   pub fn show(id: u64, look: CoverLook) -> Result<(), UiRefusal> {
+   pub fn show(id: u64, look: CoverLook) -> Result<(), Denied> {
       let (reply, answer) = mpsc::channel();
       if !post(Command::ShowCover { id, look, reply }) {
-         return Err(UiRefusal::Failed);
+         return Err(Denied::Failed);
       }
       match answer.recv_timeout(Duration::from_secs(2)) {
          Ok(true) => Ok(()),
          _ => {
             post(Command::CloseCover(id));
-            Err(UiRefusal::Failed)
+            Err(Denied::Failed)
          },
       }
    }
@@ -534,7 +579,10 @@ mod windows {
          let _ = child.wait();
          return Err(refused);
       }
-      STREAMS.lock().unwrap_or_else(PoisonError::into_inner).push((id, None, child));
+      STREAMS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .push((id, None, child));
       Ok(())
    }
 
@@ -573,7 +621,9 @@ mod windows {
          proc:       cover_proc,
          cls_extra:  0,
          wnd_extra:  0,
-         instance:   unsafe { GetModuleHandleW(ptr::null()) }.addr().cast_signed(),
+         instance:   unsafe { GetModuleHandleW(ptr::null()) }
+            .addr()
+            .cast_signed(),
          icon:       0,
          cursor:     unsafe { LoadCursorW(0, IDC_ARROW as *const u16) },
          background: 0,
@@ -588,7 +638,9 @@ mod windows {
 
    fn owner_rect(owner: isize) -> Option<Rect> {
       let mut rect = Rect::default();
-      (unsafe { GetWindowRect(owner, (&raw mut rect).cast::<[i32; 4]>()) } != 0 && rect.right > rect.left && rect.bottom > rect.top)
+      (unsafe { GetWindowRect(owner, (&raw mut rect).cast::<[i32; 4]>()) } != 0
+         && rect.right > rect.left
+         && rect.bottom > rect.top)
          .then_some(rect)
    }
 
@@ -698,7 +750,12 @@ mod windows {
       let submit = COVERS.with_borrow_mut(|covers| {
          let cover = covers.iter_mut().find(|cover| cover.hwnd == hwnd)?;
          match unit {
-            0x0D => Some((cover.id, String::from_utf16_lossy(&std::mem::take(&mut cover.typed)))),
+            0x0D => {
+               Some((
+                  cover.id,
+                  String::from_utf16_lossy(&std::mem::take(&mut cover.typed)),
+               ))
+            },
             0x08 => {
                cover.typed.pop();
                None
@@ -731,7 +788,24 @@ mod windows {
       let face = wide("Segoe UI");
       #[expect(clippy::cast_possible_truncation, reason = "font sizes are small")]
       let height = -(px.round() as i32);
-      Gdi(unsafe { CreateFontW(height, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) })
+      Gdi(unsafe {
+         CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            face.as_ptr(),
+         )
+      })
    }
 
    fn text_at(hdc: isize, text: &str, rect: &mut Rect, format: u32) {
@@ -740,7 +814,10 @@ mod windows {
       unsafe { DrawTextW(hdc, wide.as_ptr(), count, rect, format | DT_NOPREFIX) };
    }
 
-   #[expect(clippy::cast_possible_truncation, reason = "pixel math on window sizes")]
+   #[expect(
+      clippy::cast_possible_truncation,
+      reason = "pixel math on window sizes"
+   )]
    fn paint_into(hdc: isize, size: Rect, scale: f32, angle: f32, look: &CoverLook) {
       let px = |value: f32| (value * scale).round() as i32;
       let background = Gdi(unsafe { CreateSolidBrush(rgb(0x31, 0x33, 0x38)) });
@@ -783,7 +860,9 @@ mod windows {
                };
                let start = point(angle + 45.0);
                let end = point(angle + 135.0);
-               Arc(hdc, left, upper, right, lower, start.0, start.1, end.0, end.1);
+               Arc(
+                  hdc, left, upper, right, lower, start.0, start.1, end.0, end.1,
+               );
                SelectObject(hdc, pen);
                SelectObject(hdc, brush);
             }
@@ -795,7 +874,12 @@ mod windows {
                right:  width,
                bottom: top + spinner + gap + title_height,
             };
-            text_at(hdc, title, &mut line, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            text_at(
+               hdc,
+               title,
+               &mut line,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
             unsafe {
                SelectObject(hdc, detail_font.0);
                SetTextColor(hdc, rgb(0x94, 0x9b, 0xa4));
@@ -806,7 +890,12 @@ mod windows {
                right:  width,
                bottom: line.bottom + gap + detail_height,
             };
-            text_at(hdc, detail, &mut small, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            text_at(
+               hdc,
+               detail,
+               &mut small,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
             unsafe { SelectObject(hdc, previous) };
          },
          CoverLook::Text(text) => {
@@ -820,7 +909,12 @@ mod windows {
                right:  most - 2 * pad_x,
                bottom: 0,
             };
-            text_at(hdc, text, &mut measure, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
+            text_at(
+               hdc,
+               text,
+               &mut measure,
+               DT_CENTER | DT_WORDBREAK | DT_CALCRECT,
+            );
             let inner_w = (measure.right - measure.left).min(most - 2 * pad_x);
             let inner_h = measure.bottom - measure.top;
             let box_w = inner_w + 2 * pad_x;
@@ -895,7 +989,12 @@ mod windows {
       unsafe { EndPaint(hwnd, &raw const paint) };
    }
 
-   unsafe extern "system" fn cover_proc(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> isize {
+   unsafe extern "system" fn cover_proc(
+      hwnd: isize,
+      message: u32,
+      wparam: usize,
+      lparam: isize,
+   ) -> isize {
       let handled = panic::catch_unwind(AssertUnwindSafe(|| {
          match message {
             WM_PAINT => {
@@ -929,7 +1028,7 @@ mod windows {
 }
 
 #[cfg(windows)]
-pub fn add_global_shortcut(id: u64, shortcut: &ShortcutSpec) -> Result<(), UiRefusal> {
+pub fn add_global_shortcut(id: u64, shortcut: &ShortcutSpec) -> Result<(), Denied> {
    windows::add_global_shortcut(id, shortcut)
 }
 
@@ -939,7 +1038,7 @@ pub fn remove_global_shortcut(id: u64) {
 }
 
 #[cfg(windows)]
-pub fn show_cover(id: u64, look: CoverLook) -> Result<(), UiRefusal> {
+pub fn show_cover(id: u64, look: CoverLook) -> Result<(), Denied> {
    windows::show(id, look)
 }
 
@@ -975,16 +1074,16 @@ pub fn set_stream_key(_id: u64, _key: String) {}
 pub const fn end_text_stream(_id: u64) {}
 
 #[cfg(not(windows))]
-pub const fn add_global_shortcut(_id: u64, _shortcut: &ShortcutSpec) -> Result<(), UiRefusal> {
-   Err(UiRefusal::NotOnThisPlatform)
+pub const fn add_global_shortcut(_id: u64, _shortcut: &ShortcutSpec) -> Result<(), Denied> {
+   Err(Denied::NotOnThisPlatform)
 }
 
 #[cfg(not(windows))]
 pub const fn remove_global_shortcut(_id: u64) {}
 
 #[cfg(not(windows))]
-pub fn show_cover(_id: u64, _look: CoverLook) -> Result<(), UiRefusal> {
-   Err(UiRefusal::NotOnThisPlatform)
+pub fn show_cover(_id: u64, _look: CoverLook) -> Result<(), Denied> {
+   Err(Denied::NotOnThisPlatform)
 }
 
 #[cfg(not(windows))]

@@ -5,7 +5,9 @@ fn numbers<const COUNT: usize>(text: &str, between: char) -> Option<[i64; COUNT]
    let mut found = [0; COUNT];
    let mut parts = text.split(between);
    for place in &mut found {
-      let part = parts.next().filter(|part| part.bytes().all(|byte| byte.is_ascii_digit()))?;
+      let part = parts
+         .next()
+         .filter(|part| part.bytes().all(|byte| byte.is_ascii_digit()))?;
       *place = part.parse().ok()?;
    }
    parts.next().is_none().then_some(found)

@@ -3,72 +3,54 @@ use std::{
    collections::HashMap,
 };
 
-use exports::velacord::plugin::{
-   rewrite_handler::Verdict,
-   ui_handler::Event,
-};
-use velacord::plugin::{
-   discord::{
-      Interceptor,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Tree,
+   Trouble,
+   app,
+   data::Kind,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
+   },
+   menus::{
+      self,
+      Choice,
+      Entry,
+      Menu,
+      On,
+      Row,
+   },
+   rest::{
+      self,
+      Endpoint,
       Method,
       Request,
-      Response,
       Route,
    },
-   discord_write::intercept_responses,
-   entities::{
-      Body,
-      Message,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-   },
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   rewrite::{
-      intercept,
-      set_raw_json,
-   },
-   storage,
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      Align,
-      Button,
-      ButtonStyle,
-      Choice,
-      Component,
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      Input,
-      InputStyle,
-      MenuAction,
-      MenuTarget,
-      Mounted,
-      Node,
-      Space,
-      Stack,
-      UiError,
-      add_menu_action,
-      add_message_action,
-      open_dialog,
-      toast,
+      Shown,
    },
-};
-use velacord_sdk::{
-   Api,
-   Event as GatewayEvent,
+   store,
+   view::{
+      Align,
+      Button,
+      ButtonLook,
+      Gap,
+      Input,
+      InputLook,
+      Node,
+      Part,
+      Stack,
+      Touch,
+   },
 };
 
 const NAMES_KEY: &str = "names";
@@ -91,13 +73,13 @@ struct Editing {
    user:     u64,
    draft:    String,
    _nodes:   Vec<Node>,
-   _mounted: Mounted,
+   _mounted: Shown,
 }
 
 struct Held {
-   _action:  Action,
-   _gateway: Vec<Subscription>,
-   _rest:    Vec<Interceptor>,
+   _action:  Entry,
+   _gateway: Vec<Listener>,
+   _rest:    Vec<rest::Watch>,
 }
 
 thread_local! {
@@ -123,17 +105,17 @@ fn quoted(text: &str) -> String {
 }
 
 fn load_names() {
-   let Some(text) = storage::get(NAMES_KEY) else {
+   let Some(text) = store::read(NAMES_KEY) else {
       return;
    };
-   let Some(saved) = Value::parse(&text) else {
-      write(Level::Warn, "edit-users: saved names could not be read");
+   let Some(saved) = Tree::parse(&text) else {
+      app::warn("edit-users: saved names could not be read");
       return;
    };
    let names = saved
       .entries()
       .into_iter()
-      .filter_map(|(id, name)| Some((id.parse().ok()?, name.text()?)))
+      .filter_map(|(id, name)| Some((id.parse().ok()?, name.as_text()?)))
       .collect();
    NAMES.set(names);
 }
@@ -146,10 +128,10 @@ fn save_names() -> bool {
          .collect::<Vec<_>>();
       format!("{{{}}}", fields.join(","))
    });
-   match storage::set(NAMES_KEY, &text) {
+   match store::write(NAMES_KEY, &text) {
       Ok(()) => true,
       Err(err) => {
-         write(Level::Warn, &format!("edit-users: saving names: {}", err.name()));
+         app::warn(&format!("edit-users: saving names: {}", err.name()));
          false
       },
    }
@@ -159,91 +141,82 @@ fn name_for(user: u64) -> Option<String> {
    NAMES.with_borrow(|names| names.get(&user).cloned())
 }
 
-fn rename_user_object(holder: &Value, key: &str, name: &str) -> bool {
-   let Some(user) = holder.get(key) else {
-      return false;
-   };
-   user.set("global_name", &quoted(name)) && holder.set(key, &user.to_text())
-}
-
-fn rename_member_object(holder: &Value, key: &str, name: &str) -> bool {
-   let Some(member) = holder.get(key).filter(|member| member.kind() == Kind::Object) else {
-      return false;
-   };
-   member.set("nick", &quoted(name)) && holder.set(key, &member.to_text())
-}
-
-fn user_id(holder: &Value, key: &str) -> Option<u64> {
-   holder.get(key)?.get("id")?.unsigned()
-}
-
-fn rename_message(message: &Value) -> bool {
-   let Some(name) = user_id(message, "author").and_then(name_for) else {
-      return false;
-   };
-   let author = rename_user_object(message, "author", &name);
-   let member = rename_member_object(message, "member", &name);
-   author || member
-}
-
-fn rename_profile(profile: &Value) -> bool {
-   let Some(name) = user_id(profile, "user").and_then(name_for) else {
-      return false;
-   };
-   let user = rename_user_object(profile, "user", &name);
-   let member = rename_member_object(profile, "guild_member", &name);
-   user || member
-}
-
-fn rename_list(list: &Value) -> Option<String> {
-   let messages = list.items();
-   let mut changed = false;
-   for message in &messages {
-      changed |= rename_message(message);
+fn rename_user_object(holder: &Tree, key: &str, name: &str) {
+   if let Some(user) = holder.field(key) {
+      user.change("global_name", &quoted(name));
    }
-   changed.then(|| {
-      let joined = messages.iter().map(Value::to_text).collect::<Vec<_>>().join(",");
-      format!("[{joined}]")
-   })
 }
 
-fn node(tag: Hook, component: &Component) -> Result<Node, UiError> {
-   Node::create(tag.into(), component)
+fn rename_member_object(holder: &Tree, key: &str, name: &str) {
+   if let Some(member) = holder
+      .field(key)
+      .filter(|member| member.sort() == Kind::Object)
+   {
+      member.change("nick", &quoted(name));
+   }
 }
 
-fn button(tag: Hook, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
-   node(tag, &Component::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      style,
-      active: false,
-      disabled: false,
-   }))
+fn user_id(holder: &Tree, key: &str) -> Option<u64> {
+   holder.field(key)?.id("id")
 }
 
-fn open_editor(user: u64) -> Result<(), UiError> {
+fn rename_message(message: &Tree) {
+   if let Some(name) = user_id(message, "author").and_then(name_for) {
+      rename_user_object(message, "author", &name);
+      rename_member_object(message, "member", &name);
+   }
+}
+
+fn rename_profile(profile: &Tree) {
+   if let Some(name) = user_id(profile, "user").and_then(name_for) {
+      rename_user_object(profile, "user", &name);
+      rename_member_object(profile, "guild_member", &name);
+   }
+}
+
+fn node(tag: Hook, component: &Part) -> Result<Node, Trouble> {
+   Node::new(tag.into(), component)
+}
+
+fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
+   node(
+      tag,
+      &Part::Button(Button {
+         label:    label.to_owned(),
+         icon:     None,
+         look:     style,
+         active:   false,
+         disabled: false,
+      }),
+   )
+}
+
+fn open_editor(user: u64) -> Result<(), Trouble> {
    let current = name_for(user).unwrap_or_default();
    let stack = Stack {
-      gap:   Space::Sm,
+      gap:   Gap::Small,
       align: Align::Stretch,
-      wrap:  false,
+      wraps: false,
    };
-   let root = node(Hook::Part, &Component::Column(stack))?;
-   let field = node(Hook::Field, &Component::Input(Input {
-      initial:     current.clone(),
-      placeholder: "Nickname only you can see".to_owned(),
-      style:       InputStyle::Plain,
-      multiline:   false,
-   }))?;
-   root.insert(&field, None);
-   let footer = node(Hook::Part, &Component::Row(stack))?;
-   let save = button(Hook::Save, "Save nickname", ButtonStyle::Primary)?;
-   let remove = button(Hook::Remove, "Remove nickname", ButtonStyle::Danger)?;
-   let cancel = button(Hook::Cancel, "Cancel", ButtonStyle::Secondary)?;
-   footer.insert(&cancel, None);
-   footer.insert(&remove, None);
-   footer.insert(&save, None);
-   let mounted = open_dialog(
+   let root = node(Hook::Part, &Part::Column(stack))?;
+   let field = node(
+      Hook::Field,
+      &Part::Input(Input {
+         text:       current.clone(),
+         hint:       "Nickname only you can see".to_owned(),
+         look:       InputLook::Normal,
+         many_lines: false,
+      }),
+   )?;
+   root.put(&field, None);
+   let footer = node(Hook::Part, &Part::Row(stack))?;
+   let save = button(Hook::Save, "Save nickname", ButtonLook::Main)?;
+   let remove = button(Hook::Remove, "Remove nickname", ButtonLook::Danger)?;
+   let cancel = button(Hook::Cancel, "Cancel", ButtonLook::Second)?;
+   footer.put(&cancel, None);
+   footer.put(&remove, None);
+   footer.put(&save, None);
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    "Local nickname".to_owned(),
          subtitle: Some(
@@ -265,23 +238,25 @@ fn open_editor(user: u64) -> Result<(), UiError> {
 
 fn start_editing(user: u64) {
    if let Err(err) = open_editor(user) {
-      write(Level::Warn, &format!("edit-users: {}", err.name()));
-      toast("The nickname editor could not be opened");
+      app::warn(&format!("edit-users: {}", err.name()));
+      screen::toast("The nickname editor could not be opened");
    }
 }
 
 fn save(draft: &str, user: u64) {
    let name = draft.trim();
    if name.is_empty() {
-      toast("Type a nickname first, or remove it instead");
+      screen::toast("Type a nickname first, or remove it instead");
       return;
    }
    let name = name.chars().take(LONGEST_NAME).collect::<String>();
    NAMES.with_borrow_mut(|names| names.insert(user, name.clone()));
    if save_names() {
-      toast(&format!("Saved. You now see them as {name} in new messages."));
+      screen::toast(&format!(
+         "Saved. You now see them as {name} in new messages."
+      ));
    } else {
-      toast("The nickname could not be saved");
+      screen::toast("The nickname could not be saved");
    }
    EDITING.take();
 }
@@ -289,11 +264,11 @@ fn save(draft: &str, user: u64) {
 fn remove(user: u64) {
    let had = NAMES.with_borrow_mut(|names| names.remove(&user)).is_some();
    if !had {
-      toast("There was no local nickname to remove");
+      screen::toast("There was no local nickname to remove");
    } else if save_names() {
-      toast("Local nickname removed");
+      screen::toast("Local nickname removed");
    } else {
-      toast("The nickname could not be removed");
+      screen::toast("The nickname could not be removed");
    }
    EDITING.take();
 }
@@ -302,7 +277,6 @@ struct EditUsers;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [rewrite, discord_write],
    description: "Lets you give people a nickname that only you can see",
    version: "1.0.3",
    warning: "Saves the nicknames you give, with the IDs of the people, on this PC",
@@ -310,49 +284,40 @@ struct EditUsers;
    enabled: false,
 )]
 impl Plugin for EditUsers {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       load_names();
-      let entry = MenuAction {
-         row:         Choice {
+      let entry = Row {
+         face:       Choice {
             label:  "Set local nickname".to_owned(),
-            icon:   Some(Icon::Mana("Pencil".to_owned())),
+            icon:   Some(Icon::Named("Pencil".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: false,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: false,
+         children:   Vec::new(),
       };
-      let action = match add_menu_action(Hook::Row.into(), MenuTarget::User, &entry) {
-         Err(UiError::NotOnThisPlatform) => add_message_action(Hook::Row.into(), &entry),
+      let action = match menus::add(Hook::Row, On::Person, &entry) {
+         Err(Trouble::OtherSystem) => menus::add(Hook::Row, Menu::Message, &entry),
          placed => placed,
       }
       .map_err(|err| err.name().to_owned())?;
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let mut gateway = vec![
-         intercept(Hook::Messages.into(), GatewayEvent::MessageCreate.name(), all)?,
-         intercept(Hook::Messages.into(), GatewayEvent::MessageUpdate.name(), all)?,
+         events::listen_first(Hook::Messages, events::Event::MessageCreate, all)?,
+         events::listen_first(Hook::Messages, events::Event::MessageUpdate, all)?,
       ];
-      match intercept(Hook::Member.into(), GatewayEvent::GuildMemberUpdate.name(), all) {
+      match events::listen_first(Hook::Member, events::Event::GuildMemberUpdate, all) {
          Ok(member) => gateway.push(member),
-         Err(err) => write(Level::Info, &format!("edit-users: member updates: {}", err.name())),
+         Err(err) => app::note(&format!("edit-users: member updates: {}", err.name())),
       }
-      let mut rest = [Api::Messages, Api::Message, Api::Pins]
+      let mut rest = [Endpoint::Messages, Endpoint::Message, Endpoint::Pins]
          .into_iter()
-         .map(|api| {
-            intercept_responses(Hook::Messages.into(), &Route {
-               method:   Some(Method::Get),
-               endpoint: api.into(),
-            })
-         })
+         .map(|api| rest::hold_answers(Hook::Messages, &Route::to(api).only(Method::Get)))
          .collect::<Vec<_>>();
-      rest.push(intercept_responses(Hook::Profile.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Api::Profile.into(),
-      }));
+      rest.push(rest::hold_answers(
+         Hook::Profile,
+         &Route::to(Endpoint::Profile).only(Method::Get),
+      ));
       HELD.set(Some(Held {
          _action:  action,
          _gateway: gateway,
@@ -361,84 +326,69 @@ impl Plugin for EditUsers {
       Ok(())
    }
 
-   fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
-      let json = payload.json();
-      let changed = match tag {
-         Hook::Messages => rename_message(&json),
+   fn passes(tag: Hook, payload: &Heard) -> bool {
+      match tag {
+         Hook::Messages => rename_message(payload),
          Hook::Member => {
-            user_id(&json, "user")
-               .and_then(name_for)
-               .is_some_and(|name| json.set("nick", &quoted(&name)))
+            if let Some(name) = user_id(payload, "user").and_then(name_for) {
+               payload.change("nick", &quoted(&name));
+            }
          },
-         _ => false,
-      };
-      if changed
-         && let Err(err) = set_raw_json(payload, &json.to_text())
-      {
-         write(Level::Warn, &format!("edit-users: a name was not changed: {err:?}"));
+         _ => {},
       }
-      Verdict::Keep
+      true
    }
 
-   async fn discord_rewrite_response(
-      tag: Hook,
-      _request: Request,
-      status: u16,
-      body: &Body,
-   ) -> Option<Response> {
+   async fn held(tag: Hook, _request: Request, status: u16, body: &Tree) -> Option<(u16, String)> {
       if status != 200 || NAMES.with_borrow(HashMap::is_empty) {
          return None;
       }
-      let json = body.json()?;
-      let renamed = match (tag, json.kind()) {
-         (Hook::Messages, Kind::Array) => rename_list(&json)?,
-         (Hook::Messages, Kind::Object) => rename_message(&json).then(|| json.to_text())?,
-         (Hook::Profile, Kind::Object) => rename_profile(&json).then(|| json.to_text())?,
-         _ => return None,
-      };
-      Some(Response {
-         status,
-         body: renamed,
-      })
+      match (tag, body.sort()) {
+         (Hook::Messages, Kind::List) => body.items().iter().for_each(rename_message),
+         (Hook::Messages, Kind::Object) => rename_message(body),
+         (Hook::Profile, Kind::Object) => rename_profile(body),
+         _ => {},
+      }
+      None
    }
 
-   async fn menu_action(_tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: Hook, _child: Option<u32>, _target: On, id: u64) {
       start_editing(id);
    }
 
-   async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
-      match message.author().and_then(|author| author.id()) {
+   async fn message_chosen(_tag: Hook, _child: Option<u32>, message: &Message) {
+      match message.author() {
          Some(user) => start_editing(user),
-         None => toast("This message has no author to rename"),
+         None => screen::toast("This message has no author to rename"),
       }
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: Place) {
+   async fn touched(tag: Hook, event: Touch, _place: Spot) {
       let user = EDITING.with_borrow(|editing| editing.as_ref().map(|editing| editing.user));
       let Some(user) = user else {
          return;
       };
       match (tag, event) {
-         (Hook::Field, Event::Input(text)) => {
+         (Hook::Field, Touch::Typed(text)) => {
             EDITING.with_borrow_mut(|editing| {
                if let Some(editing) = editing {
                   editing.draft = text;
                }
             });
          },
-         (Hook::Field, Event::Submit(text)) => save(&text, user),
-         (Hook::Save, Event::Press) => {
+         (Hook::Field, Touch::Entered(text)) => save(&text, user),
+         (Hook::Save, Touch::Pressed) => {
             let draft = EDITING
                .with_borrow(|editing| editing.as_ref().map(|editing| editing.draft.clone()))
                .unwrap_or_default();
             save(&draft, user);
          },
-         (Hook::Remove, Event::Press) => remove(user),
-         (Hook::Cancel, Event::Press) => {
+         (Hook::Remove, Touch::Pressed) => remove(user),
+         (Hook::Cancel, Touch::Pressed) => {
             EDITING.take();
-            toast("Nothing changed");
+            screen::toast("Nothing changed");
          },
-         (_, Event::Dismissed) => {
+         (_, Touch::Closed) => {
             EDITING.take();
          },
          _ => {},

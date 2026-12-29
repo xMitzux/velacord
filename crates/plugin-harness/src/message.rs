@@ -154,13 +154,15 @@ impl Message {
 }
 
 fn content_type(file: &str) -> &'static str {
-   match file.rsplit('.').next() {
-      Some("png") => "image/png",
-      Some("jpg" | "jpeg") => "image/jpeg",
-      Some("gif") => "image/gif",
-      Some("mp4") => "video/mp4",
-      _ => "application/octet-stream",
-   }
+   const KNOWN: [(&str, &str); 5] = [
+      (".gif", "image/gif"),
+      (".jpeg", "image/jpeg"),
+      (".jpg", "image/jpeg"),
+      (".mp4", "video/mp4"),
+      (".png", "image/png"),
+   ];
+   let known = KNOWN.iter().find(|(ending, _)| file.ends_with(ending));
+   known.map_or("application/octet-stream", |(_, kind)| kind)
 }
 
 #[cfg(test)]

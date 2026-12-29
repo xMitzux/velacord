@@ -1,87 +1,36 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
+use velacord_sdk::{
+   Tree,
+   app,
    commands::{
-      Argument,
+      self,
+      Call,
       Command,
-      Outcome,
-      Parameter,
-      ParameterKind,
-      Value as CommandValue,
-      declare,
+      Field,
+      Form,
+      Given,
+      Takes,
    },
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   stores::{
+   data,
+   past::{
+      self,
       Cell,
-      sql,
    },
-   types::Place,
+   rights::{
+      Named,
+      named,
+   },
 };
 
 const ADMINISTRATOR: u64 = 1 << 3;
 const MOST_LETTERS: usize = 1900;
 
-const PERMISSIONS: [(u32, &str); 52] = [
-   (3, "Administrator"),
-   (5, "Manage Server"),
-   (28, "Manage Roles"),
-   (4, "Manage Channels"),
-   (2, "Ban Members"),
-   (1, "Kick Members"),
-   (40, "Timeout Members"),
-   (29, "Manage Webhooks"),
-   (30, "Manage Expressions"),
-   (43, "Create Expressions"),
-   (13, "Manage Messages"),
-   (34, "Manage Threads"),
-   (27, "Manage Nicknames"),
-   (33, "Manage Events"),
-   (44, "Create Events"),
-   (17, "Mention @everyone, @here and all roles"),
-   (7, "View Audit Log"),
-   (19, "View Server Insights"),
-   (41, "View Server Subscription Insights"),
-   (10, "View Channels"),
-   (0, "Create Invite"),
-   (26, "Change Nickname"),
-   (11, "Send Messages"),
-   (38, "Send Messages in Threads"),
-   (35, "Create Public Threads"),
-   (36, "Create Private Threads"),
-   (14, "Embed Links"),
-   (15, "Attach Files"),
-   (6, "Add Reactions"),
-   (18, "Use External Emoji"),
-   (37, "Use External Stickers"),
-   (51, "Pin Messages"),
-   (52, "Bypass Slowmode"),
-   (16, "Read Message History"),
-   (12, "Send Text-to-Speech Messages"),
-   (46, "Send Voice Messages"),
-   (49, "Create Polls"),
-   (31, "Use Application Commands"),
-   (50, "Use External Apps"),
-   (20, "Connect"),
-   (21, "Speak"),
-   (9, "Video"),
-   (39, "Use Activities"),
-   (42, "Use Soundboard"),
-   (45, "Use External Sounds"),
-   (25, "Use Voice Activity"),
-   (8, "Priority Speaker"),
-   (22, "Mute Members"),
-   (23, "Deafen Members"),
-   (24, "Move Members"),
-   (48, "Set Voice Channel Status"),
-   (32, "Request to Speak"),
-];
+const PERMISSIONS: [Named; 52] = named([
+   3, 5, 28, 4, 2, 1, 40, 29, 30, 43, 13, 34, 27, 33, 44, 17, 7, 19, 41, 10, 0, 26, 11, 38, 35, 36,
+   14, 15, 6, 18, 37, 51, 52, 16, 12, 46, 49, 31, 50, 20, 21, 9, 39, 42, 45, 25, 8, 22, 23, 24, 48,
+   32,
+]);
 
 struct Role {
    id:          u64,
@@ -97,16 +46,16 @@ thread_local! {
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
 }
 
-fn parsed(cell: &Cell) -> Option<Value> {
+fn parsed(cell: &Cell) -> Option<Tree> {
    match cell {
-      Cell::Text(text) => Value::parse(text),
-      Cell::Blob(bytes) => Value::parse(std::str::from_utf8(bytes).ok()?),
+      Cell::Text(text) => Tree::parse(text),
+      Cell::Bytes(bytes) => Tree::parse(std::str::from_utf8(bytes).ok()?),
       _ => None,
    }
 }
 
 async fn cached_roles(guild: u64) -> Result<Vec<Role>, String> {
-   let rows = sql(
+   let rows = past::ask(
       "SELECT json_extract(CAST(v AS TEXT), '$.roles') FROM guilds WHERE k = ? LIMIT 1".to_owned(),
       vec![format!("{guild:020}")],
    )
@@ -114,35 +63,33 @@ async fn cached_roles(guild: u64) -> Result<Vec<Role>, String> {
    let Some(value) = rows.rows.first().and_then(|row| parsed(row.first()?)) else {
       return Ok(Vec::new());
    };
-   let items = match value.kind() {
-      JsonKind::Array => value.items(),
-      JsonKind::Object => value.entries().into_iter().map(|(_, role)| role).collect(),
+   let items = match value.sort() {
+      data::Kind::List => value.items(),
+      data::Kind::Object => value.entries().into_iter().map(|(_, role)| role).collect(),
       _ => Vec::new(),
    };
    Ok(items
       .iter()
       .filter_map(|role| {
-         let flag = |key: &str| role.get(key).and_then(|flag| flag.boolean()).unwrap_or(false);
+         let flag = |key: &str| {
+            role
+               .field(key)
+               .and_then(|flag| flag.as_truth())
+               .unwrap_or(false)
+         };
          let color = role
-            .get("color")
-            .and_then(|color| color.unsigned())
+            .id("color")
             .filter(|color| *color != 0)
-            .or_else(|| {
-               role
-                  .get("colors")
-                  .and_then(|colors| colors.get("primary_color"))
-                  .and_then(|color| color.unsigned())
-            })
+            .or_else(|| role.id("colors/primary_color"))
             .unwrap_or(0);
          Some(Role {
-            id: role.get("id")?.unsigned()?,
+            id: role.id("id")?,
             name: role
-               .get("name")
-               .and_then(|name| name.text())
+               .text("name")
                .filter(|name| !name.trim().is_empty())
                .unwrap_or_else(|| "Unnamed role".to_owned()),
-            position: role.get("position").and_then(|at| at.integer()).unwrap_or(0),
-            permissions: role.get("permissions").and_then(|bits| bits.unsigned()).unwrap_or(0),
+            position: role.whole("position").unwrap_or(0),
+            permissions: role.id("permissions").unwrap_or(0),
             color,
             hoist: flag("hoist"),
             mentionable: flag("mentionable"),
@@ -218,8 +165,18 @@ fn compare(first: &Role, second: &Role, guild: u64) -> String {
       }
    }
    lines.push(match first.position.cmp(&second.position) {
-      std::cmp::Ordering::Greater => format!("{a} is higher in the role list ({} vs {}).", first.position, second.position),
-      std::cmp::Ordering::Less => format!("{b} is higher in the role list ({} vs {}).", second.position, first.position),
+      std::cmp::Ordering::Greater => {
+         format!(
+            "{a} is higher in the role list ({} vs {}).",
+            first.position, second.position
+         )
+      },
+      std::cmp::Ordering::Less => {
+         format!(
+            "{b} is higher in the role list ({} vs {}).",
+            second.position, first.position
+         )
+      },
       std::cmp::Ordering::Equal => "Both sit at the same place in the role list.".to_owned(),
    });
    if first.color == second.color {
@@ -232,7 +189,10 @@ fn compare(first: &Role, second: &Role, guild: u64) -> String {
       ));
    }
    if first.hoist == second.hoist {
-      lines.push(format!("Shown separately in the member list: {} for both.", yes_no(first.hoist)));
+      lines.push(format!(
+         "Shown separately in the member list: {} for both.",
+         yes_no(first.hoist)
+      ));
    } else {
       lines.push(format!(
          "Shown separately in the member list: {a} {}, {b} {}.",
@@ -241,7 +201,10 @@ fn compare(first: &Role, second: &Role, guild: u64) -> String {
       ));
    }
    if first.mentionable == second.mentionable {
-      lines.push(format!("Anyone can mention it: {} for both.", yes_no(first.mentionable)));
+      lines.push(format!(
+         "Anyone can mention it: {} for both.",
+         yes_no(first.mentionable)
+      ));
    } else {
       lines.push(format!(
          "Anyone can mention it: {a} {}, {b} {}.",
@@ -261,74 +224,90 @@ fn compare(first: &Role, second: &Role, guild: u64) -> String {
    text
 }
 
-fn role_argument(arguments: &[Argument], name: &str) -> Option<u64> {
-   arguments.iter().find(|argument| argument.name == name).and_then(|argument| {
-      match argument.value {
-         CommandValue::Role(role) => Some(role),
-         _ => None,
-      }
-   })
+fn role_argument(arguments: &[(String, Given)], name: &str) -> Option<u64> {
+   arguments
+      .iter()
+      .find(|argument| argument.0 == name)
+      .and_then(|argument| {
+         match argument.1 {
+            commands::Given::Role(role) => Some(role),
+            _ => None,
+         }
+      })
 }
 
 struct RoleCompare;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Adds /rolecompare, which shows how two roles differ in permissions, position, color and more",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for RoleCompare {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let parameter = |name: &str, description: &str| {
-         Parameter {
-            name:        name.to_owned(),
-            description: description.to_owned(),
-            kind:        ParameterKind::Role,
-            required:    true,
+         Field {
+            name: name.to_owned(),
+            about: description.to_owned(),
+            takes: Takes::Role,
+            needed: true,
+            ..Field::default()
          }
       };
-      let command = declare(
-         0,
+      let command = commands::add(
+         0u32,
          "rolecompare",
          "Shows how two roles differ",
          None,
-         &[
+         &Form::Fields(vec![
             parameter("first", "The first role"),
             parameter("second", "The role to compare it with"),
-         ],
+         ]),
       )
       .map_err(|err| format!("no /rolecompare: {err:?}"))?;
       COMMAND.set(Some(command));
       Ok(())
    }
 
-   async fn command_with(_tag: u32, arguments: Vec<Argument>, place: Place) -> Outcome {
+   async fn run(
+      _tag: u32,
+      Call {
+         given: arguments,
+         spot: place,
+         ..
+      }: Call,
+   ) -> commands::Answer {
       let Some(guild) = place.guild else {
-         return Outcome::Reply("Roles only exist in servers. Use /rolecompare inside a server.".to_owned());
+         return commands::Answer::Reply(
+            "Roles only exist in servers. Use /rolecompare inside a server.".to_owned(),
+         );
       };
       let (Some(first), Some(second)) = (
          role_argument(&arguments, "first"),
          role_argument(&arguments, "second"),
       ) else {
-         return Outcome::Reply("Pick two roles to compare.".to_owned());
+         return commands::Answer::Reply("Pick two roles to compare.".to_owned());
       };
       if first == second {
-         return Outcome::Reply("That's the same role twice. Pick two different roles.".to_owned());
+         return commands::Answer::Reply(
+            "That's the same role twice. Pick two different roles.".to_owned(),
+         );
       }
       let roles = match cached_roles(guild).await {
          Ok(roles) => roles,
          Err(err) => {
-            write(Level::Warn, &format!("role-compare: {err}"));
-            return Outcome::Reply("Couldn't read this server's roles. Try again in a moment.".to_owned());
+            app::warn(&format!("role-compare: {err}"));
+            return commands::Answer::Reply(
+               "Couldn't read this server's roles. Try again in a moment.".to_owned(),
+            );
          },
       };
       let find = |id: u64| roles.iter().find(|role| role.id == id);
       match (find(first), find(second)) {
-         (Some(first), Some(second)) => Outcome::Reply(compare(first, second, guild)),
+         (Some(first), Some(second)) => commands::Answer::Reply(compare(first, second, guild)),
          _ => {
-            Outcome::Reply(
+            commands::Answer::Reply(
                "One of these roles isn't loaded yet. Open the server's role list or member list \
                 and try again."
                   .to_owned(),

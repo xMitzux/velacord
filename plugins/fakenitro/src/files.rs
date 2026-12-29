@@ -3,36 +3,22 @@ use std::{
    collections::HashMap,
 };
 
-use crate::{
+use velacord_sdk::{
    ToJson as _,
-   velacord::plugin::{
-      commands::Suggestion,
-      discord::get,
-      discord_write::{
-         Write,
-         WriteMethod,
-         send,
-      },
-      host::now,
-      http::{
-         Method,
-         Request,
-         fetch,
-      },
-      json::{
-         Kind,
-         Value,
-      },
-      log::{
-         Level,
-         write,
-      },
-      stores::{
-         Cell,
-         sql,
-      },
-      ui::toast,
+   Tree,
+   app,
+   commands::Hint,
+   data::Kind,
+   past::{
+      self,
+      Cell,
    },
+   rest::{
+      self,
+      Method,
+   },
+   screen,
+   web,
 };
 
 pub const MOST_FILES: usize = 10;
@@ -126,8 +112,8 @@ pub fn queue(job: Job) -> Option<u64> {
 }
 
 async fn load(url: &str) -> Result<(Vec<u8>, Option<String>), String> {
-   let response = fetch(Request {
-      method:  Method::Get,
+   let response = web::fetch(web::Request {
+      method:  web::Method::Get,
       url:     url.to_owned(),
       headers: Vec::new(),
       body:    None,
@@ -149,13 +135,8 @@ async fn load(url: &str) -> Result<(Vec<u8>, Option<String>), String> {
 }
 
 async fn post(path: String, body: String) -> Result<String, String> {
-   let request = Write {
-      method: WriteMethod::Post,
-      path,
-      body: Some(body),
-   };
-   match send(request).await {
-      Ok(response) if (200..300).contains(&response.status) => Ok(response.body),
+   match rest::send(Method::Post, path, Some(body)).await {
+      Ok(response) if (200..300).contains(&response.status) => Ok(response.body.text()),
       Ok(response) => Err(format!("Discord answered {}", response.status)),
       Err(err) => Err(format!("Discord couldn't be reached ({})", err.name())),
    }
@@ -168,18 +149,18 @@ async fn store(channel: u64, name: &str, kind: &str, bytes: Vec<u8>) -> Result<S
       bytes.len()
    );
    let answer = post(format!("/channels/{channel}/attachments"), ask).await?;
-   let spot = Value::parse(&answer)
-      .and_then(|answer| answer.get("attachments")?.items().into_iter().next())
+   let spot = Tree::parse(&answer)
+      .and_then(|answer| answer.at("attachments")?.items().into_iter().next())
       .ok_or("Discord gave no upload spot")?;
    let part = |key: &str| {
       spot
-         .get(key)
-         .and_then(|text| text.text())
+         .field(key)
+         .and_then(|text| text.as_text())
          .ok_or("Discord gave no upload spot")
    };
    let uploaded = part("upload_filename")?;
-   let put = fetch(Request {
-      method:  Method::Put,
+   let put = web::fetch(web::Request {
+      method:  web::Method::Put,
       url:     part("upload_url")?,
       headers: vec![("Content-Type".to_owned(), kind.to_owned())],
       body:    Some(bytes),
@@ -219,40 +200,46 @@ fn listed(first: usize, files: &[Sent]) -> Vec<String> {
 }
 
 fn with_text(json: &str, text: &str, files: &[Sent]) -> Option<String> {
-   let message = Value::parse(json)?;
-   message.set("content", &text.to_owned().to_json());
+   let message = Tree::parse(json)?;
+   message.change("content", &text.to_owned().to_json());
    if !files.is_empty() {
       let there = message
-         .get("attachments")
-         .filter(|list| list.kind() == Kind::Array)
+         .at("attachments")
+         .filter(|list| list.sort() == Kind::List)
          .map(|list| list.items())
          .unwrap_or_default();
       let list = there
          .iter()
-         .map(Value::to_text)
+         .map(|it| it.json(false))
          .chain(listed(there.len(), files))
          .collect::<Vec<_>>();
-      message.set("attachments", &format!("[{}]", list.join(",")));
+      message.change("attachments", &format!("[{}]", list.join(",")));
    }
-   Some(message.to_text())
+   Some(message.json(false))
 }
 
 pub async fn send_queued(id: u64) {
    let Some(job) = OUTBOX.with_borrow_mut(|outbox| outbox.jobs.remove(&id)) else {
       return;
    };
-   let files = store_all(job.channel, &job.pictures).await.unwrap_or_else(|why| {
-      write(Level::Info, &format!("sending a link instead of a file: {why}"));
-      Vec::new()
-   });
-   let text = if files.is_empty() { &job.linked } else { &job.text };
+   let files = store_all(job.channel, &job.pictures)
+      .await
+      .unwrap_or_else(|why| {
+         app::note(&format!("sending a link instead of a file: {why}"));
+         Vec::new()
+      });
+   let text = if files.is_empty() {
+      &job.linked
+   } else {
+      &job.text
+   };
    let path = format!("/channels/{}/messages", job.channel);
    let sent = match with_text(&job.json, text, &files) {
       Some(body) => post(path, body).await,
       None => Err("the message couldn't be read".to_owned()),
    };
    if let Err(why) = sent {
-      toast(&format!("Couldn't send your message: {why}"));
+      screen::toast(&format!("Couldn't send your message: {why}"));
    }
 }
 
@@ -268,29 +255,29 @@ pub async fn send_one(channel: u64, picture: Picture) -> Result<(), String> {
 }
 
 fn sounds_in(body: &str) -> Vec<Sound> {
-   let Some(body) = Value::parse(body) else {
+   let Some(body) = Tree::parse(body) else {
       return Vec::new();
    };
    body
-      .get("items")
+      .at("items")
       .unwrap_or(body)
       .items()
       .into_iter()
       .filter_map(|sound| {
-         let id = sound.get("sound_id")?;
+         let id = sound.at("sound_id")?;
          let id = id
-            .unsigned()
-            .or_else(|| id.text().and_then(|text| text.parse().ok()))?;
+            .as_id()
+            .or_else(|| id.as_text().and_then(|text| text.parse().ok()))?;
          Some(Sound {
             id,
-            name: sound.get("name")?.text()?,
+            name: sound.text("name")?,
          })
       })
       .collect()
 }
 
 async fn sounds_at(place: u64, path: String) -> Vec<Sound> {
-   let at = now();
+   let at = app::clock();
    let known = SOUNDS.with_borrow(|sounds| {
       sounds
          .get(&place)
@@ -300,13 +287,13 @@ async fn sounds_at(place: u64, path: String) -> Vec<Sound> {
    if let Some(known) = known {
       return known;
    }
-   let Ok(response) = get(path).await else {
+   let Ok(response) = rest::get(path).await else {
       return Vec::new();
    };
    if !(200..300).contains(&response.status) {
       return Vec::new();
    }
-   let list = sounds_in(&response.body);
+   let list = sounds_in(&response.body.text());
    SOUNDS.with_borrow_mut(|sounds| sounds.insert(place, (at, list.clone())));
    list
 }
@@ -320,14 +307,14 @@ pub async fn sounds(guild: Option<u64>) -> Vec<Sound> {
    list
 }
 
-pub fn suggest(sounds: &[Sound], typed: &str) -> Vec<Suggestion> {
+pub fn suggest(sounds: &[Sound], typed: &str) -> Vec<Hint> {
    let typed = typed.trim().to_lowercase();
    sounds
       .iter()
       .filter(|sound| sound.name.to_lowercase().contains(&typed))
       .take(MOST_SUGGESTIONS)
       .map(|sound| {
-         Suggestion {
+         Hint {
             label: sound.name.clone(),
             value: sound.id.to_string(),
          }
@@ -370,16 +357,15 @@ pub async fn send_sound(channel: u64, sound: &Sound) -> Result<(), String> {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
 }
 
-pub async fn servers(typed: &str) -> Vec<Suggestion> {
-   let query = "SELECT k, COALESCE(json_extract(CAST(v AS TEXT), '$.properties.name'), \
-                json_extract(CAST(v AS TEXT), '$.name')) FROM guilds";
-   let Ok(rows) = sql(query.to_owned(), Vec::new()).await else {
+pub async fn servers(typed: &str) -> Vec<Hint> {
+   let query = "SELECT k, COALESCE(json_extract(CAST(v AS TEXT), '$.properties.name'), json_extract(CAST(v AS TEXT), '$.name')) FROM guilds";
+   let Ok(rows) = past::ask(query.to_owned(), Vec::new()).await else {
       return Vec::new();
    };
    let typed = typed.trim().to_lowercase();
@@ -400,7 +386,7 @@ pub async fn servers(typed: &str) -> Vec<Suggestion> {
       .into_iter()
       .take(MOST_SUGGESTIONS)
       .map(|(label, id)| {
-         Suggestion {
+         Hint {
             label,
             value: id.to_string(),
          }
@@ -426,7 +412,10 @@ mod tests {
       assert_eq!(close_gaps("\u{E000} hello"), "hello");
       assert_eq!(close_gaps("wow\u{E000}"), "wow");
       assert_eq!(close_gaps("a \u{E000} \u{E000} b"), "a b");
-      assert_eq!(close_gaps("```\n    code\n``` \u{E000}"), "```\n    code\n```");
+      assert_eq!(
+         close_gaps("```\n    code\n``` \u{E000}"),
+         "```\n    code\n```"
+      );
    }
 
    #[test]
@@ -438,7 +427,10 @@ mod tests {
 
    #[test]
    fn new_files_come_after_the_ones_you_added() {
-      let files = [Sent { name: "a\"b.png".to_owned(), uploaded: "x/y".to_owned() }];
+      let files = [Sent {
+         name:     "a\"b.png".to_owned(),
+         uploaded: "x/y".to_owned(),
+      }];
       assert_eq!(listed(2, &files), vec![
          "{\"id\":\"2\",\"filename\":\"a\\\"b.png\",\"uploaded_filename\":\"x/y\"}".to_owned()
       ]);
@@ -447,8 +439,14 @@ mod tests {
    #[test]
    fn a_sound_is_found_by_number_or_name() {
       let sounds = [
-         Sound { id: 5, name: "Quack".to_owned() },
-         Sound { id: 6, name: "Horn".to_owned() },
+         Sound {
+            id:   5,
+            name: "Quack".to_owned(),
+         },
+         Sound {
+            id:   6,
+            name: "Horn".to_owned(),
+         },
       ];
       assert_eq!(pick(&sounds, "6").map(|sound| sound.id), Some(6));
       assert_eq!(pick(&sounds, " quack ").map(|sound| sound.id), Some(5));

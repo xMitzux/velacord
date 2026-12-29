@@ -6,36 +6,27 @@ use std::{
    collections::BTreeMap,
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      defer,
-      sleep,
-   },
-   json::Value,
    lists::{
-      Mark,
-      Marked,
-      Rules,
-      SideList,
-      abilities,
-      rules_for,
+      self,
+      Label,
+      RuleSet,
+      Which,
    },
-   log::{
-      Level,
-      write,
-   },
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
 };
-use velacord_sdk::Event;
 
 const SETTLE_MS: u32 = 3_000;
 const MOST_MARKS: usize = 5_000;
@@ -54,9 +45,9 @@ enum Hook {
 #[derive(Default)]
 struct State {
    delays: BTreeMap<u64, u64>,
-   rules:  Option<Rules>,
+   rules:  Option<RuleSet>,
    shown:  Vec<(u64, String)>,
-   hooks:  Vec<Subscription>,
+   hooks:  Vec<Listener>,
 }
 
 thread_local! {
@@ -67,17 +58,17 @@ thread_local! {
 fn cell_id(cell: Option<&Cell>) -> Option<u64> {
    match cell? {
       Cell::Text(text) => text.trim().parse().ok(),
-      Cell::Integer(number) => u64::try_from(*number).ok(),
-      Cell::Blob(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
+      Cell::Whole(number) => u64::try_from(*number).ok(),
+      Cell::Bytes(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
       _ => None,
    }
 }
 
-fn id_of(value: &Value) -> Option<u64> {
+fn id_of(value: &Tree) -> Option<u64> {
    value
-      .text()
+      .as_text()
       .and_then(|text| text.trim().parse().ok())
-      .or_else(|| value.unsigned())
+      .or_else(|| value.as_id())
 }
 
 fn snail(seconds: u64) -> String {
@@ -94,7 +85,7 @@ fn snail(seconds: u64) -> String {
 async fn slow_channels() -> Option<BTreeMap<u64, u64>> {
    let query = "SELECT substr(k, 22), json_extract(CAST(v AS TEXT), '$.rate_limit_per_user') \
                 FROM channels WHERE json_extract(CAST(v AS TEXT), '$.rate_limit_per_user') > 0";
-   match sql(query.to_owned(), Vec::new()).await {
+   match past::ask(query.to_owned(), Vec::new()).await {
       Ok(rows) => {
          Some(
             rows
@@ -106,7 +97,7 @@ async fn slow_channels() -> Option<BTreeMap<u64, u64>> {
          )
       },
       Err(err) => {
-         write(Level::Warn, &format!("reading channels: {err}"));
+         app::warn(&format!("reading channels: {err}"));
          None
       },
    }
@@ -129,18 +120,16 @@ fn publish() {
       let marks = wanted
          .iter()
          .map(|(channel, text)| {
-            Marked {
-               id:   *channel,
-               mark: Mark {
-                  text:  text.clone(),
-                  color: Some(SNAIL_GREY),
-               },
+            Label {
+               about: *channel,
+               text:  text.clone(),
+               color: Some(SNAIL_GREY),
             }
          })
          .collect::<Vec<_>>();
-      match rules.mark(&marks) {
+      match rules.label(&marks) {
          Ok(()) => state.shown = wanted,
-         Err(err) => write(Level::Warn, &format!("marking slow channels: {}", err.name())),
+         Err(err) => app::warn(&format!("marking slow channels: {}", err.name())),
       }
    });
 }
@@ -156,18 +145,15 @@ async fn reload() {
 fn reload_soon() {
    let id = PENDING.get() + 1;
    PENDING.set(id);
-   defer(Hook::Reload.into(), id);
+   app::later(Hook::Reload, id);
 }
 
-fn channel_changed(payload: &Payload, deleted: bool) {
-   let json = payload.json();
-   let Some(channel) = json.get("id").as_ref().and_then(id_of) else {
+fn channel_changed(payload: &Heard, deleted: bool) {
+   let json = payload;
+   let Some(channel) = json.at("id").as_ref().and_then(id_of) else {
       return;
    };
-   let delay = json
-      .get("rate_limit_per_user")
-      .and_then(|delay| delay.unsigned())
-      .unwrap_or(0);
+   let delay = json.id("rate_limit_per_user").unwrap_or(0);
    STATE.with_borrow_mut(|state| {
       if deleted || delay == 0 {
          state.delays.remove(&channel);
@@ -182,7 +168,6 @@ struct SlowmodeMarks;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [gateway],
    tags: Hook,
    description: "Shows a snail and the wait time next to channels that have slow mode",
    version: "1.0.1",
@@ -190,17 +175,13 @@ struct SlowmodeMarks;
    enabled: false,
 )]
 impl Plugin for SlowmodeMarks {
-   async fn init() -> Result<(), String> {
-      if !abilities(SideList::Channels).mark {
-         write(Level::Info, "this Discord build cannot label the channel list");
+   async fn start() -> Result<(), String> {
+      if !lists::powers(Which::Channels).mark {
+         app::note("this Discord build cannot label the channel list");
          return Ok(());
       }
-      let list_rules = rules_for(SideList::Channels).map_err(|err| err.name().to_owned())?;
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let list_rules = lists::rules(Which::Channels).map_err(|err| err.name().to_owned())?;
+      let all = Only::ALL;
       let hooks = [
          (Hook::Ready, Event::Ready),
          (Hook::ServerArrived, Event::GuildCreate),
@@ -210,8 +191,8 @@ impl Plugin for SlowmodeMarks {
       ]
       .into_iter()
       .filter_map(|(hook, event)| {
-         subscribe(hook.into(), event.name(), all)
-            .inspect_err(|err| write(Level::Warn, &format!("no {} events: {err:?}", event.name())))
+         events::listen(hook, event, all)
+            .inspect_err(|err| app::warn(&format!("no {} events: {err:?}", event.name())))
             .ok()
       })
       .collect();
@@ -224,17 +205,17 @@ impl Plugin for SlowmodeMarks {
       Ok(())
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       if tag != Hook::Reload {
          return;
       }
-      sleep(SETTLE_MS).await;
+      app::sleep(SETTLE_MS).await;
       if PENDING.get() == id {
          reload().await;
       }
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       match tag {
          Hook::Ready | Hook::ServerArrived => reload_soon(),
          Hook::ChannelCreated | Hook::ChannelChanged => channel_changed(payload, false),

@@ -1,29 +1,19 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
+use velacord_sdk::{
+   app,
    commands::{
-      Argument,
+      self,
       Branch,
+      Call,
       Command,
-      CommandOption,
-      CommandShape,
-      Invocation,
-      OptionKind,
-      OptionValue,
-      Outcome,
-      Parameter,
-      ParameterKind,
-      Subcommand,
-      Value,
-      declare,
-      declare_command,
+      Field,
+      Form,
+      Given,
+      Step,
+      Takes,
    },
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   types::Place,
+   store,
 };
 
 const TAGS_KEY: &str = "tags";
@@ -82,7 +72,7 @@ fn fill(message: &str, mut fill: impl FnMut(&Placeholder) -> Option<String>) -> 
    out
 }
 
-fn parameters(message: &str) -> Vec<Parameter> {
+fn parameters(message: &str) -> Vec<Field> {
    let mut found: Vec<Placeholder> = Vec::new();
    fill(message, |placeholder| {
       if placeholder.name != EPHEMERAL && found.iter().all(|other| other.name != placeholder.name) {
@@ -94,31 +84,33 @@ fn parameters(message: &str) -> Vec<Parameter> {
       None
    });
    found.sort_by_key(|placeholder| placeholder.default.is_some());
-   let mut parameters: Vec<Parameter> = found
+   let mut parameters: Vec<Field> = found
       .into_iter()
       .map(|placeholder| {
-         Parameter {
-            description: placeholder.name.clone(),
-            name:        placeholder.name,
-            kind:        ParameterKind::Text,
-            required:    placeholder.default.is_none(),
+         Field {
+            about: placeholder.name.clone(),
+            name: placeholder.name,
+            takes: Takes::Text,
+            needed: placeholder.default.is_none(),
+            ..Field::default()
          }
       })
       .collect();
-   parameters.push(Parameter {
-      name:        EPHEMERAL.to_owned(),
-      description: "Show the text only to you instead of sending it".to_owned(),
-      kind:        ParameterKind::Boolean,
-      required:    false,
+   parameters.push(Field {
+      name: EPHEMERAL.to_owned(),
+      about: "Show the text only to you instead of sending it".to_owned(),
+      takes: Takes::Truth,
+      needed: false,
+      ..Field::default()
    });
    parameters
 }
 
-fn response(message: &str, arguments: &[Argument]) -> String {
+fn response(message: &str, arguments: &[(String, Given)]) -> String {
    fill(message, |placeholder| {
       let given = arguments.iter().find_map(|argument| {
-         match &argument.value {
-            Value::Text(text) if argument.name == placeholder.name => Some(text.clone()),
+         match &argument.1 {
+            Given::Text(text) if argument.0 == placeholder.name => Some(text.clone()),
             _ => None,
          }
       });
@@ -135,8 +127,8 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn save(tags: &[Saved]) {
-   if let Err(err) = storage::set(TAGS_KEY, &tags.to_vec().to_json()) {
-      write(Level::Warn, &format!("the tags were not saved: {err:?}"));
+   if let Err(err) = store::save(TAGS_KEY, &tags.to_vec()) {
+      app::warn(&format!("the tags were not saved: {err:?}"));
    }
 }
 
@@ -145,31 +137,37 @@ fn declare_tags(state: &mut State) {
    let mut tagged = MANAGE;
    for tag in &state.tags {
       tagged += 1;
-      match declare(tagged, &tag.name, &tag.name, None, &parameters(&tag.message)) {
+      match commands::add(
+         tagged,
+         &tag.name,
+         &tag.name,
+         None,
+         &Form::Fields(parameters(&tag.message)),
+      ) {
          Ok(command) => state.commands.push(command),
-         Err(err) => write(Level::Warn, &format!("/{} was not declared: {err:?}", tag.name)),
+         Err(err) => app::warn(&format!("/{} was not declared: {err:?}", tag.name)),
       }
    }
 }
 
-fn manage_shape() -> CommandShape {
+fn manage_shape() -> Form {
    let text = |name: &str, description: &str| {
-      CommandOption {
+      Field {
          name: name.to_owned(),
-         description: description.to_owned(),
-         kind: OptionKind::Text,
-         required: true,
+         about: description.to_owned(),
+         takes: Takes::Text,
+         needed: true,
          ..Default::default()
       }
    };
    let leaf = |name: &str, description: &str, options| {
-      Branch::Subcommand(Subcommand {
-         name: name.to_owned(),
-         description: description.to_owned(),
-         options,
+      Branch::Step(Step {
+         name:   name.to_owned(),
+         about:  description.to_owned(),
+         fields: options,
       })
    };
-   CommandShape::Subcommands(vec![
+   Form::Branches(vec![
       leaf("create", "Save a text as your own command", vec![
          text("tag-name", "What you type after the slash"),
          text(
@@ -185,10 +183,10 @@ fn manage_shape() -> CommandShape {
    ])
 }
 
-fn option(invocation: &Invocation, name: &str) -> Option<String> {
-   invocation.arguments.iter().find_map(|argument| {
-      match &argument.value {
-         OptionValue::Text(text) if argument.name == name => Some(text.trim().to_owned()),
+fn option(invocation: &Call, name: &str) -> Option<String> {
+   invocation.given.iter().find_map(|argument| {
+      match &argument.1 {
+         Given::Text(text) if argument.0 == name => Some(text.trim().to_owned()),
          _ => None,
       }
    })
@@ -222,7 +220,11 @@ fn list(state: &State) -> String {
       .iter()
       .map(|tag| {
          let short: String = tag.message.chars().take(72).collect();
-         let more = if tag.message.chars().count() > 72 { "..." } else { "" };
+         let more = if tag.message.chars().count() > 72 {
+            "..."
+         } else {
+            ""
+         };
          format!("`{}`: {}{more}", tag.name, short.replace("\\n", " "))
       })
       .collect::<Vec<_>>()
@@ -240,18 +242,36 @@ fn delete(state: &mut State, name: &str) -> String {
    format!("`/{name}` is deleted.")
 }
 
+fn answer(tag: u32, arguments: &[(String, Given)]) -> commands::Answer {
+   let message = STATE.with_borrow(|state| {
+      let index = usize::try_from(tag.checked_sub(MANAGE + 1)?).ok()?;
+      Some(state.tags.get(index)?.message.clone())
+   });
+   let Some(message) = message else {
+      return commands::Answer::Nothing;
+   };
+   let ephemeral = arguments
+      .iter()
+      .any(|argument| argument.0 == EPHEMERAL && matches!(argument.1, Given::Truth(true)));
+   let text = response(&message, arguments);
+   if ephemeral {
+      commands::Answer::Reply(text)
+   } else {
+      commands::Answer::Send(text)
+   }
+}
+
 struct CustomCommands;
 
 #[velacord_sdk::plugin(
-   grants: [],
    description: "Saves texts you use often and sends them with your own slash commands",
    version: "1.0.2",
    warning: "Saves the commands you create on this PC",
    author: "Velacord",
 )]
 impl Plugin for CustomCommands {
-   async fn init() -> Result<(), String> {
-      let manage = declare_command(
+   async fn start() -> Result<(), String> {
+      let manage = commands::add(
          MANAGE,
          "tags",
          "Make, list and delete your own commands",
@@ -259,9 +279,7 @@ impl Plugin for CustomCommands {
          &manage_shape(),
       )
       .map_err(|err| format!("/tags was not declared: {err:?}"))?;
-      let tags = storage::get(TAGS_KEY)
-         .and_then(|json| Vec::<Saved>::parse(&json))
-         .unwrap_or_default();
+      let tags = store::load::<Vec<Saved>>(TAGS_KEY).unwrap_or_default();
       STATE.with_borrow_mut(|state| {
          state.manage = Some(manage);
          state.tags = tags;
@@ -270,7 +288,10 @@ impl Plugin for CustomCommands {
       Ok(())
    }
 
-   async fn invoked(_tag: u32, invocation: Invocation, _place: Place) -> Outcome {
+   async fn run(tag: u32, invocation: Call) -> commands::Answer {
+      if tag != MANAGE {
+         return answer(tag, &invocation.given);
+      }
       let reply = STATE.with_borrow_mut(|state| {
          match invocation.path.first().map(String::as_str) {
             Some("create") => {
@@ -285,21 +306,6 @@ impl Plugin for CustomCommands {
             _ => "Use `/tags create`, `/tags list` or `/tags delete`.".to_owned(),
          }
       });
-      Outcome::Reply(reply)
-   }
-
-   async fn command_with(tag: u32, arguments: Vec<Argument>, _place: Place) -> Outcome {
-      let message = STATE.with_borrow(|state| {
-         let index = usize::try_from(tag.checked_sub(MANAGE + 1)?).ok()?;
-         Some(state.tags.get(index)?.message.clone())
-      });
-      let Some(message) = message else {
-         return Outcome::None;
-      };
-      let ephemeral = arguments.iter().any(|argument| {
-         argument.name == EPHEMERAL && matches!(argument.value, Value::Boolean(true))
-      });
-      let text = response(&message, &arguments);
-      if ephemeral { Outcome::Reply(text) } else { Outcome::Send(text) }
+      commands::Answer::Reply(reply)
    }
 }

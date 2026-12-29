@@ -10,7 +10,7 @@ use phoenix_runtime::{
    account,
    discord::{
       Account,
-      DiscordError,
+      ApiFault,
       session_request,
       token_of,
    },
@@ -26,9 +26,9 @@ use crate::{
    front_account,
 };
 
-type Prepared = Result<(String, Headers), DiscordError>;
+type ReadyText = Result<(String, Headers), ApiFault>;
 
-pub fn prepare(path: &str, headers: Headers) -> Prepared {
+pub fn prepare(path: &str, headers: Headers) -> ReadyText {
    static TOLD: Once = Once::new();
 
    if let Some(user) = front_account::user() {
@@ -44,7 +44,7 @@ pub fn prepare(path: &str, headers: Headers) -> Prepared {
             headers,
          );
       },
-      Front::NotReady => return Err(DiscordError::NoSession),
+      Front::NotReady => return Err(ApiFault::NoSession),
       Front::Unknown(why) => why,
    };
    if let Some(user) = account::current_user() {
@@ -69,7 +69,7 @@ fn is_one_of(own: &[Vec<u8>], held: &str) -> bool {
    own.iter().any(|own| own == held.as_bytes())
 }
 
-fn for_user_on_screen(user: u64, path: &str, headers: Headers) -> Prepared {
+fn for_user_on_screen(user: u64, path: &str, headers: Headers) -> ReadyText {
    static LAST: AtomicU64 = AtomicU64::new(0);
    if LAST.swap(user, Ordering::AcqRel) != user {
       log::info!(
@@ -109,6 +109,6 @@ mod tests {
    #[test]
    fn a_path_starts_with_a_slash() {
       let refused = prepare("users/@me", Headers::new());
-      assert!(matches!(refused, Err(DiscordError::Path { .. })));
+      assert!(matches!(refused, Err(ApiFault::Path { .. })));
    }
 }

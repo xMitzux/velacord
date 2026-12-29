@@ -1,6 +1,8 @@
+use velacord_sdk::{
+   ToJson as _,
+   build,
+};
 mod clock;
-mod kit;
-
 use std::{
    cell::{
       Cell as Flag,
@@ -12,55 +14,47 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      defer,
-      now,
-      sleep,
-   },
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   log::{
+use velacord_sdk::{
+   Icon,
+   Spot,
+   Tree,
+   app::{
+      self,
       Level,
-      write,
    },
-   storage,
-   stores::{
-      Cell,
-      sql,
+   data,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      ButtonStyle,
+   menus::{
+      self,
       Choice,
+      Entry,
+      On,
+      Row,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      MenuAction,
-      MenuTarget,
-      Mounted,
-      Space,
-      TextStyle,
-      add_menu_action,
-      choose,
-      open_dialog,
-      open_page,
-      toast,
+      Shown,
+   },
+   store,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
+      Node,
+      Touch,
    },
 };
-use velacord_sdk::Event as GatewayEvent;
 
 const SERVERS_KEY: &str = "servers";
 const VISITS_KEY: &str = "visits";
@@ -109,7 +103,7 @@ struct DaySeconds {
 #[derive(Clone, Default, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Person {
    user: u64,
-   #[json(default)]
+   #[json(usual)]
    name: String,
    days: Vec<DaySeconds>,
 }
@@ -132,14 +126,14 @@ struct Server {
 struct Visit {
    channel: u64,
    user:    u64,
-   #[json(default)]
+   #[json(usual)]
    name:    String,
    joined:  u64,
    seen:    u64,
    left:    u64,
-   #[json(default)]
+   #[json(usual)]
    from:    u64,
-   #[json(default)]
+   #[json(usual)]
    to:      u64,
 }
 
@@ -151,14 +145,14 @@ struct Live {
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    guild:    u64,
 }
 
 #[derive(Default)]
 struct State {
-   hooks:          Vec<Subscription>,
-   menus:          Vec<Action>,
+   hooks:          Vec<Listener>,
+   menus:          Vec<Entry>,
    live:           HashMap<u64, Live>,
    seeded:         HashSet<u64>,
    voice_channels: HashSet<u64>,
@@ -171,47 +165,41 @@ thread_local! {
    static VISITS: RefCell<Option<Vec<Visit>>> = const { RefCell::new(None) };
    static SAVING: Flag<bool> = const { Flag::new(false) };
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static DIALOG: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+   static DIALOG: RefCell<Option<Shown>> = const { RefCell::new(None) };
 }
 
-fn id(json: &Value, key: &str) -> Option<u64> {
-   json.get(key)?.unsigned()
+fn id(json: &Tree, key: &str) -> Option<u64> {
+   json.field(key)?.as_id()
 }
 
-fn text(json: &Value, key: &str) -> Option<String> {
-   json.get(key)?.text().filter(|text| !text.is_empty())
+fn text(json: &Tree, key: &str) -> Option<String> {
+   json.field(key)?.as_text().filter(|text| !text.is_empty())
 }
 
 fn with_servers<R>(work: impl FnOnce(&mut Vec<Server>) -> R) -> R {
    SERVERS.with_borrow_mut(|servers| {
-      let list = servers.get_or_insert_with(|| {
-         storage::get(SERVERS_KEY)
-            .and_then(|text| Vec::<Server>::parse(&text))
-            .unwrap_or_default()
-      });
+      let list =
+         servers.get_or_insert_with(|| store::load::<Vec<Server>>(SERVERS_KEY).unwrap_or_default());
       work(list)
    })
 }
 
 fn with_visits<R>(work: impl FnOnce(&mut Vec<Visit>) -> R) -> R {
    VISITS.with_borrow_mut(|visits| {
-      let list = visits.get_or_insert_with(|| {
-         storage::get(VISITS_KEY)
-            .and_then(|text| Vec::<Visit>::parse(&text))
-            .unwrap_or_default()
-      });
+      let list =
+         visits.get_or_insert_with(|| store::load::<Vec<Visit>>(VISITS_KEY).unwrap_or_default());
       work(list)
    })
 }
 
 fn save_soon() {
    if !SAVING.replace(true) {
-      defer(HOOK_SAVE, 0);
+      app::later(HOOK_SAVE, 0);
    }
 }
 
 async fn save_later() {
-   sleep(SAVE_DELAY_MS).await;
+   app::sleep(SAVE_DELAY_MS).await;
    SAVING.set(false);
    save_now();
 }
@@ -240,7 +228,7 @@ fn prune_visits(visits: &mut Vec<Visit>, at: u64) {
 }
 
 fn save_now() {
-   let today = clock::day(now());
+   let today = clock::day(app::clock());
    let servers = with_servers(|servers| {
       for server in servers.iter_mut() {
          for person in &mut server.people {
@@ -256,13 +244,13 @@ fn save_now() {
       servers.to_json()
    });
    let visits = with_visits(|visits| {
-      prune_visits(visits, now());
+      prune_visits(visits, app::clock());
       visits.to_json()
    });
    for (key, json) in [(SERVERS_KEY, servers), (VISITS_KEY, visits)] {
-      if let Err(err) = storage::set(key, &json) {
-         write(Level::Warn, &format!("saving {key}: {}", err.name()));
-         toast("Couldn't save voice activity");
+      if let Err(err) = store::write(key, &json) {
+         app::warn(&format!("saving {key}: {}", err.name()));
+         screen::toast("Couldn't save voice activity");
          return;
       }
    }
@@ -339,7 +327,11 @@ fn credit(user: u64, live: Live, until: u64) {
          person.name = name;
       }
       add_seconds(&mut person.days, today, seconds);
-      let room_at = match server.rooms.iter().position(|room| room.channel == live.channel) {
+      let room_at = match server
+         .rooms
+         .iter()
+         .position(|room| room.channel == live.channel)
+      {
          Some(found) => found,
          None => {
             if server.rooms.len() >= ROOM_LIMIT
@@ -365,7 +357,7 @@ fn credit(user: u64, live: Live, until: u64) {
 }
 
 fn tick() {
-   let at = now();
+   let at = app::clock();
    let live = STATE.with_borrow_mut(|state| {
       let copy = state
          .live
@@ -382,11 +374,11 @@ fn tick() {
    }
 }
 
-fn remember_name(user: u64, json: &Value) {
-   let name = json.get("member").and_then(|member| {
+fn remember_name(user: u64, json: &Tree) {
+   let name = json.at("member").and_then(|member| {
       text(&member, "nick").or_else(|| {
          member
-            .get("user")
+            .at("user")
             .and_then(|user| text(&user, "global_name").or_else(|| text(&user, "username")))
       })
    });
@@ -410,7 +402,10 @@ fn open_visit(channel: u64, user: u64, at: u64, from: u64) {
          from,
          to: 0,
       });
-      let in_channel = visits.iter().filter(|visit| visit.channel == channel).count();
+      let in_channel = visits
+         .iter()
+         .filter(|visit| visit.channel == channel)
+         .count();
       if in_channel > VISITS_PER_CHANNEL
          && let Some(oldest) = visits.iter().position(|visit| visit.channel == channel)
       {
@@ -443,7 +438,10 @@ fn close_visit(channel: u64, user: u64, at: u64, seen: u64, to: u64) {
                from: 0,
                to,
             });
-            let in_channel = visits.iter().filter(|visit| visit.channel == channel).count();
+            let in_channel = visits
+               .iter()
+               .filter(|visit| visit.channel == channel)
+               .count();
             if in_channel > VISITS_PER_CHANNEL
                && let Some(oldest) = visits.iter().position(|visit| visit.channel == channel)
             {
@@ -455,7 +453,7 @@ fn close_visit(channel: u64, user: u64, at: u64, seen: u64, to: u64) {
 }
 
 fn apply(user: u64, guild: Option<u64>, channel: Option<u64>, seeding: bool) {
-   let at = now();
+   let at = app::clock();
    let Some(guild) = guild else {
       if let Some(before) = STATE.with_borrow_mut(|state| state.live.remove(&user)) {
          credit(user, before, at);
@@ -468,7 +466,11 @@ fn apply(user: u64, guild: Option<u64>, channel: Option<u64>, seeding: bool) {
       }
       let before = match channel {
          Some(channel) => {
-            let kept = state.live.get(&user).filter(|live| live.channel == channel).copied();
+            let kept = state
+               .live
+               .get(&user)
+               .filter(|live| live.channel == channel)
+               .copied();
             if kept.is_some() {
                return (None, true);
             }
@@ -507,24 +509,24 @@ fn apply(user: u64, guild: Option<u64>, channel: Option<u64>, seeding: bool) {
    save_soon();
 }
 
-fn collect(json: &Value, guild: Option<u64>, found: &mut Vec<(Value, Option<u64>)>) {
-   match json.kind() {
-      JsonKind::Array => {
+fn collect(json: &Tree, guild: Option<u64>, found: &mut Vec<(Tree, Option<u64>)>) {
+   match json.sort() {
+      data::Kind::List => {
          for item in json.items() {
             collect(&item, guild, found);
          }
       },
-      JsonKind::Object => {
+      data::Kind::Object => {
          let guild = id(json, "guild_id").or(guild);
-         if json.get("user_id").is_some() {
-            if let Some(copy) = Value::parse(&json.to_text()) {
-               found.push((copy, guild));
+         if json.at("user_id").is_some() {
+            if let Some(state) = json.at("") {
+               found.push((state, guild));
             }
             return;
          }
          let inner = id(json, "id").or(guild);
          for key in ["voice_states", "guilds"] {
-            if let Some(list) = json.get(key) {
+            if let Some(list) = json.field(key) {
                collect(&list, if key == "guilds" { None } else { inner }, found);
             }
          }
@@ -533,29 +535,23 @@ fn collect(json: &Value, guild: Option<u64>, found: &mut Vec<(Value, Option<u64>
    }
 }
 
-fn learn_channels(json: &Value) {
+fn learn_channels(json: &Tree) {
    let mut voice = Vec::new();
    let mut others = Vec::new();
-   let mut look = |channel: &Value| {
+   let mut look = |channel: &Tree| {
       if let Some(channel_id) = id(channel, "id") {
-         match channel.get("type").and_then(|kind| kind.integer()) {
+         match channel.whole("type") {
             Some(VOICE | STAGE) => voice.push(channel_id),
             Some(_) => others.push(channel_id),
             None => {},
          }
       }
    };
-   if json.get("type").is_some() && json.get("channels").is_none() {
+   if json.at("type").is_some() && json.at("channels").is_none() {
       look(json);
    }
-   for guild in json
-      .get("guilds")
-      .map(|guilds| guilds.items())
-      .unwrap_or_default()
-      .iter()
-      .chain(std::iter::once(json))
-   {
-      for channel in guild.get("channels").map(|list| list.items()).unwrap_or_default() {
+   for guild in json.list("guilds").iter().chain(std::iter::once(json)) {
+      for channel in guild.list("channels") {
          look(&channel);
       }
    }
@@ -567,9 +563,9 @@ fn learn_channels(json: &Value) {
    });
 }
 
-fn seed(json: &Value) {
+fn seed(json: &Tree) {
    let mut guilds = Vec::new();
-   if let Some(list) = json.get("guilds") {
+   if let Some(list) = json.at("guilds") {
       guilds.extend(list.items().iter().filter_map(|guild| id(guild, "id")));
    } else if let Some(guild) = id(json, "id") {
       guilds.push(guild);
@@ -586,7 +582,7 @@ fn seed(json: &Value) {
    learn_channels(json);
 }
 
-fn handle(json: &Value, guild: Option<u64>) {
+fn handle(json: &Tree, guild: Option<u64>) {
    let Some(user) = id(json, "user_id") else {
       return;
    };
@@ -597,18 +593,18 @@ fn handle(json: &Value, guild: Option<u64>) {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
    .filter(|text| !text.is_empty())
 }
 
 async fn first_row(query: &str, args: Vec<String>) -> Vec<Cell> {
-   match sql(query.to_owned(), args).await {
+   match past::ask(query.to_owned(), args).await {
       Ok(found) => found.rows.into_iter().next().unwrap_or_default(),
       Err(err) => {
-         write(Level::Debug, &format!("reading the cache: {err}"));
+         app::log(Level::Debug, &format!("reading the cache: {err}"));
          Vec::new()
       },
    }
@@ -619,8 +615,7 @@ async fn user_name(user: u64) -> String {
       return name;
    }
    let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), \
-       json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k = ? LIMIT 1",
+      "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k = ? LIMIT 1",
       vec![format!("{user:020}")],
    )
    .await;
@@ -644,8 +639,7 @@ async fn channel_name(channel: u64) -> Option<String> {
 
 async fn guild_name(guild: u64) -> Option<String> {
    let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), \
-       json_extract(CAST(v AS TEXT), '$.name') FROM guilds WHERE k = ? LIMIT 1",
+      "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), json_extract(CAST(v AS TEXT), '$.name') FROM guilds WHERE k = ? LIMIT 1",
       vec![format!("{guild:020}")],
    )
    .await;
@@ -653,7 +647,7 @@ async fn guild_name(guild: u64) -> Option<String> {
 }
 
 async fn load_voice_channels() {
-   let rows = match sql(
+   let rows = match past::ask(
       "SELECT k FROM channels WHERE json_extract(CAST(v AS TEXT), '$.type') IN (2, 13)".to_owned(),
       Vec::new(),
    )
@@ -661,14 +655,20 @@ async fn load_voice_channels() {
    {
       Ok(rows) => rows,
       Err(err) => {
-         write(Level::Info, &format!("voice channels from the cache: {err}"));
+         app::note(&format!("voice channels from the cache: {err}"));
          return;
       },
    };
    let found = rows
       .rows
       .iter()
-      .filter_map(|row| cell_text(row.first())?.rsplit(':').next()?.parse::<u64>().ok())
+      .filter_map(|row| {
+         cell_text(row.first())?
+            .rsplit(':')
+            .next()?
+            .parse::<u64>()
+            .ok()
+      })
       .collect::<Vec<_>>();
    STATE.with_borrow_mut(|state| state.voice_channels.extend(found));
 }
@@ -685,9 +685,9 @@ fn server_copy(guild: u64) -> Option<Server> {
    with_servers(|servers| servers.iter().find(|server| server.guild == guild).cloned())
 }
 
-async fn page_node(guild: u64) -> Option<velacord::plugin::ui::Node> {
+async fn page_node(guild: u64) -> Option<Node> {
    tick();
-   let today = clock::day(now());
+   let today = clock::day(app::clock());
    let server = server_copy(guild).unwrap_or_default();
    let mut people = server
       .people
@@ -710,81 +710,100 @@ async fn page_node(guild: u64) -> Option<velacord::plugin::ui::Node> {
       .filter(|(_, seconds)| *seconds >= 60)
       .max_by_key(|(_, seconds)| *seconds);
    let busiest_label = match busiest {
-      Some((channel, _)) => channel_name(channel).await.unwrap_or_else(|| "A voice channel".to_owned()),
+      Some((channel, _)) => {
+         channel_name(channel)
+            .await
+            .unwrap_or_else(|| "A voice channel".to_owned())
+      },
       None => "\u{2014}".to_owned(),
    };
-   let column = kit::column(0, Space::Md)?;
-   kit::add(
+   let column = build::column(0, Gap::Medium)?;
+   build::add(
       &column,
-      kit::text(
+      build::text(
          "Counts only while your Discord is open, starting from the moment Velacord first saw someone in voice.",
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
-   let tiles = kit::row(0, Space::Sm)?;
-   kit::add(
+   let tiles = build::row(0, Gap::Small)?;
+   build::add(
       &tiles,
-      kit::stat("Voice hours 7 days", &hours(week_total), Some("everyone together"), Some(VIOLET)),
+      build::stat(
+         "Voice hours 7 days",
+         &hours(week_total),
+         Some("everyone together"),
+         Some(VIOLET),
+      ),
    );
-   kit::add(
+   build::add(
       &tiles,
-      kit::stat(
+      build::stat(
          "People",
          &people.len().to_string(),
          Some("in voice in the last 30 days"),
          Some(BLUE),
       ),
    );
-   kit::add(
+   build::add(
       &tiles,
-      kit::stat(
+      build::stat(
          "Busiest channel",
          &busiest_label,
-         busiest.map(|(_, seconds)| format!("{} in 7 days", hours(seconds))).as_deref(),
+         busiest
+            .map(|(_, seconds)| format!("{} in 7 days", hours(seconds)))
+            .as_deref(),
          Some(GREEN),
       ),
    );
-   column.insert(&tiles, None);
-   kit::add(&column, kit::text("Most time in voice", TextStyle::Heading));
+   column.put(&tiles, None);
+   build::add(&column, build::text("Most time in voice", Lettering::Title));
    if people.is_empty() {
-      kit::add(
+      build::add(
          &column,
-         kit::text(
+         build::text(
             "Nothing counted yet. The leaderboard fills in as people spend time in this server's voice channels.",
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
    }
-   let board = kit::column(0, Space::Sm)?;
+   let board = build::column(0, Gap::Small)?;
    for (rank, (person, week, month)) in people.iter().take(RANK_LIMIT).enumerate() {
       let name = if person.name.is_empty() {
          user_name(person.user).await
       } else {
          person.name.clone()
       };
-      let Some(line) = kit::row(0, Space::Sm) else {
+      let Some(line) = build::row(0, Gap::Small) else {
          continue;
       };
       let place = format!("{}.", rank + 1);
       match rank {
-         0 => kit::add(&line, kit::tinted(&place, TextStyle::Body, GOLD)),
-         _ => kit::add(&line, kit::text(&place, TextStyle::Muted)),
+         0 => build::add(&line, build::colored(&place, Lettering::Normal, GOLD)),
+         _ => build::add(&line, build::text(&place, Lettering::Quiet)),
       }
-      kit::add(&line, kit::text(&name, TextStyle::Body));
-      kit::add(
+      build::add(&line, build::text(&name, Lettering::Normal));
+      build::add(
          &line,
-         kit::text(
-            &format!("{} in 7 days \u{b7} {} in 30 days", hours(*week), hours(*month)),
-            TextStyle::Muted,
+         build::text(
+            &format!(
+               "{} in 7 days \u{b7} {} in 30 days",
+               hours(*week),
+               hours(*month)
+            ),
+            Lettering::Quiet,
          ),
       );
-      board.insert(&line, None);
+      board.put(&line, None);
    }
-   column.insert(&board, None);
-   kit::add(&column, kit::divider());
-   kit::add(
+   column.put(&board, None);
+   build::add(&column, build::line());
+   build::add(
       &column,
-      kit::button(FORGET, "Delete voice stats for this server", ButtonStyle::Danger),
+      build::button(
+         FORGET,
+         "Delete voice stats for this server",
+         ButtonLook::Danger,
+      ),
    );
    Some(column)
 }
@@ -796,15 +815,15 @@ async fn open_leaderboard(guild: u64) {
       None => "Voice leaderboard".to_owned(),
    };
    let Some(content) = page_node(guild).await else {
-      toast("Couldn't open the voice leaderboard");
+      screen::toast("Couldn't open the voice leaderboard");
       return;
    };
    let opened = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      let body = kit::scroll()?;
-      root.insert(&body, None);
-      body.insert(&content, None);
-      open_page(&title, &root).ok()
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      let body = build::scroll()?;
+      root.put(&body, None);
+      body.put(&content, None);
+      screen::open_page(&title, &root).ok()
    })();
    match opened {
       Some(mounted) => {
@@ -813,7 +832,7 @@ async fn open_leaderboard(guild: u64) {
             guild,
          }));
       },
-      None => toast("Couldn't open the voice leaderboard"),
+      None => screen::toast("Couldn't open the voice leaderboard"),
    }
 }
 
@@ -821,31 +840,20 @@ async fn forget_server() {
    let Some(guild) = PAGE.with_borrow(|page| page.as_ref().map(|page| page.guild)) else {
       return;
    };
-   let picked = choose(
+   let picked = screen::ask(
       Some("Delete voice stats for this server?".to_owned()),
       Some("This deletes the voice time counted for everyone in this server.".to_owned()),
-      vec![
-         Choice {
-            label:  "Delete".to_owned(),
-            icon:   None,
-            danger: true,
-         },
-         Choice {
-            label:  "Cancel".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-      ],
+      screen::risky_or_cancel("Delete"),
    )
    .await;
    if picked != Some(0) {
-      toast("Nothing was deleted");
+      screen::toast("Nothing was deleted");
       return;
    }
    with_servers(|servers| servers.retain(|server| server.guild != guild));
    save_now();
    PAGE.set(None);
-   toast("Voice stats for this server deleted");
+   screen::toast("Voice stats for this server deleted");
 }
 
 async fn visit_line(visit: &Visit, still_here: bool) -> (u64, String) {
@@ -879,18 +887,24 @@ async fn visit_line(visit: &Visit, still_here: bool) -> (u64, String) {
       }
    };
    let rest = if visit.left != 0 {
-      format!(", stayed {}{moved_to}", clock::span(visit.left.saturating_sub(visit.joined)))
+      format!(
+         ", stayed {}{moved_to}",
+         clock::span(visit.left.saturating_sub(visit.joined))
+      )
    } else if still_here {
       ", still here".to_owned()
    } else {
       String::new()
    };
-   (visit.joined, format!("{} {name} {came}{rest}", clock::time(visit.joined)))
+   (
+      visit.joined,
+      format!("{} {name} {came}{rest}", clock::time(visit.joined)),
+   )
 }
 
 async fn open_visitors(channel: u64) {
    tick();
-   let at = now();
+   let at = app::clock();
    let visits = with_visits(|visits| {
       prune_visits(visits, at);
       visits
@@ -928,30 +942,30 @@ async fn open_visitors(channel: u64) {
    }
    let title = channel_name(channel).await;
    let opened = (|| {
-      let root = kit::column(DIALOG_ROOT, Space::Sm)?;
+      let root = build::column(DIALOG_ROOT, Gap::Small)?;
       if lines.is_empty() && early.is_empty() {
-         kit::add(
+         build::add(
             &root,
-            kit::text(
+            build::text(
                "Nobody joined or left this channel in the last 24 hours while your Discord was open.",
-               TextStyle::Muted,
+               Lettering::Quiet,
             ),
          );
       }
       for line in &early {
-         kit::add(&root, kit::text(line, TextStyle::Body));
+         build::add(&root, build::text(line, Lettering::Normal));
       }
       for (_, line) in &lines {
-         kit::add(&root, kit::text(line, TextStyle::Body));
+         build::add(&root, build::text(line, Lettering::Normal));
       }
-      kit::add(
+      build::add(
          &root,
-         kit::text(
+         build::text(
             "Only the last 24 hours, and only while your Discord was open.",
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
-      open_dialog(
+      screen::open_dialog(
          &Dialog {
             title:    "Recent voice visitors".to_owned(),
             subtitle: title.clone(),
@@ -964,27 +978,26 @@ async fn open_visitors(channel: u64) {
    })();
    match opened {
       Some(mounted) => DIALOG.set(Some(mounted)),
-      None => toast("Couldn't show recent voice visitors"),
+      None => screen::toast("Couldn't show recent voice visitors"),
    }
 }
 
-fn menu_row(label: &str, icon: &str, conditional: bool) -> MenuAction {
-   MenuAction {
-      row: Choice {
+fn menu_row(label: &str, icon: &str, conditional: bool) -> Row {
+   Row {
+      face:       Choice {
          label:  label.to_owned(),
-         icon:   Some(Icon::Mana(icon.to_owned())),
+         icon:   Some(Icon::Named(icon.to_owned())),
          danger: false,
       },
-      priority: 0,
-      conditional,
-      children: Vec::new(),
+      order:      0,
+      asks_first: conditional,
+      children:   Vec::new(),
    }
 }
 
 struct VoiceActivity;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Counts how long people spend in voice in your servers, with a leaderboard per server and a list of recent visitors per voice channel",
    warning: "Saves who was in voice in your servers and for how long, on this PC",
    version: "1.0.2",
@@ -992,40 +1005,45 @@ struct VoiceActivity;
    enabled: false,
 )]
 impl Plugin for VoiceActivity {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = vec![
-         subscribe(HOOK_VOICE, GatewayEvent::VoiceStateUpdate.name(), all)
-            .map_err(|_| "This Discord version doesn't share voice updates with plugins".to_owned())?,
+         events::listen(HOOK_VOICE, events::Event::VoiceStateUpdate, all).map_err(|_| {
+            "This Discord version doesn't share voice updates with plugins".to_owned()
+         })?,
       ];
       for (hook, event) in [
-         (HOOK_BATCH, GatewayEvent::VoiceStateUpdateBatch.name()),
-         (HOOK_PASSIVE, GatewayEvent::PassiveUpdateV2.name()),
-         (HOOK_READY, GatewayEvent::Ready.name()),
-         (HOOK_SEED, GatewayEvent::ReadySupplemental.name()),
-         (HOOK_SEED, GatewayEvent::GuildCreate.name()),
-         (HOOK_GUILD_GONE, GatewayEvent::GuildDelete.name()),
-         (HOOK_CHANNEL, GatewayEvent::ChannelCreate.name()),
-         (HOOK_CHANNEL, GatewayEvent::ChannelUpdate.name()),
-         (HOOK_CHANNEL_GONE, GatewayEvent::ChannelDelete.name()),
+         (HOOK_BATCH, events::Event::VoiceStateUpdateBatch.name()),
+         (HOOK_PASSIVE, events::Event::PassiveUpdateV2.name()),
+         (HOOK_READY, events::Event::Ready.name()),
+         (HOOK_SEED, events::Event::ReadySupplemental.name()),
+         (HOOK_SEED, events::Event::GuildCreate.name()),
+         (HOOK_GUILD_GONE, events::Event::GuildDelete.name()),
+         (HOOK_CHANNEL, events::Event::ChannelCreate.name()),
+         (HOOK_CHANNEL, events::Event::ChannelUpdate.name()),
+         (HOOK_CHANNEL_GONE, events::Event::ChannelDelete.name()),
       ] {
-         match subscribe(hook, event, all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Info, &format!("{event} is not followed: {err:?}")),
+            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
          }
       }
       let mut menus = Vec::new();
       for (tag, target, row) in [
-         (MENU_SERVER, MenuTarget::Guild, menu_row("Voice leaderboard", "Headphones", false)),
-         (MENU_CHANNEL, MenuTarget::Channel, menu_row("Recent voice visitors", "Headphones", true)),
+         (
+            MENU_SERVER,
+            On::Guild,
+            menu_row("Voice leaderboard", "Headphones", false),
+         ),
+         (
+            MENU_CHANNEL,
+            On::Channel,
+            menu_row("Recent voice visitors", "Headphones", true),
+         ),
       ] {
-         match add_menu_action(tag, target, &row) {
+         match menus::add(tag, target, &row) {
             Ok(action) => menus.push(action),
-            Err(err) => write(Level::Info, &format!("no menu row: {}", err.name())),
+            Err(err) => app::note(&format!("no menu row: {}", err.name())),
          }
       }
       STATE.with_borrow_mut(|state| {
@@ -1033,12 +1051,12 @@ impl Plugin for VoiceActivity {
          state.menus = menus;
       });
       load_voice_channels().await;
-      defer(HOOK_TICK, 0);
+      app::later(HOOK_TICK, 0);
       Ok(())
    }
 
-   async fn gateway_event(tag: u32, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: u32, payload: &Heard) {
+      let json = payload;
       match tag {
          HOOK_VOICE => {
             let guild = id(&json, "guild_id");
@@ -1053,19 +1071,13 @@ impl Plugin for VoiceActivity {
          },
          HOOK_PASSIVE => {
             let guild = id(&json, "guild_id");
-            for state in json
-               .get("updated_voice_states")
-               .map(|list| list.items())
-               .unwrap_or_default()
-            {
+            for state in json.list("updated_voice_states") {
                handle(&state, guild);
             }
             for user in json
-               .get("removed_voice_states")
-               .map(|list| list.items())
-               .unwrap_or_default()
+               .list("removed_voice_states")
                .iter()
-               .filter_map(|user| user.unsigned())
+               .filter_map(|user| user.as_id())
             {
                let here = STATE.with_borrow(|state| {
                   state
@@ -1088,7 +1100,7 @@ impl Plugin for VoiceActivity {
          },
          HOOK_SEED => seed(&json),
          HOOK_GUILD_GONE => {
-            let gone = json.get("unavailable").and_then(|flag| flag.boolean()) != Some(true);
+            let gone = json.truth("unavailable") != Some(true);
             if let Some(guild) = id(&json, "id").filter(|_| gone) {
                tick();
                STATE.with_borrow_mut(|state| {
@@ -1107,12 +1119,12 @@ impl Plugin for VoiceActivity {
       }
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       match tag {
          HOOK_SAVE => save_later().await,
          HOOK_TICK => {
             loop {
-               sleep(TICK_MS).await;
+               app::sleep(TICK_MS).await;
                tick();
             }
          },
@@ -1120,7 +1132,7 @@ impl Plugin for VoiceActivity {
       }
    }
 
-   fn menu_action_visible(tag: u32, _target: MenuTarget, id: u64) -> bool {
+   fn row_fits(tag: u32, _target: On, id: u64) -> bool {
       match tag {
          MENU_CHANNEL => STATE.with_borrow(|state| state.voice_channels.contains(&id)),
          MENU_SERVER => true,
@@ -1128,7 +1140,7 @@ impl Plugin for VoiceActivity {
       }
    }
 
-   async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(tag: u32, _child: Option<u32>, _target: On, id: u64) {
       match tag {
          MENU_SERVER => open_leaderboard(id).await,
          MENU_CHANNEL => open_visitors(id).await,
@@ -1136,11 +1148,11 @@ impl Plugin for VoiceActivity {
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (DIALOG_ROOT, Event::Dismissed) => DIALOG.set(None),
-         (FORGET, Event::Press) => forget_server().await,
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (DIALOG_ROOT, Touch::Closed) => DIALOG.set(None),
+         (FORGET, Touch::Pressed) => forget_server().await,
          _ => {},
       }
    }

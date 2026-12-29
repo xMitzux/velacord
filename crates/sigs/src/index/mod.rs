@@ -16,19 +16,12 @@ pub mod read;
 mod stubs;
 mod tables;
 mod text;
-pub(crate) mod thumb;
 
-#[cfg(desktop_locators)]
-pub use self::read::{
-   BlockCopy,
-   Lane,
-   Touch,
-};
 pub(crate) use self::text::LITERAL_REACH;
 pub use self::{
    func::{
       Func,
-      Funcs,
+      FuncList,
    },
    op::{
       Isa,
@@ -39,10 +32,13 @@ pub use self::{
       Value,
    },
    read::{
+      BlockCopy,
       Body,
+      Lane,
       Line,
       Place,
       RegSet,
+      Touch,
       compared,
       last_write,
    },
@@ -53,7 +49,7 @@ pub use self::{
    },
    text::{
       Location,
-      StrSlot,
+      TextSlot,
    },
 };
 use self::{
@@ -66,20 +62,20 @@ use self::{
 };
 use crate::{
    Found,
-   registry::GatewayRegistry,
+   registry::EventTable,
 };
 
-pub struct Index<'img> {
+pub struct CodeMap<'img> {
    pub image: &'img Image<'img>,
    pub isa:   Isa,
    base:      usize,
    functions: Vec<(usize, usize)>,
    tables:    OnceLock<Tables>,
-   strs:      OnceLock<Cow<'static, [StrSlot]>>,
-   registry:  OnceLock<Found<GatewayRegistry>>,
+   strs:      OnceLock<Cow<'static, [TextSlot]>>,
+   registry:  OnceLock<Found<EventTable>>,
 }
 
-impl<'img> Index<'img> {
+impl<'img> CodeMap<'img> {
    fn empty(image: &'img Image<'img>, isa: Isa) -> Self {
       let starts = image.segments.iter().map(|segment| segment.addr);
       Self {
@@ -101,7 +97,7 @@ impl<'img> Index<'img> {
       index
    }
 
-   pub unsafe fn from_parts(
+   pub unsafe fn of_parts(
       image: &'img Image<'img>,
       isa: Isa,
       parts: &'static Parts,
@@ -129,10 +125,10 @@ impl<'img> Index<'img> {
       self.tables.get_or_init(Tables::default)
    }
 
-   pub fn registry(&self) -> Found<&GatewayRegistry> {
+   pub fn registry(&self) -> Found<&EventTable> {
       let registry = self
          .registry
-         .get_or_init(|| GatewayRegistry::locate(self.image).map_err(|err| err.to_string()));
+         .get_or_init(|| EventTable::locate(self.image).map_err(|err| err.to_string()));
       registry.as_ref().map_err(Clone::clone)
    }
 
@@ -153,9 +149,9 @@ impl<'img> Index<'img> {
       func.ok_or_else(|| format!("no function starts at {start:#x}"))
    }
 
-   pub fn funcs(&self, sites: impl IntoIterator<Item = usize>) -> Funcs<'_> {
+   pub fn funcs(&self, sites: impl IntoIterator<Item = usize>) -> FuncList<'_> {
       let sites = sites.into_iter();
-      Funcs::new(sites.filter_map(|site| self.function(site)).collect())
+      FuncList::new(sites.filter_map(|site| self.function(site)).collect())
    }
 
    #[must_use]
@@ -186,12 +182,12 @@ impl<'img> Index<'img> {
    }
 
    #[must_use]
-   pub fn loaders(&self, targets: Range<usize>) -> Funcs<'_> {
+   pub fn loaders(&self, targets: Range<usize>) -> FuncList<'_> {
       self.funcs(self.each_load(targets).map(|(site, _)| site))
    }
 
    #[must_use]
-   pub fn flat_loaders(&self, targets: Range<usize>) -> Funcs<'_> {
+   pub fn flat_loaders(&self, targets: Range<usize>) -> FuncList<'_> {
       let loaders = self.loaders(targets).into_iter();
       let sites = loaders.flat_map(|loader| {
          match self.stub(loader.start) {
@@ -203,11 +199,10 @@ impl<'img> Index<'img> {
    }
 
    #[must_use]
-   pub fn heads(&self, steps: usize, keep: impl Fn(&[Step]) -> bool + Sync) -> Funcs<'_> {
+   pub fn heads(&self, steps: usize, keep: impl Fn(&[Step]) -> bool + Sync) -> FuncList<'_> {
       let longest = match self.isa {
-         #[cfg(desktop_locators)]
          Isa::X86_64 { .. } => 15,
-         Isa::Aarch64 | Isa::Thumb2 => 4,
+         Isa::Aarch64 => 4,
       };
       let kept = across(&self.functions, |functions| {
          let mut head = Vec::new();
@@ -236,7 +231,7 @@ mod tests {
       Format,
       FunctionStarts,
       FunctionTable,
-      Segment,
+      MappedPart,
    };
 
    use super::*;
@@ -268,10 +263,10 @@ mod tests {
          .flat_map(u32::to_le_bytes)
          .collect::<Vec<_>>();
       for (addr, bytes) in [(CODE, code), (DATA, data)] {
-         image.segments.push(Segment {
+         image.segments.push(MappedPart {
             addr,
             bytes: bytes.into(),
-            executable: addr == CODE,
+            holds_code: addr == CODE,
             writable: false,
          });
       }
@@ -285,7 +280,7 @@ mod tests {
    #[test]
    fn an_index_finds_calls_loads_and_texts() {
       let image = image();
-      let index = Index::new(&image, Isa::Aarch64);
+      let index = CodeMap::new(&image, Isa::Aarch64);
       assert_eq!(index.functions, [(CALLER, CALLEE), (CALLEE, CALLEE + 4)]);
       assert_eq!(index.call_sites(CALLEE), [CALLER]);
       assert_eq!(index.loads_of(DATA..DATA + 1), [(CALLER + 4, DATA)]);
@@ -296,7 +291,7 @@ mod tests {
    #[test]
    fn a_callee_that_only_returns_is_left_out() {
       let image = image();
-      let index = Index::new(&image, Isa::Aarch64);
+      let index = CodeMap::new(&image, Isa::Aarch64);
       let caller = index.func(CALLER).unwrap();
       assert!(caller.calls().is_empty());
       let [whole, flat] = [caller.steps(), caller.flat_steps()].map(|steps| {
@@ -311,9 +306,9 @@ mod tests {
    #[test]
    fn a_shared_index_is_the_same_on_the_other_side() {
       let image = leaked(image());
-      let index = leaked(Index::new(image, Isa::Aarch64));
+      let index = leaked(CodeMap::new(image, Isa::Aarch64));
       let parts = leaked(index.share()).parts();
-      let copy = unsafe { Index::from_parts(image, Isa::Aarch64, parts) }.unwrap();
+      let copy = unsafe { CodeMap::of_parts(image, Isa::Aarch64, parts) }.unwrap();
       assert_eq!((copy.base, &copy.functions), (index.base, &index.functions));
       assert_eq!(copy.tables().calls, index.tables().calls);
       assert_eq!(copy.tables().addrs, index.tables().addrs);
@@ -327,13 +322,13 @@ mod tests {
    #[test]
    fn a_foreign_index_is_refused() {
       let image = leaked(image());
-      let parts = *leaked(leaked(Index::new(image, Isa::Aarch64)).share()).parts();
+      let parts = *leaked(leaked(CodeMap::new(image, Isa::Aarch64)).share()).parts();
       let version = PARTS_VERSION + 1;
       for foreign in [Parts { version, ..parts }, Parts {
          base: DATA,
          ..parts
       }] {
-         let copy = unsafe { Index::from_parts(image, Isa::Aarch64, leaked(foreign)) };
+         let copy = unsafe { CodeMap::of_parts(image, Isa::Aarch64, leaked(foreign)) };
          assert!(copy.is_err());
       }
    }

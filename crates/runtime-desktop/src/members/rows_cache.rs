@@ -30,7 +30,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    redraw,
    switches::locked,
@@ -53,7 +53,7 @@ thread_local! {
    static KEPT: RefCell<Vec<(table::List, List)>> = const { RefCell::new(Vec::new()) };
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let draw_row = match located::get("rows::list_row", || rows::list_row(ix)) {
       Ok(draw_row) => draw_row,
       Err(err) => {

@@ -11,7 +11,7 @@ use std::{
 
 use super::memory::{
    self,
-   RawVec,
+   VecParts,
 };
 
 type Owner = AtomicPtr<()>;
@@ -19,7 +19,7 @@ type Owner = AtomicPtr<()>;
 #[repr(C)]
 struct Table {
    share:     unsafe extern "C" fn(&Owner, *const u8, usize) -> Bytes,
-   to_vec:    unsafe extern "C" fn(*mut (), *const u8, usize) -> RawVec,
+   to_vec:    unsafe extern "C" fn(*mut (), *const u8, usize) -> VecParts,
    to_mut:    unsafe extern "C" fn(*mut (), *const u8, usize) -> Growing,
    is_unique: unsafe extern "C" fn(&Owner) -> bool,
    release:   unsafe extern "C" fn(*mut (), *const u8, usize),
@@ -97,16 +97,16 @@ unsafe extern "C" fn share(owner: &Owner, start: *const u8, len: usize) -> Bytes
    Bytes::ours(start, len, owner)
 }
 
-unsafe extern "C" fn to_vec(owner: *mut (), start: *const u8, len: usize) -> RawVec {
+unsafe extern "C" fn to_vec(owner: *mut (), start: *const u8, len: usize) -> VecParts {
    unsafe {
-      let copy = RawVec::copy(memory::read(start, len));
+      let copy = VecParts::copy(memory::read(start, len));
       release(owner, start, len);
-      copy.unwrap_or(RawVec::empty())
+      copy.unwrap_or(VecParts::empty())
    }
 }
 
 unsafe extern "C" fn to_mut(owner: *mut (), start: *const u8, len: usize) -> Growing {
-   let RawVec { cap, ptr, len } = unsafe { to_vec(owner, start, len) };
+   let VecParts { cap, ptr, len } = unsafe { to_vec(owner, start, len) };
    Growing {
       start: ptr,
       len,

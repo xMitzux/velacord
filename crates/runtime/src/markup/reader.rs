@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use super::{
    Block,
+   ClockStyle,
    Emoji,
    Item,
    Line,
@@ -10,7 +11,6 @@ use super::{
    Mention,
    Span,
    Style,
-   TimeStyle,
    pictures,
 };
 
@@ -361,7 +361,7 @@ fn tag(inside: &str) -> Option<Item> {
          let time = rest.strip_prefix(':')?;
          let (secs, letter) = time.split_once(':').unwrap_or((time, "f"));
          let secs = secs.parse::<i64>().ok()?;
-         let style = TimeStyle::of(letter)?;
+         let style = ClockStyle::of(letter)?;
          if secs.unsigned_abs() > LATEST_SECOND {
             return None;
          }

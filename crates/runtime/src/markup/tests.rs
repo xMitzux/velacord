@@ -4,14 +4,14 @@ use super::*;
 
 const NOW: i64 = 1_765_000_000;
 
-fn names() -> Names {
+fn names() -> KnownNames {
    let role = |name: &str, color| {
       Role {
          color,
          name: name.to_owned(),
       }
    };
-   Names {
+   KnownNames {
       channels: HashMap::from([(20, "general".to_owned())]),
       roles:    HashMap::from([
          (30, role("Mods", Some(0x00FF_AA00))),
@@ -137,7 +137,7 @@ fn tags() {
       ("</ban user:9>", "[Command(\"ban user\")]"),
       ("<id:guide>", "[Page(\"Server Guide\")]"),
       ("<t:5:R>", "[Time { secs: 5, style: Relative }]"),
-      ("<t:-5>", "[Time { secs: -5, style: ShortDateTime }]"),
+      ("<t:-5>", "[Time { secs: -5, style: DateAndTime }]"),
    ]);
    for text in [
       "<@>",
@@ -281,18 +281,18 @@ fn times() {
       ("R", "in a few seconds", "in a few seconds"),
    ] {
       let markup = parse(&format!("<t:{NOW}:{style}>"));
-      let shown = |hour12| plain(&markup, &names(), &Clock::utc(hour12), NOW);
+      let shown = |half_day| plain(&markup, &names(), &Clock::utc(half_day), NOW);
       assert_eq!((&*shown(true), &*shown(false)), (half_days, whole_days));
    }
-   let at = |hour: i64| Clock::utc(true).format(hour * 3600, TimeStyle::ShortTime, 0);
+   let at = |hour: i64| Clock::utc(true).format(hour * 3600, ClockStyle::ShortTime, 0);
    assert_eq!([at(0), at(11), at(12), at(23)], [
       "12:00 AM", "11:00 AM", "12:00 PM", "11:00 PM"
    ]);
    let east = Clock {
-      offset: |_| 3600,
-      hour12: false,
+      offset:   |_| 3600,
+      half_day: false,
    };
-   assert_eq!(east.format(0, TimeStyle::ShortTime, 0), "01:00");
+   assert_eq!(east.format(0, ClockStyle::ShortTime, 0), "01:00");
 }
 
 #[test]

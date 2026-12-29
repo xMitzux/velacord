@@ -1,0 +1,128 @@
+package velacord:api@1.0.0;
+
+interface desktop {
+   use base.{trouble};
+   use screen.{keys};
+
+   record memory-use {
+      total-mb: u32,
+      window-mb: u32,
+   }
+
+   record waiting {
+      title: string,
+      detail: string,
+   }
+
+   variant cover-face {
+      text(string),
+      waiting(waiting),
+   }
+
+   resource shade {
+      again: func();
+   }
+
+   resource hotkey;
+   resource cover;
+
+   resource text-screen {
+      use-key: func(key: string);
+   }
+
+   in-front: func() -> option<bool>;
+   minimized: func() -> option<bool>;
+   to-front: func();
+   idle-ms: func() -> option<u32>;
+   running: func(names: list<string>) -> list<string>;
+   random: func(count: u32) -> list<u8>;
+
+   memory: func() -> option<memory-use>;
+   trim-memory: func() -> result<_, trouble>;
+   restart-hidden: func() -> result<_, trouble>;
+
+   keep-off-captures: func() -> result<shade, trouble>;
+   add-hotkey: func(tag: u32, keys: keys) -> result<hotkey, trouble>;
+   show-cover: func(tag: u32, face: cover-face) -> result<cover, trouble>;
+   show-text: func(text: string) -> result<text-screen, trouble>;
+
+   clean-logs: async func(ids: list<string>) -> u32;
+   clear-pictures: async func() -> result<_, trouble>;
+}
+
+interface travel {
+   use base.{id, trouble};
+
+   to-link: func(link: string) -> result<_, trouble>;
+   to-channel: func(guild: option<id>, channel: id) -> result<_, trouble>;
+   to-message: func(guild: option<id>, channel: id, message: id) -> result<_, trouble>;
+}
+
+interface tweaks {
+   use base.{trouble};
+
+   resource kept;
+
+   hide: func(id: string) -> result<kept, trouble>;
+   take: func(tweak: string) -> result<kept, trouble>;
+}
+
+interface lists {
+   use base.{id, tint, trouble};
+
+   enum which { members, channels, chats, servers }
+
+   record power-set {
+      mark: bool,
+      hide: bool,
+      pin: bool,
+   }
+
+   record label {
+      about: id,
+      text: string,
+      color: option<tint>,
+   }
+
+   resource rule-set {
+      label: func(labels: list<label>) -> result<_, trouble>;
+      pin: func(ids: list<id>) -> result<_, trouble>;
+      hide: func(ids: list<id>) -> result<_, trouble>;
+      fade: func(ids: list<id>) -> result<_, trouble>;
+      without-buttons: func(ids: list<id>) -> result<_, trouble>;
+      reset: func();
+   }
+
+   record group {
+      key: u64,
+      title: string,
+      color: option<tint>,
+      before: u32,
+      closed: bool,
+   }
+
+   record sorting {
+      groups: list<group>,
+      order: list<id>,
+      hidden: list<id>,
+   }
+
+   resource chat-list {
+      sort: func(sorting: sorting) -> result<_, trouble>;
+      menu-open-on: func() -> option<id>;
+      reset: func();
+   }
+
+   enum group-wish { rename, recolor, up, down, remove }
+
+   powers: func(which: which) -> power-set;
+   rules: func(which: which) -> result<rule-set, trouble>;
+   chats: func() -> result<chat-list, trouble>;
+}
+
+interface on-groups {
+   use lists.{group-wish};
+
+   folded: async func(key: u64, closed: bool);
+   wished: async func(key: u64, wish: group-wish);
+}

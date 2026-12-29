@@ -3,9 +3,9 @@ use std::collections::{
    VecDeque,
 };
 
-use crate::velacord::plugin::{
-   entities::Message,
-   json::Value,
+use velacord_sdk::{
+   Message,
+   Tree,
 };
 
 const MOST_KNOWN: usize = 5000;
@@ -17,21 +17,21 @@ pub struct People {
    order:    VecDeque<u64>,
 }
 
-fn id_of(person: &Value) -> Option<u64> {
-   person.get("id")?.text()?.parse().ok()
+fn id_of(person: &Tree) -> Option<u64> {
+   person.text("id")?.parse().ok()
 }
 
-fn named_in(message: &Value) -> Vec<Value> {
+fn named_in(message: &Tree) -> Vec<Tree> {
    message
-      .get(MENTIONS)
+      .at(MENTIONS)
       .map(|mentions| mentions.items())
       .unwrap_or_default()
 }
 
 impl People {
-   pub fn learn(&mut self, person: &Value) -> Option<u64> {
+   pub fn learn(&mut self, person: &Tree) -> Option<u64> {
       let id = id_of(person)?;
-      if self.profiles.insert(id, person.to_text()).is_none() {
+      if self.profiles.insert(id, person.json(false)).is_none() {
          self.order.push_back(id);
       }
       if self.order.len() > MOST_KNOWN
@@ -43,9 +43,9 @@ impl People {
    }
 
    pub fn learn_from(&mut self, message: &Message) {
-      let json = message.json();
-      if json.get("webhook_id").is_none()
-         && let Some(author) = json.get("author")
+      let json = message;
+      if json.at("webhook_id").is_none()
+         && let Some(author) = json.at("author")
       {
          self.learn(&author);
       }
@@ -62,13 +62,13 @@ impl People {
       if added.is_empty() {
          return true;
       }
-      let json = message.json();
+      let json = message;
       let mut all = named_in(&json)
          .iter()
-         .map(Value::to_text)
+         .map(|it| it.json(false))
          .collect::<Vec<_>>();
       all.extend(added);
-      json.set(MENTIONS, &format!("[{}]", all.join(",")))
+      json.change(MENTIONS, &format!("[{}]", all.join(",")))
    }
 
    pub fn knows(&self, id: u64) -> bool {
@@ -100,7 +100,7 @@ pub fn nameless_in(message: &Message) -> Vec<u64> {
    if ids.is_empty() {
       return ids;
    }
-   let named = named_in(&message.json())
+   let named = named_in(message)
       .iter()
       .filter_map(id_of)
       .collect::<Vec<_>>();
@@ -114,6 +114,8 @@ mod tests {
 
    #[test]
    fn finds_people_once_and_no_roles() {
-      assert_eq!(ids_in("<@12> hi <@!34> <@&56> <@12> <@me> <@+9> <@78"), [12, 34]);
+      assert_eq!(ids_in("<@12> hi <@!34> <@&56> <@12> <@me> <@+9> <@78"), [
+         12, 34
+      ]);
    }
 }

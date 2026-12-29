@@ -1,0 +1,77 @@
+package velacord:api@1.0.0;
+
+interface sound {
+   use base.{trouble};
+
+   variant clip {
+      linked(string),
+      file(string),
+      bytes(list<u8>),
+   }
+
+   record speaker {
+      pace: s8,
+      loud: u8,
+   }
+
+   hush: func();
+   play: async func(clip: clip, loud: u8) -> result<_, trouble>;
+   say: async func(text: string, speaker: speaker) -> result<_, trouble>;
+}
+
+interface presence {
+   use base.{id, trouble};
+
+   enum doing { playing, watching, listening, competing }
+
+   record link {
+      label: string,
+      url: string,
+   }
+
+   record activity {
+      doing: doing,
+      state: option<string>,
+      details: option<string>,
+      since: option<u64>,
+      until: option<u64>,
+      picture: option<tuple<string, option<string>>>,
+      badge: option<tuple<string, option<string>>>,
+      links: list<link>,
+   }
+
+   stay-on-top: func(on: bool);
+   show: async func(app: id, activity: activity) -> result<_, trouble>;
+   clear: async func();
+}
+
+interface calls {
+   use base.{id, trouble};
+
+   join: async func(channel: id) -> result<_, trouble>;
+}
+
+interface replay {
+   use base.{trouble};
+
+   folder: func() -> string;
+   pick-folder: async func() -> result<string, trouble>;
+   with-microphone: func(on: bool);
+   begin: async func(seconds: u32, microphone: bool) -> result<_, trouble>;
+   keep: async func() -> result<string, trouble>;
+   end: async func();
+}
+
+interface share {
+   use base.{trouble};
+
+   record source {
+      key: string,
+      name: string,
+   }
+
+   sources: func() -> list<source>;
+   front-window: func() -> option<string>;
+   begin: async func(source: string) -> result<_, trouble>;
+   end: async func(key: string) -> result<_, trouble>;
+}

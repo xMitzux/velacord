@@ -43,9 +43,9 @@ pub fn to_hsl(color: u32) -> Hsl {
    let lightness = f32::midpoint(most, least);
    if spread < 0.0001 {
       return Hsl {
-         hue: 0.0,
+         hue:        0.0,
          saturation: 0.0,
-         lightness: lightness * 100.0,
+         lightness:  lightness * 100.0,
       };
    }
    let saturation = spread / (1.0 - (2.0 * lightness - 1.0).abs());
@@ -92,12 +92,19 @@ mod tests {
 
    #[test]
    fn colors_survive_the_way_to_the_sliders_and_back() {
-      for color in [0x00_0000, 0xFF_FFFF, 0x8B_5CF6, 0xE1_1D2E, 0x12_3456, 0x00_FF7F] {
+      for color in [
+         0x00_0000, 0xFF_FFFF, 0x8B_5CF6, 0xE1_1D2E, 0x12_3456, 0x00_FF7F,
+      ] {
          let back = from_hsl(to_hsl(color));
          let [_, red, green, blue] = color.to_be_bytes();
          let [_, red_back, green_back, blue_back] = back.to_be_bytes();
          for (before, after) in [(red, red_back), (green, green_back), (blue, blue_back)] {
-            assert!(before.abs_diff(after) <= 1, "{} became {}", hex(color), hex(back));
+            assert!(
+               before.abs_diff(after) <= 1,
+               "{} became {}",
+               hex(color),
+               hex(back)
+            );
          }
       }
    }

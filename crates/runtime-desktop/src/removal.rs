@@ -1,9 +1,7 @@
-use std::{
-   path::Path,
-   process::Command,
-};
+use std::path::Path;
+#[cfg(windows)] use std::process::Command;
 
-use phoenix_runtime::ChoiceSpec;
+use phoenix_runtime::RowLook;
 
 use crate::managed::Loader;
 
@@ -20,14 +18,14 @@ pub fn ask() {
    let picked = platform.choose(
       Some(TITLE),
       Some(
-         "Discord closes and Velacord is removed from this computer. A call you are in ends.\n\n\
-          Discord itself and your login stay. Your settings are your plugin choices, themes and \
-          everything plugins saved.",
+         "Discord closes and Velacord is removed from this computer. A call you are in \
+          ends.\n\nDiscord itself and your login stay. Your settings are your plugin choices, \
+          themes and everything plugins saved.",
       ),
       &[
-         ChoiceSpec::new("Uninstall and delete my settings", true),
-         ChoiceSpec::new("Uninstall, keep my settings", true),
-         ChoiceSpec::new("Cancel", false),
+         RowLook::new("Uninstall and delete my settings", true),
+         RowLook::new("Uninstall, keep my settings", true),
+         RowLook::new("Cancel", false),
       ],
    );
    let delete_settings = match picked {
@@ -83,10 +81,7 @@ fn start(settings: Option<&Path>) -> Result<(), String> {
 
 #[cfg(unix)]
 fn start(settings: Option<&Path>) -> Result<(), String> {
-   use std::{
-      os::unix::process::CommandExt as _,
-      process::Stdio,
-   };
+   use std::os::unix::process::CommandExt as _;
 
    #[cfg(target_os = "macos")]
    const INSTALLER: &str = include_str!("../../../scripts/velacord-macos.sh");
@@ -96,17 +91,12 @@ fn start(settings: Option<&Path>) -> Result<(), String> {
 /bin/sh -c "$2" velacord --uninstall
 [ -z "$3" ] || rm -rf "$3""#;
 
-   Command::new("/bin/sh")
+   crate::restart::shell()
       .args(["-c", REMOVE, "_"])
       .arg(std::process::id().to_string())
       .arg(INSTALLER)
       .arg(settings.unwrap_or_else(|| Path::new("")))
-      .env_remove("LD_PRELOAD")
-      .env_remove("DYLD_INSERT_LIBRARIES")
       .current_dir("/")
-      .stdin(Stdio::null())
-      .stdout(Stdio::null())
-      .stderr(Stdio::null())
       .process_group(0)
       .spawn()
       .map(drop)

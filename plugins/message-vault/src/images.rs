@@ -9,29 +9,21 @@ use std::{
    },
 };
 
+use velacord_sdk::{
+   ToJson as _,
+   app::{
+      self,
+      Level,
+   },
+   store,
+   web,
+};
+
 use crate::{
    File,
    Kept,
-   ToJson as _,
-   FromJson as _,
    options,
    save,
-   velacord::plugin::{
-      host::{
-         defer,
-         now,
-      },
-      http::{
-         Method as HttpMethod,
-         Request as HttpRequest,
-         fetch,
-      },
-      log::{
-         Level,
-         write,
-      },
-      storage,
-   },
    with_vault,
 };
 
@@ -71,19 +63,16 @@ thread_local! {
 
 fn with_pending<R>(work: impl FnOnce(&mut Vec<Saved>) -> R) -> R {
    PENDING.with_borrow_mut(|pending| {
-      let list = pending.get_or_insert_with(|| {
-         storage::get(PENDING_KEY)
-            .and_then(|text| Vec::<Saved>::parse(&text))
-            .unwrap_or_default()
-      });
+      let list =
+         pending.get_or_insert_with(|| store::load::<Vec<Saved>>(PENDING_KEY).unwrap_or_default());
       work(list)
    })
 }
 
 fn save_pending() {
    let json = with_pending(|pending| pending.to_json());
-   if let Err(err) = storage::set(PENDING_KEY, &json) {
-      write(Level::Warn, &format!("saving image list: {}", err.name()));
+   if let Err(err) = store::write(PENDING_KEY, &json) {
+      app::warn(&format!("saving image list: {}", err.name()));
    }
 }
 
@@ -104,27 +93,43 @@ fn extension(text: &str) -> Option<String> {
    let path = text.split(['?', '#']).next()?;
    let (_, ext) = path.rsplit_once('.')?;
    let ext = ext.to_ascii_lowercase();
-   IMAGE_KINDS.iter().any(|(known, _)| *known == ext).then_some(ext)
+   IMAGE_KINDS
+      .iter()
+      .any(|(known, _)| *known == ext)
+      .then_some(ext)
 }
 
 pub fn guess_kind(url: &str) -> Option<&'static str> {
    let ext = extension(url)?;
-   IMAGE_KINDS.iter().find(|(known, _)| *known == ext).map(|(_, kind)| *kind)
+   IMAGE_KINDS
+      .iter()
+      .find(|(known, _)| *known == ext)
+      .map(|(_, kind)| *kind)
 }
 
 pub fn is_image(file: &File) -> bool {
-   if file.kind.as_deref().is_some_and(|kind| kind.starts_with("image/")) {
+   if file
+      .kind
+      .as_deref()
+      .is_some_and(|kind| kind.starts_with("image/"))
+   {
       return true;
    }
    extension(&file.name).is_some() || extension(&file.url).is_some()
 }
 
 pub fn shows_as_image(file: &File) -> bool {
-   if file.kind.as_deref().is_some_and(|kind| kind.starts_with("image/")) {
+   if file
+      .kind
+      .as_deref()
+      .is_some_and(|kind| kind.starts_with("image/"))
+   {
       return true;
    }
    let lower = file.name.to_ascii_lowercase();
-   IMAGE_KINDS.iter().any(|(ext, _)| lower.ends_with(&format!(".{ext}")))
+   IMAGE_KINDS
+      .iter()
+      .any(|(ext, _)| lower.ends_with(&format!(".{ext}")))
 }
 
 fn host(url: &str) -> Option<String> {
@@ -178,9 +183,8 @@ fn sources(file: &File) -> Vec<String> {
    if let Some(proxy) = file.proxy.as_deref().filter(|proxy| discord_hosted(proxy))
       && !gif
    {
-      let size = scaled(file.width, file.height, MAX_DIM).map_or_else(String::new, |(w, h)| {
-         format!("&width={w}&height={h}")
-      });
+      let size = scaled(file.width, file.height, MAX_DIM)
+         .map_or_else(String::new, |(w, h)| format!("&width={w}&height={h}"));
       found.push(with_query(proxy, &format!("format=webp{size}")));
    }
    for url in [Some(file.url.as_str()), file.proxy.as_deref()]
@@ -227,7 +231,7 @@ fn queue(job: Job) {
       true
    });
    if added {
-      defer(crate::HOOK_IMAGES, 0);
+      app::later(crate::HOOK_IMAGES, 0);
    }
 }
 
@@ -321,8 +325,8 @@ fn link(id: u64, index: usize, name: &str, bytes: u64) -> bool {
 
 async fn download(sources: &[String]) -> Option<Vec<u8>> {
    for url in sources {
-      let response = fetch(HttpRequest {
-         method:  HttpMethod::Get,
+      let response = web::fetch(web::Request {
+         method:  web::Method::Get,
          url:     url.clone(),
          headers: Vec::new(),
          body:    None,
@@ -331,7 +335,7 @@ async fn download(sources: &[String]) -> Option<Vec<u8>> {
       match response {
          Ok(response) if response.status == 200 => {
             if response.body.len() > MAX_BYTES {
-               write(Level::Debug, "image is too large to keep");
+               app::log(Level::Debug, "image is too large to keep");
                continue;
             }
             if sniff(&response.body).is_some() {
@@ -339,9 +343,17 @@ async fn download(sources: &[String]) -> Option<Vec<u8>> {
             }
          },
          Ok(response) => {
-            write(Level::Debug, &format!("image fetch answered {}", response.status));
+            app::log(
+               Level::Debug,
+               &format!("image fetch answered {}", response.status),
+            );
          },
-         Err(err) => write(Level::Debug, &format!("image fetch failed: {}", String::from(err))),
+         Err(err) => {
+            app::log(
+               Level::Debug,
+               &format!("image fetch failed: {}", String::from(err)),
+            )
+         },
       }
    }
    None
@@ -349,11 +361,11 @@ async fn download(sources: &[String]) -> Option<Vec<u8>> {
 
 async fn run(job: Job) {
    let Some(bytes) = download(&job.sources).await else {
-      write(Level::Info, "could not save an image");
+      app::note("could not save an image");
       return;
    };
-   if let Err(err) = storage::put_file(&job.name, &bytes) {
-      write(Level::Info, &format!("could not store an image: {}", err.name()));
+   if let Err(err) = store::save_file(&job.name, &bytes) {
+      app::note(&format!("could not store an image: {}", err.name()));
       return;
    }
    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -367,12 +379,12 @@ async fn run(job: Job) {
       pending.retain(|saved| saved.name != job.name);
       pending.push(Saved {
          name:  job.name.clone(),
-         at:    now(),
+         at:    app::clock(),
          bytes: size,
       });
    });
    save_pending();
-   if now().saturating_sub(PRUNED.get()) > PRUNE_EVERY_MS {
+   if app::clock().saturating_sub(PRUNED.get()) > PRUNE_EVERY_MS {
       prune();
    }
 }
@@ -392,8 +404,8 @@ pub async fn work() {
 }
 
 fn prune() {
-   PRUNED.set(now());
-   let at = now();
+   PRUNED.set(app::clock());
+   let at = app::clock();
    let dropped = with_pending(|pending| {
       pending.sort_by(|a, b| b.at.cmp(&a.at));
       let mut dropped = Vec::new();
@@ -412,7 +424,7 @@ fn prune() {
       return;
    }
    for name in &dropped {
-      storage::remove_file(name);
+      store::delete_file(name);
       forget_uri(name);
    }
    save_pending();
@@ -421,11 +433,16 @@ fn prune() {
 fn sweep() {
    let used = with_vault(|vault| crate::cached_names(vault))
       .into_iter()
-      .chain(with_pending(|pending| pending.iter().map(|saved| saved.name.clone()).collect::<Vec<_>>()))
+      .chain(with_pending(|pending| {
+         pending
+            .iter()
+            .map(|saved| saved.name.clone())
+            .collect::<Vec<_>>()
+      }))
       .collect::<HashSet<_>>();
-   for name in storage::list_files() {
+   for name in store::files() {
       if !used.contains(&name) {
-         storage::remove_file(&name);
+         store::delete_file(&name);
       }
    }
 }
@@ -437,14 +454,14 @@ pub fn start() {
 
 pub fn forget(names: &[String]) {
    for name in names {
-      storage::remove_file(name);
+      store::delete_file(name);
       forget_uri(name);
    }
 }
 
 pub fn clear_all() {
-   for name in storage::list_files() {
-      storage::remove_file(&name);
+   for name in store::files() {
+      store::delete_file(&name);
    }
    with_pending(Vec::clear);
    save_pending();
@@ -469,7 +486,9 @@ pub fn info() -> (usize, u64) {
          .iter()
          .flat_map(|entry| entry.files.iter())
          .filter(|file| file.cache.is_some())
-         .fold((0, 0), |(count, bytes), file| (count + 1, bytes + file.bytes.unwrap_or(0)))
+         .fold((0, 0), |(count, bytes), file| {
+            (count + 1, bytes + file.bytes.unwrap_or(0))
+         })
    })
 }
 
@@ -486,7 +505,7 @@ pub fn data_uri(name: &str) -> Option<String> {
    }) {
       return Some(found);
    }
-   let bytes = storage::get_file(name)?;
+   let bytes = store::open_file(name)?;
    let kind = sniff(&bytes)?;
    let uri = format!("data:{kind};base64,{}", base64(&bytes));
    URIS.with_borrow_mut(|uris| {
@@ -525,7 +544,7 @@ pub fn expired(url: &str) -> bool {
       .split('&')
       .find_map(|part| part.strip_prefix("ex="))
       .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-      .is_some_and(|until| until.saturating_mul(1000) < now())
+      .is_some_and(|until| until.saturating_mul(1000) < app::clock())
 }
 
 pub fn shown_source(file: &File) -> Option<String> {
@@ -535,11 +554,7 @@ pub fn shown_source(file: &File) -> Option<String> {
    if !expired(&file.url) {
       return Some(file.url.clone());
    }
-   file
-      .proxy
-      .as_ref()
-      .filter(|proxy| !expired(proxy))
-      .cloned()
+   file.proxy.as_ref().filter(|proxy| !expired(proxy)).cloned()
 }
 
 pub fn thumb_source(file: &File, width: u32, height: u32) -> Option<String> {
@@ -548,7 +563,11 @@ pub fn thumb_source(file: &File, width: u32, height: u32) -> Option<String> {
    }
    if let Some(proxy) = file.proxy.as_ref().filter(|proxy| !expired(proxy)) {
       let joint = if proxy.contains('?') { '&' } else { '?' };
-      return Some(format!("{proxy}{joint}width={}&height={}", width * 2, height * 2));
+      return Some(format!(
+         "{proxy}{joint}width={}&height={}",
+         width * 2,
+         height * 2
+      ));
    }
    shown_source(file)
 }
@@ -558,7 +577,9 @@ pub fn fit(file: &File, max_width: u32, max_height: u32) -> (u32, u32) {
       return (max_width, max_height);
    };
    let scale = f64::from(max_width) / f64::from(width);
-   let scale = scale.min(f64::from(max_height) / f64::from(height)).min(1.0);
+   let scale = scale
+      .min(f64::from(max_height) / f64::from(height))
+      .min(1.0);
    let side = |value: u32| {
       let scaled = (f64::from(value) * scale).round();
       if scaled < 1.0 { 1 } else { scaled as u32 }

@@ -26,7 +26,7 @@ use crate::{
    },
    located::{
       FAVORITE_MEDIA,
-      LazyIndex,
+      LazyMap,
    },
    switches::{
       Flag,
@@ -39,7 +39,7 @@ mod poster;
 mod star;
 mod video;
 
-type BuildFn = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize) -> *mut u8;
+type BuildMenuFn = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize) -> *mut u8;
 type AnimatedFn = unsafe extern "C" fn(*const u8, usize, *const u8, usize, u8) -> bool;
 type StarFn = unsafe extern "C" fn(
    out: *mut u8,
@@ -55,7 +55,7 @@ type ClickableFn =
    unsafe extern "C" fn(builder: usize, is_clickable: u8, held: *const usize) -> usize;
 type HeldClickableFn = unsafe extern "C" fn(builder: usize, held: *const usize) -> usize;
 
-static BUILD: Original<BuildFn> = Original::new();
+static BUILD: Original<BuildMenuFn> = Original::new();
 static IS_ANIMATED: Original<AnimatedFn> = Original::new();
 static STAR: Original<StarFn> = Original::new();
 static CLICKABLE: Original<ClickableFn> = Original::new();
@@ -72,7 +72,7 @@ fn found_and_on() -> Option<&'static FavoriteMedia> {
    FOUND.get().filter(|_| IS_ON.is_on())
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = match FAVORITE_MEDIA.get(ix) {
       Ok(found) => FOUND.get_or_init(|| found),
       Err(err) => return log::warn!("favorite media: {err}"),
@@ -129,14 +129,14 @@ unsafe fn is_promoted(item: *const u8, found: &FavoriteMedia) -> bool {
 
 unsafe extern "C" fn built(
    out: *mut u8,
-   context: usize,
-   message: usize,
-   options: usize,
-   extra: usize,
+   cx: usize,
+   source: usize,
+   choices: usize,
+   last: usize,
 ) -> *mut u8 {
    const MOST_ITEMS: usize = 1024;
 
-   let items = unsafe { BUILD.function()(out, context, message, options, extra) };
+   let items = unsafe { BUILD.function()(out, cx, source, choices, last) };
    if let Some(found) = found_and_on().filter(|_| !items.is_null()) {
       let held = unsafe { Parts::at(items) };
       if held.ptr != 0 && held.len <= held.cap.min(MOST_ITEMS) {
@@ -168,20 +168,20 @@ unsafe fn promote(item: *mut u8, found: &FavoriteMedia) {
 
 unsafe extern "C" fn is_animated(
    url: *const u8,
-   url_len: usize,
+   url_bytes: usize,
    proxy: *const u8,
-   proxy_len: usize,
+   proxy_bytes: usize,
    flag: u8,
 ) -> bool {
    const LONGEST: usize = 64 * 1024;
 
-   if unsafe { IS_ANIMATED.function()(url, url_len, proxy, proxy_len, flag) } {
+   if unsafe { IS_ANIMATED.function()(url, url_bytes, proxy, proxy_bytes, flag) } {
       return true;
    }
-   let (start, len) = if url_len > 0 {
-      (url, url_len)
+   let (start, len) = if url_bytes > 0 {
+      (url, url_bytes)
    } else {
-      (proxy, proxy_len)
+      (proxy, proxy_bytes)
    };
    if !IS_ON.is_on() || start.is_null() || len > LONGEST {
       return false;

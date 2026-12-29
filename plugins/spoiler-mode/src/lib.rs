@@ -1,47 +1,34 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::{
-   discord_write_handler::RequestVerdict,
-   ui_handler::Event,
-};
-use velacord::plugin::{
-   discord::{
+use velacord_sdk::{
+   Icon,
+   Spot,
+   ToJson as _,
+   Tree,
+   Verdict,
+   app,
+   options,
+   rest::{
+      self,
       Endpoint,
-      Interceptor,
       Method,
-      Pattern,
       Request,
       Route,
+      Target,
    },
-   discord_write::intercept_requests,
-   entities::Body,
-   json::Value,
-   log::{
-      Level,
-      write,
+   screen::{
+      self,
+      Shown,
+      Slot,
    },
-   settings::{
-      Value as Setting,
-      set,
-   },
-   storage,
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
+   store,
+   view::{
       Button,
-      ButtonStyle,
-      Component,
-      Mounted,
+      ButtonLook,
       Node,
-      mount,
-      toast,
+      Part,
+      Touch,
    },
-};
-use velacord_sdk::{
-   Api,
-   Slot,
 };
 
 const SENDING: u32 = 1;
@@ -53,25 +40,25 @@ const LONGEST_MESSAGE: usize = 2000;
 const OPEN_EYE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"><path d="M2 12Q12 -1 22 12Q12 25 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>"##;
 const COVERED_EYE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"><path d="M2 10Q12 21 22 10"/><path d="M4.5 13L2.5 16M9 15.5L8 19M15 15.5L16 19M19.5 13L21.5 16"/></svg>"##;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "enabled",
       title = "Spoiler mode",
-      description = "Everything you write or upload is covered until someone clicks it",
-      default = false
+      about = "Everything you write or upload is covered until someone clicks it",
+      usual = false
    )]
    enabled: bool,
 }
 
 struct ChatBar {
-   _mounted: Mounted,
+   _mounted: Shown,
    eye:      Node,
 }
 
 #[derive(Default)]
 struct State {
-   interceptors: Vec<Interceptor>,
+   interceptors: Vec<rest::Watch>,
    chat_bar:     Option<ChatBar>,
 }
 
@@ -79,16 +66,16 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-fn eye(covering: bool) -> Component {
+fn eye(covering: bool) -> Part {
    let (label, svg) = if covering {
       ("Spoiler mode (on)", COVERED_EYE)
    } else {
       ("Spoiler mode (off)", OPEN_EYE)
    };
-   Component::Button(Button {
+   Part::Button(Button {
       label:    label.to_owned(),
-      icon:     Some(Icon::Svg(svg.to_owned())),
-      style:    ButtonStyle::Icon,
+      icon:     Some(Icon::Drawn(svg.to_owned())),
+      look:     ButtonLook::Symbol,
       active:   covering,
       disabled: false,
    })
@@ -97,32 +84,35 @@ fn eye(covering: bool) -> Component {
 fn redraw(covering: bool) {
    STATE.with_borrow(|state| {
       if let Some(chat_bar) = &state.chat_bar
-         && let Err(err) = chat_bar.eye.update(&eye(covering))
+         && let Err(err) = chat_bar.eye.change(&eye(covering))
       {
-         write(Level::Warn, &format!("spoiler-mode: the eye button did not change: {}", err.name()));
+         app::warn(&format!(
+            "spoiler-mode: the eye button did not change: {}",
+            err.name()
+         ));
       }
    });
 }
 
 fn switch_to(covering: bool) -> bool {
-   let saved = set(SWITCH, &Setting::Switch(covering));
+   let saved = options::change(SWITCH, &options::Value::Switch(covering));
    if !saved {
-      write(Level::Warn, "spoiler-mode: the switch could not be saved");
+      app::warn("spoiler-mode: the switch could not be saved");
    }
    saved
 }
 
 fn take_over_old_switch() {
-   let Some(old) = storage::get(SWITCH).and_then(|json| Value::parse(&json)) else {
+   let Some(old) = store::load::<Tree>(SWITCH) else {
       return;
    };
-   if old.boolean().is_none_or(switch_to) {
-      storage::delete(SWITCH);
+   if old.as_truth().is_none_or(switch_to) {
+      store::forget(SWITCH);
    }
 }
 
-fn cover_text(post: &Value) -> bool {
-   let Some(text) = post.get("content").and_then(|content| content.text()) else {
+fn cover_text(post: &Tree) -> bool {
+   let Some(text) = post.text("content") else {
       return true;
    };
    if text.trim().is_empty() || text.contains(MARKS) {
@@ -130,18 +120,18 @@ fn cover_text(post: &Value) -> bool {
    }
    let covered = format!("{MARKS}{text}{MARKS}");
    if covered.chars().count() > LONGEST_MESSAGE {
-      toast("Message too long to wrap in spoilers");
+      screen::toast("Message too long to wrap in spoilers");
       return true;
    }
-   post.set("content", &covered.to_json())
+   post.change("content", &covered.to_json())
 }
 
-fn cover_files(post: &Value) -> bool {
-   let files = post.get("attachments").map(|list| list.items()).unwrap_or_default();
+fn cover_files(post: &Tree) -> bool {
+   let files = post.list("attachments");
    files.iter().all(|file| {
-      match file.get("filename").and_then(|name| name.text()) {
+      match file.text("filename") {
          Some(name) if !name.starts_with(FILE_MARK) => {
-            file.set("filename", &format!("{FILE_MARK}{name}").to_json())
+            file.change("filename", &format!("{FILE_MARK}{name}").to_json())
          },
          _ => true,
       }
@@ -151,33 +141,27 @@ fn cover_files(post: &Value) -> bool {
 struct SpoilerMode;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [discord_write, messages],
+   options: Options,
    description: "Covers everything you write and upload as a spoiler while the eye button at the message box is on",
    version: "1.4.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for SpoilerMode {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       take_over_old_switch();
-      let forum_posts = Endpoint::Path(Pattern {
-         prefix: "/channels/".to_owned(),
-         suffix: Some("/threads".to_owned()),
-      });
-      let interceptors = [Api::Messages.into(), forum_posts]
+      let forum_posts = Target::Around(("/channels/".to_owned(), "/threads".to_owned()));
+      let interceptors = [Endpoint::Messages.into(), forum_posts]
          .into_iter()
-         .map(|endpoint| {
-            intercept_requests(SENDING, &Route {
-               method: Some(Method::Post),
-               endpoint,
-            })
-         })
+         .map(|endpoint| rest::hold_requests(SENDING, &Route::to(endpoint).only(Method::Post)))
          .collect();
-      let button = Node::create(EYE, &eye(Options::load().enabled))?;
-      let mounted = mount(Slot::ComposerActions.name(), &button);
+      let button = Node::new(EYE, &eye(Options::load().enabled))?;
+      let mounted = screen::place(Slot::ComposerActions, &button);
       if let Err(err) = &mounted {
-         write(Level::Warn, &format!("spoiler-mode: no eye button here, the switch is in the settings: {}", err.name()));
+         app::warn(&format!(
+            "spoiler-mode: no eye button here, the switch is in the settings: {}",
+            err.name()
+         ));
       }
       STATE.with_borrow_mut(|state| {
          state.interceptors = interceptors;
@@ -191,37 +175,37 @@ impl Plugin for SpoilerMode {
       Ok(())
    }
 
-   fn discord_request(_tag: u32, _request: Request, body: &Body) -> RequestVerdict {
+   fn asked(_tag: u32, _request: Request, body: &Tree) -> Verdict {
       if !Options::load().enabled {
-         return RequestVerdict::Keep;
+         return Verdict::Keep;
       }
-      let Some(root) = body.json() else {
-         return RequestVerdict::Keep;
+      let Some(root) = body.at("") else {
+         return Verdict::Keep;
       };
-      let first_post = root.get("message");
+      let first_post = root.at("message");
       let covered = std::iter::once(&root)
          .chain(&first_post)
          .all(|post| cover_text(post) && cover_files(post));
       if !covered {
-         write(Level::Warn, "spoiler-mode: a message could not be covered, so it was not sent");
-         toast("Your message was not sent, because it could not be covered");
-         return RequestVerdict::Drop;
+         app::warn("spoiler-mode: a message could not be covered, so it was not sent");
+         screen::toast("Your message was not sent, because it could not be covered");
+         return Verdict::Drop;
       }
-      RequestVerdict::Keep
+      Verdict::Keep
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
-      if tag != EYE || !matches!(event, Event::Press) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
+      if tag != EYE || !matches!(event, Touch::Pressed) {
          return;
       }
       if switch_to(!Options::load().enabled) {
          redraw(Options::load().enabled);
       } else {
-         toast("Couldn't switch Spoiler mode");
+         screen::toast("Couldn't switch Spoiler mode");
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       redraw(options.enabled);
    }
 }

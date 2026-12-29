@@ -13,7 +13,7 @@ use crate::{
    host::word_at,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -38,7 +38,7 @@ type Build = unsafe extern "C" fn(
 static BUILD: Original<Build> = Original::new();
 static BODY: OnceLock<MessageBody> = OnceLock::new();
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>, row: usize) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>, row: usize) {
    const WHAT: &str = "desktop accessories: message body tint hook failed";
 
    let found = located::get("message::message_body", || message::message_body(ix, row));

@@ -6,39 +6,27 @@ use std::{
    collections::BTreeMap,
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      defer,
-      now,
+use velacord_sdk::{
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
    lists::{
-      Mark,
-      Marked,
-      Rules,
-      SideList,
-      abilities,
-      rules_for,
+      self,
+      Label,
+      RuleSet,
+      Which,
    },
-   log::{
-      Level,
-      write,
-   },
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
-   ui::{
-      current_place,
-      place_moved,
-   },
+   screen,
 };
-use velacord_sdk::Event;
 
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const DAY_MS: u64 = 86_400_000;
@@ -47,14 +35,14 @@ const REFRESH_EVERY_MS: u64 = 60_000;
 const QUIET_GREY: u32 = 0xFF94_9BA4;
 const TEXT_LIKE: [u64; 4] = [0, 5, 15, 16];
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
 enum Quiet {
-   #[choice(value = "7", label = "1 week")]
+   #[offer(value = "7", label = "1 week")]
    Week,
    #[default]
-   #[choice(value = "30", label = "30 days")]
+   #[offer(value = "30", label = "30 days")]
    Month,
-   #[choice(value = "90", label = "90 days")]
+   #[offer(value = "90", label = "90 days")]
    Quarter,
 }
 
@@ -68,13 +56,13 @@ impl Quiet {
    }
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "quiet",
       title = "Quiet after",
-      description = "Mark channels where nobody wrote for at least this long",
-      default = Quiet::Month
+      about = "Mark channels where nobody wrote for at least this long",
+      usual = Quiet::Month
    )]
    quiet: Quiet,
 }
@@ -87,13 +75,13 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   rules:      Option<Rules>,
+   rules:      Option<RuleSet>,
    server:     Option<u64>,
    checked_at: u64,
    days:       u64,
    quiet:      BTreeMap<u64, String>,
    shown:      Vec<(u64, String)>,
-   hooks:      Vec<Subscription>,
+   hooks:      Vec<Listener>,
 }
 
 thread_local! {
@@ -104,8 +92,8 @@ thread_local! {
 fn cell_id(cell: Option<&Cell>) -> Option<u64> {
    match cell? {
       Cell::Text(text) => text.trim().parse().ok(),
-      Cell::Integer(number) => u64::try_from(*number).ok(),
-      Cell::Blob(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
+      Cell::Whole(number) => u64::try_from(*number).ok(),
+      Cell::Bytes(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
       _ => None,
    }
 }
@@ -123,7 +111,7 @@ async fn quiet_channels(server: u64, days: u64) -> BTreeMap<u64, String> {
    let query = "SELECT substr(k, 22), json_extract(CAST(v AS TEXT), '$.type'), \
                 json_extract(CAST(v AS TEXT), '$.last_message_id') FROM channels WHERE k > ? AND \
                 k < ?";
-   let rows = match sql(query.to_owned(), vec![
+   let rows = match past::ask(query.to_owned(), vec![
       format!("{server:020}:"),
       format!("{server:020};"),
    ])
@@ -131,11 +119,11 @@ async fn quiet_channels(server: u64, days: u64) -> BTreeMap<u64, String> {
    {
       Ok(rows) => rows,
       Err(err) => {
-         write(Level::Warn, &format!("reading channels: {err}"));
+         app::warn(&format!("reading channels: {err}"));
          return BTreeMap::new();
       },
    };
-   let at = now();
+   let at = app::clock();
    rows
       .rows
       .iter()
@@ -165,25 +153,23 @@ fn publish() {
       let marks = wanted
          .iter()
          .map(|(channel, text)| {
-            Marked {
-               id:   *channel,
-               mark: Mark {
-                  text:  text.clone(),
-                  color: Some(QUIET_GREY),
-               },
+            Label {
+               about: *channel,
+               text:  text.clone(),
+               color: Some(QUIET_GREY),
             }
          })
          .collect::<Vec<_>>();
-      match rules.mark(&marks) {
+      match rules.label(&marks) {
          Ok(()) => state.shown = wanted,
-         Err(err) => write(Level::Warn, &format!("marking quiet channels: {}", err.name())),
+         Err(err) => app::warn(&format!("marking quiet channels: {}", err.name())),
       }
    });
 }
 
 async fn look() {
-   let server = current_place().guild;
-   let at = now();
+   let server = screen::here().guild;
+   let at = app::clock();
    let (due, days) = STATE.with_borrow(|state| {
       (
          state.server != server || at.saturating_sub(state.checked_at) >= REFRESH_EVERY_MS,
@@ -213,7 +199,7 @@ async fn look() {
    }
 }
 
-fn woke_up(payload: &Payload) {
+fn woke_up(payload: &Heard) {
    let Some(channel) = payload.channel() else {
       return;
    };
@@ -226,10 +212,8 @@ fn woke_up(payload: &Payload) {
 struct QuietChannels;
 
 #[velacord_sdk::plugin(
-   min_velacord: "2026.12.23.1200",
    platform: "desktop",
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Shows how long it has been quiet next to channels in the open server where nobody wrote for a while",
    version: "1.0.1",
@@ -237,19 +221,15 @@ struct QuietChannels;
    enabled: false,
 )]
 impl Plugin for QuietChannels {
-   async fn init() -> Result<(), String> {
-      if !abilities(SideList::Channels).mark {
-         write(Level::Info, "this Discord build cannot label the channel list");
+   async fn start() -> Result<(), String> {
+      if !lists::powers(Which::Channels).mark {
+         app::note("this Discord build cannot label the channel list");
          return Ok(());
       }
-      let list_rules = rules_for(SideList::Channels).map_err(|err| err.name().to_owned())?;
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let hooks = subscribe(Hook::Created.into(), Event::MessageCreate.name(), all)
-         .inspect_err(|err| write(Level::Warn, &format!("no message events: {err:?}")))
+      let list_rules = lists::rules(Which::Channels).map_err(|err| err.name().to_owned())?;
+      let all = Only::ALL;
+      let hooks = events::listen(Hook::Created, Event::MessageCreate, all)
+         .inspect_err(|err| app::warn(&format!("no message events: {err:?}")))
          .ok()
          .into_iter()
          .collect();
@@ -265,21 +245,21 @@ impl Plugin for QuietChannels {
       });
       let round = ROUND.get() + 1;
       ROUND.set(round);
-      defer(Hook::Watch.into(), round);
+      app::later(Hook::Watch, round);
       Ok(())
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       if tag != Hook::Watch {
          return;
       }
       while ROUND.get() == id {
          look().await;
-         place_moved(LOOK_EVERY_MS).await;
+         screen::moved(LOOK_EVERY_MS).await;
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| {
          state.days = options.quiet.days();
          state.checked_at = 0;
@@ -287,7 +267,7 @@ impl Plugin for QuietChannels {
       look().await;
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       if tag == Hook::Created {
          woke_up(payload);
       }

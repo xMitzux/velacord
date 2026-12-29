@@ -32,7 +32,7 @@ pub use self::{
       keystroke_dispatch,
    },
    views::{
-      RenderArgs,
+      PaintArgs,
       ViewNotify,
       view_notify,
    },
@@ -44,8 +44,8 @@ pub use self::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Native,
       Op,
@@ -117,7 +117,7 @@ pub struct HoverStyle {
 
 const NONE_TAG: u64 = 0xFF;
 
-pub fn hover_style(ix: &Index<'_>, gpui: &Gpui, layout: &GpuiLayout) -> Found<HoverStyle> {
+pub fn hover_style(ix: &CodeMap<'_>, gpui: &Gpui, layout: &GpuiLayout) -> Found<HoverStyle> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("hover style needs x86-64 code".to_owned());
    }
@@ -145,7 +145,7 @@ pub fn hover_style(ix: &Index<'_>, gpui: &Gpui, layout: &GpuiLayout) -> Found<Ho
    })
 }
 
-fn base_style(ix: &Index<'_>, style_mut: usize, interactivity: usize) -> Found<isize> {
+fn base_style(ix: &CodeMap<'_>, style_mut: usize, interactivity: usize) -> Found<isize> {
    let div = ix.isa.takes(0)?;
    let steps = ix.func(style_mut)?.steps();
    let field = steps.windows(2).find_map(|pair| {
@@ -153,12 +153,12 @@ fn base_style(ix: &Index<'_>, style_mut: usize, interactivity: usize) -> Found<i
       let (returned, field) = pair[1].op.load()?;
       let chained = from == Place::word(div, isize::try_from(interactivity).ok()?)
          && (returned, field.base, field.size) == (ix.isa.ret(), boxed, 8);
-      chained.then_some(field.offset)
+      chained.then_some(field.disp)
    });
    field.ok_or_else(|| "Div::style_mut no longer reads the base style box".to_owned())
 }
 
-fn hover_slot(ix: &Index<'_>, steps: &[Step], style: isize, cursor: isize) -> Option<usize> {
+fn hover_slot(ix: &CodeMap<'_>, steps: &[Step], style: isize, cursor: isize) -> Option<usize> {
    let [hover, test, present, base, unset, absent] = steps else {
       return None;
    };
@@ -168,10 +168,10 @@ fn hover_slot(ix: &Index<'_>, steps: &[Step], style: isize, cursor: isize) -> Op
    let branches = is(test, Mnemonic::Test)
       && is(present, Mnemonic::Jne)
       && is(absent, Mnemonic::Je)
-      && present.op == Op::Branch(absent.end());
+      && present.op == Op::Fork(absent.end());
    let reads = own == Place::word(slot.base, style)
       && slot.size == 8
-      && slot.offset != style
+      && slot.disp != style
       && unset.op.compares() == Some((Place::byte(styled, cursor), NONE_TAG));
    let insn = ix.x86(test).filter(|_| branches && reads)?;
    let reg = insn.op0_register();
@@ -179,7 +179,7 @@ fn hover_slot(ix: &Index<'_>, steps: &[Step], style: isize, cursor: isize) -> Op
    itself.then(|| slot.field())?
 }
 
-fn boxed_init(ix: &Index<'_>, ctor: usize, bytes: usize) -> Found<usize> {
+fn boxed_init(ix: &CodeMap<'_>, ctor: usize, bytes: usize) -> Found<usize> {
    const REACH: usize = 14;
    let [size, align, len] = [ix.isa.takes(0)?, ix.isa.takes(1)?, ix.isa.takes(2)?];
    let sized = |reg| {
@@ -200,13 +200,13 @@ fn boxed_init(ix: &Index<'_>, ctor: usize, bytes: usize) -> Found<usize> {
       alloc[2].op.callee()?;
       let rest = steps[at + 3..].iter().take(REACH).collect::<Vec<_>>();
       let init = rest.iter().position(|step| step.op.callee().is_some())?;
-      let Op::Offset { reg, base, offset } = rest.get(init.checked_sub(1)?)?.op else {
+      let Op::Offset { reg, base, disp } = rest.get(init.checked_sub(1)?)?.op else {
          return None;
       };
       let source = Op::Offset {
          reg: align,
          base,
-         offset,
+         disp,
       };
       let rest = &rest[init..];
       let copy = rest[1..].iter().position(|step| flow::calls(step))?;
@@ -223,7 +223,7 @@ pub(crate) struct Landmark<'ix> {
 }
 
 impl<'ix> Landmark<'ix> {
-   pub fn of(ix: &'ix Index<'ix>, words: &[u8]) -> Found<Self> {
+   pub fn of(ix: &'ix CodeMap<'ix>, words: &[u8]) -> Found<Self> {
       let name = String::from_utf8_lossy(words);
       let func = ix.literal(words).one(&name)?;
       let text = ix.text(words).into_iter().single(&name)?;
@@ -236,13 +236,13 @@ impl<'ix> Landmark<'ix> {
 }
 
 struct Row<'ix> {
-   ix:    &'ix Index<'ix>,
+   ix:    &'ix CodeMap<'ix>,
    named: Landmark<'ix>,
    calls: Vec<(usize, usize)>,
 }
 
 impl<'ix> Row<'ix> {
-   fn of(ix: &'ix Index<'ix>, id: &[u8]) -> Found<Self> {
+   fn of(ix: &'ix CodeMap<'ix>, id: &[u8]) -> Found<Self> {
       const GLUE: usize = 32;
       const LARGE: usize = 0x40;
       let named = Landmark::of(ix, id)?;
@@ -282,7 +282,7 @@ struct Toggle {
 }
 
 impl Toggle {
-   fn locate(ix: &Index<'_>) -> Found<Self> {
+   fn locate(ix: &CodeMap<'_>) -> Found<Self> {
       let row = Row::of(ix, b"a11y-hide-compact-avatars")?;
       let Some((&(_, new), rest)) = row.calls.split_first() else {
          return Err("the avatar switch row makes no calls".to_owned());
@@ -309,7 +309,7 @@ impl Toggle {
       })
    }
 
-   fn description(&self, ix: &Index<'_>) -> Found<usize> {
+   fn description(&self, ix: &CodeMap<'_>) -> Found<usize> {
       const STRING: usize = 24;
       let label = option_string_field(ix, self.label).ok_or("Switch::label writes no string")?;
       let row = Row::of(ix, b"dp-persistent-codes")?;
@@ -328,7 +328,7 @@ impl Toggle {
    }
 }
 
-fn allocator(ix: &Index<'_>, on_change: usize) -> Found<usize> {
+fn allocator(ix: &CodeMap<'_>, on_change: usize) -> Found<usize> {
    const SMALL: usize = 0x80;
    const LARGEST: u64 = 0x100;
    const ALIGN: u64 = 8;
@@ -353,7 +353,7 @@ fn allocator(ix: &Index<'_>, on_change: usize) -> Found<usize> {
       .ok_or_else(|| format!("no function allocates (align, size) through {callee:#x}"))
 }
 
-fn swaps_into(ix: &Index<'_>, func: &Func<'_>, callee: usize) -> bool {
+fn swaps_into(ix: &CodeMap<'_>, func: &Func<'_>, callee: usize) -> bool {
    let (Some(first), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
       return false;
    };
@@ -383,7 +383,7 @@ struct LogRow {
 }
 
 impl LogRow {
-   fn locate(ix: &Index<'_>) -> Found<Self> {
+   fn locate(ix: &CodeMap<'_>) -> Found<Self> {
       let id = Landmark::of(ix, b"phoenix-upload-logs")?;
       let steps = id.func.steps();
       let mut calls = id.func.calls_at();
@@ -425,7 +425,7 @@ impl LogRow {
    }
 }
 
-fn opens_row(ix: &Index<'_>, row: usize, div_new: usize, div_flex: usize) -> bool {
+fn opens_row(ix: &CodeMap<'_>, row: usize, div_new: usize, div_flex: usize) -> bool {
    let calls = ix
       .func(row)
       .map_or_else(|_| Vec::new(), |func| func.calls());
@@ -437,7 +437,7 @@ fn opens_row(ix: &Index<'_>, row: usize, div_new: usize, div_flex: usize) -> boo
       && rest.contains(&div_new)
 }
 
-fn into_any_element(ix: &Index<'_>, action_row: usize) -> Found<usize> {
+fn into_any_element(ix: &CodeMap<'_>, action_row: usize) -> Found<usize> {
    let island = |callee: usize| {
       let steps = ix
          .func(callee)
@@ -460,7 +460,7 @@ fn into_any_element(ix: &Index<'_>, action_row: usize) -> Found<usize> {
    follows.leading("Div::into_any_element", 1)
 }
 
-fn pushes_any(ix: &Index<'_>, child_div: usize) -> Found<Option<usize>> {
+fn pushes_any(ix: &CodeMap<'_>, child_div: usize) -> Found<Option<usize>> {
    let first = ix.isa.takes(0)?;
    let func = ix.func(child_div)?;
    let steps = func.steps();
@@ -468,15 +468,15 @@ fn pushes_any(ix: &Index<'_>, child_div: usize) -> Found<Option<usize>> {
    let takes_children = |site: usize| {
       let before = steps.iter().take_while(|step| step.at < site);
       let set = before.filter(|step| step.sets(first)).last();
-      matches!(set.map(|step| step.op), Some(Op::Offset { reg, base, offset })
-         if reg == first && !frame.has(base) && offset > 0)
+      matches!(set.map(|step| step.op), Some(Op::Offset { reg, base, disp })
+         if reg == first && !frame.has(base) && disp > 0)
    };
    let mut calls = func.calls_at().into_iter();
    let push = calls.find(|&(site, _)| takes_children(site));
    Ok(push.map(|(_, callee)| callee))
 }
 
-fn drops_shared_string(ix: &Index<'_>, callee: usize) -> bool {
+fn drops_shared_string(ix: &CodeMap<'_>, callee: usize) -> bool {
    const HEAP_TAG: u64 = 0x19;
    let steps = ix
       .func(callee)
@@ -495,7 +495,7 @@ fn drops_shared_string(ix: &Index<'_>, callee: usize) -> bool {
    })
 }
 
-fn string_into_any(ix: &Index<'_>, push_any: usize) -> Option<usize> {
+fn string_into_any(ix: &CodeMap<'_>, push_any: usize) -> Option<usize> {
    let sites = ix.call_sites(push_any).into_iter();
    let made = sites.filter_map(|site| {
       let calls = ix.function(site)?.calls_at().into_iter();
@@ -509,7 +509,7 @@ fn string_into_any(ix: &Index<'_>, push_any: usize) -> Option<usize> {
       .lone()
 }
 
-pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
+pub fn gpui(ix: &CodeMap<'_>) -> Found<Gpui> {
    let toggle = Toggle::locate(ix)?;
    let logs = LogRow::locate(ix)?;
    let row = ix.func(logs.action_row)?.calls();

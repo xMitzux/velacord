@@ -1,48 +1,38 @@
 mod clock;
-mod kit;
 mod proto;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   Tree,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      Outcome,
-      register,
+      Form,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   data::Kind,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      defer,
-      now,
-      sleep,
+   screen::{
+      self,
+      Shown,
    },
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   types::Place,
-   ui::{
-      ButtonStyle,
-      Mounted,
+   store,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      open_page,
-      toast,
+      Touch,
    },
 };
-use velacord_sdk::Event as GatewayEvent;
 
 const PLUGIN: &str = "visibility-log";
 const LOG_KEY: &str = "log";
@@ -65,12 +55,12 @@ const STATUSES: [&str; 4] = ["online", "idle", "dnd", "invisible"];
 
 #[derive(Default)]
 struct State {
-   log:      Vec<(String, u64)>,
-   alive:    u64,
-   hooks:    Vec<Subscription>,
-   command:  Option<Command>,
-   page:     Option<(Mounted, Node)>,
-   beating:  bool,
+   log:     Vec<(String, u64)>,
+   alive:   u64,
+   hooks:   Vec<Listener>,
+   command: Option<Command>,
+   page:    Option<(Shown, Node)>,
+   beating: bool,
 }
 
 thread_local! {
@@ -98,7 +88,7 @@ fn color(status: &str) -> u32 {
 }
 
 fn load() -> Vec<(String, u64)> {
-   let Some(list) = storage::get(LOG_KEY).and_then(|text| Value::parse(&text)) else {
+   let Some(list) = store::load::<Tree>(LOG_KEY) else {
       return Vec::new();
    };
    list
@@ -106,7 +96,7 @@ fn load() -> Vec<(String, u64)> {
       .iter()
       .filter_map(|item| {
          let pair = item.items();
-         Some((pair.first()?.text()?, pair.get(1)?.unsigned()?))
+         Some((pair.first()?.as_text()?, pair.get(1)?.as_id()?))
       })
       .collect()
 }
@@ -117,14 +107,14 @@ fn save(log: &[(String, u64)]) {
       .map(|(status, at)| format!("[\"{status}\",{at}]"))
       .collect::<Vec<_>>()
       .join(",");
-   if let Err(err) = storage::set(LOG_KEY, &format!("[{items}]")) {
-      write(Level::Warn, &format!("{PLUGIN}: saving: {err:?}"));
+   if let Err(err) = store::write(LOG_KEY, &format!("[{items}]")) {
+      app::warn(&format!("{PLUGIN}: saving: {err:?}"));
    }
 }
 
 fn save_alive(at: u64) {
-   if let Err(err) = storage::set(ALIVE_KEY, &at.to_string()) {
-      write(Level::Warn, &format!("{PLUGIN}: saving: {err:?}"));
+   if let Err(err) = store::write(ALIVE_KEY, &at.to_string()) {
+      app::warn(&format!("{PLUGIN}: saving: {err:?}"));
    }
 }
 
@@ -132,7 +122,7 @@ fn record(status: &str) {
    if !STATUSES.contains(&status) {
       return;
    }
-   let at = now();
+   let at = app::clock();
    let changed = STATE.with_borrow_mut(|state| {
       if state.log.last().is_some_and(|(last, _)| last == status) {
          return false;
@@ -161,26 +151,27 @@ fn status_in_proto(text: &str) -> Option<Option<String>> {
    Some(proto::wrapped_text(settings, 1).filter(|status| !status.is_empty()))
 }
 
-fn learn(tag: u32, json: &Value) {
+fn learn(tag: u32, json: &Tree) {
    match tag {
       READY => {
          let found = json
-            .get("user_settings_proto")
-            .and_then(|proto| proto.text())
+            .text("user_settings_proto")
             .and_then(|proto| status_in_proto(&proto));
          if let Some(found) = found {
             record(&found.unwrap_or_else(|| "online".to_owned()));
          }
       },
       PROTO => {
-         let Some(settings) = json.get("settings") else {
+         let Some(settings) = json.at("settings") else {
             return;
          };
-         if settings.get("type").and_then(|kind| kind.unsigned()) != Some(1) {
+         if settings.id("type") != Some(1) {
             return;
          }
-         let partial = json.get("partial").and_then(|flag| flag.boolean()).unwrap_or(false);
-         let found = settings.get("proto").and_then(|proto| proto.text()).and_then(|proto| status_in_proto(&proto));
+         let partial = json.truth("partial").unwrap_or(false);
+         let found = settings
+            .text("proto")
+            .and_then(|proto| status_in_proto(&proto));
          match found {
             Some(Some(status)) => record(&status),
             Some(None) if !partial => record("online"),
@@ -188,14 +179,14 @@ fn learn(tag: u32, json: &Value) {
          }
       },
       SESSIONS => {
-         if json.kind() != Kind::Array {
+         if json.sort() != Kind::List {
             return;
          }
          let status = json
             .items()
             .iter()
-            .find(|session| session.get("session_id").and_then(|id| id.text()).as_deref() == Some("all"))
-            .and_then(|session| session.get("status")?.text());
+            .find(|session| session.text("session_id").as_deref() == Some("all"))
+            .and_then(|session| session.text("status"));
          if let Some(status) = status
             && STATE.with_borrow(|state| state.log.last().is_none_or(|(last, _)| last == "closed"))
          {
@@ -231,59 +222,82 @@ fn duration(ms: u64) -> String {
 }
 
 fn build(log: &[(String, u64)]) -> Option<Node> {
-   let at = now();
-   let root = kit::column(PAGE_ROOT, Space::Md)?;
-   let body = kit::scroll()?;
-   let column = kit::column(0, Space::Md)?;
+   let at = app::clock();
+   let root = build::column(PAGE_ROOT, Gap::Medium)?;
+   let body = build::scroll()?;
+   let column = build::column(0, Gap::Medium)?;
    if let Some((status, since)) = log.last() {
-      kit::add(
+      build::add(
          &column,
-         kit::text(&format!("Right now: {} since {}", label(status), clock::short(*since)), TextStyle::Body),
+         build::text(
+            &format!(
+               "Right now: {} since {}",
+               label(status),
+               clock::short(*since)
+            ),
+            Lettering::Normal,
+         ),
       );
    }
    let today = totals(log, clock::day_start(at), at);
    let week = totals(log, at.saturating_sub(7 * DAY_MS), at);
    for (title, sums) in [("Today", today), ("Last 7 days", week)] {
-      let card = kit::card(Some(title), None)?;
+      let card = build::card(Some(title), None)?;
       let mut any = false;
       for (slot, status) in STATUSES.iter().enumerate() {
          if sums[slot] == 0 {
             continue;
          }
          any = true;
-         let line = kit::row(0, Space::Sm)?;
-         kit::add(&line, kit::tinted("\u{25cf}", TextStyle::Label, color(status)));
-         kit::add(&line, kit::text(label(status), TextStyle::Body));
-         kit::add(&line, kit::text(&duration(sums[slot]), TextStyle::Muted));
-         card.insert(&line, None);
+         let line = build::row(0, Gap::Small)?;
+         build::add(
+            &line,
+            build::colored("\u{25cf}", Lettering::Label, color(status)),
+         );
+         build::add(&line, build::text(label(status), Lettering::Normal));
+         build::add(&line, build::text(&duration(sums[slot]), Lettering::Quiet));
+         card.put(&line, None);
       }
       if !any {
-         kit::add(&card, kit::text("Nothing counted yet.", TextStyle::Muted));
+         build::add(&card, build::text("Nothing counted yet.", Lettering::Quiet));
       }
-      column.insert(&card, None);
+      column.put(&card, None);
    }
-   let recent = kit::card(Some("Recent changes"), None)?;
+   let recent = build::card(Some("Recent changes"), None)?;
    for index in (0..log.len()).rev().take(RECENT_SHOWN) {
       let (status, when) = &log[index];
       let line = match index.checked_sub(1).and_then(|before| log.get(before)) {
-         Some((before, _)) => format!("{} · {} → {}", clock::short(*when), label(before), label(status)),
+         Some((before, _)) => {
+            format!(
+               "{} · {} → {}",
+               clock::short(*when),
+               label(before),
+               label(status)
+            )
+         },
          None => format!("{} · {}", clock::short(*when), label(status)),
       };
-      kit::add(&recent, kit::tinted(&line, TextStyle::Body, color(status)));
+      build::add(
+         &recent,
+         build::colored(&line, Lettering::Normal, color(status)),
+      );
    }
-   column.insert(&recent, None);
-   kit::add(
+   column.put(&recent, None);
+   build::add(
       &column,
-      kit::text(
+      build::text(
          "Counted on this device while Discord is open. Time while Discord was closed shows as Discord closed.",
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
-   let actions = kit::row(0, Space::Sm)?;
-   kit::add(&actions, kit::button(CLEAR, "Clear the log", ButtonStyle::Danger));
-   column.insert(&actions, None);
-   body.insert(&column, None);
-   root.insert(&body, None);
+   let actions = build::row(0, Gap::Small)?;
+   build::add(
+      &actions,
+      build::button(CLEAR, "Clear the log", ButtonLook::Danger),
+   );
+   column.put(&actions, None);
+   body.put(&column, None);
+   root.put(&body, None);
    Some(root)
 }
 
@@ -293,18 +307,18 @@ fn open() {
       state.log.clone()
    });
    if log.is_empty() {
-      toast("Nothing logged yet. Your status is recorded from now on");
+      screen::toast("Nothing logged yet. Your status is recorded from now on");
       return;
    }
    let Some(root) = build(&log) else {
-      toast("The log could not be opened");
+      screen::toast("The log could not be opened");
       return;
    };
-   match open_page("Your visibility", &root) {
+   match screen::open_page("Your visibility", &root) {
       Ok(mounted) => STATE.with_borrow_mut(|state| state.page = Some((mounted, root))),
       Err(err) => {
-         write(Level::Warn, &format!("{PLUGIN}: page: {}", err.name()));
-         toast("The log could not be opened");
+         app::warn(&format!("{PLUGIN}: page: {}", err.name()));
+         screen::toast("The log could not be opened");
       },
    }
 }
@@ -312,42 +326,47 @@ fn open() {
 struct VisibilityLog;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Keeps a log of when you were online, idle, on do not disturb or invisible, with daily totals, shown with /visibility",
    warning: "Saves when you were online, idle or invisible, on this PC",
    version: "1.0.3",
    author: "Velacord",
 )]
 impl Plugin for VisibilityLog {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let mut log = load();
-      let alive = storage::get(ALIVE_KEY).and_then(|text| text.trim().parse::<u64>().ok()).unwrap_or(0);
-      let at = now();
+      let alive = store::read(ALIVE_KEY)
+         .and_then(|text| text.trim().parse::<u64>().ok())
+         .unwrap_or(0);
+      let at = app::clock();
       if alive > 0
          && at.saturating_sub(alive) > GAP_MS
-         && log.last().is_some_and(|(status, when)| status != "closed" && *when <= alive)
+         && log
+            .last()
+            .is_some_and(|(status, when)| status != "closed" && *when <= alive)
       {
          log.push(("closed".to_owned(), alive));
          save(&log);
       }
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for (tag, event) in [
-         (READY, GatewayEvent::Ready.name()),
-         (PROTO, GatewayEvent::UserSettingsProtoUpdate.name()),
+         (READY, events::Event::Ready.name()),
+         (PROTO, events::Event::UserSettingsProtoUpdate.name()),
          (SESSIONS, "SESSIONS_REPLACE"),
       ] {
-         match subscribe(tag, event, all) {
+         match events::listen(tag, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("{PLUGIN}: no {event}: {err:?}")),
+            Err(err) => app::note(&format!("{PLUGIN}: no {event}: {err:?}")),
          }
       }
-      let command = register(COMMAND, "visibility", "Show when you were online, idle or invisible", None)
-         .map_err(|err| format!("no /visibility command: {}", err.name()))?;
+      let command = commands::add(
+         COMMAND,
+         "visibility",
+         "Show when you were online, idle or invisible",
+         None,
+         &Form::Words,
+      )
+      .map_err(|err| format!("no /visibility command: {}", err.name()))?;
       let start = STATE.with_borrow_mut(|state| {
          state.log = log;
          state.alive = alive;
@@ -356,21 +375,21 @@ impl Plugin for VisibilityLog {
          !std::mem::replace(&mut state.beating, true)
       });
       if start {
-         defer(HEARTBEAT, 0);
+         app::later(HEARTBEAT, 0);
       }
       Ok(())
    }
 
-   async fn gateway_event(tag: u32, payload: &Payload) {
-      learn(tag, &payload.json());
+   async fn heard(tag: u32, payload: &Heard) {
+      learn(tag, payload);
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag != HEARTBEAT {
          return;
       }
       loop {
-         let at = now();
+         let at = app::clock();
          let known = STATE.with_borrow_mut(|state| {
             state.alive = at;
             !state.log.is_empty()
@@ -378,30 +397,34 @@ impl Plugin for VisibilityLog {
          if known {
             save_alive(at);
          }
-         sleep(HEARTBEAT_MS).await;
+         app::sleep(HEARTBEAT_MS).await;
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open();
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => STATE.with_borrow_mut(|state| state.page = None),
-         (CLEAR, Event::Press) => {
+         (PAGE_ROOT, Touch::Closed) => STATE.with_borrow_mut(|state| state.page = None),
+         (CLEAR, Touch::Pressed) => {
             let current = STATE.with_borrow_mut(|state| {
-               let current = state.log.last().cloned().filter(|(status, _)| status != "closed");
+               let current = state
+                  .log
+                  .last()
+                  .cloned()
+                  .filter(|(status, _)| status != "closed");
                state.log.clear();
                state.page = None;
                current
             });
             if let Some((status, _)) = current {
-               STATE.with_borrow_mut(|state| state.log.push((status, now())));
+               STATE.with_borrow_mut(|state| state.log.push((status, app::clock())));
             }
             STATE.with_borrow(|state| save(&state.log));
-            toast("Log cleared");
+            screen::toast("Log cleared");
          },
          _ => {},
       }

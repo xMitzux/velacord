@@ -6,13 +6,13 @@ use super::super::{
    },
    raw::{
       RawDiv,
-      fraction,
+      share_done,
    },
 };
 use crate::{
    config::{
       self,
-      LauncherConfig,
+      StarterConfig,
    },
    frame_limit,
    settings,
@@ -23,7 +23,7 @@ struct Limit {
    title:   &'static str,
    about:   &'static str,
    options: &'static [(&'static str, u16)],
-   field:   fn(&mut LauncherConfig) -> &mut u16,
+   field:   fn(&mut StarterConfig) -> &mut u16,
 }
 
 const IN_FRONT: Limit = Limit {
@@ -61,7 +61,7 @@ impl Limit {
       settings::refresh();
    }
 
-   fn row(&'static self, ui: &Ui, mut config: LauncherConfig) -> RawDiv {
+   fn row(&'static self, ui: &Ui, mut config: StarterConfig) -> RawDiv {
       let now = *(self.field)(&mut config);
       let options = self.options.iter();
       let choice = Choice {
@@ -77,8 +77,8 @@ impl Limit {
       let row = ui
          .spread_row(16.0)
          .styled(|s| s.pad_xy(0.0, 10.0))
-         .with(about.styled(|s| s.wide(fraction(0.66))));
-      if let Some(select) = ui.native_choice(&choice, fraction(0.3)) {
+         .with(about.styled(|s| s.wide(share_done(0.66))));
+      if let Some(select) = ui.native_choice(&choice, share_done(0.3)) {
          return row.with(select);
       }
       let (picker, menu) = ui.own_choice(&choice);
@@ -107,7 +107,7 @@ mod tests {
 
    #[test]
    fn each_limit_has_its_own_setting() {
-      let mut config = LauncherConfig::default();
+      let mut config = StarterConfig::default();
       *(IN_FRONT.field)(&mut config) = 60;
       *(BEHIND.field)(&mut config) = 15;
       assert_eq!((config.front_frames, config.behind_frames), (60, 15));

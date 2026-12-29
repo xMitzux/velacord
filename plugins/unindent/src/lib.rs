@@ -1,35 +1,38 @@
-use exports::velacord::plugin::messages_handler::Verdict;
-use velacord::plugin::{
-   messages::{
-      SendHook,
-      hook_send,
-   },
-   types::Place,
-   ui::toast,
-};
-
 use std::cell::RefCell;
+
+use velacord_sdk::{
+   Spot,
+   Verdict,
+   screen,
+   typing::{
+      self,
+      Moment,
+   },
+};
 
 const FENCE: &str = "```";
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "tellMe",
       title = "Tell me when it trims",
-      description = "Show a short note each time a code block was trimmed",
-      default = true
+      about = "Show a short note each time a code block was trimmed",
+      usual = true
    )]
    tell_me: bool,
 }
 
 thread_local! {
-   static HOOK: RefCell<Option<SendHook>> = const { RefCell::new(None) };
+   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
    static TELL_ME: RefCell<Option<bool>> = const { RefCell::new(None) };
 }
 
 fn indent_of(line: &str) -> usize {
-   line.chars().take_while(|character| *character == ' ' || *character == '\t').count()
+   line
+      .chars()
+      .take_while(|character| *character == ' ' || *character == '\t')
+      .count()
 }
 
 fn trim_block(body: &str) -> String {
@@ -45,7 +48,12 @@ fn trim_block(body: &str) -> String {
    }
    lines
       .iter()
-      .map(|line| line.chars().skip(common.min(indent_of(line))).collect::<String>())
+      .map(|line| {
+         line
+            .chars()
+            .skip(common.min(indent_of(line)))
+            .collect::<String>()
+      })
       .collect::<Vec<_>>()
       .join("\n")
 }
@@ -82,20 +90,19 @@ fn tell_me() -> bool {
 struct Unindent;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [messages],
+   options: Options,
    description: "Removes extra indentation from code blocks in messages you send",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for Unindent {
-   async fn init() -> Result<(), String> {
-      HOOK.set(Some(hook_send(0)));
+   async fn start() -> Result<(), String> {
+      HOOK.set(Some(typing::follow(0u32, Moment::Send)?));
       Ok(())
    }
 
-   fn send(_tag: u32, text: String, _place: Place) -> Verdict {
+   fn before_send(_tag: u32, text: String, _place: Spot) -> Verdict {
       if !text.contains(FENCE) {
          return Verdict::Keep;
       }
@@ -104,12 +111,12 @@ impl Plugin for Unindent {
          return Verdict::Keep;
       }
       if tell_me() {
-         toast("Extra indentation removed from your code");
+         screen::toast("Extra indentation removed from your code");
       }
-      Verdict::Replace(trimmed)
+      Verdict::Swap(trimmed)
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       TELL_ME.set(Some(options.tell_me));
    }
 }

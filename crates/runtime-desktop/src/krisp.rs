@@ -3,8 +3,6 @@ use std::{
    ffi::{
       CStr,
       OsStr,
-      c_char,
-      c_ulong,
       c_void,
    },
    os::unix::ffi::OsStrExt,
@@ -45,12 +43,6 @@ unsafe extern "C" {
 
 unsafe extern "C" {
    fn _dyld_register_func_for_add_image(added: extern "C" fn(Object, isize));
-   fn getsectiondata(
-      header: Object,
-      segment: *const c_char,
-      section: *const c_char,
-      size: *mut c_ulong,
-   ) -> *mut u8;
 }
 
 const FINE: i32 = 0;
@@ -80,20 +72,9 @@ fn app_of(exe: std::io::Result<PathBuf>) -> Option<PathBuf> {
 }
 
 unsafe fn imports<'a>(header: Object) -> Option<&'a [usize]> {
-   let mut size = 0;
-   let start = unsafe {
-      getsectiondata(
-         header,
-         c"__DATA_CONST".as_ptr(),
-         c"__got".as_ptr(),
-         &raw mut size,
-      )
-   };
-   if start.is_null() {
-      return None;
-   }
-   let count = usize::try_from(size).ok()? / size_of::<usize>();
-   Some(unsafe { slice::from_raw_parts(start.cast(), count) })
+   let (start, bytes) = unsafe { crate::os::import_table(header) }?;
+   let start = ptr::with_exposed_provenance(start);
+   Some(unsafe { slice::from_raw_parts(start, bytes / size_of::<usize>()) })
 }
 
 unsafe fn answer_for(header: Object, name: &str) {

@@ -32,9 +32,15 @@ fn trim_tail(url: &str) -> &str {
 pub fn host_of(url: &str) -> String {
    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-   let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+   let authority = authority
+      .rsplit_once('@')
+      .map_or(authority, |(_, host)| host);
    let host = if authority.starts_with('[') {
-      authority.split(']').next().unwrap_or_default().trim_start_matches('[')
+      authority
+         .split(']')
+         .next()
+         .unwrap_or_default()
+         .trim_start_matches('[')
    } else {
       authority.split(':').next().unwrap_or_default()
    };
@@ -212,14 +218,24 @@ mod tests {
          (" http://b.example/z ", "http://b.example/z"),
          ("//b.example/z", "https://b.example/z"),
          ("/z?q=1", "https://a.example/z?q=1"),
-         ("/z?next=https://b.example", "https://a.example/z?next=https://b.example"),
-         ("z?next=https://b.example", "https://a.example/one/z?next=https://b.example"),
+         (
+            "/z?next=https://b.example",
+            "https://a.example/z?next=https://b.example",
+         ),
+         (
+            "z?next=https://b.example",
+            "https://a.example/one/z?next=https://b.example",
+         ),
          ("z", "https://a.example/one/z"),
          ("", "https://a.example/one/"),
       ] {
          assert_eq!(resolve(base, location), target);
       }
-      for bare in ["https://a.example", "https://a.example?q=/x", "https://a.example/"] {
+      for bare in [
+         "https://a.example",
+         "https://a.example?q=/x",
+         "https://a.example/",
+      ] {
          assert_eq!(resolve(bare, "z"), "https://a.example/z");
          assert_eq!(resolve(bare, "/z"), "https://a.example/z");
       }

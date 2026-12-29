@@ -8,7 +8,7 @@ use crate::{
    detour::function_at,
    gpui::{
       self,
-      RawAnyElement,
+      RawElement,
       gpui_px,
    },
    host::word_at,
@@ -27,11 +27,11 @@ pub unsafe fn star(
    id: usize,
    app: usize,
    found: &FavoriteMedia,
-) -> Option<RawAnyElement> {
+) -> Option<RawElement> {
    if IS_BROKEN.is_on() || !gpui::supports_hover_style() || !gpui::supports_push_any() {
       return None;
    }
-   let mut star = RawAnyElement([0; ANY_ELEMENT]);
+   let mut star = RawElement([0; ANY_ELEMENT]);
    let out = (&raw mut star).cast::<u8>();
    let make = function_at::<StarFn>(found.star.make);
    unsafe {

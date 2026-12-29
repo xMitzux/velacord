@@ -1,14 +1,12 @@
-#[cfg(not(any(windows, target_os = "macos")))]
-use std::process::Stdio;
 use std::{
    io,
    path::Path,
    process::Command,
 };
 
+use phoenix_runtime::Denied;
 #[cfg(not(any(windows, target_os = "linux")))]
 use phoenix_runtime::MemoryUse;
-use phoenix_runtime::UiRefusal;
 
 #[cfg(target_os = "linux")]
 #[path = "system/linux.rs"]
@@ -43,8 +41,8 @@ mod windows {
    };
 
    use phoenix_runtime::{
+      Denied,
       MemoryUse,
-      UiRefusal,
    };
 
    const WDA_NONE: u32 = 0;
@@ -58,33 +56,33 @@ mod windows {
    #[repr(C)]
    #[derive(Default)]
    struct Counters {
-      size:                 u32,
-      page_faults:          u32,
-      peak_working_set:     usize,
-      working_set:          usize,
-      peak_paged_pool:      usize,
-      paged_pool:           usize,
-      peak_non_paged_pool:  usize,
-      non_paged_pool:       usize,
-      pagefile:             usize,
-      peak_pagefile:        usize,
-      private_usage:        usize,
-      private_working_set:  usize,
-      shared_commit:        u64,
+      size:                u32,
+      page_faults:         u32,
+      peak_working_set:    usize,
+      working_set:         usize,
+      peak_paged_pool:     usize,
+      paged_pool:          usize,
+      peak_non_paged_pool: usize,
+      non_paged_pool:      usize,
+      pagefile:            usize,
+      peak_pagefile:       usize,
+      private_usage:       usize,
+      private_working_set: usize,
+      shared_commit:       u64,
    }
 
    #[repr(C)]
    struct ProcessEntry {
-      size:          u32,
-      usage:         u32,
-      pid:           u32,
-      heap:          usize,
-      module:        u32,
-      threads:       u32,
-      parent:        u32,
-      priority:      i32,
-      flags:         u32,
-      exe:           [u16; 260],
+      size:     u32,
+      usage:    u32,
+      pid:      u32,
+      heap:     usize,
+      module:   u32,
+      threads:  u32,
+      parent:   u32,
+      priority: i32,
+      flags:    u32,
+      exe:      [u16; 260],
    }
 
    #[repr(C)]
@@ -148,14 +146,14 @@ mod windows {
    #[repr(C)]
    #[derive(Default)]
    struct Region {
-      base:            usize,
-      allocation:      usize,
-      first_protect:   u32,
-      partition:       u16,
-      size:            usize,
-      state:           u32,
-      protect:         u32,
-      kind:            u32,
+      base:          usize,
+      allocation:    usize,
+      first_protect: u32,
+      partition:     u16,
+      size:          usize,
+      state:         u32,
+      protect:       u32,
+      kind:          u32,
    }
 
    impl Region {
@@ -207,10 +205,10 @@ mod windows {
       found
    }
 
-   pub fn hide_from_capture(on: bool) -> Result<(), UiRefusal> {
+   pub fn hide_from_capture(on: bool) -> Result<(), Denied> {
       let windows = windows();
       if windows.is_empty() {
-         return Err(UiRefusal::Failed);
+         return Err(Denied::Failed);
       }
       let mut applied = false;
       for hwnd in windows {
@@ -224,7 +222,7 @@ mod windows {
          };
          applied |= done;
       }
-      if applied { Ok(()) } else { Err(UiRefusal::Failed) }
+      if applied { Ok(()) } else { Err(Denied::Failed) }
    }
 
    fn area(hwnd: isize) -> i64 {
@@ -248,7 +246,10 @@ mod windows {
          .or_else(|| all.first().copied())
    }
 
-   #[expect(clippy::cast_precision_loss, reason = "window sizes stay far below 2^24")]
+   #[expect(
+      clippy::cast_precision_loss,
+      reason = "window sizes stay far below 2^24"
+   )]
    pub fn client_size() -> Option<[f32; 2]> {
       use std::sync::atomic::{
          AtomicIsize,
@@ -257,11 +258,18 @@ mod windows {
       static WINDOW: AtomicIsize = AtomicIsize::new(0);
       let size = |hwnd: isize| {
          let mut rect = Client::default();
-         if hwnd == 0 || unsafe { GetClientRect(hwnd, &raw mut rect) } == 0 || rect.right <= rect.left || rect.bottom <= rect.top {
+         if hwnd == 0
+            || unsafe { GetClientRect(hwnd, &raw mut rect) } == 0
+            || rect.right <= rect.left
+            || rect.bottom <= rect.top
+         {
             return None;
          }
          let scale = (unsafe { GetDpiForWindow(hwnd) }.max(96) as f32) / 96.0;
-         Some([(rect.right - rect.left) as f32 / scale, (rect.bottom - rect.top) as f32 / scale])
+         Some([
+            (rect.right - rect.left) as f32 / scale,
+            (rect.bottom - rect.top) as f32 / scale,
+         ])
       };
       let held = WINDOW.load(Ordering::Acquire);
       if held != 0 && unsafe { IsWindowVisible(held) } != 0 && ours(held) {
@@ -346,7 +354,11 @@ mod windows {
       let mut found: Vec<String> = Vec::new();
       let mut more = unsafe { Process32FirstW(snapshot, &raw mut entry) } != 0;
       while more {
-         let length = entry.exe.iter().position(|&unit| unit == 0).unwrap_or(entry.exe.len());
+         let length = entry
+            .exe
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(entry.exe.len());
          let exe = String::from_utf16_lossy(&entry.exe[..length]).to_lowercase();
          if names.contains(&exe) && !found.contains(&exe) {
             found.push(exe);
@@ -376,7 +388,8 @@ mod windows {
       {
          return Some(counters.private_working_set as u64);
       }
-      let short = u32::try_from(size_of::<Counters>() - size_of::<usize>() - size_of::<u64>()).ok()?;
+      let short =
+         u32::try_from(size_of::<Counters>() - size_of::<usize>() - size_of::<u64>()).ok()?;
       counters.size = short;
       (unsafe { K32GetProcessMemoryInfo(process, &raw mut counters, short) } != 0)
          .then_some(counters.working_set as u64)
@@ -445,7 +458,11 @@ mod windows {
       known.then_some(started)
    }
 
-   pub(super) fn family(links: &[(u32, u32)], root: u32, started_at: impl Fn(u32) -> Option<u64>) -> Vec<u32> {
+   pub(super) fn family(
+      links: &[(u32, u32)],
+      root: u32,
+      started_at: impl Fn(u32) -> Option<u64>,
+   ) -> Vec<u32> {
       let mut found = vec![(root, started_at(root).unwrap_or(0))];
       let mut at = 0;
       while let Some(&(parent, parent_started)) = found.get(at) {
@@ -537,7 +554,10 @@ mod windows {
       let read64 = |at: usize| unsafe { base.add(at).cast::<u64>().read_unaligned() };
       let mut slots = Vec::new();
       let optional = read32(0x3c) as usize + 24;
-      let tables = [(read32(optional + 120), 20usize, 0usize, 16usize, 12usize), (read32(optional + 216), 32, 16, 12, 4)];
+      let tables = [
+         (read32(optional + 120), 20usize, 0usize, 16usize, 12usize),
+         (read32(optional + 216), 32, 16, 12, 4),
+      ];
       for (dir, stride, names_at, slots_at, dll_at) in tables {
          if dir == 0 {
             continue;
@@ -553,7 +573,9 @@ mod windows {
                   if name == 0 {
                      break;
                   }
-                  if name & ORDINAL == 0 && unsafe { ascii_at(base, name as u32 + 2) } == b"PeekMessageW" {
+                  if name & ORDINAL == 0
+                     && unsafe { ascii_at(base, name as u32 + 2) } == b"PeekMessageW"
+                  {
                      slots.push(unsafe { base.add(iat + i * 8) }.cast_mut().cast());
                   }
                   i += 1;
@@ -591,7 +613,7 @@ mod windows {
       }
    }
 
-   pub fn trim_memory() -> Result<(), UiRefusal> {
+   pub fn trim_memory() -> Result<(), Denied> {
       let heap = unsafe { GetProcessHeap() };
       if !heap.is_null() {
          unsafe { HeapCompact(heap, 0) };
@@ -607,12 +629,20 @@ mod windows {
             }
             rested += region.size;
          }
-         let Some(next) = region.base.checked_add(region.size).filter(|next| *next > at) else {
+         let Some(next) = region
+            .base
+            .checked_add(region.size)
+            .filter(|next| *next > at)
+         else {
             break;
          };
          at = next;
       }
-      if rested == 0 { Err(UiRefusal::Failed) } else { Ok(()) }
+      if rested == 0 {
+         Err(Denied::Failed)
+      } else {
+         Ok(())
+      }
    }
 }
 
@@ -658,8 +688,8 @@ pub fn running_programs(_names: &[String]) -> Vec<String> {
 }
 
 #[cfg(not(windows))]
-pub const fn hide_from_capture(_on: bool) -> Result<(), UiRefusal> {
-   Err(UiRefusal::NotOnThisPlatform)
+pub const fn hide_from_capture(_on: bool) -> Result<(), Denied> {
+   Err(Denied::NotOnThisPlatform)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -673,19 +703,25 @@ pub const fn memory_use() -> Option<MemoryUse> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub const fn trim_memory() -> Result<(), UiRefusal> {
-   Err(UiRefusal::NotOnThisPlatform)
+pub const fn trim_memory() -> Result<(), Denied> {
+   Err(Denied::NotOnThisPlatform)
 }
 
 #[cfg(windows)]
 pub fn open_in_client(exe: &Path, link: &str) -> io::Result<()> {
-   Command::new(exe).args(["--url", "--", link]).spawn().map(drop)
+   Command::new(exe)
+      .args(["--url", "--", link])
+      .spawn()
+      .map(drop)
 }
 
 #[cfg(target_os = "macos")]
 pub fn open_in_client(exe: &Path, link: &str) -> io::Result<()> {
    let mut open = Command::new("/usr/bin/open");
-   if let Some(app) = exe.ancestors().find(|dir| dir.extension().is_some_and(|kind| kind == "app")) {
+   if let Some(app) = exe
+      .ancestors()
+      .find(|dir| dir.extension().is_some_and(|kind| kind == "app"))
+   {
       open.arg("-a").arg(app);
    }
    reaped(open.arg(link))
@@ -693,14 +729,7 @@ pub fn open_in_client(exe: &Path, link: &str) -> io::Result<()> {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn open_in_client(exe: &Path, link: &str) -> io::Result<()> {
-   reaped(
-      Command::new(exe)
-         .args(["--url", "--", link])
-         .env_remove("LD_PRELOAD")
-         .stdin(Stdio::null())
-         .stdout(Stdio::null())
-         .stderr(Stdio::null()),
-   )
+   reaped(phoenix_ui_desktop::quiet(exe).args(["--url", "--", link]))
 }
 
 #[cfg(not(windows))]
@@ -717,16 +746,16 @@ fn reaped(command: &mut Command) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-pub fn restart_in_background() -> Result<(), UiRefusal> {
+pub fn restart_in_background() -> Result<(), Denied> {
    crate::restart::restart_in_background().map_err(|err| {
       log::warn!("restart in the background: {err}");
-      UiRefusal::Failed
+      Denied::Failed
    })
 }
 
 #[cfg(not(windows))]
-pub const fn restart_in_background() -> Result<(), UiRefusal> {
-   Err(UiRefusal::NotOnThisPlatform)
+pub const fn restart_in_background() -> Result<(), Denied> {
+   Err(Denied::NotOnThisPlatform)
 }
 
 #[cfg(all(test, windows))]
@@ -736,12 +765,19 @@ mod tests {
    #[test]
    fn a_cleanup_gives_memory_back_and_keeps_the_data() {
       const SIZE: usize = 64 << 20;
-      let data = (0..SIZE).map(|at| (at / 4096 % 251) as u8).collect::<Vec<_>>();
+      let data = (0..SIZE)
+         .map(|at| (at / 4096 % 251) as u8)
+         .collect::<Vec<_>>();
       let before = memory_use().expect("Windows counts memory").window_mb;
       trim_memory().expect("there is data to rest");
       let after = memory_use().expect("Windows counts memory").window_mb;
       assert!(after + 48 < before, "{before} MB before, {after} MB after");
-      assert!(data.iter().enumerate().all(|(at, byte)| usize::from(*byte) == at / 4096 % 251));
+      assert!(
+         data
+            .iter()
+            .enumerate()
+            .all(|(at, byte)| usize::from(*byte) == at / 4096 % 251)
+      );
    }
 
    #[test]

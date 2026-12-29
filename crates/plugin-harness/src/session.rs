@@ -15,7 +15,7 @@ use misstep::{
 };
 use phoenix_runtime::{
    Plugin,
-   PluginState,
+   PluginStatus,
    wasm::session::settle,
 };
 
@@ -106,12 +106,12 @@ impl Session {
       acting.map_err(|err| report!("{err}"))?;
 
       let image = phoenix_runtime::target()?;
-      phoenix_runtime::hook_walked(&image, registry)?;
+      phoenix_runtime::hook_found(&image, registry)?;
       let bundled = vec![Plugin {
          name: plugin.to_owned(),
          code,
       }];
-      phoenix_runtime::start_hooked(&Client, image, home().join("velacord"), bundled)?;
+      phoenix_runtime::start_hooked(image, home().join("velacord"), &Client, bundled)?;
 
       let session = Self {
          plugin: plugin.to_owned(),
@@ -142,7 +142,7 @@ impl Session {
       self.wait()
    }
 
-   pub fn state(&self) -> Result<PluginState> {
+   pub fn state(&self) -> Result<PluginStatus> {
       let plugins = phoenix_runtime::plugins();
       let this = plugins
          .into_iter()

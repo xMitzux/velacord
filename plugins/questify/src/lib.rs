@@ -1,3 +1,7 @@
+use velacord_sdk::{
+   ToJson as _,
+   build,
+};
 mod kit;
 mod quest;
 
@@ -6,62 +10,47 @@ use std::cell::{
    RefCell,
 };
 
-use exports::velacord::plugin::ui_handler::Event;
 use quest::{
    Quest,
    Stage,
    left,
 };
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   Tree,
+   Trouble,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      Outcome,
-      register,
+      Form,
    },
-   discord::{
-      Endpoint,
-      Interceptor,
-      Pattern,
+   options,
+   rest::{
+      self,
       Request,
-      RequestError,
-      Response,
       Route,
-      get,
+      Target,
    },
-   discord_write::intercept_responses,
-   entities::Body,
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   settings::{
-      Value as Setting,
-      set,
-   },
-   storage,
-   types::Place,
-   ui::{
-      ButtonStyle,
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      Mounted,
+      Note,
+      Shown,
+   },
+   store,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
+      Offer,
+      Part,
+      Pick,
       Progress,
-      Select,
-      SelectEntry,
-      Space,
-      TextStyle,
-      notify,
-      open_dialog,
-      open_url,
-      toast,
+      Touch,
    },
 };
 
@@ -85,25 +74,25 @@ const GREEN: u32 = 0x3B_A55D;
 const VIOLET: u32 = 0x8B_5CF6;
 const GREY: u32 = 0x6D_6F78;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Hide {
-   #[choice(value = "none", label = "None")]
+   #[offer(value = "none", label = "None")]
    None,
-   #[choice(value = "claimed", label = "Claimed quests")]
+   #[offer(value = "claimed", label = "Claimed quests")]
    Claimed,
-   #[choice(value = "all", label = "All quests")]
+   #[offer(value = "all", label = "All quests")]
    All,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Remind {
-   #[choice(value = "off", label = "Never")]
+   #[offer(value = "off", label = "Never")]
    Off,
-   #[choice(value = "hours", label = "6 hours before")]
+   #[offer(value = "hours", label = "6 hours before")]
    Hours,
-   #[choice(value = "day", label = "1 day before")]
+   #[offer(value = "day", label = "1 day before")]
    Day,
-   #[choice(value = "days", label = "3 days before")]
+   #[offer(value = "days", label = "3 days before")]
    Days,
 }
 
@@ -118,13 +107,13 @@ impl Remind {
    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Look {
-   #[choice(value = "never", label = "Never")]
+   #[offer(value = "never", label = "Never")]
    Never,
-   #[choice(value = "hours", label = "Every 6 hours")]
+   #[offer(value = "hours", label = "Every 6 hours")]
    Hours,
-   #[choice(value = "day", label = "Once a day")]
+   #[offer(value = "day", label = "Once a day")]
    Day,
 }
 
@@ -138,35 +127,35 @@ impl Look {
    }
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "notify",
       title = "Notify",
-      description = "When a new quest shows up and when one is ready to claim",
-      default = true
+      about = "When a new quest shows up and when one is ready to claim",
+      usual = true
    )]
    notify: bool,
-   #[setting(
+   #[option(
       key = "look",
       title = "Look for new quests by itself",
-      description = "Asks Discord for your quest list in the background, so you hear about new \
+      about = "Asks Discord for your quest list in the background, so you hear about new \
                      quests without opening the quests page",
-      default = Look::Never
+      usual = Look::Never
    )]
    look:   Look,
-   #[setting(
+   #[option(
       key = "remind",
       title = "Remind me before a quest ends",
-      description = "Only for quests you accepted and for rewards you didn't claim yet",
-      default = Remind::Day
+      about = "Only for quests you accepted and for rewards you didn't claim yet",
+      usual = Remind::Day
    )]
    remind: Remind,
-   #[setting(
+   #[option(
       key = "hide",
       title = "Hide",
-      description = "Quests to leave off Discord's quests page. /quests still shows them",
-      default = Hide::None
+      about = "Quests to leave off Discord's quests page. /quests still shows them",
+      usual = Hide::None
    )]
    hide:   Hide,
 }
@@ -175,7 +164,7 @@ struct Options {
 struct Known {
    seen:     Vec<String>,
    ready:    Vec<String>,
-   #[json(default)]
+   #[json(usual)]
    reminded: Vec<String>,
 }
 
@@ -186,14 +175,14 @@ struct Board {
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    body:     Node,
    list:     Node,
 }
 
 #[derive(Default)]
 struct State {
-   hook:    Option<Interceptor>,
+   hook:    Option<rest::Watch>,
    command: Option<Command>,
    page:    Option<Page>,
    links:   Vec<String>,
@@ -228,17 +217,17 @@ fn known_key(me: u64) -> String {
 }
 
 fn store(key: &str, json: &str) {
-   if let Err(err) = storage::set(key, json) {
-      write(Level::Warn, &format!("questify: {key} not saved: {}", err.name()));
+   if let Err(err) = store::write(key, json) {
+      app::warn(&format!("questify: {key} not saved: {}", err.name()));
    }
 }
 
 fn load_board(me: u64) -> Option<Board> {
-   storage::get(&board_key(me)).and_then(|json| Board::parse(&json))
+   store::load::<Board>(&board_key(me))
 }
 
 fn load_known(me: u64) -> Option<Known> {
-   storage::get(&known_key(me)).and_then(|json| Known::parse(&json))
+   store::load::<Known>(&known_key(me))
 }
 
 fn names(quests: &[&Quest]) -> String {
@@ -276,14 +265,14 @@ fn announce(new: &[&Quest], ready: &[&Quest]) {
       return;
    };
    let all = new.iter().chain(ready).copied().collect::<Vec<_>>();
-   notify(&title, Some(&names(&all)), false);
+   screen::notify(&Note::new(&title, &names(&all)));
 }
 
 fn compare(quests: &[Quest], me: u64) {
    let stored = load_known(me);
    let first = stored.is_none();
    let mut known = stored.unwrap_or_default();
-   let at = now();
+   let at = app::clock();
    let unclaimed = |quest: &&Quest| !quest.claimed && !quest.over(at);
    let new = quests
       .iter()
@@ -322,14 +311,14 @@ fn keep(board: &Board, me: u64) {
 }
 
 fn remind() {
-   let Some(me) = current_user() else { return };
+   let Some(me) = app::me() else { return };
    let Some(before) = Options::load().remind.before() else {
       return;
    };
    let (Some(board), Some(mut known)) = (load_board(me), load_known(me)) else {
       return;
    };
-   let at = now();
+   let at = app::clock();
    let mut changed = false;
    for quest in &board.quests {
       let (entry, title) = match quest.stage() {
@@ -342,11 +331,10 @@ fn remind() {
       if !close || known.reminded.contains(&entry) {
          continue;
       }
-      notify(
+      screen::notify(&Note::new(
          title,
-         Some(&format!("{}, {} left", names(&[quest]), left(deadline, at))),
-         false,
-      );
+         &format!("{}, {} left", names(&[quest]), left(deadline, at)),
+      ));
       known.reminded.push(entry);
       changed = true;
    }
@@ -373,36 +361,48 @@ const fn due(every: u64, seen: u64, not_before: u64, now: u64) -> bool {
 }
 
 async fn fetch() -> Update {
-   let Some(me) = current_user() else {
+   let Some(me) = app::me() else {
       return Update::NotReady;
    };
-   let response = match get(LIST.to_owned()).await {
+   let response = match rest::get(LIST.to_owned()).await {
       Ok(response) => response,
-      Err(RequestError::NoSessionYet) => return Update::NotReady,
+      Err(Trouble::NotReady) => return Update::NotReady,
       Err(err) => {
-         write(Level::Warn, &format!("questify: quest list: {err:?}"));
+         app::warn(&format!("questify: quest list: {err:?}"));
          return Update::Failed;
       },
    };
    if response.status == 429 {
-      let wait = RateLimit::parse(&response.body).map_or(HOUR_MS, |limit| wait_ms(limit.retry_after));
-      write(Level::Warn, &format!("questify: quest list: asked to wait {wait} ms"));
+      let wait = response
+         .read::<RateLimit>()
+         .map_or(HOUR_MS, |limit| wait_ms(limit.retry_after));
+      app::warn(&format!("questify: quest list: asked to wait {wait} ms"));
       return Update::Wait(wait);
    }
    let list = (response.status == 200)
-      .then(|| Value::parse(&response.body))
+      .then(|| response.body.tree())
       .flatten()
-      .and_then(|json| json.get("quests"));
+      .and_then(|json| json.at("quests"));
    let Some(list) = list else {
-      write(Level::Warn, &format!("questify: quest list: HTTP {}", response.status));
+      app::warn(&format!("questify: quest list: HTTP {}", response.status));
       return Update::Failed;
    };
-   if current_user() != Some(me) {
+   if app::me() != Some(me) {
       return Update::NotReady;
    }
-   let quests = list.items().iter().filter_map(Quest::read).collect::<Vec<_>>();
-   write(Level::Info, &format!("questify: asked Discord for the quest list, {} quests", quests.len()));
-   let board = Board { at: now(), quests };
+   let quests = list
+      .items()
+      .iter()
+      .filter_map(Quest::read)
+      .collect::<Vec<_>>();
+   app::note(&format!(
+      "questify: asked Discord for the quest list, {} quests",
+      quests.len()
+   ));
+   let board = Board {
+      at: app::clock(),
+      quests,
+   };
    if board.quests.is_empty() {
       store(&board_key(me), &board.to_json());
    } else {
@@ -423,26 +423,29 @@ async fn update() -> Update {
       Update::Failed => HOUR_MS,
       Update::Done | Update::Busy | Update::NotReady => 0,
    };
-   NOT_BEFORE.set(now() + pause);
+   NOT_BEFORE.set(app::clock() + pause);
    redraw();
    result
 }
 
 async fn update_now() {
-   let at = now();
-   let seen = current_user().and_then(load_board).map_or(0, |board| board.at);
+   let at = app::clock();
+   let seen = app::me().and_then(load_board).map_or(0, |board| board.at);
    if at.saturating_sub(seen) < FRESH_MS {
-      toast("Your quest list is already up to date");
+      screen::toast("Your quest list is already up to date");
       return;
    }
    match update().await {
-      Update::Done => toast("Quest list updated"),
+      Update::Done => screen::toast("Quest list updated"),
       Update::Busy => {},
-      Update::NotReady => toast("Discord isn't ready yet. Try again in a moment."),
-      Update::Failed => toast("Discord didn't send your quest list. Try again later."),
+      Update::NotReady => screen::toast("Discord isn't ready yet. Try again in a moment."),
+      Update::Failed => screen::toast("Discord didn't send your quest list. Try again later."),
       Update::Wait(wait) => {
-         let at = now();
-         toast(&format!("Discord wants a break. Try again in {}.", left(at + wait, at)));
+         let at = app::clock();
+         screen::toast(&format!(
+            "Discord wants a break. Try again in {}.",
+            left(at + wait, at)
+         ));
       },
    }
 }
@@ -451,8 +454,8 @@ async fn look() {
    let Some(every) = Options::load().look.every() else {
       return;
    };
-   let seen = current_user().and_then(load_board).map_or(0, |board| board.at);
-   if due(every, seen, NOT_BEFORE.get(), now()) {
+   let seen = app::me().and_then(load_board).map_or(0, |board| board.at);
+   if due(every, seen, NOT_BEFORE.get(), app::clock()) {
       update().await;
    }
 }
@@ -468,9 +471,9 @@ fn open_quest(tag: u32) {
       .and_then(|index| usize::try_from(index).ok())
       .and_then(|index| STATE.with_borrow(|state| state.links.get(index).cloned()));
    if let Some(link) = link
-      && open_url(&link).is_err()
+      && screen::open_link(&link).is_err()
    {
-      toast("The quest page couldn't be opened");
+      screen::toast("The quest page couldn't be opened");
    }
 }
 
@@ -506,35 +509,46 @@ fn quest_card(quest: &Quest, at: u64, links: &mut Vec<String>) -> Option<Node> {
       Stage::Running => VIOLET,
       Stage::Open | Stage::Claimed => GREY,
    };
-   let card = kit::card(Some(&quest.name), Some(accent))?;
+   let card = build::card(Some(&quest.name), Some(accent))?;
    let about = [quest.game.as_str(), quest.reward.as_str()]
       .into_iter()
       .filter(|part| !part.is_empty())
       .collect::<Vec<_>>()
       .join(" · ");
    if !about.is_empty() {
-      kit::add(&card, kit::text(&about, TextStyle::Body));
+      build::add(&card, build::text(&about, Lettering::Normal));
    }
    if quest.stage() == Stage::Running && quest.target > 0 {
       let percent = u8::try_from(quest.percent()).unwrap_or(100);
-      let bar = Node::create_progress(0, &Progress {
-         value: f32::from(percent) / 100.0,
-         label: format!("{percent}%"),
-      });
-      kit::add(&card, bar.ok());
+      let bar = Node::new(
+         0,
+         &Part::Progress(Progress {
+            done:  f32::from(percent) / 100.0,
+            label: format!("{percent}%"),
+         }),
+      );
+      build::add(&card, bar.ok());
    }
-   kit::add(&card, kit::text(&status_line(quest, at), TextStyle::Muted));
+   build::add(
+      &card,
+      build::text(&status_line(quest, at), Lettering::Quiet),
+   );
    if quest.stage() != Stage::Claimed
       && let Some(link) = quest_link(&quest.id)
       && let Ok(index) = u32::try_from(links.len())
       && let Some(row) = kit::row()
    {
-      kit::add(
+      build::add(
          &row,
-         kit::button(FIRST_LINK + index, "Open in browser", ButtonStyle::Secondary, false),
+         kit::button(
+            FIRST_LINK + index,
+            "Open in browser",
+            ButtonLook::Second,
+            false,
+         ),
       );
       links.push(link);
-      card.insert(&row, None);
+      card.put(&row, None);
    }
    Some(card)
 }
@@ -543,26 +557,34 @@ fn list_head(seen: u64, at: u64) -> Option<Node> {
    let head = kit::row()?;
    let updating = UPDATING.get();
    let label = if updating { "Updating" } else { "Update list" };
-   kit::add(&head, kit::button(UPDATE, label, ButtonStyle::Primary, updating));
+   build::add(
+      &head,
+      kit::button(UPDATE, label, ButtonLook::Main, updating),
+   );
    if seen > 0 {
-      kit::add(
+      build::add(
          &head,
-         kit::text(&format!("Last updated {} ago", left(at, seen)), TextStyle::Muted),
+         build::text(
+            &format!("Last updated {} ago", left(at, seen)),
+            Lettering::Quiet,
+         ),
       );
    }
    Some(head)
 }
 
-fn by_itself(now: Look) -> Select {
-   Select {
-      entries:  LOOKS
+fn by_itself(now: Look) -> Pick {
+   Pick {
+      offers: LOOKS
          .iter()
-         .map(|&(_, value, label)| SelectEntry {
-            value: value.to_owned(),
-            label: label.to_owned(),
+         .map(|&(_, value, label)| {
+            Offer {
+               value: value.to_owned(),
+               label: label.to_owned(),
+            }
          })
          .collect(),
-      selected: LOOKS
+      chosen: LOOKS
          .iter()
          .find(|&&(look, ..)| look == now)
          .map(|&(_, value, _)| value.to_owned()),
@@ -571,24 +593,24 @@ fn by_itself(now: Look) -> Select {
 
 fn by_itself_row() -> Option<Node> {
    let row = kit::row()?;
-   kit::add(&row, kit::text("Update by itself", TextStyle::Body));
+   build::add(&row, build::text("Update by itself", Lettering::Normal));
    let picker = by_itself(Options::load().look);
-   kit::add(&row, Node::create_segmented(BY_ITSELF, &picker).ok());
+   build::add(&row, Node::new(BY_ITSELF, &Part::Segments(picker)).ok());
    Some(row)
 }
 
 fn quest_list() -> Option<Node> {
-   let list = kit::column(0, Space::Md)?;
-   let at = now();
-   let board = current_user().and_then(load_board).unwrap_or_default();
+   let list = build::column(0, Gap::Medium)?;
+   let at = app::clock();
+   let board = app::me().and_then(load_board).unwrap_or_default();
    let mut quests = board
       .quests
       .iter()
       .filter(|quest| !quest.over(at))
       .collect::<Vec<_>>();
    quests.sort_by_key(|quest| (order(quest.stage()), quest.deadline()));
-   kit::add(&list, list_head(board.at, at));
-   kit::add(&list, by_itself_row());
+   build::add(&list, list_head(board.at, at));
+   build::add(&list, by_itself_row());
    let mut links = Vec::new();
    if quests.is_empty() {
       let (title, text) = if board.at == 0 {
@@ -598,22 +620,25 @@ fn quest_list() -> Option<Node> {
              page works too.",
          )
       } else {
-         ("No quests right now", "Discord has no open quests for you at the moment.")
+         (
+            "No quests right now",
+            "Discord has no open quests for you at the moment.",
+         )
       };
-      kit::add(&list, kit::text(title, TextStyle::Heading));
-      kit::add(&list, kit::text(text, TextStyle::Muted));
+      build::add(&list, build::text(title, Lettering::Title));
+      build::add(&list, build::text(text, Lettering::Quiet));
    } else {
-      kit::add(
+      build::add(
          &list,
-         kit::text(
+         build::text(
             "You accept and claim quests yourself in Discord. Open in browser shows the quest on \
              discord.com.",
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
    }
    for quest in quests {
-      kit::add(&list, quest_card(quest, at, &mut links));
+      build::add(&list, quest_card(quest, at, &mut links));
    }
    STATE.with_borrow_mut(|state| state.links = links);
    Some(list)
@@ -626,26 +651,26 @@ fn redraw() {
    let Some(list) = quest_list() else { return };
    STATE.with_borrow_mut(|state| {
       if let Some(page) = &mut state.page {
-         page.body.remove(&page.list);
-         page.body.insert(&list, None);
+         page.body.take(&page.list);
+         page.body.put(&list, None);
          page.list = list;
       }
    });
 }
 
 fn build_page() -> Option<Page> {
-   let root = kit::column(ROOT, Space::Md)?;
-   let body = kit::scroll()?;
+   let root = build::column(ROOT, Gap::Medium)?;
+   let body = build::scroll()?;
    let list = quest_list()?;
-   body.insert(&list, None);
-   root.insert(&body, None);
+   body.put(&list, None);
+   root.put(&body, None);
    let dialog = Dialog {
       title:    "Quests".to_owned(),
       subtitle: Some("Rewards to claim first, then what ends soonest".to_owned()),
       size:     DialogSize::Medium,
    };
-   let mounted = open_dialog(&dialog, &root, None)
-      .inspect_err(|err| write(Level::Warn, &format!("questify: window: {}", err.name())))
+   let mounted = screen::open_dialog(&dialog, &root, None)
+      .inspect_err(|err| app::warn(&format!("questify: window: {}", err.name())))
       .ok()?;
    Some(Page {
       _mounted: mounted,
@@ -660,39 +685,46 @@ fn open() {
          let old = STATE.with_borrow_mut(|state| state.page.replace(page));
          drop(old);
       },
-      None => toast("Your quests couldn't be opened"),
+      None => screen::toast("Your quests couldn't be opened"),
    }
 }
 
-fn read_list(json: &Value, list: &[Value]) {
+fn read_list(json: &Tree, list: &[Tree]) {
    let quests = list.iter().filter_map(Quest::read).collect::<Vec<_>>();
-   if let Some(me) = current_user()
+   if let Some(me) = app::me()
       && !quests.is_empty()
    {
-      keep(&Board { at: now(), quests }, me);
+      keep(
+         &Board {
+            at: app::clock(),
+            quests,
+         },
+         me,
+      );
    }
    let kept = match Options::load().hide {
       Hide::None => return,
       Hide::Claimed => {
          list
             .iter()
-            .filter(|quest| quest::field(quest, &["user_status", "claimed_at"]).and_then(|at| at.text()).is_none())
-            .map(Value::to_text)
+            .filter(|quest| {
+               quest::field(quest, &["user_status", "claimed_at"])
+                  .and_then(|at| at.as_text())
+                  .is_none()
+            })
+            .map(|it| it.json(false))
             .collect::<Vec<_>>()
       },
       Hide::All => Vec::new(),
    };
-   if !json.set("quests", &format!("[{}]", kept.join(","))) {
-      write(Level::Warn, "questify: quests could not be hidden");
+   if !json.change("quests", &format!("[{}]", kept.join(","))) {
+      app::warn("questify: quests could not be hidden");
    }
 }
 
-fn read_status(status: &Value) {
-   let Some(me) = current_user() else { return };
-   let (Some(id), Some(mut board)) = (
-      status.get("quest_id").and_then(|id| id.text()),
-      load_board(me),
-   ) else {
+fn read_status(status: &Tree) {
+   let Some(me) = app::me() else { return };
+   let (Some(id), Some(mut board)) = (status.text("quest_id"), load_board(me)) else {
       return;
    };
    if let Some(quest) = board.quests.iter_mut().find(|quest| quest.id == id) {
@@ -704,90 +736,77 @@ fn read_status(status: &Value) {
 struct Questify;
 
 #[velacord_sdk::plugin(
-   min_velacord: "2026.12.22.0400",
-   settings: Options,
-   grants: [discord_read, discord_write],
+   options: Options,
    description: "Shows your quests with progress and time left in /quests, reminds you before they end and tells you about new ones",
-   warning: "Saves your quest list and progress on this PC. It reads what Discord loads, and asks Discord for your quest list when you press Update list. It only asks by itself if you turn that on. It never accepts, plays, watches, finishes or claims a quest for you. Reading what Discord loads needs the permission to write to Discord, but it writes nothing",
+   warning: "Saves your quest list and progress on this PC. It reads what Discord loads, and asks Discord for your quest list when you press Update list. It only asks by itself if you turn that on in the /quests window or in the settings. It never accepts, plays, watches, finishes or claims a quest for you. Reading what Discord loads needs the permission to write to Discord, but it writes nothing",
    version: "0.3.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for Questify {
-   async fn init() -> Result<(), String> {
-      let hook = intercept_responses(0, &Route {
-         method:   None,
-         endpoint: Endpoint::Path(Pattern {
-            prefix: "/quests/".to_owned(),
-            suffix: None,
-         }),
-      });
-      let command = register(COMMAND, "quests", "Show your quests", None)
-         .inspect_err(|err| write(Level::Info, &format!("questify: no /quests: {}", err.name())))
+   async fn start() -> Result<(), String> {
+      let hook = rest::hold_answers(0u32, &Route::to(Target::Path("/quests/".to_owned())));
+      let command = commands::add(COMMAND, "quests", "Show your quests", None, &Form::Words)
+         .inspect_err(|err| app::note(&format!("questify: no /quests: {}", err.name())))
          .ok();
       STATE.with_borrow_mut(|state| {
          state.hook = Some(hook);
          state.command = command;
       });
-      defer(WATCH, 0);
+      app::later(WATCH, 0);
       Ok(())
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag == UPDATE {
          update_now().await;
          return;
       }
       loop {
          remind();
-         sleep(CHECK_MS).await;
+         app::sleep(CHECK_MS).await;
          look().await;
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open();
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (ROOT, Event::Dismissed) => {
+         (ROOT, Touch::Closed) => {
             let page = STATE.with_borrow_mut(|state| state.page.take());
             drop(page);
          },
-         (UPDATE, Event::Press) => {
-            defer(UPDATE, 0);
+         (UPDATE, Touch::Pressed) => {
+            app::later(UPDATE, 0);
          },
-         (BY_ITSELF, Event::Input(value)) => {
-            if !set(LOOK_KEY, &Setting::Text(value)) {
-               write(Level::Warn, "questify: the choice can't be saved");
+         (BY_ITSELF, Touch::Typed(value)) => {
+            if !options::change(LOOK_KEY, &options::Value::Text(value)) {
+               app::warn("questify: the choice can't be saved");
             }
          },
-         (link, Event::Press) => open_quest(link),
+         (link, Touch::Pressed) => open_quest(link),
          _ => {},
       }
    }
 
-   async fn setting_changed(key: OptionsKey, _options: Options) {
+   async fn changed(key: OptionsKey, _options: Options) {
       if key == OptionsKey::Look {
          redraw();
       }
    }
 
-   async fn discord_rewrite_response(
-      _tag: u32,
-      _request: Request,
-      status: u16,
-      body: &Body,
-   ) -> Option<Response> {
+   async fn held(_tag: u32, _request: Request, status: u16, body: &Tree) -> Option<(u16, String)> {
       if !(200..300).contains(&status) {
          return None;
       }
-      let json = body.json()?;
-      match json.get("quests") {
+      let json = body.at("")?;
+      match json.at("quests") {
          Some(quests) => read_list(&json, &quests.items()),
-         None => read_status(json.get("user_status").as_ref().unwrap_or(&json)),
+         None => read_status(json.at("user_status").as_ref().unwrap_or(&json)),
       }
       None
    }
@@ -842,8 +861,8 @@ mod tests {
    fn the_window_shows_the_saved_choice() {
       for (look, value, _) in LOOKS {
          let picker = by_itself(look);
-         assert_eq!(picker.entries.len(), LOOKS.len());
-         assert_eq!(picker.selected.as_deref(), Some(value));
+         assert_eq!(picker.offers.len(), LOOKS.len());
+         assert_eq!(picker.chosen.as_deref(), Some(value));
       }
    }
 

@@ -23,10 +23,9 @@ use serde_json::value::RawValue;
 use crate::wasm::{
    Guest,
    Shared,
-   bindings::velacord::plugin::storage::{
-      FileError,
-      Host,
-      StorageError,
+   bindings::velacord::api::{
+      data::Packed,
+      store::Host,
    },
    files,
    lock,
@@ -34,6 +33,7 @@ use crate::wasm::{
       detach,
       exec,
    },
+   trouble::Trouble,
 };
 
 type Values = BTreeMap<String, Box<RawValue>>;
@@ -159,23 +159,23 @@ impl Shared {
       log::error!("[{}] storage: {what}", self.name);
    }
 
-   fn read_storage(&self) -> Result<Values, StorageError> {
+   fn read_storage(&self) -> Result<Values, Trouble> {
       let bytes = match std::fs::read(&self.storage) {
          Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Values::new()),
          read => {
             read.map_err(|err| {
                self.storage_failed(&err);
-               StorageError::Disk
+               Trouble::Failed
             })?
          },
       };
       serde_json::from_slice(&bytes).map_err(|err| {
          log::error!("[{}] storage is not JSON: {err}", self.name);
-         StorageError::BadJson
+         Trouble::Invalid
       })
    }
 
-   fn values<R>(self: &Arc<Self>, with: impl FnOnce(&mut Values) -> R) -> Result<R, StorageError> {
+   fn values<R>(self: &Arc<Self>, with: impl FnOnce(&mut Values) -> R) -> Result<R, Trouble> {
       let mut stored = lock(&self.stored);
       if stored.values.is_none() {
          stored.values = Some(self.read_storage()?);
@@ -185,7 +185,7 @@ impl Shared {
       Ok(with(stored.values.get_or_insert_default()))
    }
 
-   fn save_soon(self: &Arc<Self>) -> Result<(), StorageError> {
+   fn save_soon(self: &Arc<Self>) -> Result<(), Trouble> {
       let mut stored = lock(&self.stored);
       stored.unsaved = true;
       let running = std::mem::replace(&mut stored.saving, true);
@@ -195,11 +195,7 @@ impl Shared {
          let save = Save::begin(self);
          detach(move || save.run());
       }
-      if broken {
-         Err(StorageError::Disk)
-      } else {
-         Ok(())
-      }
+      if broken { Err(Trouble::Failed) } else { Ok(()) }
    }
 
    pub(crate) fn files(&self) -> PathBuf {
@@ -208,27 +204,33 @@ impl Shared {
 }
 
 impl Host for Guest {
-   fn get(&mut self, key: String) -> Option<String> {
+   fn read(&mut self, key: String) -> Option<String> {
       let value = self
          .plugin
          .values(|values| values.get(&key).map(|value| value.get().to_owned()));
       value.ok()?
    }
 
-   fn set(&mut self, key: String, json: String) -> Result<(), StorageError> {
-      let value = RawValue::from_string(json).map_err(|_| StorageError::BadJson)?;
+   fn pull(&mut self, key: String, shape: String) -> Option<Packed> {
+      let value = self.plugin.values(|values| {
+         let value = values.get(&key)?;
+         serde_json::from_str(value.get()).ok()
+      });
+      self.pull_from(value.ok()??, &shape)
+   }
+
+   fn write(&mut self, key: String, json: String) -> Result<(), Trouble> {
+      let value = RawValue::from_string(json).map_err(|_| Trouble::Invalid)?;
       self
          .plugin
          .values(|values| drop(values.insert(key, value)))?;
       self.plugin.save_soon()
    }
 
-   fn delete(&mut self, key: String) {
+   fn forget(&mut self, key: String) {
       let had_it = self.plugin.values(|values| values.remove(&key).is_some());
-      if had_it.is_ok_and(|had_it| had_it)
-         && let Err(err) = self.plugin.save_soon()
-      {
-         self.plugin.storage_failed(&format_args!("{err:?}"));
+      if had_it.is_ok_and(|had_it| had_it) && self.plugin.save_soon().is_err() {
+         self.plugin.storage_failed(&"Disk");
       }
    }
 
@@ -239,27 +241,22 @@ impl Host for Guest {
       keys.unwrap_or_default()
    }
 
-   fn put_file(&mut self, name: String, bytes: Vec<u8>) -> Result<(), FileError> {
+   fn save_file(&mut self, name: String, bytes: Vec<u8>) -> Result<(), Trouble> {
       files::put(&self.plugin.files(), &name, &bytes).map_err(|err| {
-         match err {
-            files::FileError::BadName => FileError::BadName,
-            files::FileError::TooLarge => FileError::TooLarge,
-            files::FileError::Full => FileError::Full,
-            files::FileError::Disk => {
-               self
-                  .plugin
-                  .storage_failed(&format_args!("could not write file {name}"));
-               FileError::Disk
-            },
+         if err == files::FileError::Disk {
+            self
+               .plugin
+               .storage_failed(&format_args!("could not write file {name}"));
          }
+         err.into()
       })
    }
 
-   fn get_file(&mut self, name: String) -> Option<Vec<u8>> {
+   fn open_file(&mut self, name: String) -> Option<Vec<u8>> {
       files::get(&self.plugin.files(), &name)
    }
 
-   fn remove_file(&mut self, name: String) {
+   fn delete_file(&mut self, name: String) {
       if files::remove(&self.plugin.files(), &name) == Err(files::FileError::Disk) {
          self
             .plugin
@@ -267,7 +264,7 @@ impl Host for Guest {
       }
    }
 
-   fn list_files(&mut self) -> Vec<String> {
+   fn files(&mut self) -> Vec<String> {
       files::list(&self.plugin.files())
    }
 }

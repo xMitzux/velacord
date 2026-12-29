@@ -1,12 +1,12 @@
+use velacord_sdk::{
+   FromJson as _,
+   ToJson as _,
+   web,
+};
+
 use crate::{
-   FromJson,
    Language,
-   ToJson,
    Translated,
-   velacord::plugin::http::{
-      Method,
-      Request,
-   },
    web::{
       ask,
       escaped,
@@ -40,7 +40,7 @@ struct Question<'text> {
 #[derive(velacord_sdk::FromJson)]
 struct Answer {
    translation: String,
-   #[json(rename = "detected_language")]
+   #[json(name = "detected_language")]
    detected:    Option<Detected>,
 }
 
@@ -55,7 +55,12 @@ fn bare_token(typed: &str) -> &str {
    after_name.split('&').next().unwrap_or_default()
 }
 
-pub async fn translate(text: &str, target: &str, token: &str, quality: Quality) -> Result<Translated, Problem> {
+pub async fn translate(
+   text: &str,
+   target: &str,
+   token: &str,
+   quality: Quality,
+) -> Result<Translated, Problem> {
    let token = bare_token(token);
    if token.is_empty() {
       return Err(Problem::NoToken);
@@ -70,8 +75,8 @@ pub async fn translate(text: &str, target: &str, token: &str, quality: Quality) 
          Quality::Best => "best",
       },
    };
-   let answer = ask(Request {
-      method:  Method::Post,
+   let answer = ask(web::Request {
+      method:  web::Method::Post,
       url:     format!("{TRANSLATE}{}", escaped(token)),
       headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
       body:    Some(question.to_json().into_bytes()),
@@ -86,7 +91,7 @@ pub async fn translate(text: &str, target: &str, token: &str, quality: Quality) 
    }
    let answer = answer
       .json
-      .and_then(Answer::from_json)
+      .and_then(|tree| Answer::from_tree(&tree))
       .ok_or_else(|| Problem::Failed("Kagi's answer could not be read".to_owned()))?;
    Ok(Translated {
       text:     answer.translation,

@@ -5,42 +5,26 @@ use std::{
    collections::HashMap,
 };
 
-use exports::velacord::plugin::{
-   discord_write_handler::RequestVerdict,
-   rewrite_handler::Verdict,
-};
-use velacord::plugin::{
-   discord::{
-      Interceptor,
+use velacord_sdk::{
+   Tree,
+   Verdict,
+   app,
+   data::Kind,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   rest::{
+      self,
+      Endpoint,
       Method,
       Request,
-      Response,
       Route,
    },
-   discord_write::{
-      intercept_requests,
-      intercept_responses,
-   },
-   entities::Body,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-   },
-   host::current_user,
-   json::{
-      Kind,
-      Value,
-   },
-   rewrite::{
-      intercept,
-      set_content,
-   },
-   ui::toast,
-};
-use velacord_sdk::{
-   Api,
-   Event,
+   screen,
 };
 
 use crate::table::{
@@ -49,21 +33,21 @@ use crate::table::{
    undraw,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Look {
-   #[choice(value = "lines", label = "Drawn lines")]
+   #[offer(value = "lines", label = "Drawn lines")]
    Lines,
-   #[choice(value = "plain", label = "Plain characters")]
+   #[offer(value = "plain", label = "Plain characters")]
    Plain,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "look",
       title = "Table borders",
-      description = "Drawn lines look neater, plain characters are easier to copy",
-      default = Look::Lines
+      about = "Drawn lines look neater, plain characters are easier to copy",
+      usual = Look::Lines
    )]
    look: Look,
 }
@@ -78,8 +62,8 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   hooks:        Vec<Subscription>,
-   interceptors: Vec<Interceptor>,
+   hooks:        Vec<Listener>,
+   interceptors: Vec<rest::Watch>,
    look:         Option<Look>,
    own:          HashMap<u64, Vec<Pair>>,
 }
@@ -95,7 +79,7 @@ fn look() -> Look {
 fn draw_message(id: Option<u64>, author: Option<u64>, content: &str, look: Look) -> Option<String> {
    let drawn = render_tables(content, look);
    if let Some(id) = id {
-      let mine = author.is_some() && author == current_user();
+      let mine = author.is_some() && author == app::me();
       STATE.with_borrow_mut(|state| {
          if !mine && !state.own.contains_key(&id) {
             return;
@@ -128,26 +112,22 @@ fn json_text(text: &str) -> String {
    out + rest + "\""
 }
 
-fn rewrite_message(message: &Value, look: Look) -> bool {
-   let Some(content) = message.get("content").and_then(|content| content.text()) else {
+fn rewrite_message(message: &Tree, look: Look) -> bool {
+   let Some(content) = message.text("content") else {
       return false;
    };
-   let id = message.get("id").and_then(|id| id.unsigned());
-   let author = message
-      .get("author")
-      .and_then(|author| author.get("id"))
-      .and_then(|id| id.unsigned());
+   let id = message.id("id");
+   let author = message.id("author/id");
    let Some(drawn) = draw_message(id, author, &content, look) else {
       return false;
    };
-   message.set("content", &json_text(&drawn))
+   message.change("content", &json_text(&drawn))
 }
 
 struct MarkdownTables;
 
 #[velacord_sdk::plugin(
-   grants: [rewrite, discord_write],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Shows tables written with | and --- in messages as neat, lined up tables",
    version: "1.0.2",
@@ -155,27 +135,25 @@ struct MarkdownTables;
    enabled: false,
 )]
 impl Plugin for MarkdownTables {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let hooks = vec![
-         intercept(Hook::Created.into(), Event::MessageCreate.name(), all)
-            .map_err(|_| "This Discord version doesn't let plugins change new messages".to_owned())?,
-         intercept(Hook::Updated.into(), Event::MessageUpdate.name(), all)
-            .map_err(|_| "This Discord version doesn't let plugins change edited messages".to_owned())?,
+         events::listen_first(Hook::Created, Event::MessageCreate, all).map_err(|_| {
+            "This Discord version doesn't let plugins change new messages".to_owned()
+         })?,
+         events::listen_first(Hook::Updated, Event::MessageUpdate, all).map_err(|_| {
+            "This Discord version doesn't let plugins change edited messages".to_owned()
+         })?,
       ];
       let interceptors = vec![
-         intercept_responses(Hook::History.into(), &Route {
-            method:   Some(Method::Get),
-            endpoint: Api::Messages.into(),
-         }),
-         intercept_requests(Hook::Edited.into(), &Route {
-            method:   Some(Method::Patch),
-            endpoint: Api::Message.into(),
-         }),
+         rest::hold_answers(
+            Hook::History,
+            &Route::to(Endpoint::Messages).only(Method::Get),
+         ),
+         rest::hold_requests(
+            Hook::Edited,
+            &Route::to(Endpoint::Message).only(Method::Patch),
+         ),
       ];
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
@@ -184,68 +162,56 @@ impl Plugin for MarkdownTables {
       Ok(())
    }
 
-   fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
+   fn passes(_tag: Hook, payload: &Heard) -> bool {
       let Some(content) = payload.content() else {
-         return Verdict::Keep;
+         return true;
       };
       let message = payload.message();
-      let id = message.as_ref().and_then(|message| message.id());
+      let id = message.as_ref().and_then(|message| message.id("id"));
       let author = message
          .as_ref()
-         .and_then(|message| message.author())
-         .and_then(|author| author.id());
+         .and_then(|message| message.at("author"))
+         .and_then(|author| author.id("id"));
       if let Some(drawn) = draw_message(id, author, &content, look()) {
-         let _ = set_content(payload, &drawn);
+         let _ = payload.put_text("content", &drawn);
       }
-      Verdict::Keep
+      true
    }
 
-   fn discord_request(_tag: Hook, request: Request, body: &Body) -> RequestVerdict {
-      let Some(json) = body.json() else {
-         return RequestVerdict::Keep;
+   fn asked(_tag: Hook, request: Request, body: &Tree) -> Verdict {
+      let Some(json) = body.at("") else {
+         return Verdict::Keep;
       };
-      let Some(content) = json.get("content").and_then(|content| content.text()) else {
-         return RequestVerdict::Keep;
+      let Some(content) = json.text("content") else {
+         return Verdict::Keep;
       };
       let source = STATE.with_borrow(|state| {
          let known = request.message.and_then(|id| state.own.get(&id));
          undraw(&content, known.map(Vec::as_slice))
       });
       match source {
-         Some(source) if json.set("content", &json_text(&source)) => RequestVerdict::Replace(json.to_text()),
-         _ => RequestVerdict::Keep,
+         Some(source) if json.change("content", &json_text(&source)) => {
+            Verdict::Swap(json.json(false))
+         },
+         _ => Verdict::Keep,
       }
    }
 
-   async fn discord_rewrite_response(
-      _tag: Hook,
-      _request: Request,
-      status: u16,
-      body: &Body,
-   ) -> Option<Response> {
+   async fn held(_tag: Hook, _request: Request, status: u16, body: &Tree) -> Option<(u16, String)> {
       if !(200..300).contains(&status) {
          return None;
       }
-      let list = Value::parse(&body.text()?)?;
-      if list.kind() != Kind::Array {
-         return None;
-      }
-      let look = look();
-      let items = list.items();
-      let mut changed = false;
-      for message in &items {
-         changed |= rewrite_message(message, look);
-      }
-      changed.then(|| {
-         Response {
-            status,
-            body: format!("[{}]", items.iter().map(Value::to_text).collect::<Vec<_>>().join(",")),
+      if body.sort() == Kind::List {
+         let look = look();
+         for message in body.items() {
+            rewrite_message(&message, look);
          }
-      })
+      }
+      None
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| state.look = Some(options.look));
-      toast("Saved. Tables in messages that load from now on use the new borders");
+      screen::toast("Saved. Tables in messages that load from now on use the new borders");
    }
 }

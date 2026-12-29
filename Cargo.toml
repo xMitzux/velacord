@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.22.0"
+version = "1.23.0"
 edition = "2024"
 license = "EUPL-1.2"
 
@@ -23,10 +23,8 @@ phoenix-runtime-desktop.path = "crates/runtime-desktop"
 phoenix-sigs.path = "crates/sigs"
 phoenix-themes.path = "crates/themes"
 phoenix-ui-desktop.path = "crates/ui-desktop"
-shadowhook.path = "crates/shadowhook"
 
 base64 = "0.23"
-cc = "1.2"
 crc32fast = "1"
 flub = "0.1"
 libc = "0.2"
@@ -59,15 +57,15 @@ default-features = false
 features = ["async", "component-model", "component-model-async", "cranelift", "pulley", "runtime", "std"]
 
 [profile.release]
-lto = "thin"
-codegen-units = 1
 panic = "unwind"
 strip = true
+lto = "thin"
+codegen-units = 1
 
 [profile.dev-fast]
-inherits = "release"
+incremental = true
+codegen-units = 256
 opt-level = 1
 lto = false
-codegen-units = 256
-incremental = true
 strip = "debuginfo"
+inherits = "release"

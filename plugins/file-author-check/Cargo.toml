@@ -1,12 +1,9 @@
+lib.crate-type = ["cdylib"]
+dependencies.velacord-sdk.workspace = true
+dependencies.miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+
 [package]
-name              = "file-author-check"
-version           = "1.0.1"
-edition.workspace = true
+name = "file-author-check"
+version = "1.0.1"
 publish.workspace = true
-
-[lib]
-crate-type = [ "cdylib" ]
-
-[dependencies]
-velacord-sdk = { workspace = true }
-miniz_oxide  = { version = "0.8", default-features = false, features = [ "with-alloc" ] }
+edition.workspace = true

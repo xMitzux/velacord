@@ -10,8 +10,8 @@ use super::ENFORCED;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Op,
       Reg,
       Step,
@@ -20,7 +20,7 @@ use crate::{
 
 const RAX: Reg = 0;
 
-fn behind_opening<'s>(ix: &Index<'_>, head: &'s [Step]) -> &'s [Step] {
+fn behind_opening<'s>(ix: &CodeMap<'_>, head: &'s [Step]) -> &'s [Step] {
    let body = ix.behind_frame(head);
    if body.len() == head.len() {
       body.get(1..).unwrap_or_default()
@@ -29,7 +29,7 @@ fn behind_opening<'s>(ix: &Index<'_>, head: &'s [Step]) -> &'s [Step] {
    }
 }
 
-pub(super) fn enforced<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+pub(super) fn enforced<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
    const OPENING: usize = 3;
    const LONGEST: usize = 11;
    let this = ix.isa.takes(0)?;
@@ -48,10 +48,10 @@ pub(super) fn enforced<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
 
 fn loads_client(step: &Step, this: Reg) -> bool {
    let load = step.op.loads_word();
-   load.is_some_and(|(reg, from)| (reg, from.base, from.offset) == (this, this, 0))
+   load.is_some_and(|(reg, from)| (reg, from.base, from.disp) == (this, this, 0))
 }
 
-fn reads_flag(ix: &Index<'_>, body: &[Step], this: Reg) -> bool {
+fn reads_flag(ix: &CodeMap<'_>, body: &[Step], this: Reg) -> bool {
    let is = |step: &Step, wanted: &dyn Fn(&Instruction) -> bool| {
       ix.x86(step).is_some_and(|insn| wanted(&insn))
    };
@@ -76,7 +76,7 @@ fn reads_flag(ix: &Index<'_>, body: &[Step], this: Reg) -> bool {
       },
       [load, add, answer @ ..]
          if loads_client(load, this)
-            && matches!(add.op, Op::Offset { reg, base, offset: 1.. } if [reg, base] == [this; 2]) =>
+            && matches!(add.op, Op::Offset { reg, base, disp: 1.. } if [reg, base] == [this; 2]) =>
       {
          answer
       },
@@ -86,10 +86,8 @@ fn reads_flag(ix: &Index<'_>, body: &[Step], this: Reg) -> bool {
       return false;
    };
    let negates = |insn: &Instruction| {
-      insn.mnemonic() == Mnemonic::Xor
-         && insn.op0_register() == Register::AL
-         && insn.op1_kind() == OpKind::Immediate8
-         && insn.immediate8() == 1
+      let flips = (insn.op1_kind() == OpKind::Immediate8).then(|| insn.immediate8());
+      (insn.mnemonic(), insn.op0_register(), flips) == (Mnemonic::Xor, Register::AL, Some(1))
    };
    call.op.callee().is_some()
       && matches!(flag.op, Op::Load {

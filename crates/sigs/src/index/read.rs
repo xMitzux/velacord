@@ -3,14 +3,17 @@ use std::collections::{
    HashSet,
 };
 
-use phoenix_hook::arm64::Insn;
+use phoenix_hook::{
+   arm64::Insn,
+   image::WORD,
+};
 
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Funcs,
-      Index,
+      FuncList,
       Isa,
       Native,
       Op,
@@ -19,7 +22,7 @@ use crate::{
       Value,
       flow::{
          self,
-         Regs,
+         HeldRegs,
          Val,
       },
    },
@@ -27,26 +30,26 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Place {
-   pub base:   Reg,
-   pub offset: isize,
-   pub size:   u8,
+   pub base: Reg,
+   pub disp: isize,
+   pub size: u8,
 }
 
 impl Place {
    #[must_use]
-   pub const fn word(base: Reg, offset: isize) -> Self {
+   pub const fn word(base: Reg, disp: isize) -> Self {
       Self {
          base,
-         offset,
+         disp,
          size: 8,
       }
    }
 
    #[must_use]
-   pub const fn byte(base: Reg, offset: isize) -> Self {
+   pub const fn byte(base: Reg, disp: isize) -> Self {
       Self {
          base,
-         offset,
+         disp,
          size: 1,
       }
    }
@@ -54,14 +57,14 @@ impl Place {
    #[must_use]
    pub const fn next(self) -> Self {
       Self {
-         offset: self.offset + self.size as isize,
+         disp: self.disp + self.size as isize,
          ..self
       }
    }
 
    #[must_use]
    pub fn field(self) -> Option<usize> {
-      usize::try_from(self.offset).ok()
+      usize::try_from(self.disp).ok()
    }
 }
 
@@ -124,9 +127,9 @@ impl Op {
          Self::Load {
             reg,
             base,
-            offset,
+            disp,
             size,
-         } => Some((reg, Place { base, offset, size })),
+         } => Some((reg, Place { base, disp, size })),
          _ => None,
       }
    }
@@ -137,9 +140,9 @@ impl Op {
          Self::Store {
             value,
             base,
-            offset,
+            disp,
             size,
-         } => Some((value, Place { base, offset, size })),
+         } => Some((value, Place { base, disp, size })),
          _ => None,
       }
    }
@@ -148,14 +151,14 @@ impl Op {
    pub const fn reads(self) -> Option<Place> {
       match self {
          Self::Load {
-            base, offset, size, ..
+            base, disp, size, ..
          }
          | Self::CmpMem {
-            base, offset, size, ..
+            base, disp, size, ..
          }
          | Self::TestMem {
-            base, offset, size, ..
-         } => Some(Place { base, offset, size }),
+            base, disp, size, ..
+         } => Some(Place { base, disp, size }),
          _ => None,
       }
    }
@@ -178,10 +181,10 @@ impl Op {
       match self {
          Self::CmpMem {
             base,
-            offset,
+            disp,
             size,
             value,
-         } => Some((Place { base, offset, size }, value)),
+         } => Some((Place { base, disp, size }, value)),
          _ => None,
       }
    }
@@ -191,10 +194,10 @@ impl Op {
          Self::LoadPair {
             regs: [first, second],
             base,
-            offset,
+            disp,
             size,
          } => {
-            let place = Place { base, offset, size };
+            let place = Place { base, disp, size };
             [Some((first, place)), Some((second, place.next()))]
          },
          _ => [self.load(), None],
@@ -207,10 +210,10 @@ impl Op {
          Self::StorePair {
             values: [first, second],
             base,
-            offset,
+            disp,
             size,
          } => {
-            let place = Place { base, offset, size };
+            let place = Place { base, disp, size };
             [
                Some((Value::Reg(first), place)),
                Some((Value::Reg(second), place.next())),
@@ -226,14 +229,14 @@ impl Op {
       match self {
          Self::Offset { base, .. }
          | Self::Load { base, .. }
-         | Self::LoadIndexed { base, .. }
+         | Self::LoadAt { base, .. }
          | Self::Store { base, .. }
          | Self::LoadPair { base, .. }
          | Self::StorePair { base, .. }
          | Self::VecLoad { base, .. }
          | Self::VecStore { base, .. }
-         | Self::VecLoadPair { base, .. }
-         | Self::VecStorePair { base, .. }
+         | Self::LoadWidePair { base, .. }
+         | Self::StoreWidePair { base, .. }
          | Self::CmpMem { base, .. }
          | Self::TestMem { base, .. }
          | Self::Atomic { base, .. } => Some(base),
@@ -246,30 +249,30 @@ impl Op {
          Self::VecLoad {
             reg,
             base,
-            offset,
+            disp,
             size,
          }
          | Self::VecStore {
             value: reg,
             base,
-            offset,
+            disp,
             size,
-         } => ([Some(reg), None], Place { base, offset, size }),
-         Self::VecLoadPair {
+         } => ([Some(reg), None], Place { base, disp, size }),
+         Self::LoadWidePair {
             regs,
             base,
-            offset,
+            disp,
             size,
          }
-         | Self::VecStorePair {
+         | Self::StoreWidePair {
             values: regs,
             base,
-            offset,
+            disp,
             size,
-         } => (regs.map(Some), Place { base, offset, size }),
+         } => (regs.map(Some), Place { base, disp, size }),
          _ => ([None; 2], Place::byte(0, 0)),
       };
-      let writes = matches!(self, Self::VecStore { .. } | Self::VecStorePair { .. });
+      let writes = matches!(self, Self::VecStore { .. } | Self::StoreWidePair { .. });
       let places = [place, place.next()].into_iter();
       let lanes = regs.into_iter().zip(places);
       lanes.filter_map(move |(reg, place)| {
@@ -291,7 +294,7 @@ impl Op {
 
    #[must_use]
    pub const fn is_branch(self) -> bool {
-      matches!(self, Self::Branch(_))
+      matches!(self, Self::Fork(_))
    }
 }
 
@@ -323,6 +326,8 @@ impl Step {
    }
 }
 
+const PUSHED: isize = WORD.cast_signed();
+
 impl Isa {
    pub fn takes(self, index: usize) -> Found<Reg> {
       self
@@ -337,22 +342,15 @@ impl Isa {
    }
 
    #[must_use]
-   pub const fn word(self) -> isize {
-      if matches!(self, Self::Thumb2) { 4 } else { 8 }
-   }
-
-   #[must_use]
    pub const fn pushed_by_call(self) -> isize {
       match self {
-         #[cfg(desktop_locators)]
          Self::X86_64 { .. } => 8,
-         Self::Aarch64 | Self::Thumb2 => 0,
+         Self::Aarch64 => 0,
       }
    }
 
    const fn homes(self) -> isize {
       match self {
-         #[cfg(desktop_locators)]
          Self::X86_64 { win64: true } => 4,
          _ => 0,
       }
@@ -374,14 +372,14 @@ impl Isa {
    pub fn spill_slot(self, index: usize) -> Option<isize> {
       let spilled = index.checked_sub(self.arg_regs())?;
       let spilled = isize::try_from(spilled).ok()?;
-      Some((self.homes() + spilled) * self.word())
+      Some((self.homes() + spilled) * PUSHED)
    }
 
    #[must_use]
    pub fn spilled_at(self, slot: isize) -> Option<usize> {
-      let above = slot - self.homes() * self.word();
-      let spilled = usize::try_from(above / self.word()).ok()?;
-      (above >= 0 && above % self.word() == 0).then(|| self.arg_regs() + spilled)
+      let above = slot - self.homes() * PUSHED;
+      let spilled = usize::try_from(above / PUSHED).ok()?;
+      (above >= 0 && above % PUSHED == 0).then(|| self.arg_regs() + spilled)
    }
 
    pub fn returns_through(self) -> Found<Reg> {
@@ -486,12 +484,12 @@ pub fn compared<'s>(next: impl IntoIterator<Item = &'s Step>, reg: Reg) -> Optio
 pub struct Body {
    isa:       Isa,
    pub steps: Vec<Step>,
-   pub regs:  Vec<Regs>,
+   pub regs:  Vec<HeldRegs>,
 }
 
 impl Body {
    #[must_use]
-   pub fn new(ix: &Index<'_>, steps: Vec<Step>) -> Self {
+   pub fn new(ix: &CodeMap<'_>, steps: Vec<Step>) -> Self {
       let mut regs = Vec::with_capacity(steps.len());
       flow::walk(ix.isa, &steps, |_, _, before| regs.push(*before));
       Self {
@@ -502,13 +500,13 @@ impl Body {
    }
 
    #[must_use]
-   pub fn given(ix: &Index<'_>, mut steps: Vec<Step>, given: &[(Reg, isize)]) -> Self {
+   pub fn given(ix: &CodeMap<'_>, mut steps: Vec<Step>, given: &[(Reg, isize)]) -> Self {
       for step in &mut steps {
          if let Some(reg) = ix.incremented(step) {
             step.op = Op::Offset {
                reg,
                base: reg,
-               offset: 1,
+               disp: 1,
             };
          }
       }
@@ -586,7 +584,7 @@ impl Body {
       const WORD: u8 = 8;
       const HOPS: usize = 4;
       for _ in 0..HOPS {
-         let Val::Spilled { slot, bias } = value else {
+         let Val::Parked { slot, shift_by } = value else {
             return value;
          };
          let lines = self.lines().take(before).rev();
@@ -596,19 +594,18 @@ impl Body {
                let Val::Stack(base) = line.reg(place.base) else {
                   return None;
                };
-               Some((base + place.offset, line.at, line.value(value)))
+               Some((base + place.disp, line.at, line.value(value)))
             })
          });
          let Some((_, at, held)) = stores.find(|&(to, ..)| to == slot) else {
             return Val::Unknown;
          };
-         (before, value) = (at, held.offset(bias));
+         (before, value) = (at, held.offset(shift_by));
       }
       Val::Unknown
    }
 
-   #[cfg(desktop_locators)]
-   pub fn copies(&self, ix: &Index<'_>) -> impl Iterator<Item = BlockCopy> {
+   pub fn copies(&self, ix: &CodeMap<'_>) -> impl Iterator<Item = BlockCopy> {
       self.lines().filter_map(|line| line.copies(ix))
    }
 
@@ -622,7 +619,7 @@ impl Body {
       let before = before.take_while(|line| !flow::calls(line.step));
       let mut stored = before.flat_map(|line| {
          let words = line.op().stores();
-         words.map(move |(value, place)| (line.value(value), (place.base, place.offset)))
+         words.map(move |(value, place)| (line.value(value), (place.base, place.disp)))
       });
       let passed = stored.find(|&(_, place)| place == spill);
       passed.map_or(Val::Unknown, |(value, _)| value)
@@ -635,7 +632,7 @@ impl Body {
       let lines = self.lines().map(|line| {
          let held = |value: Val| {
             match value {
-               Val::Spilled { slot, bias } => spills.get(&slot).map(|at| at + bias),
+               Val::Parked { slot, shift_by } => spills.get(&slot).map(|at| at + shift_by),
                _ => value.given(),
             }
          };
@@ -678,10 +675,9 @@ pub struct Line<'b> {
    isa:      Isa,
    pub at:   usize,
    pub step: &'b Step,
-   pub regs: &'b Regs,
+   pub regs: &'b HeldRegs,
 }
 
-#[cfg(desktop_locators)]
 #[derive(Clone, Copy, Debug)]
 pub struct BlockCopy {
    pub at:   usize,
@@ -691,9 +687,8 @@ pub struct BlockCopy {
 }
 
 impl Line<'_> {
-   #[cfg(desktop_locators)]
    #[must_use]
-   pub fn copies(&self, ix: &Index<'_>) -> Option<BlockCopy> {
+   pub fn copies(&self, ix: &CodeMap<'_>) -> Option<BlockCopy> {
       use phoenix_hook::image::Format;
       const RDI_RSI_RCX: [Reg; 3] = [7, 6, 1];
       let step = self.step;
@@ -780,18 +775,18 @@ impl Line<'_> {
 
    #[must_use]
    pub fn on_stack(&self, place: Place) -> Option<isize> {
-      self.reg(place.base).stack().map(|at| at + place.offset)
+      self.reg(place.base).stack().map(|at| at + place.disp)
    }
 
    #[must_use]
    pub fn in_given(&self, place: Place) -> Option<isize> {
-      self.reg(place.base).given().map(|at| at + place.offset)
+      self.reg(place.base).given().map(|at| at + place.disp)
    }
 }
 
 impl<'ix> Func<'ix> {
    #[must_use]
-   pub const fn index(&self) -> &'ix Index<'ix> {
+   pub const fn index(&self) -> &'ix CodeMap<'ix> {
       self.ix
    }
 
@@ -813,7 +808,6 @@ impl<'ix> Func<'ix> {
       Some(steps)
    }
 
-   #[cfg(desktop_locators)]
    #[must_use]
    pub fn insns(&self) -> Vec<iced_x86::Instruction> {
       let code = self.ix.image.read(self.start, self.size());
@@ -830,7 +824,6 @@ impl<'ix> Func<'ix> {
    }
 }
 
-#[cfg(desktop_locators)]
 #[derive(Clone, Copy, Debug)]
 pub struct Touch {
    pub place:  Place,
@@ -844,10 +837,10 @@ pub struct Vtable {
    pub align: usize,
 }
 
-impl Index<'_> {
+impl CodeMap<'_> {
    #[must_use]
    pub fn vtable(&self, at: usize) -> Option<Vtable> {
-      let word = |offset: usize| self.image.read_usize(at.checked_add(offset)?);
+      let word = |disp: usize| self.image.read_usize(at.checked_add(disp)?);
       let [drop, size, align] = [0, 8, 16].map(word);
       let table = Vtable {
          drop:  drop?,
@@ -910,7 +903,7 @@ impl Index<'_> {
       const PUSH_RBP: [u8; 1] = [0x55];
       match head {
          [push, frame, rest @ ..]
-            if !matches!(self.isa, Isa::Aarch64 | Isa::Thumb2)
+            if self.isa != Isa::Aarch64
                && frame.op == FRAME
                && self.bytes(push.at) == Some(PUSH_RBP) =>
          {
@@ -945,11 +938,10 @@ impl Index<'_> {
    }
 
    #[must_use]
-   pub fn text_users(&self, text: &[u8]) -> Funcs<'_> {
+   pub fn text_users(&self, text: &[u8]) -> FuncList<'_> {
       self.funcs(self.text_uses(text))
    }
 
-   #[cfg(desktop_locators)]
    #[must_use]
    pub fn x86(&self, step: &Step) -> Option<iced_x86::Instruction> {
       let code = self.image.read(step.at, usize::from(step.len))?;
@@ -958,7 +950,6 @@ impl Index<'_> {
       Some(decoder.decode())
    }
 
-   #[cfg(desktop_locators)]
    #[must_use]
    pub fn touches(&self, step: &Step) -> Vec<Touch> {
       use iced_x86::{
@@ -980,11 +971,11 @@ impl Index<'_> {
       let used = factory.info(&insn).used_memory().iter();
       let plain = used.filter(|used| used.index() == Register::None && used.base().is_gpr64());
       let touched = plain.filter_map(|used| {
-         let offset = used.displacement().cast_signed();
+         let disp = used.displacement().cast_signed();
          let place = Place {
-            base:   Reg::try_from(used.base().number()).ok()?,
-            offset: isize::try_from(offset).ok()?,
-            size:   u8::try_from(used.memory_size().size()).ok()?,
+            base: Reg::try_from(used.base().number()).ok()?,
+            disp: isize::try_from(disp).ok()?,
+            size: u8::try_from(used.memory_size().size()).ok()?,
          };
          let writes = matches!(
             used.access(),
@@ -995,7 +986,6 @@ impl Index<'_> {
       touched.collect()
    }
 
-   #[cfg(desktop_locators)]
    #[must_use]
    pub fn lanes(&self, step: &Step) -> Vec<Lane> {
       use iced_x86::{
@@ -1023,9 +1013,9 @@ impl Index<'_> {
          Some(Lane {
             reg: Reg::try_from(vector.number()).ok()?,
             place: Place {
-               base:   Reg::try_from(base.number()).ok()?,
-               offset: isize::try_from(insn.memory_displacement64().cast_signed()).ok()?,
-               size:   16,
+               base: Reg::try_from(base.number()).ok()?,
+               disp: isize::try_from(insn.memory_displacement64().cast_signed()).ok()?,
+               size: 16,
             },
             writes,
          })
@@ -1033,7 +1023,6 @@ impl Index<'_> {
       moved.into_iter().collect()
    }
 
-   #[cfg(desktop_locators)]
    #[must_use]
    pub fn sets_vector(&self, step: &Step) -> Option<Reg> {
       if !matches!(step.native, Native::X86(_)) {
@@ -1047,14 +1036,12 @@ impl Index<'_> {
       }
    }
 
-   #[cfg(desktop_locators)]
    #[must_use]
    pub fn repeats_movsb(&self, step: &Step) -> bool {
       matches!(step.native, Native::X86(iced_x86::Mnemonic::Movsb))
          && self.x86(step).is_some_and(|insn| insn.has_rep_prefix())
    }
 
-   #[cfg(desktop_locators)]
    #[must_use]
    pub fn changed(&self, step: &Step) -> Option<Place> {
       use iced_x86::{
@@ -1070,13 +1057,12 @@ impl Index<'_> {
          return None;
       }
       Some(Place {
-         base:   Reg::try_from(base.number()).ok()?,
-         offset: isize::try_from(insn.memory_displacement64().cast_signed()).ok()?,
-         size:   u8::try_from(insn.memory_size().size()).ok()?,
+         base: Reg::try_from(base.number()).ok()?,
+         disp: isize::try_from(insn.memory_displacement64().cast_signed()).ok()?,
+         size: u8::try_from(insn.memory_size().size()).ok()?,
       })
    }
 
-   #[cfg(desktop_locators)]
    #[must_use]
    pub fn cleared(&self, step: &Step) -> Option<Place> {
       if !matches!(step.native, Native::X86(iced_x86::Mnemonic::And)) {
@@ -1087,14 +1073,12 @@ impl Index<'_> {
       (insn.op1_kind() != iced_x86::OpKind::Register && insn.immediate(1) == 0).then_some(place)
    }
 
-   #[cfg(desktop_locators)]
    #[must_use]
    pub fn stored(&self, step: &Step) -> Option<(Value, Place)> {
       let cleared = || Some((Value::Imm(0), self.cleared(step)?));
       step.op.store().or_else(cleared)
    }
 
-   #[cfg(desktop_locators)]
    fn incremented(&self, step: &Step) -> Option<Reg> {
       if !matches!(step.native, Native::X86(iced_x86::Mnemonic::Inc)) {
          return None;
@@ -1105,10 +1089,5 @@ impl Index<'_> {
       } else {
          None
       }
-   }
-
-   #[cfg(not(desktop_locators))]
-   const fn incremented(&self, _: &Step) -> Option<Reg> {
-      None
    }
 }

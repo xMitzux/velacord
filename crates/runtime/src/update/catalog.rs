@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
    Error,
-   PluginPlatform,
+   PluginSystems,
    fetch,
    installer::Installed,
    repos::{
@@ -28,16 +28,16 @@ use crate::{
 
 const PAUSES: [u64; 3] = [2, 5, 15];
 
-static CATALOG: Mutex<Catalog> = Mutex::new(Catalog::Unfetched);
+static CATALOG: Mutex<Catalog> = Mutex::new(Catalog::Unasked);
 
 #[derive(Clone, Deserialize, Serialize)]
-pub struct Listed {
+pub struct CatalogPlugin {
    pub name:        String,
    pub description: String,
    #[serde(default)]
    pub warning:     Option<String>,
-   #[serde(default, skip_serializing_if = "PluginPlatform::unrestricted")]
-   pub platform:    PluginPlatform,
+   #[serde(default, skip_serializing_if = "PluginSystems::unrestricted")]
+   pub platform:    PluginSystems,
    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
    pub repo:        Option<String>,
    #[serde(skip)]
@@ -46,9 +46,9 @@ pub struct Listed {
 
 #[derive(Clone)]
 pub enum Catalog {
-   Unfetched,
+   Unasked,
    Loading,
-   Loaded(Vec<Listed>),
+   Loaded(Vec<CatalogPlugin>),
    Failed(String),
 }
 
@@ -58,7 +58,7 @@ pub fn catalog() -> Catalog {
 }
 
 pub(super) fn forget() {
-   *held(&CATALOG) = Catalog::Unfetched;
+   *held(&CATALOG) = Catalog::Unasked;
 }
 
 pub fn refresh_catalog() {
@@ -85,7 +85,7 @@ pub fn fetch_catalog() {
    });
 }
 
-fn load() -> Result<Vec<Listed>, String> {
+fn load() -> Result<Vec<CatalogPlugin>, String> {
    let list = fetch::get(&format!("{}plugins/index.json", channel().assets()));
    let list = list.map_err(|error| error.to_string())?;
    serde_json::from_slice(&list).map_err(|error| error.to_string())
@@ -127,7 +127,7 @@ pub fn install_listed(name: &str) -> Result<Installed, Error> {
    crate::add_verified(name.to_owned(), code, None)
 }
 
-pub fn install_item(item: &Listed) -> Result<Installed, Error> {
+pub fn install_item(item: &CatalogPlugin) -> Result<Installed, Error> {
    if let Some((repo, download)) = item.repo.as_ref().zip(item.download.as_ref()) {
       return repos::install(repo, &item.name, download);
    }

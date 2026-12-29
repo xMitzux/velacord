@@ -9,7 +9,7 @@ use super::{
    BOARD,
    Held,
    Notice,
-   NoticeAction,
+   NoticeButton,
    STARTED,
    dismiss,
    press,
@@ -20,9 +20,9 @@ use crate::{
    gpui::{
       self,
       BtnSize,
-      BtnVariant,
+      ButtonKind,
+      ClosureTable,
       RawDiv,
-      RcFnVtbl,
       Style,
       argb_to_hsla,
       gpui_px,
@@ -70,11 +70,11 @@ fn can_shrink(style: &Style) {
 }
 
 fn background() -> [f32; 4] {
-   color_to_hsla(velacord_palette().bg_code, Some(0.98))
+   color_to_hsla(velacord_palette().code_back, Some(0.98))
 }
 
 fn quiet() -> u32 {
-   color_to_argb(velacord_palette().text_muted)
+   color_to_argb(velacord_palette().quiet_text)
 }
 
 fn text(text: &str, color: u32, size: f32, weight: Option<f32>) -> Option<RawDiv> {
@@ -169,15 +169,15 @@ impl Pressed {
    }
 }
 
-fn buttons(slot: usize, id: u64, actions: &[NoticeAction]) -> Option<RawDiv> {
-   static PRESS: RcFnVtbl = RcFnVtbl::for_u64(on_button as *const c_void);
+fn buttons(slot: usize, id: u64, actions: &[NoticeButton]) -> Option<RawDiv> {
+   static PRESS: ClosureTable = ClosureTable::for_u64(on_button as *const c_void);
 
    let actions = actions.iter().take(Pressed::MOST).enumerate();
-   let buttons = actions.filter_map(|(action, NoticeAction { label, primary, .. })| {
+   let buttons = actions.filter_map(|(action, NoticeButton { label, primary, .. })| {
       let look = if *primary {
-         BtnVariant::Primary
+         ButtonKind::Primary
       } else {
-         BtnVariant::Secondary
+         ButtonKind::Secondary
       };
       gpui::build_raw_button(
          &format!("velacord-notice-{slot}-action-{action}"),
@@ -237,7 +237,7 @@ fn words(notice: &Notice) -> Option<RawDiv> {
 
 fn bar(left: f32, color: [f32; 4]) -> Option<RawDiv> {
    let bar = styled(gpui::raw_div()?, |style| {
-      style.length(style.at.size[WIDE], gpui::fraction(left));
+      style.length(style.at.size[WIDE], gpui::share_done(left));
       style.length(style.at.size[TALL], gpui_px(3.0));
       style.lengths(&style.at.border.corners, gpui_px(2.0));
       style.solid_background(color);
@@ -358,7 +358,7 @@ mod tests {
             id:     1,
             notice: Notice {
                actions: (0..actions)
-                  .map(|_| NoticeAction::new("Yes", true, || {}))
+                  .map(|_| NoticeButton::new("Yes", true, || {}))
                   .collect(),
                ..Notice::plain("velacord", "title", None)
             }

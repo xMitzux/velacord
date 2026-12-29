@@ -1,38 +1,34 @@
 mod access;
-mod kit;
 mod rest;
 mod shared;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   entities::Message,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Tree,
+   Trouble,
+   app,
+   build,
+   menus::{
+      self,
       Choice,
+      Entry,
+      Menu,
+      On,
+      Row,
+   },
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      MenuAction,
-      MenuTarget,
-      Mounted,
+   },
+   view::{
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      UiError,
-      add_menu_action,
-      add_message_action,
-      open_dialog,
-      toast,
+      Touch,
    },
 };
 
@@ -75,35 +71,35 @@ const POSTABLE: [u64; 4] = [0, 5, 15, 16];
 const NAMES_SHOWN: usize = 10;
 
 struct Shown {
-   _mounted: Mounted,
+   _mounted: screen::Shown,
    _root:    Node,
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
    static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
 }
 
 struct Audience {
-   title:         String,
-   server:        String,
-   verdict:       String,
-   everyone:      bool,
-   postable:      bool,
-   readers:       Vec<(Role, bool)>,
-   shut_out:      Vec<Role>,
-   total_roles:   usize,
-   allowed:       (Vec<String>, usize),
-   blocked:       (Vec<String>, usize),
-   loaded:        usize,
-   loaded_read:   usize,
+   title:       String,
+   server:      String,
+   verdict:     String,
+   everyone:    bool,
+   postable:    bool,
+   readers:     Vec<(Role, bool)>,
+   shut_out:    Vec<Role>,
+   total_roles: usize,
+   allowed:     (Vec<String>, usize),
+   blocked:     (Vec<String>, usize),
+   loaded:      usize,
+   loaded_read: usize,
 }
 
-async fn channel_with_rules(id: u64) -> Result<(Value, Option<String>), String> {
+async fn channel_with_rules(id: u64) -> Result<(Tree, Option<String>), String> {
    let channel = fetch(&format!("/channels/{id}"), "this channel").await?;
    if number(&channel, "type").is_some_and(|kind| THREADS.contains(&kind)) {
       let thread = word(&channel, "name");
-      if let Some(parent) = snowflake(channel.get("parent_id")) {
+      if let Some(parent) = snowflake(channel.at("parent_id")) {
          let parent = fetch(&format!("/channels/{parent}"), "this thread's channel").await?;
          return Ok((parent, thread));
       }
@@ -114,7 +110,11 @@ async fn channel_with_rules(id: u64) -> Result<(Value, Option<String>), String> 
 async fn names_of(people: &[u64]) -> (Vec<String>, usize) {
    let mut names = Vec::new();
    for &person in people.iter().take(NAMES_SHOWN) {
-      names.push(user_name(person).await.unwrap_or_else(|| format!("User {person}")));
+      names.push(
+         user_name(person)
+            .await
+            .unwrap_or_else(|| format!("User {person}")),
+      );
    }
    if people.len() > NAMES_SHOWN {
       names.push(more_line(people.len() - NAMES_SHOWN));
@@ -131,9 +131,13 @@ async fn loaded_readers(guild: u64, server: &Server, overwrites: &[Overwrite]) -
    let readers = found
       .iter()
       .filter(|row| {
-         let user = cell_text(row.first())
-            .and_then(|key| key.split_once(':').and_then(|(_, user)| user.parse::<u64>().ok()));
-         let roles = cell_text(row.get(1)).map(|text| id_list(&text)).unwrap_or_default();
+         let user = cell_text(row.first()).and_then(|key| {
+            key.split_once(':')
+               .and_then(|(_, user)| user.parse::<u64>().ok())
+         });
+         let roles = cell_text(row.get(1))
+            .map(|text| id_list(&text))
+            .unwrap_or_default();
          server.allowed(user, &roles, overwrites) & VIEW_CHANNEL != 0
       })
       .count();
@@ -142,13 +146,13 @@ async fn loaded_readers(guild: u64, server: &Server, overwrites: &[Overwrite]) -
 
 async fn audience(id: u64) -> Result<Audience, String> {
    let (channel, thread) = channel_with_rules(id).await?;
-   let Some(guild) = snowflake(channel.get("guild_id")) else {
+   let Some(guild) = snowflake(channel.at("guild_id")) else {
       return Err("This chat isn't in a server, so only its members can see it".to_owned());
    };
    let info = fetch(&format!("/guilds/{guild}"), "this server's roles").await?;
    let mut roles = roles_of(&info);
    roles.sort_by_key(|role| (std::cmp::Reverse(role.position), role.id));
-   let server = Server::new(guild, snowflake(info.get("owner_id")), &roles);
+   let server = Server::new(guild, snowflake(info.at("owner_id")), &roles);
    let overwrites = overwrites_of(&channel);
    let postable = number(&channel, "type").is_some_and(|kind| POSTABLE.contains(&kind));
    let everyone = server.allowed(None, &[], &overwrites) & VIEW_CHANNEL != 0;
@@ -182,7 +186,10 @@ async fn audience(id: u64) -> Result<Audience, String> {
    } else if readers.is_empty() {
       "Only admins, the owner and people added by name can read this channel".to_owned()
    } else {
-      format!("Only {} can read this channel", plural(readers.len(), "role", "roles"))
+      format!(
+         "Only {} can read this channel",
+         plural(readers.len(), "role", "roles")
+      )
    };
    let server = match word(&info, "name") {
       Some(name) => name,
@@ -205,43 +212,50 @@ async fn audience(id: u64) -> Result<Audience, String> {
 }
 
 fn role_line(role: &Role, can_post: Option<bool>) -> Option<Node> {
-   let line = kit::row(0, Space::Xs)?;
+   let line = build::row(0, Gap::Tiny)?;
    if role.color == 0 {
-      kit::add(&line, kit::text(&role.name, TextStyle::Label));
+      build::add(&line, build::text(&role.name, Lettering::Label));
    } else {
-      kit::add(&line, kit::tinted(&role.name, TextStyle::Label, role.color));
+      build::add(
+         &line,
+         build::colored(&role.name, Lettering::Label, role.color),
+      );
    }
    if role.permissions & ADMINISTRATOR != 0 {
-      kit::add(&line, kit::badge("Admin", YELLOW));
+      build::add(&line, build::badge("Admin", YELLOW));
    }
    if role.managed {
-      kit::add(&line, kit::badge("Bot or integration", GREY));
+      build::add(&line, build::badge("Bot or integration", GREY));
    }
    if can_post == Some(false) {
-      kit::add(&line, kit::badge("Read only", GREY));
+      build::add(&line, build::badge("Read only", GREY));
    }
    Some(line)
 }
 
 fn people_line(label: &str, (names, total): &(Vec<String>, usize), color: u32) -> Option<Node> {
-   kit::tinted(
-      &format!("{label}: {}: {}", plural(*total, "person", "people"), names.join(", ")),
-      TextStyle::Body,
+   build::colored(
+      &format!(
+         "{label}: {}: {}",
+         plural(*total, "person", "people"),
+         names.join(", ")
+      ),
+      Lettering::Normal,
       color,
    )
 }
 
 fn show(found: &Audience) -> Option<Shown> {
-   let root = kit::column(DIALOG_ROOT, Space::Md)?;
-   let grid = kit::row(0, Space::Sm)?;
+   let root = build::column(DIALOG_ROOT, Gap::Medium)?;
+   let grid = build::row(0, Gap::Small)?;
    let reading = if found.everyone {
       found.total_roles - found.shut_out.len()
    } else {
       found.readers.len()
    };
-   kit::add(
+   build::add(
       &grid,
-      kit::stat(
+      build::stat(
          "Roles that can read",
          &format!("{reading} of {}", found.total_roles),
          None,
@@ -250,59 +264,83 @@ fn show(found: &Audience) -> Option<Shown> {
    );
    if found.postable {
       let posting = found.readers.iter().filter(|(_, post)| *post).count();
-      kit::add(&grid, kit::stat("Roles that can post", &posting.to_string(), None, None));
+      build::add(
+         &grid,
+         build::stat("Roles that can post", &posting.to_string(), None, None),
+      );
    }
-   kit::add(
+   build::add(
       &grid,
-      kit::stat(
+      build::stat(
          "Loaded members who can read",
          &format!("{} of {}", found.loaded_read, found.loaded),
          Some("Only members Discord has loaded on this device"),
          None,
       ),
    );
-   root.insert(&grid, None);
+   root.put(&grid, None);
    let accent = if found.everyone { GREEN } else { YELLOW };
-   kit::add(&root, kit::tinted(&found.verdict, TextStyle::Heading, accent));
+   build::add(
+      &root,
+      build::colored(&found.verdict, Lettering::Title, accent),
+   );
    if found.allowed.1 > 0 {
-      kit::add(&root, people_line("Also allowed by name", &found.allowed, GREEN));
+      build::add(
+         &root,
+         people_line("Also allowed by name", &found.allowed, GREEN),
+      );
    }
    if found.blocked.1 > 0 {
-      kit::add(&root, people_line("Blocked by name", &found.blocked, RED));
+      build::add(&root, people_line("Blocked by name", &found.blocked, RED));
    }
-   let holder = kit::scroll()?;
-   let list = kit::column(0, Space::Xs)?;
+   let holder = build::scroll()?;
+   let list = build::column(0, Gap::Tiny)?;
    if found.everyone {
       if found.shut_out.is_empty() {
-         kit::add(&list, kit::text("No role is shut out.", TextStyle::Muted));
+         build::add(&list, build::text("No role is shut out.", Lettering::Quiet));
       } else {
-         kit::add(&list, kit::text("Roles that can't read it", TextStyle::Heading));
+         build::add(
+            &list,
+            build::text("Roles that can't read it", Lettering::Title),
+         );
          for role in found.shut_out.iter().take(LIST_CAP) {
-            kit::add(&list, role_line(role, None));
+            build::add(&list, role_line(role, None));
          }
          if found.shut_out.len() > LIST_CAP {
-            kit::add(&list, kit::text(&more_line(found.shut_out.len() - LIST_CAP), TextStyle::Muted));
+            build::add(
+               &list,
+               build::text(
+                  &more_line(found.shut_out.len() - LIST_CAP),
+                  Lettering::Quiet,
+               ),
+            );
          }
       }
    } else {
-      kit::add(&list, kit::text("Roles that can read it", TextStyle::Heading));
+      build::add(
+         &list,
+         build::text("Roles that can read it", Lettering::Title),
+      );
       for (role, post) in found.readers.iter().take(LIST_CAP) {
-         kit::add(&list, role_line(role, found.postable.then_some(*post)));
+         build::add(&list, role_line(role, found.postable.then_some(*post)));
       }
       if found.readers.len() > LIST_CAP {
-         kit::add(&list, kit::text(&more_line(found.readers.len() - LIST_CAP), TextStyle::Muted));
+         build::add(
+            &list,
+            build::text(&more_line(found.readers.len() - LIST_CAP), Lettering::Quiet),
+         );
       }
    }
-   kit::add(
+   build::add(
       &list,
-      kit::text(
+      build::text(
          "The server owner and admins can always read every channel.",
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
-   holder.insert(&list, None);
-   root.insert(&holder, None);
-   let mounted = open_dialog(
+   holder.put(&list, None);
+   root.put(&holder, None);
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    "Who can see this".to_owned(),
          subtitle: Some(if found.server.is_empty() {
@@ -315,7 +353,7 @@ fn show(found: &Audience) -> Option<Shown> {
       &root,
       None,
    )
-   .inspect_err(|err| write(Level::Warn, &format!("channel-audience: dialog: {}", err.name())))
+   .inspect_err(|err| app::warn(&format!("channel-audience: dialog: {}", err.name())))
    .ok()?;
    Some(Shown {
       _mounted: mounted,
@@ -324,44 +362,43 @@ fn show(found: &Audience) -> Option<Shown> {
 }
 
 async fn check(id: u64) {
-   toast("Checking who can see this");
+   screen::toast("Checking who can see this");
    match audience(id).await {
       Ok(found) => {
          SHOWN.set(None);
          match show(&found) {
             Some(shown) => SHOWN.set(Some(shown)),
-            None => toast("Couldn't show who can see this channel"),
+            None => screen::toast("Couldn't show who can see this channel"),
          }
       },
-      Err(reason) => toast(&reason),
+      Err(reason) => screen::toast(&reason),
    }
 }
 
 struct ChannelAudience;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read],
    description: "Adds a Who can see this row to channels that shows which roles and people can read it before you post",
    version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for ChannelAudience {
-   async fn init() -> Result<(), String> {
-      let entry = MenuAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let entry = Row {
+         face:       Choice {
             label:  "Who can see this".to_owned(),
-            icon:   Some(Icon::Mana("Eye".to_owned())),
+            icon:   Some(Icon::Named("Eye".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: false,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: false,
+         children:   Vec::new(),
       };
-      let placed = match add_menu_action(MENU, MenuTarget::Channel, &entry) {
-         Err(UiError::NotOnThisPlatform) => {
-            add_message_action(MENU, &MenuAction {
-               conditional: true,
+      let placed = match menus::add(MENU, On::Channel, &entry) {
+         Err(Trouble::OtherSystem) => {
+            menus::add(MENU, Menu::Message, &Row {
+               asks_first: true,
                ..entry
             })
          },
@@ -370,29 +407,32 @@ impl Plugin for ChannelAudience {
       match placed {
          Ok(action) => ACTION.set(Some(action)),
          Err(err) => {
-            write(Level::Info, &format!("channel-audience: no channel menu row: {}", err.name()));
+            app::note(&format!(
+               "channel-audience: no channel menu row: {}",
+               err.name()
+            ));
          },
       }
       Ok(())
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       message.guild().is_some()
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       match message.channel().filter(|_| message.guild().is_some()) {
          Some(channel) => check(channel).await,
-         None => toast("This message is not in a server channel"),
+         None => screen::toast("This message is not in a server channel"),
       }
    }
 
-   async fn menu_action(_tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: u32, _child: Option<u32>, _target: On, id: u64) {
       check(id).await;
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
-      if tag == DIALOG_ROOT && matches!(event, Event::Dismissed) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
+      if tag == DIALOG_ROOT && matches!(event, Touch::Closed) {
          SHOWN.set(None);
       }
    }

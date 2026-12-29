@@ -1,7 +1,7 @@
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       flow::Val,
    },
    locate::{
@@ -23,7 +23,7 @@ pub struct Checkbox {
    pub changed: usize,
 }
 
-pub fn checkbox(ix: &Index<'_>) -> Found<Option<Checkbox>> {
+pub fn checkbox(ix: &CodeMap<'_>) -> Found<Option<Checkbox>> {
    const ANCHORS: [&str; 3] = [
       "leave-group-dm-silently",
       "suppressed-dont-show-again",
@@ -44,7 +44,7 @@ pub fn checkbox(ix: &Index<'_>) -> Found<Option<Checkbox>> {
    }
 }
 
-fn made_on(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<Checkbox>> {
+fn made_on(ix: &CodeMap<'_>, anchor: &[u8]) -> Found<Option<Checkbox>> {
    let Some(page) = Page::anchored(ix, anchor)? else {
       return Ok(None);
    };
@@ -86,7 +86,7 @@ fn made_on(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<Checkbox>> {
    }))
 }
 
-fn names_checkbox(ix: &Index<'_>, func: usize) -> bool {
+fn names_checkbox(ix: &CodeMap<'_>, func: usize) -> bool {
    const NAMES: [&[u8]; 2] = [b"leyline::hosted::Checkbox", b"mana_html::hosted::Checkbox"];
    let Ok(func) = ix.func(func) else {
       return false;

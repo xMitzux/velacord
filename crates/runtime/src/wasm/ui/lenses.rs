@@ -1,7 +1,12 @@
 use std::sync::Mutex;
 
-use super::ui::ZoomLens;
-use crate::wasm::lock;
+use crate::{
+   ZoomLens,
+   wasm::{
+      bindings::velacord::api::chat::Lens,
+      lock,
+   },
+};
 
 struct User(Mutex<Option<String>>);
 
@@ -18,28 +23,28 @@ impl User {
    }
 }
 
-pub(super) fn zoom(plugin: &str, lens: Option<&ZoomLens>) -> bool {
+pub(super) fn zoom(plugin: &str, lens: Option<&Lens>) -> bool {
    ZOOM.is_now(lens.map(|_| plugin));
    let lens = lens.map(|lens| {
-      crate::ZoomLens {
+      ZoomLens {
          zoom:   lens.zoom,
          size:   lens.size,
          speed:  lens.speed,
          square: lens.square,
-         invert: lens.invert,
+         invert: lens.upside_down,
       }
    });
    crate::platform().is_some_and(|platform| platform.set_image_zoom(lens))
 }
 
-pub(super) fn current_zoom() -> Option<ZoomLens> {
+pub(super) fn current_zoom() -> Option<Lens> {
    let lens = crate::platform()?.image_zoom_lens()?;
-   Some(ZoomLens {
-      zoom:   lens.zoom,
-      size:   lens.size,
-      speed:  lens.speed,
-      square: lens.square,
-      invert: lens.invert,
+   Some(Lens {
+      zoom:        lens.zoom,
+      size:        lens.size,
+      speed:       lens.speed,
+      square:      lens.square,
+      upside_down: lens.invert,
    })
 }
 

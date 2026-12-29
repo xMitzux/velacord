@@ -63,7 +63,11 @@ impl Palette {
    }
 
    fn css(&self) -> String {
-      let mode = if self.light { "/* @mode light */\n" } else { "" };
+      let mode = if self.light {
+         "/* @mode light */\n"
+      } else {
+         ""
+      };
       let colors = [
          ("bg-tertiary", self.servers),
          ("bg-secondary", self.channels),
@@ -76,7 +80,11 @@ impl Palette {
       ]
       .map(|(name, color)| format!("   --{name}: {color};\n"))
       .concat();
-      let rest = if self.light { self.on_light().css() } else { String::new() };
+      let rest = if self.light {
+         self.on_light().css()
+      } else {
+         String::new()
+      };
       format!("{mode}:root {{\n{colors}{rest}}}\n")
    }
 }
@@ -101,7 +109,12 @@ mod tests {
       for palette in &PALETTES {
          let css = palette.css();
          for name in ["text-code", "reaction-text-default", "embed-background"] {
-            assert_eq!(css.contains(&format!(" --{name}: ")), palette.light, "{name} in {}", palette.name);
+            assert_eq!(
+               css.contains(&format!(" --{name}: ")),
+               palette.light,
+               "{name} in {}",
+               palette.name
+            );
          }
       }
    }

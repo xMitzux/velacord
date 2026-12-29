@@ -9,7 +9,10 @@ use crate::{
    exec,
    image::Image,
    process,
-   x86,
+   x86::{
+      self,
+      distance,
+   },
 };
 
 const CALL: u8 = 0xE8;
@@ -38,7 +41,7 @@ mod convention {
    pub const SECOND: u8 = RDX;
 
    #[repr(C)]
-   pub struct Regs {
+   pub struct HeldRegs {
       pub r9:  u64,
       pub r8:  u64,
       pub rdx: u64,
@@ -46,7 +49,7 @@ mod convention {
       pub ret: u64,
    }
 
-   impl Regs {
+   impl HeldRegs {
       #[must_use]
       pub const fn args(&self) -> [u64; 4] {
          [self.rcx, self.rdx, self.r8, self.r9]
@@ -65,7 +68,7 @@ mod convention {
    pub const SECOND: u8 = RSI;
 
    #[repr(C)]
-   pub struct Regs {
+   pub struct HeldRegs {
       pub r9:  u64,
       pub r8:  u64,
       pub rcx: u64,
@@ -76,7 +79,7 @@ mod convention {
       pub ret: u64,
    }
 
-   impl Regs {
+   impl HeldRegs {
       #[must_use]
       pub const fn args(&self) -> [u64; 4] {
          [self.rdi, self.rsi, self.rdx, self.rcx]
@@ -84,7 +87,7 @@ mod convention {
    }
 }
 
-pub use convention::Regs;
+pub use convention::HeldRegs;
 use convention::{
    FIRST,
    SAVED,
@@ -93,7 +96,7 @@ use convention::{
    VECTORS,
 };
 
-pub type Observer = extern "C" fn(ctx: usize, regs: &Regs);
+pub type Observer = extern "C" fn(ctx: usize, regs: &HeldRegs);
 
 #[must_use]
 pub const fn sret_caller(_: usize) -> Option<usize> {
@@ -105,13 +108,8 @@ pub const fn sret_callee(_: usize) -> Option<usize> {
    None
 }
 
-fn far_jump(target: usize) -> Vec<u8> {
+pub fn far_jump(target: usize) -> Vec<u8> {
    [&[0xFF, 0x25, 0, 0, 0, 0][..], &target.to_le_bytes()].concat()
-}
-
-fn distance(next: usize, to: usize) -> Option<[u8; 4]> {
-   let distance = i32::try_from(to.wrapping_sub(next).cast_signed()).ok()?;
-   Some(distance.to_le_bytes())
 }
 
 struct Stub(Vec<u8>);
@@ -250,7 +248,7 @@ mod tests {
 
    use super::*;
 
-   extern "C" fn nothing(_: usize, _: &Regs) {}
+   extern "C" fn nothing(_: usize, _: &HeldRegs) {}
 
    #[test]
    fn the_stub_puts_everything_back() {
@@ -280,7 +278,7 @@ mod tests {
       let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, 0x1000) };
       let mut image = Image::new("", crate::image::Format::Pe);
       let bytes = std::borrow::Cow::Borrowed(bytes);
-      image.segments.push(crate::image::Segment { addr: at, bytes, executable: true, writable: true });
+      image.segments.push(crate::image::MappedPart { addr: at, bytes, holds_code: true, writable: true });
       image
    }
 

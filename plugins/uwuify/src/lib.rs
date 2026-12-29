@@ -2,32 +2,23 @@ mod words;
 
 use std::cell::RefCell;
 
-use exports::velacord::plugin::messages_handler::Verdict;
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   Verdict,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      CommandOption,
-      CommandShape,
-      Invocation,
-      OptionKind,
-      OptionValue,
-      Outcome,
-      declare_command,
+      Field,
+      Form,
+      Given,
+      Takes,
    },
-   host::now,
-   log::{
-      Level,
-      write,
-   },
-   messages::{
-      SendHook,
-      hook_send,
-   },
-   types::Place,
-   ui::{
-      copy,
-      insert_composer,
-      toast,
+   screen,
+   typing::{
+      self,
+      Moment,
    },
 };
 
@@ -39,30 +30,41 @@ use crate::words::{
 const LONGEST_INPUT: usize = 1500;
 const LONGEST_MESSAGE: usize = 2000;
 const FACES: [&str; 12] = [
-   "owo", "uwu", ">w<", "^w^", "(・`ω´・)", "(˘ω˘)", "nya~", ":3", "x3", "(◕ᴗ◕✿)", "( ˘ ³˘)♥", "ʕ•ᴥ•ʔ",
+   "owo",
+   "uwu",
+   ">w<",
+   "^w^",
+   "(・`ω´・)",
+   "(˘ω˘)",
+   "nya~",
+   ":3",
+   "x3",
+   "(◕ᴗ◕✿)",
+   "( ˘ ³˘)♥",
+   "ʕ•ᴥ•ʔ",
 ];
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "everything",
       title = "Uwuify everything you send",
-      description = "Rewrites every message you send. Links, mentions, emojis and code stay as they are",
-      default = false
+      about = "Rewrites every message you send. Links, mentions, emojis and code stay as they are",
+      usual = false
    )]
    everything: bool,
-   #[setting(
+   #[option(
       key = "faces",
       title = "Add cute faces",
-      description = "Puts a face like owo or :3 at the end",
-      default = true
+      about = "Puts a face like owo or :3 at the end",
+      usual = true
    )]
    faces:      bool,
-   #[setting(
+   #[option(
       key = "stutter",
       title = "Stutter now and then",
-      description = "Turns some words into h-hello",
-      default = true
+      about = "Turns some words into h-hello",
+      usual = true
    )]
    stutter:    bool,
 }
@@ -70,7 +72,7 @@ struct Options {
 thread_local! {
    static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<SendHook>> = const { RefCell::new(None) };
+   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
 }
 
 fn options() -> Options {
@@ -108,7 +110,11 @@ fn uwuify(text: &str, options: &Options, dice: &mut Dice) -> String {
    let mut body = map_words(text, |word| {
       let soft = soften(word);
       let first = soft.chars().next();
-      if options.stutter && first.is_some_and(char::is_alphabetic) && soft.chars().count() > 2 && dice.chance(7) {
+      if options.stutter
+         && first.is_some_and(char::is_alphabetic)
+         && soft.chars().count() > 2
+         && dice.chance(7)
+      {
          let first = first.unwrap_or('a');
          format!("{first}-{soft}")
       } else {
@@ -122,10 +128,10 @@ fn uwuify(text: &str, options: &Options, dice: &mut Dice) -> String {
    body
 }
 
-fn text_of(invocation: &Invocation) -> Option<String> {
-   invocation.arguments.iter().find_map(|argument| {
-      match &argument.value {
-         OptionValue::Text(text) if argument.name == "text" => Some(text.clone()),
+fn text_of(invocation: &Call) -> Option<String> {
+   invocation.given.iter().find_map(|argument| {
+      match &argument.1 {
+         Given::Text(text) if argument.0 == "text" => Some(text.clone()),
          _ => None,
       }
    })
@@ -134,65 +140,64 @@ fn text_of(invocation: &Invocation) -> Option<String> {
 struct Uwuify;
 
 #[velacord_sdk::plugin(
-   grants: [messages],
-   settings: Options,
+   options: Options,
    description: "Turns text into cute uwu speak with /uwu, and can uwuify everything you send if you switch it on",
    version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for Uwuify {
-   async fn init() -> Result<(), String> {
-      let shape = CommandShape::Options(vec![CommandOption {
+   async fn start() -> Result<(), String> {
+      let shape = Form::Fields(vec![Field {
          name: "text".to_owned(),
-         description: "The text to uwuify".to_owned(),
-         kind: OptionKind::Text,
-         required: true,
-         max_length: Some(LONGEST_INPUT as u32),
+         about: "The text to uwuify".to_owned(),
+         takes: Takes::Text,
+         needed: true,
+         longest: Some(LONGEST_INPUT as u32),
          ..Default::default()
       }]);
-      let command = declare_command(0, "uwu", "Turn text into uwu speak", None, &shape)
+      let command = commands::add(0u32, "uwu", "Turn text into uwu speak", None, &shape)
          .map_err(|err| format!("no /uwu: {err:?}"))?;
       COMMAND.set(Some(command));
-      HOOK.set(Some(hook_send(0)));
+      HOOK.set(Some(typing::follow(0u32, Moment::Send)?));
       Ok(())
    }
 
-   async fn invoked(_tag: u32, invocation: Invocation, _place: Place) -> Outcome {
+   async fn run(_tag: u32, invocation: Call) -> commands::Answer {
       let Some(text) = text_of(&invocation).filter(|text| !text.trim().is_empty()) else {
-         toast("Type the text you want to uwuify");
-         return Outcome::None;
+         screen::toast("Type the text you want to uwuify");
+         return commands::Answer::Nothing;
       };
-      let mut dice = Dice::new(now());
+      let mut dice = Dice::new(app::clock());
       let result = uwuify(&text, &options(), &mut dice);
       if result.chars().count() > LONGEST_MESSAGE {
-         toast("That text gets too long for one message");
-         return Outcome::None;
+         screen::toast("That text gets too long for one message");
+         return commands::Answer::Nothing;
       }
-      match insert_composer(&result) {
-         Ok(()) => toast("Uwuified text is in the message box"),
+      match screen::write(&result) {
+         Ok(()) => screen::toast("Uwuified text is in the message box"),
          Err(err) => {
-            write(Level::Info, &format!("uwuify: insert: {}", err.name()));
-            copy(&result);
-            toast("Uwuified text copied");
+            app::note(&format!("uwuify: insert: {}", err.name()));
+            screen::copy(&result);
+            screen::toast("Uwuified text copied");
          },
       }
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   fn send(_tag: u32, text: String, _place: Place) -> Verdict {
+   fn before_send(_tag: u32, text: String, _place: Spot) -> Verdict {
       let options = options();
       if !options.everything || text.trim().is_empty() || text.starts_with('/') {
          return Verdict::Keep;
       }
-      let result = uwuify(&text, &options, &mut Dice::new(now()));
+      let result = uwuify(&text, &options, &mut Dice::new(app::clock()));
       if result == text || result.chars().count() > LONGEST_MESSAGE {
          Verdict::Keep
       } else {
-         Verdict::Replace(result)
+         Verdict::Swap(result)
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       OPTIONS.set(Some(options));
    }
 }

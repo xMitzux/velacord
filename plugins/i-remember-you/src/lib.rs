@@ -1,65 +1,56 @@
-mod kit;
-
 use std::{
    cell::RefCell,
    collections::BTreeMap,
 };
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   ui_handler::Event,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   ToJson as _,
+   Tree,
+   Trouble,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      register,
+      Form,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   stores::{
+   menus::Choice,
+   past::{
+      self,
       Cell,
-      sql,
    },
-   types::Place,
-   ui::{
+   screen::{
+      self,
+      Shown,
+   },
+   store,
+   view::{
       Align,
       Button,
-      ButtonStyle,
-      Component,
-      Mounted,
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
+      Part,
       Scroll,
-      Space,
       Stack,
-      TextStyle,
-      UiError,
-      choose,
-      copy,
-      open_page,
-      toast,
+      Touch,
    },
 };
-use velacord_sdk::Event as GatewayEvent;
 
 const PEOPLE_KEY: &str = "people";
 const SAVE_DELAY_MS: u32 = 5000;
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const MONTHS: [&str; 12] = [
+   "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 const DAY_MS: u64 = 86_400_000;
 const VIOLET: u32 = 0x7C_5CF6;
 const GREEN: u32 = 0x57_F287;
@@ -90,15 +81,15 @@ struct Person {
 
 struct Page {
    _nodes:   Vec<Node>,
-   _mounted: Mounted,
+   _mounted: Shown,
 }
 
 #[derive(Default)]
 struct State {
-   people:       BTreeMap<String, Person>,
-   saving:       bool,
-   _command:     Option<Command>,
-   _hooks:       Vec<Subscription>,
+   people:   BTreeMap<String, Person>,
+   saving:   bool,
+   _command: Option<Command>,
+   _hooks:   Vec<Listener>,
 }
 
 thread_local! {
@@ -109,47 +100,56 @@ thread_local! {
 fn text_of(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
 }
 
 fn id_text(key: &str) -> String {
    let trimmed = key.trim_start_matches('0');
-   if trimmed.is_empty() { "0".to_owned() } else { trimmed.to_owned() }
+   if trimmed.is_empty() {
+      "0".to_owned()
+   } else {
+      trimmed.to_owned()
+   }
 }
 
 fn load_saved() {
-   let saved = storage::get(PEOPLE_KEY)
-      .and_then(|text| BTreeMap::<String, Person>::parse(&text))
-      .unwrap_or_default();
+   let saved = store::load::<BTreeMap<String, Person>>(PEOPLE_KEY).unwrap_or_default();
    STATE.with_borrow_mut(|state| state.people = saved);
 }
 
 fn save_now() {
    let json = STATE.with_borrow(|state| state.people.to_json());
-   if let Err(err) = storage::set(PEOPLE_KEY, &json) {
-      write(Level::Warn, &format!("i-remember-you: saving: {}", err.name()));
+   if let Err(err) = store::write(PEOPLE_KEY, &json) {
+      app::warn(&format!("i-remember-you: saving: {}", err.name()));
    }
 }
 
 fn save_soon() {
    let start = STATE.with_borrow_mut(|state| !std::mem::replace(&mut state.saving, true));
    if start {
-      defer(Hook::Save.into(), 0);
+      app::later(Hook::Save, 0);
    }
 }
 
-fn remember(id: String, username: Option<String>, name: Option<String>, mark: impl FnOnce(&mut Person)) {
-   if id == "0" || current_user().is_some_and(|me| me.to_string() == id) {
+fn remember(
+   id: String,
+   username: Option<String>,
+   name: Option<String>,
+   mark: impl FnOnce(&mut Person),
+) {
+   if id == "0" || app::me().is_some_and(|me| me.to_string() == id) {
       return;
    }
-   let at = now();
+   let at = app::clock();
    STATE.with_borrow_mut(|state| {
-      let person = state.people.entry(id).or_insert_with(|| Person {
-         first: at,
-         ..Person::default()
+      let person = state.people.entry(id).or_insert_with(|| {
+         Person {
+            first: at,
+            ..Person::default()
+         }
       });
       if let Some(username) = username.filter(|username| !username.is_empty()) {
          person.username = username;
@@ -163,7 +163,7 @@ fn remember(id: String, username: Option<String>, name: Option<String>, mark: im
 }
 
 async fn gather() -> Result<(), String> {
-   let friends = sql(
+   let friends = past::ask(
       "SELECT r.k, json_extract(CAST(r.v AS TEXT), '$.type'), \
        json_extract(CAST(u.v AS TEXT), '$.username'), json_extract(CAST(u.v AS TEXT), '$.global_name') \
        FROM relationships r LEFT JOIN users u ON u.k = r.k"
@@ -179,9 +179,14 @@ async fn gather() -> Result<(), String> {
       let Some(key) = text_of(row.first()) else {
          continue;
       };
-      remember(id_text(&key), text_of(row.get(2)), text_of(row.get(3)), |person| person.friend = true);
+      remember(
+         id_text(&key),
+         text_of(row.get(2)),
+         text_of(row.get(3)),
+         |person| person.friend = true,
+      );
    }
-   let chats = sql(
+   let chats = past::ask(
       "SELECT json_extract(CAST(v AS TEXT), '$.recipient_ids') FROM channels \
        WHERE json_extract(CAST(v AS TEXT), '$.type') IN (1, 3)"
          .to_owned(),
@@ -190,17 +195,21 @@ async fn gather() -> Result<(), String> {
    .await?;
    let mut ids = Vec::new();
    for row in &chats.rows {
-      let Some(list) = text_of(row.first()).and_then(|text| Value::parse(&text)) else {
+      let Some(list) = text_of(row.first()).and_then(|text| Tree::parse(&text)) else {
          continue;
       };
       for item in list.items() {
-         if let Some(id) = item.unsigned().map(|id| id.to_string()).or_else(|| item.text()) {
+         if let Some(id) = item
+            .as_id()
+            .map(|id| id.to_string())
+            .or_else(|| item.as_text())
+         {
             ids.push(id);
          }
       }
    }
    for id in ids {
-      let names = sql(
+      let names = past::ask(
          "SELECT json_extract(CAST(v AS TEXT), '$.username'), json_extract(CAST(v AS TEXT), '$.global_name') \
           FROM users WHERE k = ? LIMIT 1"
             .to_owned(),
@@ -217,36 +226,38 @@ async fn gather() -> Result<(), String> {
    Ok(())
 }
 
-fn from_message(payload: &Payload) {
-   let json = payload.json();
-   let Some(author) = json.get("author") else {
+fn from_message(payload: &Heard) {
+   let json = payload;
+   let Some(author) = json.at("author") else {
       return;
    };
-   let Some(id) = author.get("id").and_then(|id| id.text().or_else(|| id.unsigned().map(|id| id.to_string()))) else {
+   let Some(id) = author
+      .at("id")
+      .and_then(|id| id.as_text().or_else(|| id.as_id().map(|id| id.to_string())))
+   else {
       return;
    };
-   if author.get("bot").and_then(|bot| bot.boolean()) == Some(true) {
+   if author.truth("bot") == Some(true) {
       return;
    }
-   let username = author.get("username").and_then(|name| name.text());
-   let name = author.get("global_name").and_then(|name| name.text());
-   if payload.guild().is_none() && json.get("guild_id").is_none() {
+   let username = author.text("username");
+   let name = author.text("global_name");
+   if payload.guild().is_none() && json.at("guild_id").is_none() {
       remember(id, username, name, |person| person.dm = true);
       save_soon();
       return;
    }
-   let Some(me) = current_user().map(|me| me.to_string()) else {
+   let Some(me) = app::me().map(|me| me.to_string()) else {
       return;
    };
-   let mentions_me = json.get("mentions").is_some_and(|mentions| {
+   let mentions_me = json.at("mentions").is_some_and(|mentions| {
       mentions
          .items()
          .iter()
-         .any(|mention| mention.get("id").and_then(|id| id.text()).as_deref() == Some(me.as_str()))
+         .any(|mention| mention.text("id").as_deref() == Some(me.as_str()))
    });
    let replies_to_me = json
-      .get("referenced_message")
-      .and_then(|message| message.get("author")?.get("id")?.text())
+      .text("referenced_message/author/id")
       .is_some_and(|replied| replied == me);
    if mentions_me || replies_to_me {
       remember(id, username, name, |person| person.server = true);
@@ -299,13 +310,21 @@ fn kinds(person: &Person) -> String {
 }
 
 fn line(id: &str, person: &Person) -> String {
-   let username = if person.username.is_empty() { "unknown username".to_owned() } else { format!("@{}", person.username) };
+   let username = if person.username.is_empty() {
+      "unknown username".to_owned()
+   } else {
+      format!("@{}", person.username)
+   };
    let shown = if person.name.is_empty() || person.name == person.username {
       username
    } else {
       format!("{} ({username})", person.name)
    };
-   format!("{shown} · ID {id} · {} · last seen {}", kinds(person), day_text(person.last))
+   format!(
+      "{shown} · ID {id} · {} · last seen {}",
+      kinds(person),
+      day_text(person.last)
+   )
 }
 
 fn sorted() -> Vec<(String, Person)> {
@@ -321,21 +340,28 @@ fn sorted() -> Vec<(String, Person)> {
 }
 
 fn as_text() -> String {
-   sorted().iter().map(|(id, person)| line(id, person)).collect::<Vec<_>>().join("\n")
+   sorted()
+      .iter()
+      .map(|(id, person)| line(id, person))
+      .collect::<Vec<_>>()
+      .join("\n")
 }
 
-fn node(tag: Hook, component: &Component) -> Result<Node, UiError> {
-   Node::create(tag.into(), component)
+fn node(tag: Hook, component: &Part) -> Result<Node, Trouble> {
+   Node::new(tag.into(), component)
 }
 
-fn button(tag: Hook, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
-   node(tag, &Component::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      style,
-      active: false,
-      disabled: false,
-   }))
+fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
+   node(
+      tag,
+      &Part::Button(Button {
+         label:    label.to_owned(),
+         icon:     None,
+         look:     style,
+         active:   false,
+         disabled: false,
+      }),
+   )
 }
 
 fn shown_name(person: &Person) -> String {
@@ -349,7 +375,11 @@ fn shown_name(person: &Person) -> String {
 }
 
 fn entry_detail(id: &str, person: &Person) -> String {
-   let username = if person.username.is_empty() { "unknown username".to_owned() } else { format!("@{}", person.username) };
+   let username = if person.username.is_empty() {
+      "unknown username".to_owned()
+   } else {
+      format!("@{}", person.username)
+   };
    let mut parts = Vec::new();
    if (!person.name.is_empty() && person.name != person.username) || person.username.is_empty() {
       parts.push(username);
@@ -364,78 +394,132 @@ fn entry_detail(id: &str, person: &Person) -> String {
 }
 
 fn count_or_dash(count: usize) -> String {
-   if count == 0 { "\u{2014}".to_owned() } else { count.to_string() }
+   if count == 0 {
+      "\u{2014}".to_owned()
+   } else {
+      count.to_string()
+   }
 }
 
-fn show_page() -> Result<(), UiError> {
+fn show_page() -> Result<(), Trouble> {
    let people = sorted();
-   let stack = |gap, align| Stack {
-      gap,
-      align,
-      wrap: false,
+   let stack = |gap, align| {
+      Stack {
+         gap,
+         align,
+         wraps: false,
+      }
    };
-   let root = node(Hook::Part, &Component::Column(stack(Space::Md, Align::Stretch)))?;
+   let root = node(
+      Hook::Part,
+      &Part::Column(stack(Gap::Medium, Align::Stretch)),
+   )?;
    let mut nodes = Vec::new();
    let summary = match people.len() {
       0 => "Nobody saved yet. People show up here once you chat with them.".to_owned(),
-      1 => "1 person saved on this device. Keep a copy somewhere safe in case you lose your account.".to_owned(),
-      count => format!("{count} people saved on this device. Keep a copy somewhere safe in case you lose your account."),
+      1 => {
+         "1 person saved on this device. Keep a copy somewhere safe in case you lose your account."
+            .to_owned()
+      },
+      count => {
+         format!(
+            "{count} people saved on this device. Keep a copy somewhere safe in case you lose your account."
+         )
+      },
    };
    let count = |test: fn(&Person) -> bool| people.iter().filter(|(_, person)| test(person)).count();
-   if let Some(overview) = kit::card(Some("Saved on this device"), Some(VIOLET)) {
-      if let Some(tiles) = kit::row(0, Space::Sm) {
-         kit::add(&tiles, kit::stat("People", &count_or_dash(people.len()), Some("in total"), Some(VIOLET)));
-         kit::add(&tiles, kit::stat("Friends", &count_or_dash(count(|person| person.friend)), None, Some(GREEN)));
-         kit::add(&tiles, kit::stat("DMs", &count_or_dash(count(|person| person.dm)), Some("you wrote with"), Some(BLUE)));
-         kit::add(&tiles, kit::stat("Servers", &count_or_dash(count(|person| person.server)), Some("seen in servers"), Some(GOLD)));
-         overview.insert(&tiles, None);
+   if let Some(overview) = build::card(Some("Saved on this device"), Some(VIOLET)) {
+      if let Some(tiles) = build::row(0, Gap::Small) {
+         build::add(
+            &tiles,
+            build::stat(
+               "People",
+               &count_or_dash(people.len()),
+               Some("in total"),
+               Some(VIOLET),
+            ),
+         );
+         build::add(
+            &tiles,
+            build::stat(
+               "Friends",
+               &count_or_dash(count(|person| person.friend)),
+               None,
+               Some(GREEN),
+            ),
+         );
+         build::add(
+            &tiles,
+            build::stat(
+               "DMs",
+               &count_or_dash(count(|person| person.dm)),
+               Some("you wrote with"),
+               Some(BLUE),
+            ),
+         );
+         build::add(
+            &tiles,
+            build::stat(
+               "Servers",
+               &count_or_dash(count(|person| person.server)),
+               Some("seen in servers"),
+               Some(GOLD),
+            ),
+         );
+         overview.put(&tiles, None);
       }
-      kit::add(&overview, kit::text(&summary, TextStyle::Muted));
-      root.insert(&overview, None);
+      build::add(&overview, build::text(&summary, Lettering::Quiet));
+      root.put(&overview, None);
       nodes.push(overview);
    }
-   let actions = node(Hook::Part, &Component::Row(stack(Space::Sm, Align::Center)))?;
+   let actions = node(Hook::Part, &Part::Row(stack(Gap::Small, Align::Middle)))?;
    for (tag, label, style) in [
-      (Hook::CopyText, "Copy as text", ButtonStyle::Primary),
-      (Hook::CopyJson, "Copy as JSON", ButtonStyle::Secondary),
-      (Hook::Forget, "Forget everyone", ButtonStyle::Danger),
+      (Hook::CopyText, "Copy as text", ButtonLook::Main),
+      (Hook::CopyJson, "Copy as JSON", ButtonLook::Second),
+      (Hook::Forget, "Forget everyone", ButtonLook::Danger),
    ] {
       let action = button(tag, label, style)?;
-      actions.insert(&action, None);
+      actions.put(&action, None);
       nodes.push(action);
    }
-   root.insert(&actions, None);
+   root.put(&actions, None);
    nodes.push(actions);
-   let list = node(Hook::Part, &Component::Scroll(Scroll {
-      max_height: None,
-      columns:    1,
-   }))?;
+   let list = node(
+      Hook::Part,
+      &Part::Scroll(Scroll {
+         tallest: None,
+         columns: 1,
+      }),
+   )?;
    if !people.is_empty()
-      && let Some(card) = kit::card(Some("Everyone"), None)
+      && let Some(card) = build::card(Some("Everyone"), None)
    {
       for (index, (id, person)) in people.iter().enumerate() {
          if index > 0 {
-            kit::add(&card, kit::divider());
+            build::add(&card, build::line());
          }
-         let Some(entry) = kit::column(0, Space::Xs) else {
+         let Some(entry) = build::column(0, Gap::Tiny) else {
             continue;
          };
-         if let Some(head) = kit::row(0, Space::Sm) {
-            kit::add(&head, kit::text(&shown_name(person), TextStyle::Label));
+         if let Some(head) = build::row(0, Gap::Small) {
+            build::add(&head, build::text(&shown_name(person), Lettering::Label));
             if person.friend {
-               kit::add(&head, kit::badge("Friend", GREEN));
+               build::add(&head, build::badge("Friend", GREEN));
             }
-            entry.insert(&head, None);
+            entry.put(&head, None);
          }
-         kit::add(&entry, kit::text(&entry_detail(id, person), TextStyle::Muted));
-         card.insert(&entry, None);
+         build::add(
+            &entry,
+            build::text(&entry_detail(id, person), Lettering::Quiet),
+         );
+         card.put(&entry, None);
       }
-      list.insert(&card, None);
+      list.put(&card, None);
       nodes.push(card);
    }
-   root.insert(&list, None);
+   root.put(&list, None);
    nodes.push(list);
-   let mounted = open_page("People you talked with", &root)?;
+   let mounted = screen::open_page("People you talked with", &root)?;
    nodes.push(root);
    PAGE.set(Some(Page {
       _nodes:   nodes,
@@ -445,16 +529,16 @@ fn show_page() -> Result<(), UiError> {
 }
 
 async fn forget_everyone() {
-   let picked = choose(
+   let picked = screen::ask(
       Some("Forget everyone?".to_owned()),
       Some("This deletes the saved list on this device. It can't be undone.".to_owned()),
       vec![
-         velacord::plugin::ui::Choice {
+         Choice {
             label:  "Forget everyone".to_owned(),
             icon:   None,
             danger: true,
          },
-         velacord::plugin::ui::Choice {
+         Choice {
             label:  "Keep the list".to_owned(),
             icon:   None,
             danger: false,
@@ -463,19 +547,18 @@ async fn forget_everyone() {
    )
    .await;
    if picked != Some(0) {
-      toast("Nothing was deleted");
+      screen::toast("Nothing was deleted");
       return;
    }
    STATE.with_borrow_mut(|state| state.people.clear());
    save_now();
    PAGE.take();
-   toast("The saved list was deleted");
+   screen::toast("The saved list was deleted");
 }
 
 struct IRememberYou;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    tags: Hook,
    description: "Keeps a list on your device of friends and people you chat with, so you can find them again if you lose your account",
    version: "1.1.2",
@@ -483,24 +566,23 @@ struct IRememberYou;
    warning: "Saves on this PC a list of your friends, the people in your DMs and everyone who mentions you or replies to you",
 )]
 impl Plugin for IRememberYou {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       load_saved();
-      let command = register(
-         Hook::Command.into(),
+      let command = commands::add(
+         Hook::Command,
          "remembered",
          "Shows the people you talked with, saved on this device",
          None,
+         &Form::Words,
       )
       .map_err(|err| format!("no /remembered: {err:?}"))?;
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let hooks = match subscribe(Hook::Messages.into(), GatewayEvent::MessageCreate.name(), all) {
+      let all = Only::ALL;
+      let hooks = match events::listen(Hook::Messages, events::Event::MessageCreate, all) {
          Ok(subscription) => vec![subscription],
          Err(err) => {
-            write(Level::Info, &format!("i-remember-you: new messages are not tracked: {err:?}"));
+            app::note(&format!(
+               "i-remember-you: new messages are not tracked: {err:?}"
+            ));
             Vec::new()
          },
       };
@@ -509,43 +591,43 @@ impl Plugin for IRememberYou {
          state._hooks = hooks;
       });
       if let Err(err) = gather().await {
-         write(Level::Info, &format!("i-remember-you: {err}"));
+         app::note(&format!("i-remember-you: {err}"));
       }
       Ok(())
    }
 
-   async fn gateway_event(_tag: Hook, payload: &Payload) {
+   async fn heard(_tag: Hook, payload: &Heard) {
       from_message(payload);
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       if tag == Hook::Save {
-         sleep(SAVE_DELAY_MS).await;
+         app::sleep(SAVE_DELAY_MS).await;
          STATE.with_borrow_mut(|state| state.saving = false);
          save_now();
       }
    }
 
-   async fn command(_tag: Hook, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: Hook, _call: Call) -> commands::Answer {
       if let Err(err) = show_page() {
-         write(Level::Warn, &format!("i-remember-you: {}", err.name()));
-         toast("Couldn't open the list");
+         app::warn(&format!("i-remember-you: {}", err.name()));
+         screen::toast("Couldn't open the list");
       }
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: Place) {
-      if !matches!(event, Event::Press) {
+   async fn touched(tag: Hook, event: Touch, _place: Spot) {
+      if !matches!(event, Touch::Pressed) {
          return;
       }
       match tag {
          Hook::CopyText => {
-            copy(&as_text());
-            toast("List copied as text");
+            screen::copy(&as_text());
+            screen::toast("List copied as text");
          },
          Hook::CopyJson => {
-            copy(&STATE.with_borrow(|state| state.people.to_json()));
-            toast("List copied as JSON");
+            screen::copy(&STATE.with_borrow(|state| state.people.to_json()));
+            screen::toast("List copied as JSON");
          },
          Hook::Forget => forget_everyone().await,
          _ => {},

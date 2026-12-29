@@ -34,9 +34,9 @@ impl Installed {
       let Some(staged) = &self.staged else {
          return false;
       };
-      let mut plugins = update.plugin_crcs.iter();
+      let mut plugins = update.plugin_sums.iter();
       staged.loader == update.loader
-         && plugins.all(|(plugin, crc)| staged.plugin_crcs.get(plugin) == Some(crc))
+         && plugins.all(|(plugin, crc)| staged.plugin_sums.get(plugin) == Some(crc))
    }
 }
 
@@ -205,7 +205,7 @@ mod tests {
          ..Update::default()
       };
       for (name, crc) in plugins {
-         update.plugin_crcs.insert((*name).to_owned(), *crc);
+         update.plugin_sums.insert((*name).to_owned(), *crc);
       }
       update
    }

@@ -79,7 +79,9 @@ const LONG_PASSWORD_WORDS: [&str; 9] = [
    "kennwort",
 ];
 const SHORT_PASSWORD_WORDS: [&str; 5] = ["pw", "pwd", "pswd", "psw", "pws"];
-const CODE_WORDS: [&str; 8] = ["pin", "puk", "tan", "2fa", "cvv", "cvc", "2fa code", "2fa-code"];
+const CODE_WORDS: [&str; 8] = [
+   "pin", "puk", "tan", "2fa", "cvv", "cvc", "2fa code", "2fa-code",
+];
 const RECOVERY_WORDS: [&str; 11] = [
    "seed phrase",
    "seed-phrase",
@@ -107,7 +109,9 @@ const KEY_WORDS: [&str; 10] = [
 ];
 const LINKING_WORDS: [&str; 7] = ["is", "ist", "lautet", "war", "was", "heißt", "wäre"];
 const LONGEST_NOTE: usize = 30;
-const SERVICE_STARTS: [&str; 10] = ["sk-", "glpat-", "npm_", "hf_", "pypi-", "dop_v1_", "shpat_", "whsec_", "sk_test_", "xapp-"];
+const SERVICE_STARTS: [&str; 10] = [
+   "sk-", "glpat-", "npm_", "hf_", "pypi-", "dop_v1_", "shpat_", "whsec_", "sk_test_", "xapp-",
+];
 
 fn is_token_char(letter: char) -> bool {
    letter.is_ascii_alphanumeric() || matches!(letter, '_' | '-' | '.')
@@ -157,7 +161,9 @@ fn is_discord_token(token: &str) -> bool {
    if !(22..=28).contains(&user.len())
       || !(6..=7).contains(&stamp.len())
       || signature.len() < 25
-      || ![user, stamp, signature].iter().all(|part| is_base64url(part))
+      || ![user, stamp, signature]
+         .iter()
+         .all(|part| is_base64url(part))
    {
       return false;
    }
@@ -176,11 +182,15 @@ fn is_jwt(token: &str) -> bool {
       && head.len() >= 10
       && body.len() >= 10
       && signature.len() >= 16
-      && [head, body, signature].iter().all(|part| is_base64url(part))
+      && [head, body, signature]
+         .iter()
+         .all(|part| is_base64url(part))
 }
 
 fn rest_after<'a>(piece: &'a str, prefixes: &[&str]) -> Option<&'a str> {
-   prefixes.iter().find_map(|prefix| piece.strip_prefix(prefix))
+   prefixes
+      .iter()
+      .find_map(|prefix| piece.strip_prefix(prefix))
 }
 
 fn developer_secret(piece: &str) -> Option<Secret> {
@@ -193,13 +203,17 @@ fn developer_secret(piece: &str) -> Option<Secret> {
    }
    if let Some(rest) = piece.strip_prefix("github_pat_")
       && rest.len() >= 22
-      && rest.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+      && rest
+         .bytes()
+         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
    {
       return Some(Secret::GitHub);
    }
    if let Some(rest) = rest_after(piece, &["xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-"])
       && rest.len() >= 10
-      && rest.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+      && rest
+         .bytes()
+         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
    {
       return Some(Secret::Slack);
    }
@@ -211,14 +225,23 @@ fn developer_secret(piece: &str) -> Option<Secret> {
    }
    if let Some(rest) = piece.strip_prefix("AIza")
       && rest.len() == 35
-      && rest.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+      && rest
+         .bytes()
+         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
    {
       return Some(Secret::Google);
    }
    let long = |rest: &str, least: usize| {
-      rest.len() >= least && has_digit(rest) && rest.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+      rest.len() >= least
+         && has_digit(rest)
+         && rest
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
    };
-   if SERVICE_STARTS.iter().any(|start| piece.strip_prefix(start).is_some_and(|rest| long(rest, 20))) {
+   if SERVICE_STARTS
+      .iter()
+      .any(|start| piece.strip_prefix(start).is_some_and(|rest| long(rest, 20)))
+   {
       return Some(Secret::Service);
    }
    piece
@@ -226,36 +249,40 @@ fn developer_secret(piece: &str) -> Option<Secret> {
       .any(|word| {
          word.len() == 20
             && (word.starts_with("AKIA") || word.starts_with("ASIA"))
-            && word.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+            && word
+               .bytes()
+               .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
       })
       .then_some(Secret::Aws)
 }
 
 fn webhook_in(text: &str) -> bool {
    let lower = text.to_ascii_lowercase();
-   ["discord.com/api/", "discordapp.com/api/"].iter().any(|marker| {
-      lower.match_indices(marker).any(|(at, _)| {
-         let mut rest = &lower[at + marker.len()..];
-         if let Some(versioned) = rest.strip_prefix('v') {
-            let digits = versioned.bytes().take_while(u8::is_ascii_digit).count();
-            if digits > 0 && versioned[digits..].starts_with('/') {
-               rest = &versioned[digits + 1..];
+   ["discord.com/api/", "discordapp.com/api/"]
+      .iter()
+      .any(|marker| {
+         lower.match_indices(marker).any(|(at, _)| {
+            let mut rest = &lower[at + marker.len()..];
+            if let Some(versioned) = rest.strip_prefix('v') {
+               let digits = versioned.bytes().take_while(u8::is_ascii_digit).count();
+               if digits > 0 && versioned[digits..].starts_with('/') {
+                  rest = &versioned[digits + 1..];
+               }
             }
-         }
-         let Some(rest) = rest.strip_prefix("webhooks/") else {
-            return false;
-         };
-         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-         if !(17..=20).contains(&digits) || !rest[digits..].starts_with('/') {
-            return false;
-         }
-         rest[digits + 1..]
-            .bytes()
-            .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-            .count()
-            >= 30
+            let Some(rest) = rest.strip_prefix("webhooks/") else {
+               return false;
+            };
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if !(17..=20).contains(&digits) || !rest[digits..].starts_with('/') {
+               return false;
+            }
+            rest[digits + 1..]
+               .bytes()
+               .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+               .count()
+               >= 30
+         })
       })
-   })
 }
 
 fn telegram_in(text: &str) -> bool {
@@ -293,7 +320,12 @@ fn told(rest: &str) -> bool {
    if !rest.starts_with(char::is_whitespace) {
       return false;
    }
-   let mut words = rest.lines().next().unwrap_or_default().split_whitespace().map(clean);
+   let mut words = rest
+      .lines()
+      .next()
+      .unwrap_or_default()
+      .split_whitespace()
+      .map(clean);
    let mut word = words.next().unwrap_or_default();
    if LINKING_WORDS.contains(&word) {
       word = words.next().unwrap_or_default();
@@ -312,34 +344,47 @@ fn told_with_note(rest: &str) -> bool {
    if line[..at].chars().count() > LONGEST_NOTE {
       return false;
    }
-   after_sign(&line[at..], &[':', '=']).map(first_value).is_some_and(|found| long_enough(&found, 4) && has_digit(found.value))
+   after_sign(&line[at..], &[':', '='])
+      .map(first_value)
+      .is_some_and(|found| long_enough(&found, 4) && has_digit(found.value))
 }
 
 fn password_in(lower: &str) -> bool {
    let long = values(lower, &LONG_PASSWORD_WORDS, &SIGNS, true);
    let short = values(lower, &SHORT_PASSWORD_WORDS, &SIGNS, false);
    let pass = values(lower, &["pass"], &[':', '='], false);
-   if long.iter().chain(&pass).any(|found| long_enough(found, 4)) || short.iter().any(|found| long_enough(found, 3)) {
+   if long.iter().chain(&pass).any(|found| long_enough(found, 4))
+      || short.iter().any(|found| long_enough(found, 3))
+   {
       return true;
    }
    let mut rests = places(lower, &LONG_PASSWORD_WORDS, true);
    rests.extend(places(lower, &SHORT_PASSWORD_WORDS, false));
-   rests.into_iter().any(|rest| told(rest) || told_with_note(rest))
+   rests
+      .into_iter()
+      .any(|rest| told(rest) || told_with_note(rest))
 }
 
 fn code_in(lower: &str) -> bool {
    values(lower, &CODE_WORDS, &SIGNS, false)
       .iter()
-      .any(|found| (3..=10).contains(&found.value.len()) && found.value.bytes().all(|byte| byte.is_ascii_digit()))
+      .any(|found| {
+         (3..=10).contains(&found.value.len())
+            && found.value.bytes().all(|byte| byte.is_ascii_digit())
+      })
 }
 
 fn recovery_in(lower: &str) -> bool {
-   values(lower, &RECOVERY_WORDS, &SIGNS, false).iter().any(|found| long_enough(found, 3))
+   values(lower, &RECOVERY_WORDS, &SIGNS, false)
+      .iter()
+      .any(|found| long_enough(found, 3))
 }
 
 fn labelled_key_in(lower: &str) -> bool {
    let named = values(lower, &KEY_WORDS, &SIGNS, true);
-   let bearer = places(lower, &["bearer "], false).into_iter().map(first_value);
+   let bearer = places(lower, &["bearer "], false)
+      .into_iter()
+      .map(first_value);
    named.into_iter().chain(bearer).any(|found| {
       found.value.len() >= 12
          && has_digit(found.value)
@@ -452,13 +497,25 @@ mod tests {
    #[test]
    fn finds_codes_tokens_and_keys() {
       all_found(&["pin: 1234", "TAN=123456", "2fa: 123456"], Secret::Code);
-      all_found(&["seed phrase: apple tree house", "backup codes: ab12-cd34"], Secret::Recovery);
       all_found(
-         &["token: a1b2c3d4e5f6g7", "access_token=a1b2c3d4e5f6g7", "api key: a1b2c3d4e5f6g7", "Authorization: Bearer a1b2c3d4e5f6g7"],
+         &["seed phrase: apple tree house", "backup codes: ab12-cd34"],
+         Secret::Recovery,
+      );
+      all_found(
+         &[
+            "token: a1b2c3d4e5f6g7",
+            "access_token=a1b2c3d4e5f6g7",
+            "api key: a1b2c3d4e5f6g7",
+            "Authorization: Bearer a1b2c3d4e5f6g7",
+         ],
          Secret::Labelled,
       );
       all_found(
-         &["sk-proj-a1b2c3d4e5f6g7h8i9j0k1", "glpat-a1b2c3d4e5f6g7h8i9j0", "123456789:AAa1b2c3d4e5f6g7h8i9j0a1b2c3d4e5f6g"],
+         &[
+            "sk-proj-a1b2c3d4e5f6g7h8i9j0k1",
+            "glpat-a1b2c3d4e5f6g7h8i9j0",
+            "123456789:AAa1b2c3d4e5f6g7h8i9j0a1b2c3d4e5f6g",
+         ],
          Secret::Service,
       );
    }
@@ -482,7 +539,14 @@ mod tests {
          Secret::Email,
       );
       all_found(
-         &["PP: maxmuster", "pp= max@web.de", "PayPal: max mustermann", "paypal; max", "https://paypal.me/max", "paypal.com/paypalme/max"],
+         &[
+            "PP: maxmuster",
+            "pp= max@web.de",
+            "PayPal: max mustermann",
+            "paypal; max",
+            "https://paypal.me/max",
+            "paypal.com/paypalme/max",
+         ],
          Secret::PayPal,
       );
    }

@@ -29,8 +29,8 @@ use crate::{
    arrange::HEADER_HEIGHT,
    gpui::{
       self,
+      ClosureTable,
       RawDiv,
-      RcFnVtbl,
       gpui_px,
       push_any,
       raw_div,
@@ -155,13 +155,17 @@ pub struct Solved {
 
 impl Solved {
    pub fn flat(&self) -> bool {
-      self.rect(ScreenPart::Servers).is_some_and(|bar| bar.wide > bar.tall)
+      self
+         .rect(ScreenPart::Servers)
+         .is_some_and(|bar| bar.wide > bar.tall)
    }
 
    fn like(&self, other: &Self) -> bool {
-      self.rects.iter().zip(&other.rects).all(|pair| match pair {
-         (Some(before), Some(next)) => before.like(next),
-         (before, next) => before.is_none() && next.is_none(),
+      self.rects.iter().zip(&other.rects).all(|pair| {
+         match pair {
+            (Some(before), Some(next)) => before.like(next),
+            (before, next) => before.is_none() && next.is_none(),
+         }
       })
    }
 
@@ -207,7 +211,13 @@ fn usual_size(part: ScreenPart, edge: Edge, usual: &Usual) -> f32 {
       ScreenPart::Panel => usual.panel[usize::from(flat)],
       ScreenPart::TitleBar => usual.title,
       ScreenPart::MessageBox => usual.message,
-      ScreenPart::Chat => if flat { 400.0 } else { 600.0 },
+      ScreenPart::Chat => {
+         if flat {
+            400.0
+         } else {
+            600.0
+         }
+      },
    }
 }
 
@@ -254,20 +264,33 @@ pub fn ordered(pieces: &[ScreenPiece]) -> Vec<ScreenPiece> {
 }
 
 fn dock_of(piece: &ScreenPiece, scene: &Scene) -> Option<Dock> {
-   let fill = |edge| Some(Dock { edge, ..Dock::default() });
+   let fill = |edge| {
+      Some(Dock {
+         edge,
+         ..Dock::default()
+      })
+   };
    match piece.place {
-      ScreenPlace::Docked(dock) if piece.part == ScreenPart::TitleBar => Some(Dock {
-         edge: if matches!(dock.edge, Edge::Bottom | Edge::Right) { Edge::Bottom } else { Edge::Top },
-         size: 0.0,
-         ..dock
-      }),
+      ScreenPlace::Docked(dock) if piece.part == ScreenPart::TitleBar => {
+         Some(Dock {
+            edge: if matches!(dock.edge, Edge::Bottom | Edge::Right) {
+               Edge::Bottom
+            } else {
+               Edge::Top
+            },
+            size: 0.0,
+            ..dock
+         })
+      },
       ScreenPlace::Docked(dock) => Some(dock),
       ScreenPlace::Free(_) => None,
-      ScreenPlace::Usual => match piece.part {
-         ScreenPart::TitleBar => fill(Edge::Top),
-         ScreenPart::Servers => fill(scene.servers),
-         ScreenPart::Channels => fill(scene.channels),
-         _ => None,
+      ScreenPlace::Usual => {
+         match piece.part {
+            ScreenPart::TitleBar => fill(Edge::Top),
+            ScreenPart::Servers => fill(scene.servers),
+            ScreenPart::Channels => fill(scene.channels),
+            _ => None,
+         }
       },
    }
 }
@@ -292,12 +315,19 @@ pub fn solve(pieces: &[ScreenPiece], scene: &Scene) -> Solved {
       let across = usize::from(sideways(dock.edge));
       let smallest = least(piece.part)[across];
       let asked = finite(dock.size, 0.0);
-      let size = if asked > 0.0 { asked } else { usual_size(piece.part, dock.edge, &scene.usual) };
+      let size = if asked > 0.0 {
+         asked
+      } else {
+         usual_size(piece.part, dock.edge, &scene.usual)
+      };
       let size = size.max(smallest);
       if let Some(last) = strips.last_mut()
          && last.edge == dock.edge
          && dock.hold != Hold::Fill
-         && last.held.iter().all(|(_, held)| held.hold != Hold::Fill && held.hold != dock.hold)
+         && last
+            .held
+            .iter()
+            .all(|(_, held)| held.hold != Hold::Fill && held.hold != dock.hold)
       {
          last.size = last.size.max(size);
          last.least = last.least.max(smallest);
@@ -327,7 +357,9 @@ pub fn solve(pieces: &[ScreenPiece], scene: &Scene) -> Solved {
       solved.rects[part as usize] = match (part, piece.place) {
          (ScreenPart::MessageBox, _) => continue,
          (_, ScreenPlace::Free(spot)) => Some(placed(spot, least(part), &window)),
-         (ScreenPart::Chat, ScreenPlace::Docked(dock)) => Some(inside(part, dock, &rest, &scene.usual)),
+         (ScreenPart::Chat, ScreenPlace::Docked(dock)) => {
+            Some(inside(part, dock, &rest, &scene.usual))
+         },
          (ScreenPart::Chat, ScreenPlace::Usual) => Some(rest),
          _ => continue,
       };
@@ -357,11 +389,16 @@ pub fn solve(pieces: &[ScreenPiece], scene: &Scene) -> Solved {
       }
    }
    if let Some(chat) = scene.pane.or_else(|| solved.rect(ScreenPart::Chat))
-      && let Some(piece) = pieces.iter().filter(shown).find(|piece| piece.part == ScreenPart::MessageBox)
+      && let Some(piece) = pieces
+         .iter()
+         .filter(shown)
+         .find(|piece| piece.part == ScreenPart::MessageBox)
    {
       solved.rects[ScreenPart::MessageBox as usize] = match piece.place {
          ScreenPlace::Usual => None,
-         ScreenPlace::Docked(dock) => Some(inside(ScreenPart::MessageBox, dock, &chat, &scene.usual)),
+         ScreenPlace::Docked(dock) => {
+            Some(inside(ScreenPart::MessageBox, dock, &chat, &scene.usual))
+         },
          ScreenPlace::Free(spot) => {
             Some(placed(spot, least(ScreenPart::MessageBox), &window).within(&chat))
          },
@@ -382,7 +419,11 @@ fn shrink(strips: &mut [Strip], flat: bool, whole: f32) {
    if sum <= room {
       return;
    }
-   let share = if sum > least { ((room - least) / (sum - least)).clamp(0.0, 1.0) } else { 0.0 };
+   let share = if sum > least {
+      ((room - least) / (sum - least)).clamp(0.0, 1.0)
+   } else {
+      0.0
+   };
    for strip in strips.iter_mut().filter(along) {
       strip.size = ((strip.size - strip.least).mul_add(share, strip.least)).round();
    }
@@ -424,7 +465,12 @@ fn share(strip: &Strip, area: &Rect, usual: &Usual) -> Vec<(ScreenPart, Rect)> {
       .map(|((part, dock), &length)| {
          let at = match dock.hold {
             Hold::Fill | Hold::Start => 0.0,
-            Hold::Center => ((full - length) / 2.0).round().min(full - end - length).max(start),
+            Hold::Center => {
+               ((full - length) / 2.0)
+                  .round()
+                  .min(full - end - length)
+                  .max(start)
+            },
             Hold::End => full - length,
          };
          (*part, along(area, flat, at, length))
@@ -444,21 +490,36 @@ fn length_of(part: ScreenPart, dock: Dock, flat: bool, full: f32, usual: &Usual)
    } else {
       full * THIRD / WHOLE
    };
-   length.round().max(least(part)[usize::from(!flat)]).min(full)
+   length
+      .round()
+      .max(least(part)[usize::from(!flat)])
+      .min(full)
 }
 
 const fn along(area: &Rect, flat: bool, at: f32, length: f32) -> Rect {
    if flat {
-      Rect { left: area.left + at, wide: length, ..*area }
+      Rect {
+         left: area.left + at,
+         wide: length,
+         ..*area
+      }
    } else {
-      Rect { top: area.top + at, tall: length, ..*area }
+      Rect {
+         top: area.top + at,
+         tall: length,
+         ..*area
+      }
    }
 }
 
 fn inside(part: ScreenPart, dock: Dock, around: &Rect, usual: &Usual) -> Rect {
    let across = usize::from(sideways(dock.edge));
    let asked = finite(dock.size, 0.0);
-   let size = if asked > 0.0 { asked } else { usual_size(part, dock.edge, usual) };
+   let size = if asked > 0.0 {
+      asked
+   } else {
+      usual_size(part, dock.edge, usual)
+   };
    let most = [around.wide, around.tall][across];
    let mut rest = *around;
    let strip = rest.cut(dock.edge, size.max(least(part)[across]).min(most));
@@ -473,7 +534,8 @@ fn inside(part: ScreenPart, dock: Dock, around: &Rect, usual: &Usual) -> Rect {
 }
 
 fn placed(spot: Spot, least: [f32; 2], window: &Rect) -> Rect {
-   let part = |percent: f32, whole: f32| (finite(percent, 0.0).clamp(0.0, WHOLE) * whole / WHOLE).round();
+   let part =
+      |percent: f32, whole: f32| (finite(percent, 0.0).clamp(0.0, WHOLE) * whole / WHOLE).round();
    Rect {
       left: part(spot.across, window.wide),
       top:  part(spot.down, window.tall),
@@ -524,10 +586,12 @@ fn panel_at_home(solved: &Solved, scene: &Scene, window: &Rect) -> Rect {
                && servers.bottom() == channels.bottom()
                && servers.wide < servers.tall
          })
-         .map_or(channels, |servers| Rect {
-            left: servers.left.min(channels.left),
-            wide: servers.wide + channels.wide,
-            ..channels
+         .map_or(channels, |servers| {
+            Rect {
+               left: servers.left.min(channels.left),
+               wide: servers.wide + channels.wide,
+               ..channels
+            }
          })
    });
    let around = column.unwrap_or(Rect {
@@ -535,10 +599,18 @@ fn panel_at_home(solved: &Solved, scene: &Scene, window: &Rect) -> Rect {
       ..solved.middle
    });
    let usual = scene.usual.panel[0];
-   let wide = if around.wide >= 2.0 * usual { usual } else { around.wide };
+   let wide = if around.wide >= 2.0 * usual {
+      usual
+   } else {
+      around.wide
+   };
    Rect {
       left: around.left,
-      top:  if scene.panel_up { around.top + HEADER_HEIGHT } else { around.bottom() - tall },
+      top: if scene.panel_up {
+         around.top + HEADER_HEIGHT
+      } else {
+         around.bottom() - tall
+      },
       wide: wide.max(least(ScreenPart::Panel)[0]),
       tall,
    }
@@ -580,7 +652,9 @@ impl Redraws {
       if self.until.is_some_and(|until| now < until) {
          return false;
       }
-      let quiet = self.last.map_or(Duration::MAX, |last| now.saturating_duration_since(last));
+      let quiet = self
+         .last
+         .map_or(Duration::MAX, |last| now.saturating_duration_since(last));
       if quiet > self.pause + CALM {
          *self = Self::new();
       } else if self.until.take().is_some() || quiet > CALM {
@@ -657,7 +731,10 @@ pub fn set(pieces: &[ScreenPiece]) -> bool {
    }
    *LOOKS.lock().unwrap_or_else(PoisonError::into_inner) = looks;
    MOVED.store(looks.iter().flatten().any(Look::moved), Ordering::Release);
-   PICTURED.store(looks.iter().flatten().any(|look| look.pictured), Ordering::Release);
+   PICTURED.store(
+      looks.iter().flatten().any(|look| look.pictured),
+      Ordering::Release,
+   );
    USED.store(!pieces.is_empty(), Ordering::Release);
    REVISION.fetch_add(1, Ordering::AcqRel);
    drop(held);
@@ -672,7 +749,8 @@ fn fresh_input() {
 
 pub fn used() -> bool {
    USED.load(Ordering::Acquire)
-      || crate::mana_theme::over_gradient().is_some_and(|over| over.panel.is_some() || over.field.is_some())
+      || crate::mana_theme::over_gradient()
+         .is_some_and(|over| over.panel.is_some() || over.field.is_some())
 }
 
 pub fn pictured() -> bool {
@@ -711,12 +789,17 @@ pub fn solved() -> Option<Solved> {
 
 pub fn follow(scene: &Scene) -> Option<Solved> {
    let revision = REVISION.load(Ordering::Acquire);
-   let same = SCENE.lock().unwrap_or_else(PoisonError::into_inner).replace(*scene) == Some(*scene);
+   let same = SCENE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .replace(*scene)
+      == Some(*scene);
    if same && FOLLOWED.load(Ordering::Acquire) == revision {
       return solved();
    }
    let next = active().then(|| solve(&pieces(), scene));
-   *STOCK.lock().unwrap_or_else(PoisonError::into_inner) = next.is_none().then(|| solve(&[], scene));
+   *STOCK.lock().unwrap_or_else(PoisonError::into_inner) =
+      next.is_none().then(|| solve(&[], scene));
    FOLLOWED.store(revision, Ordering::Release);
    place(next);
    follow_pictures();
@@ -744,7 +827,10 @@ pub fn rest() -> bool {
 }
 
 fn place(next: Option<Solved>) {
-   let before = std::mem::replace(&mut *SOLVED.lock().unwrap_or_else(PoisonError::into_inner), next);
+   let before = std::mem::replace(
+      &mut *SOLVED.lock().unwrap_or_else(PoisonError::into_inner),
+      next,
+   );
    PLACED.store(next.is_some(), Ordering::Release);
    crate::arrange::follow_bar(next.and_then(|solved| solved.rect(ScreenPart::Servers)));
    let same = match (&before, &next) {
@@ -787,7 +873,8 @@ pub fn resizing() -> bool {
 
 fn settle_after_resize() {
    static RUNNING: AtomicBool = AtomicBool::new(false);
-   *QUIET_UNTIL.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + RESIZE_QUIET);
+   *QUIET_UNTIL.lock().unwrap_or_else(PoisonError::into_inner) =
+      Some(Instant::now() + RESIZE_QUIET);
    if RUNNING.swap(true, Ordering::AcqRel) {
       return;
    }
@@ -795,7 +882,10 @@ fn settle_after_resize() {
       .name("velacord-layout".to_owned())
       .spawn(|| {
          loop {
-            let until = QUIET_UNTIL.lock().unwrap_or_else(PoisonError::into_inner).unwrap_or_else(Instant::now);
+            let until = QUIET_UNTIL
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .unwrap_or_else(Instant::now);
             let now = Instant::now();
             if now >= until {
                break;
@@ -821,7 +911,11 @@ fn settle() -> bool {
    if WAITING.swap(true, Ordering::AcqRel) {
       return true;
    }
-   if !REDRAWS.lock().unwrap_or_else(PoisonError::into_inner).allow(Instant::now()) {
+   if !REDRAWS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .allow(Instant::now())
+   {
       WAITING.store(false, Ordering::Release);
       return false;
    }
@@ -846,7 +940,10 @@ pub fn preview(pieces: &[ScreenPiece]) -> Option<Solved> {
 }
 
 pub fn forget(part: ScreenPart) {
-   MEASURED.lock().unwrap_or_else(PoisonError::into_inner).parts[part as usize] = None;
+   MEASURED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .parts[part as usize] = None;
 }
 
 pub fn set_members(shown: bool) {
@@ -866,7 +963,10 @@ pub fn members_shown() -> bool {
 }
 
 pub fn pieces() -> Vec<ScreenPiece> {
-   PIECES.lock().unwrap_or_else(PoisonError::into_inner).clone()
+   PIECES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone()
 }
 
 pub fn rect_of(part: ScreenPart) -> Option<Rect> {
@@ -881,7 +981,10 @@ pub fn rect_of(part: ScreenPart) -> Option<Rect> {
 }
 
 pub fn measured(part: ScreenPart) -> Option<Rect> {
-   MEASURED.lock().unwrap_or_else(PoisonError::into_inner).parts[part as usize]
+   MEASURED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .parts[part as usize]
 }
 
 pub fn window_size() -> [f32; 2] {
@@ -912,11 +1015,13 @@ pub fn watch_body(div: &mut RawDiv) {
    watch(div, PARTS + 1);
 }
 
+#[cfg(x86_desktop)]
 pub fn watch_bar(div: &mut RawDiv) {
    BARRED.store(true, Ordering::Release);
    watch(div, PARTS + 2);
 }
 
+#[cfg(x86_desktop)]
 pub fn bar() -> Option<Rect> {
    MEASURED.lock().unwrap_or_else(PoisonError::into_inner).bar
 }
@@ -940,7 +1045,11 @@ fn watch(div: &mut RawDiv, slot: usize) {
          return;
       };
       style_div(&mut marker, |style| {
-         let inset = if end { gpui_px(0.0) } else { gpui::fraction(1.0) };
+         let inset = if end {
+            gpui_px(0.0)
+         } else {
+            gpui::share_done(1.0)
+         };
          style.set(style.at.position, ABSOLUTE);
          style.lengths(&[style.at.inset[1], style.at.inset[2]], inset);
          style.length(style.at.size[0], gpui_px(MARKER_PX + slot as f32));
@@ -955,12 +1064,12 @@ fn watch(div: &mut RawDiv, slot: usize) {
    }
 }
 
-static NOTHING: RcFnVtbl = RcFnVtbl {
+static NOTHING: ClosureTable = ClosureTable {
    drop_in_place: keep as *const std::ffi::c_void,
    size:          0,
    align:         1,
-   call_once:     ignore as *const std::ffi::c_void,
-   call_mut:      ignore as *const std::ffi::c_void,
+   run_once:      ignore as *const std::ffi::c_void,
+   run_again:     ignore as *const std::ffi::c_void,
    call:          ignore as *const std::ffi::c_void,
    extra:         ptr::null(),
 };
@@ -1039,9 +1148,9 @@ pub fn measure(window: usize, [left, top, wide, tall]: [f32; 4]) -> bool {
 
 impl Measured {
    fn enter(&mut self, window: usize, now: Instant) -> bool {
-      let other = self
-         .main
-         .is_some_and(|(main, at)| main != window && now.saturating_duration_since(at) < SAME_WINDOW);
+      let other = self.main.is_some_and(|(main, at)| {
+         main != window && now.saturating_duration_since(at) < SAME_WINDOW
+      });
       if !other {
          self.main = Some((window, now));
          self.frame += 1;
@@ -1073,51 +1182,125 @@ mod tests {
    };
 
    fn piece(part: ScreenPart, place: ScreenPlace) -> ScreenPiece {
-      ScreenPiece { part, place, hidden: false, round: None, picture: None }
+      ScreenPiece {
+         part,
+         place,
+         hidden: false,
+         round: None,
+         picture: None,
+      }
    }
 
    fn dock(part: ScreenPart, edge: Edge, hold: Hold, size: f32, length: f32) -> ScreenPiece {
-      piece(part, ScreenPlace::Docked(Dock { edge, hold, size, length }))
+      piece(
+         part,
+         ScreenPlace::Docked(Dock {
+            edge,
+            hold,
+            size,
+            length,
+         }),
+      )
    }
 
    fn rect(left: f32, top: f32, wide: f32, tall: f32) -> Rect {
-      Rect { left, top, wide, tall }
+      Rect {
+         left,
+         top,
+         wide,
+         tall,
+      }
    }
 
    #[test]
    fn a_taller_panel_pushes_free_parts_below_it() {
-      let channels = ScreenPlace::Free(Spot { across: 0.0, down: 10.0, wide: 20.0, tall: 80.0 });
-      let chat = ScreenPlace::Free(Spot { across: 20.0, down: 10.0, wide: 50.0, tall: 80.0 });
+      let channels = ScreenPlace::Free(Spot {
+         across: 0.0,
+         down:   10.0,
+         wide:   20.0,
+         tall:   80.0,
+      });
+      let chat = ScreenPlace::Free(Spot {
+         across: 20.0,
+         down:   10.0,
+         wide:   50.0,
+         tall:   80.0,
+      });
       let pieces = [
          dock(ScreenPart::Panel, Edge::Top, Hold::Start, 0.0, 20.0),
          piece(ScreenPart::Channels, channels),
          piece(ScreenPart::Chat, chat),
       ];
-      let tall = Scene { usual: Usual { panel: [372.0, 199.0], ..SCENE.usual }, ..SCENE };
+      let tall = Scene {
+         usual: Usual {
+            panel: [372.0, 199.0],
+            ..SCENE.usual
+         },
+         ..SCENE
+      };
       let solved = solve(&pieces, &tall);
-      assert_eq!(solved.rect(ScreenPart::Panel), Some(rect(72.0, 32.0, 246.0, 199.0)));
-      assert_eq!(solved.rect(ScreenPart::Channels), Some(rect(0.0, 231.0, 260.0, 579.0)));
-      assert_eq!(solved.rect(ScreenPart::Chat), Some(rect(318.0, 90.0, 592.0, 720.0)));
+      assert_eq!(
+         solved.rect(ScreenPart::Panel),
+         Some(rect(72.0, 32.0, 246.0, 199.0))
+      );
+      assert_eq!(
+         solved.rect(ScreenPart::Channels),
+         Some(rect(0.0, 231.0, 260.0, 579.0))
+      );
+      assert_eq!(
+         solved.rect(ScreenPart::Chat),
+         Some(rect(318.0, 90.0, 592.0, 720.0))
+      );
       let short = solve(&pieces, &SCENE);
-      assert_eq!(short.rect(ScreenPart::Channels), Some(rect(0.0, 130.0, 260.0, 680.0)));
+      assert_eq!(
+         short.rect(ScreenPart::Channels),
+         Some(rect(0.0, 130.0, 260.0, 680.0))
+      );
    }
 
    #[test]
    fn nothing_set_is_stock() {
       let solved = solve(&[], &SCENE);
-      assert_eq!(solved.rect(ScreenPart::TitleBar), Some(rect(0.0, 0.0, 1300.0, 32.0)));
-      assert_eq!(solved.rect(ScreenPart::Servers), Some(rect(0.0, 32.0, 72.0, 868.0)));
-      assert_eq!(solved.rect(ScreenPart::Channels), Some(rect(72.0, 32.0, 300.0, 868.0)));
-      assert_eq!(solved.rect(ScreenPart::Panel), Some(rect(0.0, 802.0, 372.0, 98.0)));
+      assert_eq!(
+         solved.rect(ScreenPart::TitleBar),
+         Some(rect(0.0, 0.0, 1300.0, 32.0))
+      );
+      assert_eq!(
+         solved.rect(ScreenPart::Servers),
+         Some(rect(0.0, 32.0, 72.0, 868.0))
+      );
+      assert_eq!(
+         solved.rect(ScreenPart::Channels),
+         Some(rect(72.0, 32.0, 300.0, 868.0))
+      );
+      assert_eq!(
+         solved.rect(ScreenPart::Panel),
+         Some(rect(0.0, 802.0, 372.0, 98.0))
+      );
       assert_eq!(solved.middle, rect(372.0, 32.0, 928.0, 868.0));
       assert_eq!(solved.rect(ScreenPart::Members), None);
    }
 
    #[test]
    fn one_moved_part_keeps_its_rank() {
-      let solved = solve(&[dock(ScreenPart::Servers, Edge::Bottom, Hold::Fill, 0.0, 0.0)], &SCENE);
-      assert_eq!(solved.rect(ScreenPart::Servers), Some(rect(0.0, 828.0, 1300.0, 72.0)));
-      assert_eq!(solved.rect(ScreenPart::Panel), Some(rect(0.0, 730.0, 300.0, 98.0)));
+      let solved = solve(
+         &[dock(
+            ScreenPart::Servers,
+            Edge::Bottom,
+            Hold::Fill,
+            0.0,
+            0.0,
+         )],
+         &SCENE,
+      );
+      assert_eq!(
+         solved.rect(ScreenPart::Servers),
+         Some(rect(0.0, 828.0, 1300.0, 72.0))
+      );
+      assert_eq!(
+         solved.rect(ScreenPart::Panel),
+         Some(rect(0.0, 730.0, 300.0, 98.0))
+      );
    }
 
    #[test]
@@ -1125,41 +1308,79 @@ mod tests {
       let channels = dock(ScreenPart::Channels, Edge::Bottom, Hold::Fill, 200.0, 0.0);
       let members = dock(ScreenPart::Members, Edge::Right, Hold::Fill, 264.0, 0.0);
       let first = solve(&[channels.clone(), members.clone()], &SCENE);
-      assert_eq!(first.rect(ScreenPart::Members).map(|rect| rect.bottom()), Some(700.0));
+      assert_eq!(
+         first.rect(ScreenPart::Members).map(|rect| rect.bottom()),
+         Some(700.0)
+      );
       let second = solve(&[members, channels], &SCENE);
-      assert_eq!(second.rect(ScreenPart::Members).map(|rect| rect.bottom()), Some(900.0));
+      assert_eq!(
+         second.rect(ScreenPart::Members).map(|rect| rect.bottom()),
+         Some(900.0)
+      );
    }
 
    #[test]
    fn the_title_bar_keeps_the_whole_top() {
       let channels = dock(ScreenPart::Channels, Edge::Right, Hold::Fill, 0.0, 0.0);
-      for pieces in [
-         vec![channels.clone()],
-         vec![channels.clone(), piece(ScreenPart::TitleBar, ScreenPlace::Usual)],
-      ] {
+      for pieces in [vec![channels.clone()], vec![
+         channels.clone(),
+         piece(ScreenPart::TitleBar, ScreenPlace::Usual),
+      ]] {
          let solved = solve(&pieces, &SCENE);
-         assert_eq!(solved.rect(ScreenPart::TitleBar), Some(rect(0.0, 0.0, 1300.0, 32.0)));
-         assert_eq!(solved.rect(ScreenPart::Channels), Some(rect(1000.0, 32.0, 300.0, 868.0)));
+         assert_eq!(
+            solved.rect(ScreenPart::TitleBar),
+            Some(rect(0.0, 0.0, 1300.0, 32.0))
+         );
+         assert_eq!(
+            solved.rect(ScreenPart::Channels),
+            Some(rect(1000.0, 32.0, 300.0, 868.0))
+         );
       }
    }
 
    #[test]
    fn a_raised_panel_leaves_the_header_free() {
-      let scene = Scene { panel_up: true, ..SCENE };
-      let solved = solve(&[dock(ScreenPart::Channels, Edge::Right, Hold::Fill, 0.0, 0.0)], &scene);
-      assert_eq!(solved.rect(ScreenPart::Panel), Some(rect(1000.0, 82.0, 300.0, 98.0)));
+      let scene = Scene {
+         panel_up: true,
+         ..SCENE
+      };
+      let solved = solve(
+         &[dock(
+            ScreenPart::Channels,
+            Edge::Right,
+            Hold::Fill,
+            0.0,
+            0.0,
+         )],
+         &scene,
+      );
+      assert_eq!(
+         solved.rect(ScreenPart::Panel),
+         Some(rect(1000.0, 82.0, 300.0, 98.0))
+      );
    }
 
    #[test]
    fn parts_that_are_not_listed_stay_inside_their_usual_neighbours() {
-      let free = ScreenPlace::Free(Spot { across: 30.0, down: 20.0, wide: 45.0, tall: 60.0 });
+      let free = ScreenPlace::Free(Spot {
+         across: 30.0,
+         down:   20.0,
+         wide:   45.0,
+         tall:   60.0,
+      });
       let pieces = [
          piece(ScreenPart::Chat, free),
          dock(ScreenPart::Servers, Edge::Left, Hold::Fill, 0.0, 0.0),
       ];
       let solved = solve(&pieces, &SCENE);
-      assert_eq!(solved.rect(ScreenPart::Servers).map(|rect| rect.left), Some(0.0));
-      assert_eq!(solved.rect(ScreenPart::Channels).map(|rect| rect.left), Some(72.0));
+      assert_eq!(
+         solved.rect(ScreenPart::Servers).map(|rect| rect.left),
+         Some(0.0)
+      );
+      assert_eq!(
+         solved.rect(ScreenPart::Channels).map(|rect| rect.left),
+         Some(72.0)
+      );
    }
 
    #[test]
@@ -1169,10 +1390,14 @@ mod tests {
       let mut redraws = Redraws::new();
       let first = (0..100).filter(|step| redraws.allow(at(step * 30))).count();
       assert_eq!(first, usize::from(MOST_REDRAWS));
-      let minute = (100..2000).filter(|step| redraws.allow(at(step * 30))).count();
+      let minute = (100..2000)
+         .filter(|step| redraws.allow(at(step * 30)))
+         .count();
       assert!(minute <= 4 * usize::from(MOST_REDRAWS));
       assert!(redraws.allow(at(10_000_000)));
-      let calm = (0..50).filter(|step| redraws.allow(at(20_000_000 + step * 4000))).count();
+      let calm = (0..50)
+         .filter(|step| redraws.allow(at(20_000_000 + step * 4000)))
+         .count();
       assert_eq!(calm, 50);
    }
 
@@ -1196,8 +1421,14 @@ mod tests {
          ],
          &SCENE,
       );
-      assert_eq!(solved.rect(ScreenPart::Servers), Some(rect(325.0, 802.0, 650.0, 98.0)));
-      assert_eq!(solved.rect(ScreenPart::Panel), Some(rect(0.0, 802.0, 325.0, 98.0)));
+      assert_eq!(
+         solved.rect(ScreenPart::Servers),
+         Some(rect(325.0, 802.0, 650.0, 98.0))
+      );
+      assert_eq!(
+         solved.rect(ScreenPart::Panel),
+         Some(rect(0.0, 802.0, 325.0, 98.0))
+      );
       assert_eq!(solved.middle.tall, 900.0 - 32.0 - 98.0);
    }
 
@@ -1205,10 +1436,18 @@ mod tests {
    fn free_parts_are_percent_take_no_room_and_stay_inside() {
       let free = piece(
          ScreenPart::Channels,
-         ScreenPlace::Free(Spot { across: 90.0, down: 50.0, wide: 30.0, tall: 5.0 }),
+         ScreenPlace::Free(Spot {
+            across: 90.0,
+            down:   50.0,
+            wide:   30.0,
+            tall:   5.0,
+         }),
       );
       let solved = solve(&[free], &SCENE);
-      assert_eq!(solved.rect(ScreenPart::Channels), Some(rect(910.0, 450.0, 390.0, 120.0)));
+      assert_eq!(
+         solved.rect(ScreenPart::Channels),
+         Some(rect(910.0, 450.0, 390.0, 120.0))
+      );
       assert_eq!(solved.middle, rect(72.0, 32.0, 1228.0, 868.0));
    }
 
@@ -1227,7 +1466,10 @@ mod tests {
    #[test]
    fn a_small_window_keeps_room_for_the_chat() {
       let mut scene = SCENE;
-      for window in [[940.0, 500.0], [600.0, 400.0], [200.0, 100.0], [f32::NAN, 0.0]] {
+      for window in [[940.0, 500.0], [600.0, 400.0], [200.0, 100.0], [
+         f32::NAN,
+         0.0,
+      ]] {
          scene.window = window;
          let solved = solve(
             &[
@@ -1236,20 +1478,55 @@ mod tests {
             ],
             &scene,
          );
-         assert!(solved.middle.wide > 0.0 && solved.middle.tall > 0.0, "{window:?} {solved:?}");
-         for rect in solved.rects.into_iter().flatten().filter(|_| window[0] > 500.0) {
-            assert!(rect.left >= 0.0 && rect.right() <= window[0], "{window:?} {rect:?}");
-            assert!(rect.top >= 0.0 && rect.bottom() <= window[1], "{window:?} {rect:?}");
+         assert!(
+            solved.middle.wide > 0.0 && solved.middle.tall > 0.0,
+            "{window:?} {solved:?}"
+         );
+         for rect in solved
+            .rects
+            .into_iter()
+            .flatten()
+            .filter(|_| window[0] > 500.0)
+         {
+            assert!(
+               rect.left >= 0.0 && rect.right() <= window[0],
+               "{window:?} {rect:?}"
+            );
+            assert!(
+               rect.top >= 0.0 && rect.bottom() <= window[1],
+               "{window:?} {rect:?}"
+            );
          }
       }
       scene.window = [940.0, 500.0];
-      let solved = solve(&[dock(ScreenPart::Members, Edge::Right, Hold::Fill, 900.0, 0.0)], &scene);
+      let solved = solve(
+         &[dock(
+            ScreenPart::Members,
+            Edge::Right,
+            Hold::Fill,
+            900.0,
+            0.0,
+         )],
+         &scene,
+      );
       assert!(solved.middle.wide >= SMALLEST_CHAT[0] - 1.0);
    }
 
    #[test]
    fn the_message_box_stays_in_the_chat() {
-      let solved = solve(&[dock(ScreenPart::MessageBox, Edge::Bottom, Hold::Center, 0.0, 50.0)], &SCENE);
-      assert_eq!(solved.rect(ScreenPart::MessageBox), Some(rect(604.0, 834.0, 464.0, 66.0)));
+      let solved = solve(
+         &[dock(
+            ScreenPart::MessageBox,
+            Edge::Bottom,
+            Hold::Center,
+            0.0,
+            50.0,
+         )],
+         &SCENE,
+      );
+      assert_eq!(
+         solved.rect(ScreenPart::MessageBox),
+         Some(rect(604.0, 834.0, 464.0, 66.0))
+      );
    }
 }

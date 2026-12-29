@@ -1,38 +1,28 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
+use velacord_sdk::{
+   ToJson as _,
+   Tree,
+   app,
    commands::{
+      self,
       Branch,
+      Call,
       Command,
-      CommandOption,
-      CommandShape,
-      Invocation,
-      OptionKind,
-      OptionValue,
-      Outcome,
-      Subcommand,
-      Suggestion,
-      declare_command,
+      Field,
+      Form,
+      Given,
+      Hint,
+      Step,
+      Takes,
    },
-   discord::get,
-   discord_write::{
-      Write,
-      WriteMethod,
-      send,
+   rest::{
+      self,
+      Method,
    },
-   http::{
-      Method as HttpMethod,
-      Request as HttpRequest,
-      fetch,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   types::Place,
-   ui::toast,
+   screen,
+   store,
+   web,
 };
 
 const SET_PREFIX: &str = "set:";
@@ -40,13 +30,13 @@ const LONGEST_NAME: usize = 32;
 const MOST_SUGGESTIONS: usize = 25;
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "includeAvatar",
       title = "Include the avatar",
-      description = "Save and restore your avatar too. Discord only lets you change it a few times in a row",
-      default = true
+      about = "Save and restore your avatar too. Discord only lets you change it a few times in a row",
+      usual = true
    )]
    include_avatar: bool,
 }
@@ -68,16 +58,16 @@ thread_local! {
 }
 
 fn include_avatar() -> bool {
-   INCLUDE_AVATAR.with_borrow_mut(|cached| *cached.get_or_insert_with(|| Options::load().include_avatar))
+   INCLUDE_AVATAR
+      .with_borrow_mut(|cached| *cached.get_or_insert_with(|| Options::load().include_avatar))
 }
 
 fn encode_base64(bytes: &[u8]) -> String {
    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
    for chunk in bytes.chunks(3) {
-      let joined = chunk
-         .iter()
-         .enumerate()
-         .fold(0u32, |acc, (at, byte)| acc | (u32::from(*byte) << (16 - 8 * at)));
+      let joined = chunk.iter().enumerate().fold(0u32, |acc, (at, byte)| {
+         acc | (u32::from(*byte) << (16 - 8 * at))
+      });
       for at in 0..4 {
          if at <= chunk.len() {
             let index = (joined >> (18 - 6 * at)) & 0x3F;
@@ -95,43 +85,42 @@ fn key_for(name: &str) -> String {
 }
 
 fn load_set(name: &str) -> Option<ProfileSet> {
-   storage::get(&key_for(name))
-      .and_then(|text| Value::parse(&text))
-      .and_then(ProfileSet::from_json)
+   store::load(&key_for(name))
 }
 
 fn all_sets() -> Vec<ProfileSet> {
-   let mut sets = storage::keys()
+   let mut sets = store::keys()
       .into_iter()
       .filter(|key| key.starts_with(SET_PREFIX))
-      .filter_map(|key| storage::get(&key))
-      .filter_map(|text| Value::parse(&text))
-      .filter_map(ProfileSet::from_json)
+      .filter_map(|key| store::load::<ProfileSet>(&key))
       .collect::<Vec<_>>();
    sets.sort_by_key(|set| set.name.to_lowercase());
    sets
 }
 
-fn text_field(value: Option<&Value>, key: &str) -> Option<String> {
+fn text_field(value: Option<&Tree>, key: &str) -> Option<String> {
    value?
-      .get(key)?
-      .text()
+      .field(key)?
+      .as_text()
       .filter(|text| !text.trim().is_empty())
 }
 
-async fn read_json(path: &str) -> Option<Value> {
-   let response = get(path.to_owned()).await.ok()?;
+async fn read_json(path: &str) -> Option<Tree> {
+   let response = rest::get(path.to_owned()).await.ok()?;
    if !(200..300).contains(&response.status) {
-      write(Level::Warn, &format!("profile-sets: {path} returned {}", response.status));
+      app::warn(&format!(
+         "profile-sets: {path} returned {}",
+         response.status
+      ));
       return None;
    }
-   Value::parse(&response.body)
+   response.body.tree()
 }
 
 async fn avatar_data(user: &str, hash: &str) -> Option<String> {
    let extension = if hash.starts_with("a_") { "gif" } else { "png" };
-   let response = fetch(HttpRequest {
-      method:  HttpMethod::Get,
+   let response = web::fetch(web::Request {
+      method:  web::Method::Get,
       url:     format!("https://cdn.discordapp.com/avatars/{user}/{hash}.{extension}?size=1024"),
       headers: Vec::new(),
       body:    None,
@@ -141,8 +130,15 @@ async fn avatar_data(user: &str, hash: &str) -> Option<String> {
    if !(200..300).contains(&response.status) || response.body.is_empty() {
       return None;
    }
-   let kind = if extension == "gif" { "image/gif" } else { "image/png" };
-   Some(format!("data:{kind};base64,{}", encode_base64(&response.body)))
+   let kind = if extension == "gif" {
+      "image/gif"
+   } else {
+      "image/png"
+   };
+   Some(format!(
+      "data:{kind};base64,{}",
+      encode_base64(&response.body)
+   ))
 }
 
 fn describe(set: &ProfileSet) -> String {
@@ -172,20 +168,25 @@ fn describe(set: &ProfileSet) -> String {
 async fn save(name: String) {
    let name = name.trim().chars().take(LONGEST_NAME).collect::<String>();
    if name.is_empty() {
-      toast("Give the profile set a name");
+      screen::toast("Give the profile set a name");
       return;
    }
-   toast("Saving your profile");
+   screen::toast("Saving your profile");
    let Some(me) = read_json("/users/@me").await else {
-      toast("Couldn't read your profile. Try again in a moment.");
+      screen::toast("Couldn't read your profile. Try again in a moment.");
       return;
    };
-   let Some(id) = me.get("id").and_then(|id| id.text().or_else(|| id.unsigned().map(|id| id.to_string()))) else {
-      toast("Couldn't read your profile. Try again in a moment.");
+   let Some(id) = me
+      .at("id")
+      .and_then(|id| id.as_text().or_else(|| id.as_id().map(|id| id.to_string())))
+   else {
+      screen::toast("Couldn't read your profile. Try again in a moment.");
       return;
    };
    let profile = read_json(&format!("/users/{id}/profile")).await;
-   let user_profile = profile.as_ref().and_then(|profile| profile.get("user_profile"));
+   let user_profile = profile
+      .as_ref()
+      .and_then(|profile| profile.at("user_profile"));
    let avatar_hash = text_field(Some(&me), "avatar");
    let mut avatar = None;
    if include_avatar()
@@ -193,7 +194,7 @@ async fn save(name: String) {
    {
       avatar = avatar_data(&id, hash).await;
       if avatar.is_none() {
-         toast("Couldn't download your avatar, so the set is saved without it");
+         screen::toast("Couldn't download your avatar, so the set is saved without it");
       }
    }
    let set = ProfileSet {
@@ -203,19 +204,19 @@ async fn save(name: String) {
       pronouns: text_field(user_profile.as_ref(), "pronouns"),
       accent_color: user_profile
          .as_ref()
-         .and_then(|profile| profile.get("accent_color"))
-         .or_else(|| me.get("accent_color"))
-         .and_then(|color| color.unsigned()),
+         .and_then(|profile| profile.at("accent_color"))
+         .or_else(|| me.at("accent_color"))
+         .and_then(|color| color.as_id()),
       avatar_hash: avatar.as_ref().and(avatar_hash),
       avatar,
    };
    let replaced = load_set(&name).is_some();
-   match storage::set(&key_for(&name), &set.to_json()) {
-      Ok(()) if replaced => toast(&format!("Updated \"{name}\" with {}", describe(&set))),
-      Ok(()) => toast(&format!("Saved \"{name}\" with {}", describe(&set))),
+   match store::save(&key_for(&name), &set) {
+      Ok(()) if replaced => screen::toast(&format!("Updated \"{name}\" with {}", describe(&set))),
+      Ok(()) => screen::toast(&format!("Saved \"{name}\" with {}", describe(&set))),
       Err(err) => {
-         write(Level::Warn, &format!("profile-sets: not saved: {err:?}"));
-         toast("Couldn't save the profile set");
+         app::warn(&format!("profile-sets: not saved: {err:?}"));
+         screen::toast("Couldn't save the profile set");
       },
    }
 }
@@ -236,20 +237,18 @@ fn failure(status: u16, body: &str) -> &'static str {
 }
 
 async fn patch(path: &str, body: String) -> Result<(), &'static str> {
-   let result = send(Write {
-      method: WriteMethod::Patch,
-      path:   path.to_owned(),
-      body:   Some(body),
-   })
-   .await;
+   let result = rest::send(Method::Patch, path.to_owned(), Some(body)).await;
    match result {
       Ok(response) if (200..300).contains(&response.status) => Ok(()),
       Ok(response) => {
-         write(Level::Warn, &format!("profile-sets: {path} returned {}", response.status));
-         Err(failure(response.status, &response.body))
+         app::warn(&format!(
+            "profile-sets: {path} returned {}",
+            response.status
+         ));
+         Err(failure(response.status, &response.body.text()))
       },
       Err(err) => {
-         write(Level::Warn, &format!("profile-sets: {path}: {err:?}"));
+         app::warn(&format!("profile-sets: {path}: {err:?}"));
          Err("Couldn't reach Discord to change your profile")
       },
    }
@@ -257,18 +256,19 @@ async fn patch(path: &str, body: String) -> Result<(), &'static str> {
 
 async fn apply(name: String) {
    let Some(set) = load_set(&name) else {
-      toast("There is no profile set with that name");
+      screen::toast("There is no profile set with that name");
       return;
    };
-   toast(&format!("Loading \"{}\"", set.name));
+   screen::toast(&format!("Loading \"{}\"", set.name));
    let profile_body = format!(
       "{{\"bio\":{},\"pronouns\":{},\"accent_color\":{}}}",
       set.bio.clone().unwrap_or_default().to_json(),
       set.pronouns.clone().unwrap_or_default().to_json(),
-      set.accent_color.map_or_else(|| "null".to_owned(), |color| color.to_string()),
+      set.accent_color
+         .map_or_else(|| "null".to_owned(), |color| color.to_string()),
    );
    if let Err(reason) = patch("/users/@me/profile", profile_body).await {
-      toast(reason);
+      screen::toast(reason);
       return;
    }
    let current_avatar = read_json("/users/@me")
@@ -285,28 +285,35 @@ async fn apply(name: String) {
    }
    user_body.push('}');
    match patch("/users/@me", user_body).await {
-      Ok(()) => toast(&format!("Profile set \"{}\" loaded", set.name)),
-      Err(reason) => toast(&format!("Bio and pronouns changed, but not the rest. {reason}")),
+      Ok(()) => screen::toast(&format!("Profile set \"{}\" loaded", set.name)),
+      Err(reason) => {
+         screen::toast(&format!(
+            "Bio and pronouns changed, but not the rest. {reason}"
+         ))
+      },
    }
 }
 
 fn delete(name: &str) {
    if load_set(name).is_none() {
-      toast("There is no profile set with that name");
+      screen::toast("There is no profile set with that name");
       return;
    }
-   storage::delete(&key_for(name));
-   toast(&format!("Deleted \"{}\"", name.trim()));
+   store::forget(&key_for(name));
+   screen::toast(&format!("Deleted \"{}\"", name.trim()));
 }
 
-fn list() -> Outcome {
+fn list() -> commands::Answer {
    let sets = all_sets();
    if sets.is_empty() {
-      toast("No profile sets yet");
-      return Outcome::Reply("You have no profile sets yet. Save your current profile with /profileset save.".to_owned());
+      screen::toast("No profile sets yet");
+      return commands::Answer::Reply(
+         "You have no profile sets yet. Save your current profile with /profileset save."
+            .to_owned(),
+      );
    }
-   toast(&format!("{} profile sets", sets.len()));
-   Outcome::Reply(
+   screen::toast(&format!("{} profile sets", sets.len()));
+   commands::Answer::Reply(
       sets
          .iter()
          .map(|set| format!("**{}**: {}", set.name, describe(set)))
@@ -315,44 +322,50 @@ fn list() -> Outcome {
    )
 }
 
-fn name_option(description: &str, autocomplete: bool) -> CommandOption {
-   CommandOption {
+fn name_option(description: &str, autocomplete: bool) -> Field {
+   Field {
       name: "name".to_owned(),
-      description: description.to_owned(),
-      kind: OptionKind::Text,
-      required: true,
-      max_length: Some(LONGEST_NAME as u32),
-      autocomplete,
+      about: description.to_owned(),
+      takes: Takes::Text,
+      needed: true,
+      longest: Some(LONGEST_NAME as u32),
+      hints: autocomplete,
       ..Default::default()
    }
 }
 
-fn shape() -> CommandShape {
-   let leaf = |name: &str, description: &str, options: Vec<CommandOption>| {
-      Branch::Subcommand(Subcommand {
-         name: name.to_owned(),
-         description: description.to_owned(),
-         options,
+fn shape() -> Form {
+   let leaf = |name: &str, description: &str, options: Vec<Field>| {
+      Branch::Step(Step {
+         name:   name.to_owned(),
+         about:  description.to_owned(),
+         fields: options,
       })
    };
-   CommandShape::Subcommands(vec![
-      leaf("save", "Saves your display name, bio, pronouns, accent color and avatar", vec![name_option(
-         "A name for this set",
-         false,
+   Form::Branches(vec![
+      leaf(
+         "save",
+         "Saves your display name, bio, pronouns, accent color and avatar",
+         vec![name_option("A name for this set", false)],
+      ),
+      leaf("load", "Switches your profile to a saved set", vec![
+         name_option("The set to use", true),
+      ]),
+      leaf("delete", "Deletes a saved set", vec![name_option(
+         "The set to delete",
+         true,
       )]),
-      leaf("load", "Switches your profile to a saved set", vec![name_option("The set to use", true)]),
-      leaf("delete", "Deletes a saved set", vec![name_option("The set to delete", true)]),
       leaf("list", "Lists your saved sets", Vec::new()),
    ])
 }
 
-fn name_argument(invocation: &Invocation) -> String {
+fn name_argument(invocation: &Call) -> String {
    invocation
-      .arguments
+      .given
       .iter()
       .find_map(|argument| {
-         match &argument.value {
-            OptionValue::Text(text) if argument.name == "name" => Some(text.clone()),
+         match &argument.1 {
+            Given::Text(text) if argument.0 == "name" => Some(text.clone()),
             _ => None,
          }
       })
@@ -362,47 +375,46 @@ fn name_argument(invocation: &Invocation) -> String {
 struct ProfileSets;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [discord_write, http],
+   options: Options,
    description: "Saves your display name, bio, pronouns, accent color and avatar as sets you can switch between with /profileset",
    version: "1.0.1",
    author: "Velacord",
    warning: "Downloads your avatar from Discord when you save a set and changes your real Discord profile when you switch. The sets stay on your PC",
 )]
 impl Plugin for ProfileSets {
-   async fn init() -> Result<(), String> {
-      let command = declare_command(0, "profileset", "Saves and loads profile sets", None, &shape())
-         .map_err(|_| "The /profileset command could not be added".to_owned())?;
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
+         0u32,
+         "profileset",
+         "Saves and loads profile sets",
+         None,
+         &shape(),
+      )
+      .map_err(|_| "The /profileset command could not be added".to_owned())?;
       COMMAND.set(Some(command));
       Ok(())
    }
 
-   async fn invoked(_tag: u32, invocation: Invocation, _place: Place) -> Outcome {
+   async fn run(_tag: u32, invocation: Call) -> commands::Answer {
       let name = name_argument(&invocation);
       match invocation.path.last().map(String::as_str) {
          Some("save") => save(name).await,
          Some("load") => apply(name).await,
          Some("delete") => delete(&name),
          Some("list") => return list(),
-         _ => toast("Pick save, load, delete or list"),
+         _ => screen::toast("Pick save, load, delete or list"),
       }
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn option_suggestions(
-      _tag: u32,
-      _invocation: Invocation,
-      _option: String,
-      typed: String,
-      _place: Place,
-   ) -> Vec<Suggestion> {
+   async fn hints(_tag: u32, _call: Call, _field: String, typed: String) -> Vec<Hint> {
       let typed = typed.trim().to_lowercase();
       all_sets()
          .into_iter()
          .filter(|set| set.name.to_lowercase().contains(&typed))
          .take(MOST_SUGGESTIONS)
          .map(|set| {
-            Suggestion {
+            Hint {
                label: set.name.clone(),
                value: set.name,
             }
@@ -410,12 +422,12 @@ impl Plugin for ProfileSets {
          .collect()
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       INCLUDE_AVATAR.set(Some(options.include_avatar));
       if options.include_avatar {
-         toast("Saved. Profile sets include your avatar");
+         screen::toast("Saved. Profile sets include your avatar");
       } else {
-         toast("Saved. Profile sets leave your avatar alone");
+         screen::toast("Saved. Profile sets leave your avatar alone");
       }
    }
 }

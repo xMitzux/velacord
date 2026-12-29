@@ -3,69 +3,53 @@ use std::{
    collections::VecDeque,
 };
 
-use exports::velacord::plugin::ui_handler::Event as UiEvent;
-use velacord::plugin::{
-   discord::{
-      Endpoint,
-      Interceptor,
-      Method,
-      Pattern,
-      Request,
-      Response,
-      Route,
-   },
-   discord_write::{
-      Write,
-      WriteMethod,
-      intercept_responses,
-      send,
-   },
-   entities::Body,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   settings,
-   storage,
-   stores::{
-      Cell,
-      sql,
-   },
-   tweaks::{
-      Held,
-      take,
-   },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Button,
-      ButtonStyle,
-      Component,
-      Mounted,
-      Node,
-      UiError,
-      mount,
-      toast,
-   },
-};
 use velacord_sdk::{
-   Api,
-   Event,
-   Slot,
-   Tweak,
+   Icon,
+   Spot,
+   Tree,
+   Trouble,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   options::{
+      self,
+      Value,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   rest::{
+      self,
+      Endpoint,
+      Method,
+      Request,
+      Route,
+      Target,
+   },
+   screen::{
+      self,
+      Shown,
+      Slot,
+   },
+   store,
+   tweaks::{
+      self,
+      Kept,
+      Tweak,
+   },
+   view::{
+      self,
+      Button,
+      ButtonLook,
+      Node,
+      Part,
+   },
 };
 
 const SWITCH: u32 = 1;
@@ -84,40 +68,40 @@ const SPARKLES: &str = concat!(
    "</svg>"
 );
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "enabled",
       title = "Always super",
-      description = "Every reaction you add goes out as a super reaction",
-      default = true
+      about = "Every reaction you add goes out as a super reaction",
+      usual = true
    )]
    enabled:     bool,
-   #[setting(
+   #[option(
       key = "fallback",
       title = "Fall back to normal",
-      description = "Adds a normal reaction when Discord doesn't accept the super one",
-      default = true
+      about = "Adds a normal reaction when Discord doesn't accept the super one",
+      usual = true
    )]
    fallback:    bool,
-   #[setting(
+   #[option(
       key = "show_button",
       title = "Chat bar button",
-      description = "A sparkle button in the chat bar switches Always super on and off. Only with Nitro",
-      default = true
+      about = "A sparkle button in the chat bar switches Always super on and off. Only with Nitro",
+      usual = true
    )]
    show_button: bool,
 }
 
 struct SparkleButton {
    node:     Node,
-   _mounted: Mounted,
+   _mounted: Shown,
 }
 
 impl SparkleButton {
-   fn place(on: bool) -> Result<Self, UiError> {
-      let node = Node::create(SWITCH, &face(on))?;
-      let mounted = mount(Slot::ComposerActions.name(), &node)?;
+   fn place(on: bool) -> Result<Self, Trouble> {
+      let node = Node::new(SWITCH, &face(on))?;
+      let mounted = screen::place(Slot::ComposerActions, &node)?;
       Ok(Self {
          node,
          _mounted: mounted,
@@ -128,22 +112,22 @@ impl SparkleButton {
 #[derive(Default)]
 struct State {
    nitro:   Option<bool>,
-   held:    Option<Held>,
+   held:    Option<Kept>,
    button:  Option<SparkleButton>,
    refused: VecDeque<String>,
-   account: Vec<Subscription>,
-   answers: Vec<Interceptor>,
+   account: Vec<Listener>,
+   answers: Vec<rest::Watch>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-fn face(on: bool) -> Component {
-   Component::Button(Button {
+fn face(on: bool) -> Part {
+   Part::Button(Button {
       label:    format!("Always super ({})", if on { "on" } else { "off" }),
-      icon:     Some(Icon::Svg(SPARKLES.to_owned())),
-      style:    ButtonStyle::Icon,
+      icon:     Some(Icon::Drawn(SPARKLES.to_owned())),
+      look:     ButtonLook::Symbol,
       active:   on,
       disabled: false,
    })
@@ -155,21 +139,15 @@ fn show_button(state: &mut State, options: &Options) {
       return;
    }
    if let Some(button) = &state.button {
-      if let Err(err) = button.node.update(&face(options.enabled)) {
-         write(
-            Level::Warn,
-            &format!("the chat bar button can't change: {}", err.name()),
-         );
+      if let Err(err) = button.node.change(&face(options.enabled)) {
+         app::warn(&format!("the chat bar button can't change: {}", err.name()));
       }
       return;
    }
    match SparkleButton::place(options.enabled) {
       Ok(button) => state.button = Some(button),
       Err(err) => {
-         write(
-            Level::Info,
-            &format!("no button in the chat bar here: {}", err.name()),
-         );
+         app::note(&format!("no button in the chat bar here: {}", err.name()));
       },
    }
 }
@@ -182,7 +160,7 @@ fn apply(options: &Options) -> Result<(), String> {
          return Ok(());
       }
       if state.held.is_none() {
-         let held = take(Tweak::SuperReactions.name()).map_err(|err| {
+         let held = tweaks::take(Tweak::SuperReactions).map_err(|err| {
             format!(
                "Reactions can't be sent as super reactions in this Discord version: {}",
                err.name()
@@ -196,27 +174,27 @@ fn apply(options: &Options) -> Result<(), String> {
 
 fn apply_or_tell(options: &Options) {
    if let Err(reason) = apply(options) {
-      write(Level::Warn, &reason);
-      toast(&reason);
+      app::warn(&reason);
+      screen::toast(&reason);
    }
 }
 
 fn tell_without_nitro(account: u64) {
    let key = format!("{WARNED}{account}");
-   if storage::get(&key).is_some() {
+   if store::read(&key).is_some() {
       return;
    }
-   toast("Always super needs Nitro. Your reactions stay normal");
-   if let Err(err) = storage::set(&key, "true") {
-      write(
-         Level::Warn,
-         &format!("the Nitro hint can't be remembered: {}", err.name()),
-      );
+   screen::toast("Always super needs Nitro. Your reactions stay normal");
+   if let Err(err) = store::write(&key, "true") {
+      app::warn(&format!(
+         "the Nitro hint can't be remembered: {}",
+         err.name()
+      ));
    }
 }
 
-fn learn(account: u64, premium: &Value) {
-   let nitro = premium.unsigned().unwrap_or(0) > 0;
+fn learn(account: u64, premium: &Tree) {
+   let nitro = premium.as_id().unwrap_or(0) > 0;
    let changed = STATE.with_borrow_mut(|state| {
       let changed = state.nitro != Some(nitro);
       state.nitro = Some(nitro);
@@ -232,10 +210,10 @@ fn learn(account: u64, premium: &Value) {
    }
 }
 
-fn learn_from(user: &Value) {
-   let account = user.get("id").and_then(|id| id.unsigned());
-   if let Some(account) = account.filter(|_| account == current_user())
-      && let Some(premium) = user.get("premium_type")
+fn learn_from(user: &Tree) {
+   let account = user.id("id");
+   if let Some(account) = account.filter(|_| account == app::me())
+      && let Some(premium) = user.at("premium_type")
    {
       learn(account, &premium);
    }
@@ -243,64 +221,54 @@ fn learn_from(user: &Value) {
 
 async fn read_account() {
    let query = "SELECT CAST(v AS TEXT) FROM meta WHERE k = 'me'";
-   let found = match sql(query.to_owned(), Vec::new()).await {
+   let found = match past::ask(query.to_owned(), Vec::new()).await {
       Ok(found) => found.rows,
       Err(err) => {
-         write(Level::Info, &format!("your account can't be read yet: {err}"));
+         app::note(&format!("your account can't be read yet: {err}"));
          return;
       },
    };
    if let Some(Cell::Text(me)) = found.first().and_then(|row| row.first())
-      && let Some(me) = Value::parse(me)
+      && let Some(me) = Tree::parse(me)
    {
       learn_from(&me);
    }
 }
 
 fn move_saved_choice() {
-   let Some(saved) = storage::get(SAVED) else {
+   let Some(saved) = store::read(SAVED) else {
       return;
    };
    let on = saved.trim() == "true";
-   if on == Options::load().enabled || settings::set(SAVED, &settings::Value::Switch(on)) {
-      storage::delete(SAVED);
+   if on == Options::load().enabled || options::change(SAVED, &Value::Switch(on)) {
+      store::forget(SAVED);
    }
 }
 
 struct AlwaysSuper;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [discord_write, gateway],
+   options: Options,
    description: "Turns every reaction you add into a super reaction, with a button in the chat bar for a break",
    version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for AlwaysSuper {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       move_saved_choice();
-      let everywhere = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let everywhere = Only::ALL;
       let account = vec![
-         subscribe(ACCOUNT, Event::Ready.name(), everywhere)?,
-         subscribe(ACCOUNT, Event::UserUpdate.name(), everywhere)?,
+         events::listen(ACCOUNT, Event::Ready, everywhere)?,
+         events::listen(ACCOUNT, Event::UserUpdate, everywhere)?,
       ];
       let answers = vec![
-         intercept_responses(REACTION, &Route {
-            method:   Some(Method::Put),
-            endpoint: Api::Reaction.into(),
-         }),
-         intercept_responses(PROFILE, &Route {
-            method:   Some(Method::Get),
-            endpoint: Endpoint::Path(Pattern {
-               prefix: "/users/@me".to_owned(),
-               suffix: Some("/@me".to_owned()),
-            }),
-         }),
+         rest::hold_answers(REACTION, &Route::to(Endpoint::Reaction).only(Method::Put)),
+         rest::hold_answers(
+            PROFILE,
+            &Route::to(Target::Around(("/users/@me".to_owned(), "/@me".to_owned())))
+               .only(Method::Get),
+         ),
       ];
       STATE.with_borrow_mut(|state| {
          state.account = account;
@@ -310,10 +278,10 @@ impl Plugin for AlwaysSuper {
       apply(&Options::load())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let event = payload.json();
-      if payload.event() == Event::Ready.name() {
-         if let Some(user) = event.get("user") {
+   async fn heard(_tag: u32, payload: &Heard) {
+      let event = payload;
+      if payload.is(Event::Ready) {
+         if let Some(user) = event.at("user") {
             learn_from(&user);
          }
       } else {
@@ -321,15 +289,10 @@ impl Plugin for AlwaysSuper {
       }
    }
 
-   async fn discord_rewrite_response(
-      tag: u32,
-      request: Request,
-      status: u16,
-      body: &Body,
-   ) -> Option<Response> {
+   async fn held(tag: u32, request: Request, status: u16, body: &Tree) -> Option<(u16, String)> {
       if tag == PROFILE {
          if status == 200 {
-            learn_from(&body.json()?);
+            learn_from(&body.at("")?);
          }
          return None;
       }
@@ -341,55 +304,47 @@ impl Plugin for AlwaysSuper {
       if was_super && options.enabled && options.fallback && matches!(status, 400 | 402 | 403) {
          let path = request.path.split('?').next().unwrap_or_default();
          STATE.with_borrow_mut(|state| state.refused.push_back(format!("{path}?type=0")));
-         defer(NORMAL, 0);
+         app::later(NORMAL, 0);
       }
       None
    }
 
-   async fn deferred(_tag: u32, _id: u64) {
+   async fn later(_tag: u32, _id: u64) {
       let Some(path) = STATE.with_borrow_mut(|state| state.refused.pop_front()) else {
          return;
       };
-      let answer = send(Write {
-         method: WriteMethod::Put,
-         path,
-         body: None,
-      })
-      .await;
+      let answer = rest::send(Method::Put, path, None).await;
       match answer {
          Ok(answer) if answer.status < 300 => {},
          Ok(answer) => {
-            write(
-               Level::Warn,
-               &format!("the normal reaction was refused too, status {}", answer.status),
-            );
+            app::warn(&format!(
+               "the normal reaction was refused too, status {}",
+               answer.status
+            ));
          },
          Err(err) => {
-            write(
-               Level::Warn,
-               &format!("the normal reaction wasn't sent: {}", err.name()),
-            );
+            app::warn(&format!("the normal reaction wasn't sent: {}", err.name()));
          },
       }
    }
 
-   async fn ui_event(_tag: u32, event: UiEvent, _place: Place) {
-      if !matches!(event, UiEvent::Press) {
+   async fn touched(_tag: u32, event: view::Touch, _place: Spot) {
+      if !matches!(event, view::Touch::Pressed) {
          return;
       }
       let on = !Options::load().enabled;
-      if !settings::set(SAVED, &settings::Value::Switch(on)) {
-         toast("Always super couldn't be switched");
+      if !options::change(SAVED, &Value::Switch(on)) {
+         screen::toast("Always super couldn't be switched");
          return;
       }
       apply_or_tell(&Options::load());
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       apply_or_tell(&options);
    }
 
-   async fn account_switched(_user: u64) {
+   async fn account(_user: u64) {
       STATE.with_borrow_mut(|state| state.nitro = None);
       read_account().await;
       apply_or_tell(&Options::load());

@@ -3,42 +3,29 @@ use std::{
    collections::HashSet,
 };
 
-use exports::velacord::plugin::rewrite_handler::Verdict;
-use velacord::plugin::{
-   discord::{
-      Interceptor,
+use velacord_sdk::{
+   Message,
+   Tree,
+   app,
+   data::file_mark,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   rest::{
+      self,
+      Endpoint,
       Method,
       Request,
-      Response,
       Route,
    },
-   discord_write::intercept_responses,
-   entities::{
-      Attachment,
-      AttachmentFlags,
-      Body,
-      Message,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::current_user,
-   log::{
-      Level,
-      write,
-   },
-   rewrite::intercept,
-   stores::{
-      Cell,
-      sql,
-   },
-};
-use velacord_sdk::{
-   Api,
-   Event,
 };
 
 const FRIEND: u64 = 1;
@@ -55,28 +42,28 @@ enum Hook {
    Loaded,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "groups",
       title = "Also group chats",
-      description = "Blur pictures and videos from people who aren't your friends in group chats too",
-      default = true
+      about = "Blur pictures and videos from people who aren't your friends in group chats too",
+      usual = true
    )]
    groups:  bool,
-   #[setting(
+   #[option(
       key = "links",
       title = "Also linked pictures and videos",
-      description = "Hide previews of picture and video links behind a spoiler too",
-      default = true
+      about = "Hide previews of picture and video links behind a spoiler too",
+      usual = true
    )]
    links:   bool,
-   #[setting(
+   #[option(
       key = "trusted",
       title = "People I trust",
-      description = "People who aren't your friends but whose pictures you want to see right away",
-      default = "",
-      ids = "users"
+      about = "People who aren't your friends but whose pictures you want to see right away",
+      usual = "",
+      ids = "people"
    )]
    trusted: String,
 }
@@ -108,8 +95,8 @@ struct State {
    direct:    HashSet<u64>,
    groups:    HashSet<u64>,
    loaded:    bool,
-   hooks:     Vec<Subscription>,
-   responses: Vec<Interceptor>,
+   hooks:     Vec<Listener>,
+   responses: Vec<rest::Watch>,
 }
 
 thread_local! {
@@ -119,31 +106,35 @@ thread_local! {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
 }
 
 async fn load() {
-   let friends = match sql(
+   let friends = match past::ask(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.type') FROM relationships".to_owned(),
       Vec::new(),
    )
    .await
    {
-      Ok(rows) => rows
-         .rows
-         .iter()
-         .filter(|row| cell_text(row.get(1)).and_then(|kind| kind.parse::<u64>().ok()) == Some(FRIEND))
-         .filter_map(|row| cell_text(row.first())?.parse::<u64>().ok())
-         .collect::<HashSet<_>>(),
+      Ok(rows) => {
+         rows
+            .rows
+            .iter()
+            .filter(|row| {
+               cell_text(row.get(1)).and_then(|kind| kind.parse::<u64>().ok()) == Some(FRIEND)
+            })
+            .filter_map(|row| cell_text(row.first())?.parse::<u64>().ok())
+            .collect::<HashSet<_>>()
+      },
       Err(err) => {
-         write(Level::Warn, &format!("stranger-media-blur: reading friends: {err}"));
+         app::warn(&format!("stranger-media-blur: reading friends: {err}"));
          return;
       },
    };
-   let channels = sql(
+   let channels = past::ask(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.type') FROM channels WHERE k LIKE ?".to_owned(),
       vec![format!("{NO_GUILD}:%")],
    )
@@ -153,7 +144,11 @@ async fn load() {
          .rows
          .iter()
          .filter_map(|row| {
-            let id = cell_text(row.first())?.split(':').nth(1)?.parse::<u64>().ok()?;
+            let id = cell_text(row.first())?
+               .split(':')
+               .nth(1)?
+               .parse::<u64>()
+               .ok()?;
             let kind = cell_text(row.get(1))?.parse::<u64>().ok()?;
             Some((id, kind))
          })
@@ -177,8 +172,8 @@ async fn load() {
    });
 }
 
-fn is_media(attachment: &Attachment) -> bool {
-   attachment.content_type().is_some_and(|kind| {
+fn is_media(attachment: &Tree) -> bool {
+   attachment.text("content_type").is_some_and(|kind| {
       let kind = kind.to_ascii_lowercase();
       kind.starts_with("image/") || kind.starts_with("video/")
    })
@@ -188,40 +183,52 @@ fn wrap_link(message: &Message, url: &str) -> bool {
    let Some(content) = message.content() else {
       return false;
    };
-   if url.is_empty() || !content.contains(url) || content.contains(&format!("||{url}||")) || content.contains(&format!("|| {url} ||")) {
+   if url.is_empty()
+      || !content.contains(url)
+      || content.contains(&format!("||{url}||"))
+      || content.contains(&format!("|| {url} ||"))
+   {
       return false;
    }
    message
-      .set_content(&content.split(url).collect::<Vec<_>>().join(&format!("|| {url} ||")))
+      .put_text(
+         "content",
+         &content
+            .split(url)
+            .collect::<Vec<_>>()
+            .join(&format!("|| {url} ||")),
+      )
       .is_ok()
 }
 
 fn hide(message: &Message, links: bool) {
-   for attachment in message.attachments() {
-      let flags = attachment.flags();
-      if is_media(&attachment) && !flags.contains(AttachmentFlags::IS_SPOILER) {
-         if let Err(err) = attachment.set_flags(flags | AttachmentFlags::IS_SPOILER) {
-            write(Level::Warn, &format!("stranger-media-blur: hiding a picture: {err:?}"));
+   for attachment in message.list("attachments") {
+      let flags = attachment.marks();
+      if is_media(&attachment) && !(flags & file_mark::SPOILER != 0) {
+         if let Err(err) = attachment.set_marks(flags | file_mark::SPOILER) {
+            app::warn(&format!("stranger-media-blur: hiding a picture: {err:?}"));
          }
       }
    }
    if links {
       let urls = message
-         .embeds()
+         .list("embeds")
          .iter()
          .filter(|embed| {
-            embed.image().is_some()
-               || embed.video().is_some()
-               || embed.thumbnail().is_some()
-               || embed.kind().is_some_and(|kind| kind == "image" || kind == "gifv" || kind == "video")
+            embed.at("image").is_some()
+               || embed.at("video").is_some()
+               || embed.at("thumbnail").is_some()
+               || embed
+                  .text("type")
+                  .is_some_and(|kind| kind == "image" || kind == "gifv" || kind == "video")
          })
-         .filter_map(|embed| embed.url())
+         .filter_map(|embed| embed.text("url"))
          .collect::<Vec<_>>();
       for url in urls {
          wrap_link(message, &url);
       }
    }
-   for snapshot in message.snapshots() {
+   for snapshot in message.list("message_snapshots/*/message") {
       hide(&snapshot, links);
    }
 }
@@ -254,12 +261,15 @@ fn untrusted(author: Option<u64>) -> bool {
    let Some(author) = author else {
       return false;
    };
-   if Some(author) == current_user() {
+   if Some(author) == app::me() {
       return false;
    }
    STATE.with_borrow(|state| {
       !state.friends.contains(&author)
-         && !state.options.as_ref().is_some_and(|options| options.trusted.contains(&author))
+         && !state
+            .options
+            .as_ref()
+            .is_some_and(|options| options.trusted.contains(&author))
    })
 }
 
@@ -267,38 +277,36 @@ fn check(message: &Message, kind: Option<u64>) {
    let Some(links) = stranger_place(message.channel(), kind) else {
       return;
    };
-   let author = message.author().and_then(|user| user.id());
+   let author = message.author();
    if untrusted(author) {
       hide(message, links);
    }
 }
 
-fn remember_channel(json: &velacord::plugin::json::Value) {
-   if json.get("guild_id").is_some() {
+fn remember_channel(json: &Tree) {
+   if json.at("guild_id").is_some() {
       return;
    }
-   let (Some(id), Some(kind)) = (
-      json.get("id").and_then(|id| id.unsigned()),
-      json.get("type").and_then(|kind| kind.unsigned()),
-   ) else {
+   let (Some(id), Some(kind)) = (json.id("id"), json.id("type")) else {
       return;
    };
-   STATE.with_borrow_mut(|state| match kind {
-      DM => {
-         state.direct.insert(id);
-      },
-      GROUP_DM => {
-         state.groups.insert(id);
-      },
-      _ => {},
+   STATE.with_borrow_mut(|state| {
+      match kind {
+         DM => {
+            state.direct.insert(id);
+         },
+         GROUP_DM => {
+            state.groups.insert(id);
+         },
+         _ => {},
+      }
    });
 }
 
 struct StrangerMediaBlur;
 
 #[velacord_sdk::plugin(
-   grants: [rewrite, discord_write],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Hides pictures and videos in direct messages from people who aren't your friends behind a spoiler until you click them",
    version: "1.0.1",
@@ -306,30 +314,26 @@ struct StrangerMediaBlur;
    enabled: false,
 )]
 impl Plugin for StrangerMediaBlur {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = vec![
-         intercept(Hook::Created.into(), Event::MessageCreate.name(), all)?,
-         intercept(Hook::Updated.into(), Event::MessageUpdate.name(), all)?,
+         events::listen_first(Hook::Created, Event::MessageCreate, all)?,
+         events::listen_first(Hook::Updated, Event::MessageUpdate, all)?,
       ];
       for (hook, event) in [
          (Hook::Friends, "RELATIONSHIP_ADD"),
          (Hook::Friends, "RELATIONSHIP_REMOVE"),
          (Hook::Channels, Event::ChannelCreate.name()),
       ] {
-         match subscribe(hook.into(), event, all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Info, &format!("stranger-media-blur: no {event}: {err:?}")),
+            Err(err) => app::note(&format!("stranger-media-blur: no {event}: {err:?}")),
          }
       }
-      let responses = vec![intercept_responses(Hook::Loaded.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Api::Messages.into(),
-      })];
+      let responses = vec![rest::hold_answers(
+         Hook::Loaded,
+         &Route::to(Endpoint::Messages).only(Method::Get),
+      )];
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.responses = responses;
@@ -339,28 +343,31 @@ impl Plugin for StrangerMediaBlur {
       Ok(())
    }
 
-   fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
-      if matches!(tag, Hook::Created | Hook::Updated) && payload.guild().is_none() && let Some(message) = payload.message() {
-         let kind = payload.json().get("channel_type").and_then(|kind| kind.unsigned());
+   fn passes(tag: Hook, payload: &Heard) -> bool {
+      if matches!(tag, Hook::Created | Hook::Updated)
+         && payload.guild().is_none()
+         && let Some(message) = payload.message()
+      {
+         let kind = payload.id("channel_type");
          check(&message, kind);
       }
-      Verdict::Keep
+      true
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       match tag {
          Hook::Channels => remember_channel(&json),
          Hook::Friends => {
-            let Some(user) = json.get("id").and_then(|id| id.unsigned()) else {
+            let Some(user) = json.id("id") else {
                return;
             };
-            let friend = payload.event() == "RELATIONSHIP_ADD"
-               && json.get("type").and_then(|kind| kind.unsigned()) == Some(FRIEND);
+            let friend =
+               payload.name.clone() == "RELATIONSHIP_ADD" && json.id("type") == Some(FRIEND);
             STATE.with_borrow_mut(|state| {
                if friend {
                   state.friends.insert(user);
-               } else if payload.event() == "RELATIONSHIP_REMOVE" {
+               } else if payload.name.clone() == "RELATIONSHIP_REMOVE" {
                   state.friends.remove(&user);
                }
             });
@@ -369,14 +376,14 @@ impl Plugin for StrangerMediaBlur {
       }
    }
 
-   async fn discord_rewrite_response(tag: Hook, request: Request, status: u16, body: &Body) -> Option<Response> {
+   async fn held(tag: Hook, request: Request, status: u16, body: &Tree) -> Option<(u16, String)> {
       if tag != Hook::Loaded || !(200..300).contains(&status) {
          return None;
       }
       for message in body.messages() {
          if message.channel().is_none() && request.channel.is_some() {
             if let Some(links) = stranger_place(request.channel, None)
-               && untrusted(message.author().and_then(|user| user.id()))
+               && untrusted(message.author())
             {
                hide(&message, links);
             }
@@ -387,7 +394,7 @@ impl Plugin for StrangerMediaBlur {
       None
    }
 
-   async fn account_switched(_user: u64) {
+   async fn account(_user: u64) {
       STATE.with_borrow_mut(|state| {
          state.loaded = false;
          state.direct.clear();
@@ -396,7 +403,7 @@ impl Plugin for StrangerMediaBlur {
       load().await;
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| state.options = Some(options.into()));
    }
 }

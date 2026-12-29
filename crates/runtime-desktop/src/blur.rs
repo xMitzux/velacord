@@ -15,15 +15,15 @@ use phoenix_sigs::{
 
 use crate::{
    gpui::{
-      RawAnyElement,
+      RawElement,
       Scratch,
    },
-   located::LazyIndex,
+   located::LazyMap,
    sret_wrap,
 };
 
 type RawEffected = Scratch<{ layout::EFFECTED_CAP }>;
-type IntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut RawEffected) -> *mut RawAnyElement;
+type IntoAnyFn = unsafe extern "C" fn(*mut RawElement, *mut RawEffected) -> *mut RawElement;
 type ScopeFn = unsafe extern "C" fn() -> *const [u8; 16];
 
 enum ScopeAt {
@@ -61,7 +61,7 @@ struct Symbols {
 
 static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
 
-pub fn install(ix: &LazyIndex<'_>) {
+pub fn install(ix: &LazyMap<'_>) {
    if SYMBOLS.get().is_some() {
       return;
    }
@@ -121,15 +121,15 @@ pub fn ready() -> bool {
    SYMBOLS.get().is_some()
 }
 
-pub fn blur_any(element: RawAnyElement, radius_px: f32) -> Result<RawAnyElement, RawAnyElement> {
+pub fn blur_any(element: RawElement, radius_px: f32) -> Result<RawElement, RawElement> {
    effected(element, radius_px, 0.0)
 }
 
-pub fn backdrop_any(element: RawAnyElement, radius_px: f32) -> Result<RawAnyElement, RawAnyElement> {
+pub fn backdrop_any(element: RawElement, radius_px: f32) -> Result<RawElement, RawElement> {
    effected(element, 0.0, radius_px)
 }
 
-fn effected(element: RawAnyElement, blur_px: f32, backdrop_px: f32) -> Result<RawAnyElement, RawAnyElement> {
+fn effected(element: RawElement, blur_px: f32, backdrop_px: f32) -> Result<RawElement, RawElement> {
    let radius_px = blur_px.max(backdrop_px);
    let Some(symbols) = SYMBOLS.get() else {
       return Err(element);
@@ -160,7 +160,7 @@ fn effected(element: RawAnyElement, blur_px: f32, backdrop_px: f32) -> Result<Ra
    raw.put(at.backdrop, backdrop_px.max(0.0));
    raw.put(at.bleed, 0u8);
    let out = unsafe {
-      let mut out = MaybeUninit::<RawAnyElement>::uninit();
+      let mut out = MaybeUninit::<RawElement>::uninit();
       (symbols.into_any)(out.as_mut_ptr(), &raw mut raw);
       out.assume_init()
    };

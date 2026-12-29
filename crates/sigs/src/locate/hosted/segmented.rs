@@ -1,7 +1,7 @@
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       flow::Val,
    },
    locate::{
@@ -23,7 +23,7 @@ use crate::{
    },
 };
 
-pub fn segmented(ix: &Index<'_>) -> Found<Option<Chooser>> {
+pub fn segmented(ix: &CodeMap<'_>) -> Found<Option<Chooser>> {
    let Some(page) = Page::anchored(ix, b"go-live-quality-upsell")? else {
       return Ok(None);
    };

@@ -31,13 +31,23 @@ pub fn allowed(address: &str) -> bool {
    if server.contains('@') {
       return false;
    }
-   let host = server.split(':').next().unwrap_or(server).to_ascii_lowercase();
+   let host = server
+      .split(':')
+      .next()
+      .unwrap_or(server)
+      .to_ascii_lowercase();
    host.len() < rest.len() && known_host(&host)
 }
 
 fn known_host(host: &str) -> bool {
-   let plain = host.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'));
-   plain && (HOSTS.contains(&host) || host.strip_suffix(LIST_DOMAIN).is_some_and(|sub| !sub.is_empty()))
+   let plain = host
+      .bytes()
+      .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'));
+   plain
+      && (HOSTS.contains(&host)
+         || host
+            .strip_suffix(LIST_DOMAIN)
+            .is_some_and(|sub| !sub.is_empty()))
 }
 
 pub fn number(address: &str) -> u64 {
@@ -47,10 +57,14 @@ pub fn number(address: &str) -> u64 {
 }
 
 pub fn packed(address: &str) -> String {
-   address.bytes().fold(PACKED_MARK.to_owned(), |mut name, byte| {
-      name.extend([byte >> 4, byte & 15].map(|half| char::from(b"0123456789abcdef"[usize::from(half)])));
-      name
-   })
+   address
+      .bytes()
+      .fold(PACKED_MARK.to_owned(), |mut name, byte| {
+         name.extend(
+            [byte >> 4, byte & 15].map(|half| char::from(b"0123456789abcdef"[usize::from(half)])),
+         );
+         name
+      })
 }
 
 pub fn still_address(address: &str) -> String {
@@ -64,9 +78,12 @@ pub fn moving_address(address: &str) -> Option<String> {
 fn moves(address: &str) -> bool {
    let address = address.to_lowercase();
    MOVING.iter().any(|ending| {
-      address
-         .match_indices(ending)
-         .any(|(at, _)| matches!(address.as_bytes().get(at + ending.len()), None | Some(b'?' | b'#')))
+      address.match_indices(ending).any(|(at, _)| {
+         matches!(
+            address.as_bytes().get(at + ending.len()),
+            None | Some(b'?' | b'#')
+         )
+      })
    })
 }
 
@@ -118,7 +135,10 @@ mod tests {
    #[test]
    fn an_address_is_packed_byte_for_byte() {
       assert_eq!(packed("https:/\u{fc}"), "phx_u_68747470733a2fc3bc");
-      assert_eq!(still_address("a"), "https://cdn.discordapp.com/badge-icons/phx_u_61.png");
+      assert_eq!(
+         still_address("a"),
+         "https://cdn.discordapp.com/badge-icons/phx_u_61.png"
+      );
    }
 
    #[test]
@@ -127,10 +147,19 @@ mod tests {
          moving_address("a.gif").as_deref(),
          Some("https://cdn.discordapp.com/badge-icons/phx_u_612e676966.gif")
       );
-      for moving in ["https://a/b.WEBP?size=128", "https://a/b.gif#c", "https://a/b.webp/c.gif"] {
+      for moving in [
+         "https://a/b.WEBP?size=128",
+         "https://a/b.gif#c",
+         "https://a/b.webp/c.gif",
+      ] {
          assert!(moving_address(moving).is_some(), "{moving}");
       }
-      for still in ["https://a/b.png", "https://a/b.gifs", "https://a/b.webp/c.png", ""] {
+      for still in [
+         "https://a/b.png",
+         "https://a/b.gifs",
+         "https://a/b.webp/c.png",
+         "",
+      ] {
          assert_eq!(moving_address(still), None);
       }
    }

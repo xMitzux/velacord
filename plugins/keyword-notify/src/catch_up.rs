@@ -1,25 +1,22 @@
 use std::time::Duration;
 
+use velacord_sdk::{
+   Tree,
+   app,
+   rest,
+   screen::{
+      self,
+      Note,
+   },
+   store,
+};
+
 use crate::{
    Found,
    STATE,
    announce,
    clock::first_id_at,
    record,
-   velacord::plugin::{
-      discord::get,
-      host::{
-         now,
-         sleep,
-      },
-      json::Value,
-      log::{
-         Level,
-         write,
-      },
-      storage,
-      ui::notify,
-   },
 };
 
 const LAST_CHECK: &str = "lastCatchUp";
@@ -39,7 +36,7 @@ enum Trouble {
 }
 
 async fn pause(time: Duration) {
-   sleep(u32::try_from(time.as_millis()).unwrap_or(u32::MAX)).await;
+   app::sleep(u32::try_from(time.as_millis()).unwrap_or(u32::MAX)).await;
 }
 
 fn interval_of(run: u64) -> Option<Duration> {
@@ -50,37 +47,42 @@ fn interval_of(run: u64) -> Option<Duration> {
 }
 
 fn last_check() -> Option<u64> {
-   Value::parse(&storage::get(LAST_CHECK)?)?.unsigned()
+   Tree::parse(&store::read(LAST_CHECK)?)?.as_id()
 }
 
 fn save_check(time: u64) {
-   if let Err(err) = storage::set(LAST_CHECK, &time.to_string()) {
-      write(Level::Warn, &format!("keyword-notify: the time of the check was not saved: {}", err.name()));
+   if let Err(err) = store::write(LAST_CHECK, &time.to_string()) {
+      app::warn(&format!(
+         "keyword-notify: the time of the check was not saved: {}",
+         err.name()
+      ));
    }
 }
 
 fn asked_to_wait(body: &str) -> f64 {
-   Value::parse(body)
-      .and_then(|answer| answer.get("retry_after")?.number())
+   Tree::parse(body)
+      .and_then(|answer| answer.number("retry_after"))
       .unwrap_or_default()
       .max(0.0)
 }
 
-async fn ask(run: u64, path: &str) -> Result<Value, Trouble> {
+async fn ask(run: u64, path: &str) -> Result<Tree, Trouble> {
    for _ in 0..MOST_TRIES {
       if interval_of(run).is_none() {
          return Err(Trouble::Stopped);
       }
-      let answer = get(path.to_owned()).await;
+      let answer = rest::get(path.to_owned()).await;
       pause(GAP).await;
       let response = answer.map_err(|err| Trouble::Failed(err.name().to_owned()))?;
       match response.status {
          200 => {
-            return Value::parse(&response.body)
+            return response
+               .body
+               .tree()
                .ok_or_else(|| Trouble::Failed("the answer could not be read".to_owned()));
          },
          202 | 429 => {
-            let seconds = asked_to_wait(&response.body);
+            let seconds = asked_to_wait(&response.body.text());
             if seconds > LONGEST_WAIT {
                return Err(Trouble::Failed("Discord asked for a long break".to_owned()));
             }
@@ -93,10 +95,10 @@ async fn ask(run: u64, path: &str) -> Result<Value, Trouble> {
    Err(Trouble::Failed("Discord kept asking to wait".to_owned()))
 }
 
-fn messages_in(page: &Value) -> Vec<Value> {
+fn messages_in(page: &Tree) -> Vec<Tree> {
    page
-      .get("messages")
-      .map(|groups| groups.items().iter().flat_map(Value::items).collect())
+      .at("messages")
+      .map(|groups| groups.items().iter().flat_map(Tree::items).collect())
       .unwrap_or_default()
 }
 
@@ -109,13 +111,17 @@ async fn search(run: u64, server: u64, since: u64, found: &mut Vec<Found>) -> Re
       );
       let messages = messages_in(&ask(run, &path).await?);
       STATE.with_borrow_mut(|state| {
-         found.extend(messages.iter().filter_map(|message| state.check(message, server)));
+         found.extend(
+            messages
+               .iter()
+               .filter_map(|message| state.check(message, server)),
+         );
       });
       if messages.len() < PAGE_SIZE {
          return Ok(());
       }
    }
-   write(Level::Info, "keyword-notify: a server had more new messages than one check looks at");
+   app::note("keyword-notify: a server had more new messages than one check looks at");
    Ok(())
 }
 
@@ -137,10 +143,14 @@ async fn check_servers(run: u64, since: u64) -> Result<bool, Trouble> {
          Ok(()) => {},
          Err(Trouble::Stopped) => return Err(Trouble::Stopped),
          Err(Trouble::NotAllowed(status)) => {
-            write(Level::Info, &format!("keyword-notify: a server can't be searched: status {status}"));
+            app::note(&format!(
+               "keyword-notify: a server can't be searched: status {status}"
+            ));
          },
          Err(Trouble::Failed(reason)) => {
-            write(Level::Warn, &format!("keyword-notify: a server was not checked, the next check starts from the same time: {reason}"));
+            app::warn(&format!(
+               "keyword-notify: a server was not checked, the next check starts from the same time: {reason}"
+            ));
             is_complete = false;
          },
       }
@@ -148,21 +158,20 @@ async fn check_servers(run: u64, since: u64) -> Result<bool, Trouble> {
    if total > MOST_NOTICES {
       let more = total - MOST_NOTICES;
       let word = if more == 1 { "match" } else { "matches" };
-      notify(
+      screen::notify(&Note::new(
          &format!("{more} more keyword {word}"),
-         Some("Open the settings of Keyword Notify to see them"),
-         false,
-      );
+         "Open the settings of Keyword Notify to see them",
+      ));
    }
    Ok(is_complete)
 }
 
 fn first_wait(interval: Duration) -> Duration {
    let Some(last) = last_check() else {
-      save_check(now());
+      save_check(app::clock());
       return interval;
    };
-   let passed = Duration::from_millis(now().saturating_sub(last));
+   let passed = Duration::from_millis(app::clock().saturating_sub(last));
    interval.saturating_sub(passed).max(SETTLE)
 }
 
@@ -172,7 +181,7 @@ pub async fn keep_checking(run: u64) {
    };
    pause(first_wait(interval)).await;
    while let Some(interval) = interval_of(run) {
-      let started = now();
+      let started = app::clock();
       let since = last_check().unwrap_or(started).saturating_sub(OVERLAP);
       match check_servers(run, since).await {
          Ok(true) => save_check(started),

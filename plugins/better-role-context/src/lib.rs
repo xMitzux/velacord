@@ -3,40 +3,37 @@ use std::{
    collections::HashMap,
 };
 
-use velacord::plugin::{
-   discord::get,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Icon,
+   Tree,
+   app,
+   data::Kind,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   types::Icon,
-   ui::{
-      Action,
+   menus::{
+      self,
       Choice,
-      Component,
-      Image,
-      MenuAction,
-      MenuTarget,
-      Mounted,
+      Entry,
+      Menu,
+      On,
+      Row,
+   },
+   rest,
+   screen::{
+      self,
+      Shown,
+   },
+   view::{
       Node,
-      add_role_action,
-      copy,
-      current_place,
-      open_page,
-      toast,
+      Part,
+      Picture,
    },
 };
-use velacord_sdk::Event;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
@@ -57,10 +54,10 @@ struct Role {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
-   actions: Vec<Action>,
+   hooks:   Vec<Listener>,
+   actions: Vec<Entry>,
    roles:   HashMap<u64, Role>,
-   page:    Option<Mounted>,
+   page:    Option<Shown>,
 }
 
 thread_local! {
@@ -69,18 +66,17 @@ thread_local! {
 
 const ICON_SIZE: u32 = 128;
 
-fn id(json: &Value, key: &str) -> Option<u64> {
-   json.get(key)?.unsigned()
+fn id(json: &Tree, key: &str) -> Option<u64> {
+   json.field(key)?.as_id()
 }
 
-fn role_of(json: &Value) -> Option<(u64, Role)> {
+fn role_of(json: &Tree) -> Option<(u64, Role)> {
    let role = id(json, "id")?;
    let color = json
-      .get("colors")
-      .and_then(|colors| colors.get("primary_color")?.unsigned())
-      .or_else(|| json.get("color")?.unsigned())
+      .id("colors/primary_color")
+      .or_else(|| json.id("color"))
       .unwrap_or(0);
-   let icon = json.get("icon").and_then(|icon| icon.text()).filter(|icon| !icon.is_empty());
+   let icon = json.text("icon").filter(|icon| !icon.is_empty());
    Some((role, Role {
       color: u32::try_from(color).unwrap_or(0),
       icon,
@@ -88,15 +84,15 @@ fn role_of(json: &Value) -> Option<(u64, Role)> {
 }
 
 impl State {
-   fn read_guild(&mut self, guild: &Value) {
+   fn read_guild(&mut self, guild: &Tree) {
       let roles = guild
-         .get("roles")
-         .or_else(|| guild.get("properties").and_then(|props| props.get("roles")));
+         .at("roles")
+         .or_else(|| guild.at("properties").and_then(|props| props.at("roles")));
       self.read_roles(roles.as_ref());
    }
 
-   fn read_roles(&mut self, roles: Option<&Value>) {
-      let Some(roles) = roles.filter(|roles| roles.kind() == Kind::Array) else {
+   fn read_roles(&mut self, roles: Option<&Tree>) {
+      let Some(roles) = roles.filter(|roles| roles.sort() == Kind::List) else {
          return;
       };
       for role in roles.items() {
@@ -111,13 +107,13 @@ async fn role(id: u64) -> Option<Role> {
    if let Some(role) = STATE.with_borrow(|state| state.roles.get(&id).cloned()) {
       return Some(role);
    }
-   let guild = current_place().guild?;
-   let response = get(format!("/guilds/{guild}/roles")).await.ok()?;
+   let guild = screen::here().guild?;
+   let response = rest::get(format!("/guilds/{guild}/roles")).await.ok()?;
    if response.status != 200 {
-      write(Level::Warn, &format!("roles: status {}", response.status));
+      app::warn(&format!("roles: status {}", response.status));
       return None;
    }
-   let roles = Value::parse(&response.body)?;
+   let roles = response.body.tree()?;
    STATE.with_borrow_mut(|state| {
       state.read_roles(Some(&roles));
       state.roles.get(&id).cloned()
@@ -132,50 +128,52 @@ async fn copy_color(id: u64) {
    match role(id).await {
       Some(role) if role.color != 0 => {
          let hex = format!("#{:06x}", role.color);
-         copy(&hex);
-         toast(&format!("Copied {hex}"));
+         screen::copy(&hex);
+         screen::toast(&format!("Copied {hex}"));
       },
-      Some(_) => toast("This role has no color"),
-      None => toast("Couldn't load this role. Open it from its server and try again"),
+      Some(_) => screen::toast("This role has no color"),
+      None => screen::toast("Couldn't load this role. Open it from its server and try again"),
    }
 }
 
 async fn show_icon(id: u64) {
    let icon = match role(id).await {
-      Some(Role { icon: Some(icon), .. }) => icon,
+      Some(Role {
+         icon: Some(icon), ..
+      }) => icon,
       Some(_) => {
-         toast("This role has no icon");
+         screen::toast("This role has no icon");
          return;
       },
       None => {
-         toast("Couldn't load this role. Open it from its server and try again");
+         screen::toast("Couldn't load this role. Open it from its server and try again");
          return;
       },
    };
-   let image = Component::Image(Image {
+   let image = Part::Picture(Picture {
       url:    icon_url(id, &icon),
       width:  ICON_SIZE,
       height: ICON_SIZE,
    });
-   let page = Node::create(Hook::Page.into(), &image)
+   let page = Node::new(Hook::Page.into(), &image)
       .ok()
-      .and_then(|root| open_page("Role Icon", &root).ok());
+      .and_then(|root| screen::open_page("Role Icon", &root).ok());
    match page {
       Some(page) => STATE.with_borrow_mut(|state| state.page = Some(page)),
-      None => write(Level::Warn, "the role icon page did not open"),
+      None => app::warn("the role icon page did not open"),
    }
 }
 
-fn row(label: &str, icon: &str, priority: i32) -> MenuAction {
-   MenuAction {
-      row: Choice {
+fn row(label: &str, icon: &str, priority: i32) -> Row {
+   Row {
+      face:       Choice {
          label:  label.to_owned(),
-         icon:   Some(Icon::Mana(icon.to_owned())),
+         icon:   Some(Icon::Named(icon.to_owned())),
          danger: false,
       },
-      priority,
-      conditional: true,
-      children: Vec::new(),
+      order:      priority,
+      asks_first: true,
+      children:   Vec::new(),
    }
 }
 
@@ -183,19 +181,14 @@ struct BetterRoleContext;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [gateway, discord_read],
    description: "Adds Copy Role Color and View Role Icon to the menu on roles",
    version: "1.0.0",
    author: "Velacord",
    tags: Hook,
 )]
 impl Plugin for BetterRoleContext {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for (hook, event) in [
          (Hook::Ready, Event::Ready.name()),
@@ -204,9 +197,9 @@ impl Plugin for BetterRoleContext {
          (Hook::RoleChanged, "GUILD_ROLE_UPDATE"),
          (Hook::RoleGone, "GUILD_ROLE_DELETE"),
       ] {
-         match subscribe(hook.into(), event, all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Warn, &format!("{event} is not tracked: {err:?}")),
+            Err(err) => app::warn(&format!("{event} is not tracked: {err:?}")),
          }
       }
       let mut actions = Vec::new();
@@ -215,7 +208,7 @@ impl Plugin for BetterRoleContext {
          (Hook::Icon, row("View Role Icon", "Images", 1)),
       ] {
          actions.push(
-            add_role_action(hook.into(), &row)
+            menus::add(hook, Menu::Role, &row)
                .map_err(|err| format!("no menu rows on roles: {}", err.name()))?,
          );
       }
@@ -226,18 +219,18 @@ impl Plugin for BetterRoleContext {
       Ok(())
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       STATE.with_borrow_mut(|state| {
          match tag {
             Hook::Ready => {
-               for guild in json.get("guilds").map(|guilds| guilds.items()).unwrap_or_default() {
+               for guild in json.list("guilds") {
                   state.read_guild(&guild);
                }
             },
             Hook::Guild => state.read_guild(&json),
             Hook::RoleChanged => {
-               if let Some((id, role)) = json.get("role").and_then(|role| role_of(&role)) {
+               if let Some((id, role)) = json.at("role").and_then(|role| role_of(&role)) {
                   state.roles.insert(id, role);
                }
             },
@@ -251,7 +244,7 @@ impl Plugin for BetterRoleContext {
       });
    }
 
-   fn menu_action_visible(tag: Hook, _target: MenuTarget, id: u64) -> bool {
+   fn row_fits(tag: Hook, _target: On, id: u64) -> bool {
       STATE.with_borrow(|state| {
          let Some(role) = state.roles.get(&id) else {
             return true;
@@ -264,7 +257,7 @@ impl Plugin for BetterRoleContext {
       })
    }
 
-   async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(tag: Hook, _child: Option<u32>, _target: On, id: u64) {
       match tag {
          Hook::Color => copy_color(id).await,
          Hook::Icon => show_icon(id).await,

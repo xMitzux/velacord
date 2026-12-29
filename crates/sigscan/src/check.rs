@@ -6,7 +6,7 @@ use phoenix_sigs::{
    MACOS_MALLOC,
    MACOS_REEXEC,
    file::Machine,
-   index::Index,
+   index::CodeMap,
    locate::{
       self,
       LOCATORS,
@@ -56,7 +56,7 @@ fn needs<'f, T>(found: &'f Found<T>, what: &str) -> Found<&'f T> {
    found.as_ref().map_err(|_| format!("needs {what}"))
 }
 
-pub fn named(ix: &Index<'_>, part: &str) {
+pub fn named(ix: &CodeMap<'_>, part: &str) {
    let mut results = Results::default();
    for locator in LOCATORS
       .iter()
@@ -66,7 +66,7 @@ pub fn named(ix: &Index<'_>, part: &str) {
    }
 }
 
-pub fn everything(ix: &Index<'_>, machine: Machine, mac: bool) -> misstep::Result<()> {
+pub fn everything(ix: &CodeMap<'_>, machine: Machine, mac: bool) -> misstep::Result<()> {
    let mut results = Results::default();
    let registry = ix.registry();
    results.add(
@@ -96,7 +96,7 @@ pub fn everything(ix: &Index<'_>, machine: Machine, mac: bool) -> misstep::Resul
       );
       results.add(
          "primary display",
-         locate::linux_primary_display(ix).map(|found| format!("{found:x?}")),
+         locate::main_screen(ix).map(|found| format!("{found:x?}")),
       );
    }
    for locator in LOCATORS {
@@ -108,7 +108,7 @@ pub fn everything(ix: &Index<'_>, machine: Machine, mac: bool) -> misstep::Resul
    }
 }
 
-fn start(results: &mut Results, ix: &Index<'_>, x86: bool, mac: bool) {
+fn start(results: &mut Results, ix: &CodeMap<'_>, x86: bool, mac: bool) {
    let windows = ix.image.has_pdata();
    if windows && x86 {
       results.add(
@@ -161,7 +161,7 @@ fn start(results: &mut Results, ix: &Index<'_>, x86: bool, mac: bool) {
    }
 }
 
-fn network(results: &mut Results, ix: &Index<'_>, x86: bool) {
+fn network(results: &mut Results, ix: &CodeMap<'_>, x86: bool) {
    let http = http::http_transport(ix);
    let http = http.as_ref().map_err(Clone::clone);
    let transport = http.clone().and_then(|http| {
@@ -200,7 +200,7 @@ fn network(results: &mut Results, ix: &Index<'_>, x86: bool) {
       )
    });
    results.add("gateway send", send);
-   let observers = gateway::dispatch_observers(ix);
+   let observers = gateway::dispatch_watch(ix);
    results.add(
       "dispatch observers",
       observers.map(|found| format!("register {:#x}, lock {:#x}", found.register, found.lock)),
@@ -239,7 +239,7 @@ fn dialog_text(found: &modal::Modal) -> String {
    )
 }
 
-fn windows(results: &mut Results, ix: &Index<'_>, x86: bool) {
+fn windows(results: &mut Results, ix: &CodeMap<'_>, x86: bool) {
    let builders = gpui::gpui(ix);
    let builders = needs(&builders, "the GPUI builders");
    if !x86 {
@@ -306,7 +306,7 @@ fn windows(results: &mut Results, ix: &Index<'_>, x86: bool) {
 
 fn only_x86(
    results: &mut Results,
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    builders: Found<&gpui::Gpui>,
    layouts: Found<&GpuiLayout>,
 ) {

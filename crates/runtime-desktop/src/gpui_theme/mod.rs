@@ -5,8 +5,8 @@ use std::{
 };
 
 use phoenix_themes::{
-   InstalledTheme,
-   list_themes,
+   ThemeEntry,
+   installed_themes,
 };
 
 use crate::mana_theme;
@@ -19,27 +19,24 @@ pub use mana_theme::{
    is_supported,
    set_css,
 };
-pub use radius::{
-   draw_hooked,
-   install,
-};
+pub use radius::install;
 pub use windows::card_mark;
 
 pub fn clear() {
    mana_theme::forget_saved();
-   mana_theme::restore_persisted();
+   mana_theme::restore_choice();
 }
 
-pub struct ThemeFile {
+pub struct ThemeCard {
+   pub settings:    bool,
    pub file:        String,
+   pub author:      Option<String>,
    pub name:        String,
    pub description: Option<String>,
-   pub author:      Option<String>,
-   pub settings:    bool,
 }
 
-impl From<InstalledTheme> for ThemeFile {
-   fn from(InstalledTheme { file, meta }: InstalledTheme) -> Self {
+impl From<ThemeEntry> for ThemeCard {
+   fn from(ThemeEntry { file, meta }: ThemeEntry) -> Self {
       Self {
          file,
          settings: !meta.params.is_empty(),
@@ -51,8 +48,11 @@ impl From<InstalledTheme> for ThemeFile {
 }
 
 #[must_use]
-pub fn list(dir: &Path) -> Vec<ThemeFile> {
-   list_themes(dir).into_iter().map(ThemeFile::from).collect()
+pub fn list(dir: &Path) -> Vec<ThemeCard> {
+   installed_themes(dir)
+      .into_iter()
+      .map(ThemeCard::from)
+      .collect()
 }
 
 pub fn open_dir(dir: &Path) {
@@ -72,10 +72,10 @@ pub fn open_dir(dir: &Path) {
 #[cfg(test)]
 mod tests {
    use phoenix_themes::{
-      ThemeMeta,
+      ThemeAbout,
       params::{
-         Param,
-         ParamKind,
+         Knob,
+         KnobKind,
       },
    };
 
@@ -84,13 +84,13 @@ mod tests {
    #[test]
    fn a_theme_tells_whether_it_has_settings() {
       let theme = |params| {
-         ThemeFile::from(InstalledTheme {
+         ThemeCard::from(ThemeEntry {
             file: "a.theme.css".to_owned(),
-            meta: ThemeMeta {
+            meta: ThemeAbout {
                name: "A".to_owned(),
                author: Some("B".to_owned()),
                params,
-               ..ThemeMeta::default()
+               ..ThemeAbout::default()
             },
          })
       };
@@ -100,10 +100,10 @@ mod tests {
          ("A", Some("B"))
       );
       assert!(!plain.settings);
-      let speed = Param {
+      let speed = Knob {
          name:  "speed".to_owned(),
          label: "Speed".to_owned(),
-         kind:  ParamKind::Number {
+         kind:  KnobKind::Number {
             default: 1.0,
             min:     None,
             max:     None,

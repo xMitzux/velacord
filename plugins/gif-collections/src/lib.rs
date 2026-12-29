@@ -3,55 +3,48 @@ use std::{
    collections::HashMap,
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   discord::favorite_gifs,
-   discord_write::{
-      Write,
-      WriteMethod,
-      send,
+use velacord_sdk::{
+   Icon,
+   Spot,
+   app,
+   menus::{
+      self,
+      Choice,
+      Entry,
+      Menu,
+      Row,
    },
-   log::{
-      Level,
-      write,
+   rest::{
+      self,
+      Method,
    },
-   storage,
-   types::{
-      Icon,
-      Place,
+   screen::{
+      self,
+      Dialog,
+      DialogSize,
+      Shown,
+      Slot,
    },
-   ui::{
+   store,
+   view::{
       Align,
       Badge,
       Button,
-      ButtonStyle,
+      ButtonLook,
       Card,
-      Choice,
-      Component,
-      Dialog,
-      DialogSize,
-      GifAction,
-      Image,
+      Gap,
       Input,
-      InputStyle,
-      Mounted,
+      InputLook,
+      Lettering,
       Node,
-      PickedGif,
+      Part,
+      Picture,
       Scroll,
-      Space,
       Stack,
-      Text,
-      TextStyle,
-      add_gif_action,
-      choose,
-      copy,
-      mount,
-      open_dialog,
-      open_page,
-      toast,
+      Touch,
+      Words,
    },
 };
-use velacord_sdk::Slot;
 
 const KEY: &str = "collections";
 const PICKER_BUTTON: u32 = 1;
@@ -69,18 +62,18 @@ const FOLDER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24
 #[derive(Clone, PartialEq, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Gif {
    url:    String,
-   #[json(default)]
+   #[json(usual)]
    src:    String,
-   #[json(default)]
+   #[json(usual)]
    width:  u32,
-   #[json(default)]
+   #[json(usual)]
    height: u32,
 }
 
 #[derive(Clone, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Collection {
    name: String,
-   #[json(default)]
+   #[json(usual)]
    gifs: Vec<Gif>,
 }
 
@@ -93,18 +86,18 @@ enum Act {
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    root:     Node,
    body:     Node,
 }
 
 #[derive(Default)]
 struct State {
-   button:   Option<(Node, Mounted)>,
-   action:   Option<GifAction>,
-   page:     Option<Page>,
-   acts:     HashMap<u32, Act>,
-   naming:   Option<(Mounted, Gif, String)>,
+   button: Option<(Node, Shown)>,
+   action: Option<Entry>,
+   page:   Option<Page>,
+   acts:   HashMap<u32, Act>,
+   naming: Option<(Shown, Gif, String)>,
 }
 
 thread_local! {
@@ -112,15 +105,15 @@ thread_local! {
 }
 
 fn load() -> Vec<Collection> {
-   storage::get(KEY).and_then(|text| Vec::<Collection>::parse(&text)).unwrap_or_default()
+   store::load::<Vec<Collection>>(KEY).unwrap_or_default()
 }
 
 fn save(collections: &[Collection]) -> bool {
-   match storage::set(KEY, &collections.to_vec().to_json()) {
+   match store::save(KEY, &collections.to_vec()) {
       Ok(()) => true,
       Err(err) => {
-         write(Level::Warn, &format!("saving collections: {err:?}"));
-         toast("Couldn't save your GIF collections");
+         app::warn(&format!("saving collections: {err:?}"));
+         screen::toast("Couldn't save your GIF collections");
          false
       },
    }
@@ -142,34 +135,38 @@ fn quoted(text: &str) -> String {
    out + rest + "\""
 }
 
-fn node(tag: u32, component: &Component) -> Option<Node> {
-   Node::create(tag, component)
-      .inspect_err(|err| write(Level::Warn, &format!("building the collections page: {}", err.name())))
+fn node(tag: u32, component: &Part) -> Option<Node> {
+   Node::new(tag, component)
+      .inspect_err(|err| app::warn(&format!("building the collections page: {}", err.name())))
       .ok()
 }
 
-fn stack(gap: Space, align: Align, wrap: bool) -> Stack {
-   Stack { gap, align, wrap }
+fn stack(gap: Gap, align: Align, wrap: bool) -> Stack {
+   Stack {
+      gap,
+      align,
+      wraps: wrap,
+   }
 }
 
-fn text(value: &str, style: TextStyle) -> Option<Node> {
+fn text(value: &str, style: Lettering) -> Option<Node> {
    node(
       0,
-      &Component::Text(Text {
-         value: value.to_owned(),
-         style,
-         color: None,
+      &Part::Words(Words {
+         text:      value.to_owned(),
+         lettering: style,
+         color:     None,
       }),
    )
 }
 
-fn button(tag: u32, label: &str, icon: Option<&str>, style: ButtonStyle) -> Option<Node> {
+fn button(tag: u32, label: &str, icon: Option<&str>, style: ButtonLook) -> Option<Node> {
    node(
       tag,
-      &Component::Button(Button {
+      &Part::Button(Button {
          label:    label.to_owned(),
-         icon:     icon.map(|name| Icon::Mana(name.to_owned())),
-         style,
+         icon:     icon.map(|name| Icon::Named(name.to_owned())),
+         look:     style,
          active:   false,
          disabled: false,
       }),
@@ -179,33 +176,44 @@ fn button(tag: u32, label: &str, icon: Option<&str>, style: ButtonStyle) -> Opti
 const VIOLET: u32 = 0x7C_5CF6;
 
 fn card(title: &str, accent: Option<u32>) -> Option<Node> {
-   Node::create_card(0, &Card {
-      title: Some(title.to_owned()),
-      accent,
-   })
+   Node::new(
+      0,
+      &Part::Card(Card {
+         title: Some(title.to_owned()),
+         edge:  accent,
+      }),
+   )
    .ok()
    .or_else(|| {
-      let fallback = node(0, &Component::Column(stack(Space::Sm, Align::Stretch, false)))?;
-      fallback.insert(&text(title, TextStyle::Heading)?, None);
+      let fallback = node(0, &Part::Column(stack(Gap::Small, Align::Stretch, false)))?;
+      fallback.put(&text(title, Lettering::Title)?, None);
       Some(fallback)
    })
 }
 
 fn badge(value: &str, color: u32) -> Option<Node> {
-   Node::create_badge(0, &Badge {
-      text:  value.to_owned(),
-      color: Some(color),
-   })
+   Node::new(
+      0,
+      &Part::Badge(Badge {
+         text:  value.to_owned(),
+         color: Some(color),
+      }),
+   )
    .ok()
-   .or_else(|| text(value, TextStyle::Label))
+   .or_else(|| text(value, Lettering::Label))
 }
 
 fn fit(gif: &Gif, width: u32, height: u32) -> (u32, u32) {
    if gif.width == 0 || gif.height == 0 {
       return (width, height);
    }
-   let scale = (f64::from(width) / f64::from(gif.width)).min(f64::from(height) / f64::from(gif.height));
-   #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "fits the box")]
+   let scale =
+      (f64::from(width) / f64::from(gif.width)).min(f64::from(height) / f64::from(gif.height));
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "fits the box"
+   )]
    let side = |length: u32| (f64::from(length) * scale).round().max(1.0) as u32;
    (side(gif.width), side(gif.height))
 }
@@ -218,54 +226,63 @@ fn body(collections: &[Collection]) -> Option<(Node, HashMap<u32, Act>)> {
       acts.insert(next, act);
       next
    };
-   let column = node(0, &Component::Column(stack(Space::Md, Align::Stretch, false)))?;
+   let column = node(0, &Part::Column(stack(Gap::Medium, Align::Stretch, false)))?;
    if collections.is_empty() {
       let empty = card("No collections yet", None)?;
-      empty.insert(
+      empty.put(
          &text(
             "Right-click a GIF in the GIF picker and pick Add to a collection",
-            TextStyle::Muted,
+            Lettering::Quiet,
          )?,
          None,
       );
-      column.insert(&empty, None);
+      column.put(&empty, None);
    }
    for (index, collection) in collections.iter().enumerate() {
       let holder = card(&collection.name, Some(VIOLET))?;
-      let header = node(0, &Component::Row(stack(Space::Sm, Align::Center, false)))?;
+      let header = node(0, &Part::Row(stack(Gap::Small, Align::Middle, false)))?;
       let count = if collection.gifs.len() == 1 {
          "1 GIF".to_owned()
       } else {
          format!("{} GIFs", collection.gifs.len())
       };
       if let Some(count) = badge(&count, VIOLET) {
-         header.insert(&count, None);
+         header.put(&count, None);
       }
-      header.insert(
-         &button(tag(Act::Delete(index)), "Delete this collection", Some("Trash"), ButtonStyle::Icon)?,
+      header.put(
+         &button(
+            tag(Act::Delete(index)),
+            "Delete this collection",
+            Some("Trash"),
+            ButtonLook::Symbol,
+         )?,
          None,
       );
-      holder.insert(&header, None);
-      column.insert(&holder, None);
+      holder.put(&header, None);
+      column.put(&holder, None);
       if collection.gifs.is_empty() {
-         holder.insert(&text("This collection is empty", TextStyle::Muted)?, None);
+         holder.put(&text("This collection is empty", Lettering::Quiet)?, None);
          continue;
       }
       let grid = node(
          0,
-         &Component::Scroll(Scroll {
-            max_height: None,
-            columns:    3,
+         &Part::Scroll(Scroll {
+            tallest: None,
+            columns: 3,
          }),
       )?;
       for (position, gif) in collection.gifs.iter().enumerate() {
-         let cell = node(0, &Component::Column(stack(Space::Xs, Align::Center, false)))?;
+         let cell = node(0, &Part::Column(stack(Gap::Tiny, Align::Middle, false)))?;
          let (width, height) = fit(gif, 160, 120);
-         let shown = if gif.src.is_empty() { &gif.url } else { &gif.src };
-         cell.insert(
+         let shown = if gif.src.is_empty() {
+            &gif.url
+         } else {
+            &gif.src
+         };
+         cell.put(
             &node(
                0,
-               &Component::Image(Image {
+               &Part::Picture(Picture {
                   url: shown.clone(),
                   width,
                   height,
@@ -273,41 +290,59 @@ fn body(collections: &[Collection]) -> Option<(Node, HashMap<u32, Act>)> {
             )?,
             None,
          );
-         let tools = node(0, &Component::Row(stack(Space::Xs, Align::Center, false)))?;
-         tools.insert(
-            &button(tag(Act::Send(index, position)), "Send this GIF", Some("SendMessage"), ButtonStyle::Icon)?,
+         let tools = node(0, &Part::Row(stack(Gap::Tiny, Align::Middle, false)))?;
+         tools.put(
+            &button(
+               tag(Act::Send(index, position)),
+               "Send this GIF",
+               Some("SendMessage"),
+               ButtonLook::Symbol,
+            )?,
             None,
          );
-         tools.insert(
-            &button(tag(Act::CopyLink(index, position)), "Copy link", Some("Link"), ButtonStyle::Icon)?,
+         tools.put(
+            &button(
+               tag(Act::CopyLink(index, position)),
+               "Copy link",
+               Some("Link"),
+               ButtonLook::Symbol,
+            )?,
             None,
          );
-         tools.insert(
+         tools.put(
             &button(
                tag(Act::Remove(index, position)),
                "Remove from collection",
                Some("Trash"),
-               ButtonStyle::Icon,
+               ButtonLook::Symbol,
             )?,
             None,
          );
-         cell.insert(&tools, None);
-         grid.insert(&cell, None);
+         cell.put(&tools, None);
+         grid.put(&cell, None);
       }
-      holder.insert(&grid, None);
+      holder.put(&grid, None);
    }
    Some((column, acts))
 }
 
 fn open_collections() -> Option<()> {
-   let root = node(PAGE_ROOT, &Component::Column(stack(Space::Md, Align::Stretch, false)))?;
-   root.insert(
-      &button(IMPORT, "Copy my favorite GIFs into a collection", Some("Gif"), ButtonStyle::Secondary)?,
+   let root = node(
+      PAGE_ROOT,
+      &Part::Column(stack(Gap::Medium, Align::Stretch, false)),
+   )?;
+   root.put(
+      &button(
+         IMPORT,
+         "Copy my favorite GIFs into a collection",
+         Some("Gif"),
+         ButtonLook::Second,
+      )?,
       None,
    );
    let (list, acts) = body(&load())?;
-   root.insert(&list, None);
-   let mounted = open_page("GIF collections", &root).ok()?;
+   root.put(&list, None);
+   let mounted = screen::open_page("GIF collections", &root).ok()?;
    STATE.with_borrow_mut(|state| {
       state.acts = acts;
       state.page = Some(Page {
@@ -327,8 +362,8 @@ fn redraw() {
       let Some(page) = state.page.as_mut() else {
          return;
       };
-      page.root.remove(&page.body);
-      page.root.insert(&list, None);
+      page.root.take(&page.body);
+      page.root.put(&list, None);
       page.body = list;
       state.acts = acts;
    });
@@ -346,21 +381,24 @@ fn add_to(collections: &mut Vec<Collection>, index: usize, gif: Gif) -> bool {
 }
 
 fn open_naming(gif: Gif) -> Option<()> {
-   let root = node(NEW_ROOT, &Component::Column(stack(Space::Md, Align::Stretch, false)))?;
-   root.insert(
+   let root = node(
+      NEW_ROOT,
+      &Part::Column(stack(Gap::Medium, Align::Stretch, false)),
+   )?;
+   root.put(
       &node(
          NEW_INPUT,
-         &Component::Input(Input {
-            initial:     String::new(),
-            placeholder: "Name, like Reactions".to_owned(),
-            style:       InputStyle::Plain,
-            multiline:   false,
+         &Part::Input(Input {
+            text:       String::new(),
+            hint:       "Name, like Reactions".to_owned(),
+            look:       InputLook::Normal,
+            many_lines: false,
          }),
       )?,
       None,
    );
-   let footer = button(NEW_SAVE, "Create and add", None, ButtonStyle::Primary)?;
-   let mounted = open_dialog(
+   let footer = button(NEW_SAVE, "Create and add", None, ButtonLook::Main)?;
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    "New GIF collection".to_owned(),
          subtitle: None,
@@ -376,18 +414,24 @@ fn open_naming(gif: Gif) -> Option<()> {
 
 fn create_from_naming() {
    let Some((gif, name)) = STATE.with_borrow(|state| {
-      state.naming.as_ref().map(|(_, gif, name)| (gif.clone(), name.trim().to_owned()))
+      state
+         .naming
+         .as_ref()
+         .map(|(_, gif, name)| (gif.clone(), name.trim().to_owned()))
    }) else {
       return;
    };
    if name.is_empty() {
-      toast("Give the collection a name");
+      screen::toast("Give the collection a name");
       return;
    }
    let name = name.chars().take(NAME_CHARS).collect::<String>();
    let mut collections = load();
-   if collections.iter().any(|collection| collection.name.eq_ignore_ascii_case(&name)) {
-      toast("You already have a collection with that name");
+   if collections
+      .iter()
+      .any(|collection| collection.name.eq_ignore_ascii_case(&name))
+   {
+      screen::toast("You already have a collection with that name");
       return;
    }
    collections.push(Collection {
@@ -396,46 +440,49 @@ fn create_from_naming() {
    });
    if save(&collections) {
       STATE.with_borrow_mut(|state| state.naming = None);
-      toast(&format!("Added to {name}"));
+      screen::toast(&format!("Added to {name}"));
       redraw();
    }
 }
 
 async fn send_gif(channel: u64, url: &str) {
-   let result = send(Write {
-      method: WriteMethod::Post,
-      path:   format!("/channels/{channel}/messages"),
-      body:   Some(format!("{{\"content\":{}}}", quoted(url))),
-   })
+   let result = rest::send(
+      Method::Post,
+      format!("/channels/{channel}/messages"),
+      Some(format!("{{\"content\":{}}}", quoted(url))),
+   )
    .await;
    match result {
-      Ok(response) if (200..300).contains(&response.status) => toast("GIF sent"),
+      Ok(response) if (200..300).contains(&response.status) => screen::toast("GIF sent"),
       Ok(response) => {
-         write(Level::Warn, &format!("sending a GIF: status {}", response.status));
-         toast("Discord didn't send the GIF. You may not be allowed to post here");
+         app::warn(&format!("sending a GIF: status {}", response.status));
+         screen::toast("Discord didn't send the GIF. You may not be allowed to post here");
       },
       Err(err) => {
-         write(Level::Warn, &format!("sending a GIF: {}", err.name()));
-         toast("Couldn't send the GIF. Try again in a moment");
+         app::warn(&format!("sending a GIF: {}", err.name()));
+         screen::toast("Couldn't send the GIF. Try again in a moment");
       },
    }
 }
 
 async fn import_favorites() {
-   let favorites = match favorite_gifs().await {
+   let favorites = match rest::saved_gifs().await {
       Ok(list) => list,
       Err(err) => {
-         write(Level::Warn, &format!("reading favorite GIFs: {err:?}"));
-         toast("Couldn't read your favorite GIFs");
+         app::warn(&format!("reading favorite GIFs: {err:?}"));
+         screen::toast("Couldn't read your favorite GIFs");
          return;
       },
    };
    if favorites.is_empty() {
-      toast("You have no favorite GIFs yet");
+      screen::toast("You have no favorite GIFs yet");
       return;
    }
    let mut collections = load();
-   let index = match collections.iter().position(|collection| collection.name == "Favorites") {
+   let index = match collections
+      .iter()
+      .position(|collection| collection.name == "Favorites")
+   {
       Some(index) => index,
       None => {
          collections.push(Collection {
@@ -458,28 +505,34 @@ async fn import_favorites() {
       }
    }
    if save(&collections) {
-      toast(&format!("Copied {added} GIFs into Favorites"));
+      screen::toast(&format!("Copied {added} GIFs into Favorites"));
       redraw();
    }
 }
 
-async fn run_act(act: Act, place: &Place) {
+async fn run_act(act: Act, place: &Spot) {
    let mut collections = load();
    match act {
       Act::Send(index, position) => {
-         let Some(gif) = collections.get(index).and_then(|collection| collection.gifs.get(position)) else {
+         let Some(gif) = collections
+            .get(index)
+            .and_then(|collection| collection.gifs.get(position))
+         else {
             return;
          };
          let Some(channel) = place.channel else {
-            toast("Open a channel first");
+            screen::toast("Open a channel first");
             return;
          };
          send_gif(channel, &gif.url).await;
       },
       Act::CopyLink(index, position) => {
-         if let Some(gif) = collections.get(index).and_then(|collection| collection.gifs.get(position)) {
-            copy(&gif.url);
-            toast("Copied the GIF link");
+         if let Some(gif) = collections
+            .get(index)
+            .and_then(|collection| collection.gifs.get(position))
+         {
+            screen::copy(&gif.url);
+            screen::toast("Copied the GIF link");
          }
       },
       Act::Remove(index, position) => {
@@ -489,30 +542,22 @@ async fn run_act(act: Act, place: &Place) {
          if position < collection.gifs.len() {
             collection.gifs.remove(position);
             if save(&collections) {
-               toast("Removed from the collection");
+               screen::toast("Removed from the collection");
                redraw();
             }
          }
       },
       Act::Delete(index) => {
-         let Some(name) = collections.get(index).map(|collection| collection.name.clone()) else {
+         let Some(name) = collections
+            .get(index)
+            .map(|collection| collection.name.clone())
+         else {
             return;
          };
-         let picked = choose(
+         let picked = screen::ask(
             Some(format!("Delete {name}?")),
             Some("The GIFs stay on the internet, only this collection goes away".to_owned()),
-            vec![
-               Choice {
-                  label:  "Delete".to_owned(),
-                  icon:   None,
-                  danger: true,
-               },
-               Choice {
-                  label:  "Cancel".to_owned(),
-                  icon:   None,
-                  danger: false,
-               },
-            ],
+            screen::risky_or_cancel("Delete"),
          )
          .await;
          if picked != Some(0) {
@@ -520,7 +565,7 @@ async fn run_act(act: Act, place: &Place) {
          }
          collections.remove(index);
          if save(&collections) {
-            toast(&format!("Deleted {name}"));
+            screen::toast(&format!("Deleted {name}"));
             redraw();
          }
       },
@@ -530,7 +575,7 @@ async fn run_act(act: Act, place: &Place) {
 struct GifCollections;
 
 #[velacord_sdk::plugin(
-   grants: [discord_write, http],
+   web: true,
    description: "Lets you sort GIFs into your own named collections and send them from the GIF picker",
    warning: "Opening your collections can load the GIFs straight from the site they are on, like Tenor or Giphy. Saves your collections with the GIF links on this PC",
    version: "1.1.4",
@@ -539,25 +584,29 @@ struct GifCollections;
    platform: "desktop",
 )]
 impl Plugin for GifCollections {
-   async fn init() -> Result<(), String> {
-      let action = add_gif_action(GIF_ACTION, &Choice {
-         label:  "Add to a collection".to_owned(),
-         icon:   Some(Icon::Svg(FOLDER.to_owned())),
-         danger: false,
-      })
+   async fn start() -> Result<(), String> {
+      let action = menus::add(
+         GIF_ACTION,
+         Menu::Gif,
+         &Row::of(Choice {
+            label:  "Add to a collection".to_owned(),
+            icon:   Some(Icon::Drawn(FOLDER.to_owned())),
+            danger: false,
+         }),
+      )
       .map_err(|err| format!("no GIF menu: {}", err.name()))?;
-      let picker = Node::create(
+      let picker = Node::new(
          PICKER_BUTTON,
-         &Component::Button(Button {
+         &Part::Button(Button {
             label:    "Open GIF collections".to_owned(),
-            icon:     Some(Icon::Svg(FOLDER.to_owned())),
-            style:    ButtonStyle::Icon,
+            icon:     Some(Icon::Drawn(FOLDER.to_owned())),
+            look:     ButtonLook::Symbol,
             active:   false,
             disabled: false,
          }),
       )?;
-      let mounted = mount(Slot::GifPicker.name(), &picker)
-         .inspect_err(|err| write(Level::Info, &format!("no GIF picker button: {}", err.name())))
+      let mounted = screen::place(Slot::GifPicker, &picker)
+         .inspect_err(|err| app::note(&format!("no GIF picker button: {}", err.name())))
          .ok();
       STATE.with_borrow_mut(|state| {
          state.action = Some(action);
@@ -566,7 +615,7 @@ impl Plugin for GifCollections {
       Ok(())
    }
 
-   async fn gif_action(_tag: u32, picked: PickedGif) {
+   async fn gif_chosen(_tag: u32, picked: menus::Gif) {
       let gif = Gif {
          url:    picked.url,
          src:    picked.src.unwrap_or_default(),
@@ -576,10 +625,12 @@ impl Plugin for GifCollections {
       let mut collections = load();
       let mut options = collections
          .iter()
-         .map(|collection| Choice {
-            label:  collection.name.clone(),
-            icon:   None,
-            danger: false,
+         .map(|collection| {
+            Choice {
+               label:  collection.name.clone(),
+               icon:   None,
+               danger: false,
+            }
          })
          .collect::<Vec<_>>();
       options.push(Choice {
@@ -587,49 +638,51 @@ impl Plugin for GifCollections {
          icon:   None,
          danger: false,
       });
-      let Some(picked) = choose(Some("Add to which collection?".to_owned()), None, options).await else {
+      let Some(picked) =
+         screen::ask(Some("Add to which collection?".to_owned()), None, options).await
+      else {
          return;
       };
       let index = usize::try_from(picked).unwrap_or(usize::MAX);
       if index >= collections.len() {
          if open_naming(gif).is_none() {
-            toast("Couldn't open the new collection box");
+            screen::toast("Couldn't open the new collection box");
          }
          return;
       }
       let name = collections[index].name.clone();
       if !add_to(&mut collections, index, gif) {
-         toast(&format!("Already in {name}"));
+         screen::toast(&format!("Already in {name}"));
          return;
       }
       if save(&collections) {
-         toast(&format!("Added to {name}"));
+         screen::toast(&format!("Added to {name}"));
          redraw();
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, place: Place) {
+   async fn touched(tag: u32, event: Touch, place: Spot) {
       match (tag, event) {
-         (PICKER_BUTTON, Event::Press) => {
+         (PICKER_BUTTON, Touch::Pressed) => {
             if open_collections().is_none() {
-               toast("Couldn't open your GIF collections");
+               screen::toast("Couldn't open your GIF collections");
             }
          },
-         (PAGE_ROOT, Event::Dismissed) => {
+         (PAGE_ROOT, Touch::Closed) => {
             STATE.with_borrow_mut(|state| {
                state.page = None;
                state.acts.clear();
             });
          },
-         (NEW_ROOT, Event::Dismissed) => STATE.with_borrow_mut(|state| state.naming = None),
-         (NEW_INPUT, Event::Input(value)) => {
+         (NEW_ROOT, Touch::Closed) => STATE.with_borrow_mut(|state| state.naming = None),
+         (NEW_INPUT, Touch::Typed(value)) => {
             STATE.with_borrow_mut(|state| {
                if let Some((_, _, name)) = state.naming.as_mut() {
                   *name = value;
                }
             });
          },
-         (NEW_INPUT, Event::Submit(value)) => {
+         (NEW_INPUT, Touch::Entered(value)) => {
             STATE.with_borrow_mut(|state| {
                if let Some((_, _, name)) = state.naming.as_mut() {
                   *name = value;
@@ -637,9 +690,9 @@ impl Plugin for GifCollections {
             });
             create_from_naming();
          },
-         (NEW_SAVE, Event::Press) => create_from_naming(),
-         (IMPORT, Event::Press) => import_favorites().await,
-         (tag, Event::Press) => {
+         (NEW_SAVE, Touch::Pressed) => create_from_naming(),
+         (IMPORT, Touch::Pressed) => import_favorites().await,
+         (tag, Touch::Pressed) => {
             if let Some(act) = STATE.with_borrow(|state| state.acts.get(&tag).copied()) {
                run_act(act, &place).await;
             }

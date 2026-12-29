@@ -14,14 +14,14 @@ use phoenix_hook::arm64::Insn;
 use super::{
    BODY_SIZE,
    BodyLayout,
-   HEADER_MAP_SIZE,
+   HEADERS_SIZE,
    RequestLayout,
    STRING_SIZE,
 };
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Lane,
       Native,
       Op,
@@ -69,7 +69,7 @@ impl Held {
 }
 
 struct Reader<'ix> {
-   ix:         &'ix Index<'ix>,
+   ix:         &'ix CodeMap<'ix>,
    regs:       [Option<Held>; 32],
    vectors:    [Option<usize>; 32],
    stack:      HashMap<isize, Held>,
@@ -82,7 +82,7 @@ struct Reader<'ix> {
    compared:   BTreeMap<(usize, u64), HashSet<u64>>,
 }
 
-pub(super) fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
+pub(super) fn request_layout(ix: &CodeMap<'_>, steps: &[Step]) -> Found<RequestLayout> {
    let mut reader = Reader::new(ix)?;
    for at in 0..steps.len() {
       reader.read(steps, at);
@@ -91,7 +91,7 @@ pub(super) fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLay
 }
 
 impl<'ix> Reader<'ix> {
-   fn new(ix: &'ix Index<'ix>) -> Found<Self> {
+   fn new(ix: &'ix CodeMap<'ix>) -> Found<Self> {
       let isa = ix.isa;
       let mut regs = [None; 32];
       regs[usize::from(isa.takes(1)?)] = Some(Held::Request(0));
@@ -116,7 +116,7 @@ impl<'ix> Reader<'ix> {
    }
 
    fn at(&self, place: Place) -> Option<Held> {
-      self.reg(place.base)?.moved(place.offset)
+      self.reg(place.base)?.moved(place.disp)
    }
 
    fn field_behind(&self, reg: Reg) -> Option<usize> {
@@ -171,13 +171,13 @@ impl<'ix> Reader<'ix> {
          (Some(from), Some(len)) if flow::calls(step) => (from, len, 1),
          _ => return false,
       };
-      let units = (HEADER_MAP_SIZE / unit) as u64;
+      let units = (HEADERS_SIZE / unit) as u64;
       self.reg(from) == Some(Held::Request(0)) && self.reg(count) == Some(Held::Number(units))
    }
 
    fn note_tag(&mut self, step: &Step) {
       match (step.op, step.native) {
-         (Op::LoadIndexed { base, index, .. }, native) => {
+         (Op::LoadAt { base, index, .. }, native) => {
             let regs = match native {
                Native::X86(Mnemonic::Movsxd) => [index; 2],
                Native::X86(_) => return,
@@ -212,7 +212,7 @@ impl<'ix> Reader<'ix> {
             },
             Some(Held::Request(at)) if !writes && place.size == VECTOR => {
                *vector = Some(at);
-               if at < HEADER_MAP_SIZE && at.is_multiple_of(usize::from(VECTOR)) {
+               if at < HEADERS_SIZE && at.is_multiple_of(usize::from(VECTOR)) {
                   self.blocks.insert(at);
                }
             },
@@ -220,7 +220,7 @@ impl<'ix> Reader<'ix> {
             _ => {},
          }
       }
-      if self.blocks.len() == HEADER_MAP_SIZE / usize::from(VECTOR)
+      if self.blocks.len() == HEADERS_SIZE / usize::from(VECTOR)
          && self.called.iter().all(Option::is_some)
       {
          self.named.get_or_insert(self.called);
@@ -247,7 +247,7 @@ impl<'ix> Reader<'ix> {
       match step.op {
          Op::Imm { reg, value } => set(reg, Some(Held::Number(value))),
          Op::Move { dst, src } => set(dst, self.reg(src)),
-         Op::Offset { reg, base, offset } => set(reg, self.at(Place::word(base, offset))),
+         Op::Offset { reg, base, disp } => set(reg, self.at(Place::word(base, disp))),
          _ => {},
       }
       for (reg, place) in step.op.loads() {
@@ -276,7 +276,7 @@ impl<'ix> Reader<'ix> {
             _ => self.stack.remove(&slot),
          };
       }
-      if let Some((reg, by)) = step.writeback {
+      if let Some((reg, by)) = step.moved_base {
          set(reg, self.at(Place::word(reg, by)));
       }
       if let Some((reg, held)) = less {
@@ -334,7 +334,7 @@ impl<'ix> Reader<'ix> {
       let (body, empty) = tags.into_iter().single("the tag of the request's body")?;
       let size = self.end.next_multiple_of(8);
       let mut fields = [
-         (0, HEADER_MAP_SIZE),
+         (0, HEADERS_SIZE),
          (body, BODY_SIZE),
          (url, STRING_SIZE),
          (method, STRING_SIZE),

@@ -91,7 +91,11 @@ impl Msg {
       let names = friends();
       analyze(&ScanInput {
          content:          self.content.to_owned(),
-         attachments:      self.attachments.iter().map(|name| (*name).to_owned()).collect(),
+         attachments:      self
+            .attachments
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
          embeds:           self.embeds.clone(),
          author:           Author {
             username:     self.username.to_owned(),
@@ -126,23 +130,72 @@ fn scams_are_flagged() {
       url:         "https://discord-gifts.ru/x".to_owned(),
    }];
    let scams = [
-      ("false report (EN)", msg("hey bro i accidentally reported your account, it might get banned. contact discord support they can fix it")),
-      ("false report (DE)", msg("Sorry, ich hab dich aus Versehen gemeldet, schreib bitte dem Discord Support")),
-      ("test my game + exe", msg("can you test my new game?").files(&["Launcher.exe"])),
-      ("game in password archive (DE)", msg("Kannst du mein Spiel testen? Passwort: 1234").files(&["Spiel.rar"])),
-      ("code request", msg("they will send you a 6 digit code, send me the verification code pls")),
-      ("code request (DE)", msg("schick mir mal den Bestätigungscode den du bekommen hast")),
-      ("QR login", msg("Scan this QR code to verify your account and claim nitro")),
-      ("ClickFix", msg("Verify you are human: press Windows + R, then Ctrl + V and Enter")),
-      ("free nitro + phishing link", msg("free nitro for everyone 🎁 https://dlscord.gift/abc")),
-      ("crypto + link", msg("MrBeast giveaway is live! claim your reward https://mrbeast-drop.io")),
-      ("money back from stranger", msg("I sent you 50€ by mistake on paypal, please send it back").stranger()),
-      ("disguised file", msg("look at this").files(&["photo.png.exe"])),
-      ("right-to-left trick", msg("pic").files(&["photo\u{202e}gnp.scr"])),
+      (
+         "false report (EN)",
+         msg(
+            "hey bro i accidentally reported your account, it might get banned. contact discord support they can fix it",
+         ),
+      ),
+      (
+         "false report (DE)",
+         msg("Sorry, ich hab dich aus Versehen gemeldet, schreib bitte dem Discord Support"),
+      ),
+      (
+         "test my game + exe",
+         msg("can you test my new game?").files(&["Launcher.exe"]),
+      ),
+      (
+         "game in password archive (DE)",
+         msg("Kannst du mein Spiel testen? Passwort: 1234").files(&["Spiel.rar"]),
+      ),
+      (
+         "code request",
+         msg("they will send you a 6 digit code, send me the verification code pls"),
+      ),
+      (
+         "code request (DE)",
+         msg("schick mir mal den Bestätigungscode den du bekommen hast"),
+      ),
+      (
+         "QR login",
+         msg("Scan this QR code to verify your account and claim nitro"),
+      ),
+      (
+         "ClickFix",
+         msg("Verify you are human: press Windows + R, then Ctrl + V and Enter"),
+      ),
+      (
+         "free nitro + phishing link",
+         msg("free nitro for everyone 🎁 https://dlscord.gift/abc"),
+      ),
+      (
+         "crypto + link",
+         msg("MrBeast giveaway is live! claim your reward https://mrbeast-drop.io"),
+      ),
+      (
+         "money back from stranger",
+         msg("I sent you 50€ by mistake on paypal, please send it back").stranger(),
+      ),
+      (
+         "disguised file",
+         msg("look at this").files(&["photo.png.exe"]),
+      ),
+      (
+         "right-to-left trick",
+         msg("pic").files(&["photo\u{202e}gnp.scr"]),
+      ),
       ("fake nitro embed", embed),
-      ("fake staff name", msg("hello").stranger().named("Discord Trust & Safety")),
+      (
+         "fake staff name",
+         msg("hello").stranger().named("Discord Trust & Safety"),
+      ),
       ("copies a friend", copier),
-      ("stranger with new account and steam lure", msg("steam gift card giveaway, vote for my team").stranger().aged(3)),
+      (
+         "stranger with new account and steam lure",
+         msg("steam gift card giveaway, vote for my team")
+            .stranger()
+            .aged(3),
+      ),
    ];
    for (name, input) in scams {
       assert!(input.run().is_some(), "{name} should be flagged");
@@ -169,47 +222,104 @@ fn ordinary_messages_are_not_flagged() {
    ];
    for input in fine {
       let result = input.run();
-      assert!(result.is_none(), "\"{}\" should not be flagged: {:?}", input.content, ids(result.as_ref()));
+      assert!(
+         result.is_none(),
+         "\"{}\" should not be flagged: {:?}",
+         input.content,
+         ids(result.as_ref())
+      );
    }
 }
 
 #[test]
 fn high_findings_come_first_and_explain_the_risk() {
-   let result = msg("i accidentally reported you, contact discord staff").stranger().aged(1).run();
+   let result = msg("i accidentally reported you, contact discord staff")
+      .stranger()
+      .aged(1)
+      .run();
    assert_eq!(result.as_ref().map(|r| r.level), Some(Level::High));
-   assert_eq!(ids(result.as_ref()), ["false-report", "fake-support", "stranger", "new-account"]);
-   assert!(result.and_then(|r| r.findings.last().cloned()).is_some_and(|f| f.text.contains("yesterday")));
+   assert_eq!(ids(result.as_ref()), [
+      "false-report",
+      "fake-support",
+      "stranger",
+      "new-account"
+   ]);
+   assert!(
+      result
+         .and_then(|r| r.findings.last().cloned())
+         .is_some_and(|f| f.text.contains("yesterday"))
+   );
 }
 
 #[test]
 fn a_lure_alone_needs_a_second_sign() {
    assert!(msg("free nitro lol").run().is_none());
-   assert_eq!(msg("free nitro lol").stranger().run().map(|r| r.level), Some(Level::Medium));
-   assert_eq!(ids(msg("free nitro https://nitro-drop.xyz/claim").run().as_ref()), ["free-nitro", "link"]);
+   assert_eq!(
+      msg("free nitro lol").stranger().run().map(|r| r.level),
+      Some(Level::Medium)
+   );
+   assert_eq!(
+      ids(
+         msg("free nitro https://nitro-drop.xyz/claim")
+            .run()
+            .as_ref()
+      ),
+      ["free-nitro", "link"]
+   );
 }
 
 #[test]
 fn verified_bots_only_count_hard_evidence() {
-   assert!(msg("nitro giveaway, claim it now https://example.com").verified().run().is_none());
+   assert!(
+      msg("nitro giveaway, claim it now https://example.com")
+         .verified()
+         .run()
+         .is_none()
+   );
    assert!(msg("scan the qr code to verify").verified().run().is_some());
 }
 
 #[test]
 fn file_risks() {
-   assert_eq!(file_risk("setup.exe").map(|f| f.severity), Some(Severity::High));
-   assert_eq!(file_risk("Invoice.PDF.exe").map(|f| f.id), Some("file-disguised".to_owned()));
-   assert_eq!(file_risk("game.rar").map(|f| f.severity), Some(Severity::Info));
-   assert_eq!(file_risk("script.py").map(|f| f.severity), Some(Severity::Info));
+   assert_eq!(
+      file_risk("setup.exe").map(|f| f.severity),
+      Some(Severity::High)
+   );
+   assert_eq!(
+      file_risk("Invoice.PDF.exe").map(|f| f.id),
+      Some("file-disguised".to_owned())
+   );
+   assert_eq!(
+      file_risk("game.rar").map(|f| f.severity),
+      Some(Severity::Info)
+   );
+   assert_eq!(
+      file_risk("script.py").map(|f| f.severity),
+      Some(Severity::Info)
+   );
    assert!(file_risk("photo.png").is_none());
    assert!(file_risk("notes.txt").is_none());
 }
 
 #[test]
 fn staff_impersonation_names() {
-   for name in ["Discord Support", "D1scord Trust & Safety", "discord_staff", "HypeSquad Events", "DISCORD", "D\u{456}scord Official"] {
+   for name in [
+      "Discord Support",
+      "D1scord Trust & Safety",
+      "discord_staff",
+      "HypeSquad Events",
+      "DISCORD",
+      "D\u{456}scord Official",
+   ] {
       assert!(looks_like_discord_staff(name), "{name}");
    }
-   for name in ["Max", "discordfan", "Support Bot", "Server Staff", "Discordia"] {
+   for name in [
+      "Max",
+      "discordfan",
+      "Support Bot",
+      "Server Staff",
+      "Discordia",
+   ] {
       assert!(!looks_like_discord_staff(name), "{name}");
    }
    assert_eq!(fold_name("M@x_1"), "maxi");
@@ -217,9 +327,17 @@ fn staff_impersonation_names() {
 
 #[test]
 fn a_friend_name_in_a_group_chat_is_no_scam() {
-   let result = msg("mein lieblings supporter").stranger().named("Max").in_group().run();
+   let result = msg("mein lieblings supporter")
+      .stranger()
+      .named("Max")
+      .in_group()
+      .run();
    assert!(ids(result.as_ref()).is_empty());
    let mut alone = msg("hey").stranger().named("Max");
    alone.username = "max_real2";
-   assert!(ids(alone.run().as_ref()).iter().any(|id| id == "copies-friend"));
+   assert!(
+      ids(alone.run().as_ref())
+         .iter()
+         .any(|id| id == "copies-friend")
+   );
 }

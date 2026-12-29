@@ -46,20 +46,31 @@ fn fake_bots_and_webhooks() {
 
 #[test]
 fn bot_and_app_authorizations() {
-   let admin = authorization_risk("https://discord.com/oauth2/authorize?client_id=1&permissions=8&scope=bot");
+   let admin = authorization_risk(
+      "https://discord.com/oauth2/authorize?client_id=1&permissions=8&scope=bot",
+   );
    assert_eq!(admin.as_ref().map(|f| f.severity), Some(Severity::High));
    assert!(admin.is_some_and(|f| f.text.contains("administrator")));
    assert_eq!(
-      authorization_risk("https://discord.com/oauth2/authorize?client_id=1&scope=identify+guilds.join")
-         .map(|f| f.severity),
+      authorization_risk(
+         "https://discord.com/oauth2/authorize?client_id=1&scope=identify+guilds.join"
+      )
+      .map(|f| f.severity),
       Some(Severity::High)
    );
    assert_eq!(
-      authorization_risk("https://discord.com/api/oauth2/authorize?client_id=1&scope=identify%20guilds")
-         .map(|f| f.severity),
+      authorization_risk(
+         "https://discord.com/api/oauth2/authorize?client_id=1&scope=identify%20guilds"
+      )
+      .map(|f| f.severity),
       Some(Severity::Info)
    );
-   assert!(authorization_risk("https://discord.com/oauth2/authorize?client_id=1&permissions=2048&scope=bot").is_none());
+   assert!(
+      authorization_risk(
+         "https://discord.com/oauth2/authorize?client_id=1&permissions=2048&scope=bot"
+      )
+      .is_none()
+   );
    assert!(authorization_risk("https://example.com/oauth2/authorize?scope=guilds.join").is_none());
 }
 
@@ -71,7 +82,11 @@ fn spam_across_channels() {
       spam.add("u1", channel, text, 1000);
    }
    assert_eq!(
-      spam.channels_for("u1", "free nitro for everyone claim it here https://b.example/y", 2000),
+      spam.channels_for(
+         "u1",
+         "free nitro for everyone claim it here https://b.example/y",
+         2000
+      ),
       4
    );
    assert_eq!(spam_finding(4).map(|f| f.severity), Some(Severity::Medium));
@@ -110,7 +125,11 @@ fn copied_server_names_and_friend_requests() {
          now,
       })
    };
-   assert!(request("lena", 1, 0).iter().any(|f| f.id == "copies-friend"));
+   assert!(
+      request("lena", 1, 0)
+         .iter()
+         .any(|f| f.id == "copies-friend")
+   );
    assert!(request("x", 2, 0).iter().any(|f| f.id == "new-stranger"));
    assert!(request("x", 900, 3).is_empty());
 }
@@ -118,11 +137,20 @@ fn copied_server_names_and_friend_requests() {
 #[test]
 fn no_false_alarms_on_ordinary_names_and_messages() {
    for name in ["Carl", "Wick", "Arcane", "Groovy", "Mee"] {
-      assert_eq!(bot(&name.to_lowercase(), name, false, false), None, "{name}");
+      assert_eq!(
+         bot(&name.to_lowercase(), name, false, false),
+         None,
+         "{name}"
+      );
    }
    assert_eq!(bot("giveaway bot", "Giveaway Bot", true, false), None);
    assert!(fake_webhook(true, "Discord Developers #api-announcements", true).is_none());
-   for name in ["Support Tickets", "Admin Log", "Owner's Feed", "Nitro Type Stats"] {
+   for name in [
+      "Support Tickets",
+      "Admin Log",
+      "Owner's Feed",
+      "Nitro Type Stats",
+   ] {
       assert!(fake_webhook(true, name, false).is_none(), "{name}");
    }
    assert_eq!(
@@ -132,7 +160,15 @@ fn no_false_alarms_on_ordinary_names_and_messages() {
 
    let mut spam = SpamTracker::default();
    for (index, channel) in ["1", "2", "3"].iter().enumerate() {
-      spam.add("u", channel, &format!("https://tenor.com/view/funny-cat-gif-{index}23456"), 1000);
+      spam.add(
+         "u",
+         channel,
+         &format!("https://tenor.com/view/funny-cat-gif-{index}23456"),
+         1000,
+      );
    }
-   assert_eq!(spam.channels_for("u", "https://tenor.com/view/funny-cat-gif-023456", 1000), 1);
+   assert_eq!(
+      spam.channels_for("u", "https://tenor.com/view/funny-cat-gif-023456", 1000),
+      1
+   );
 }

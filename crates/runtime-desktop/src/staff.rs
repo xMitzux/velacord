@@ -5,24 +5,24 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::{
-   StaffField,
+   StaffSpot,
    locate::staff,
 };
 
 use crate::{
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    switches::Flag,
 };
 
 const STAFF: u64 = 1;
 
-static FLAGS: OnceLock<Option<StaffField>> = OnceLock::new();
+static FLAGS: OnceLock<Option<StaffSpot>> = OnceLock::new();
 static SAID: Flag = Flag::off();
 
-pub fn prepare(ix: &LazyIndex<'_>) {
+pub fn prepare(ix: &LazyMap<'_>) {
    FLAGS.get_or_init(|| {
       match located::get("locate::staff::staff", || staff::staff(ix)) {
          Ok(found) => {
@@ -43,11 +43,11 @@ pub fn prepare(ix: &LazyIndex<'_>) {
 
 pub fn start(image: &'static Image<'static>) {
    if FLAGS.get().is_none() {
-      prepare(&LazyIndex::new(image));
+      prepare(&LazyMap::new(image));
    }
 }
 
-fn located() -> Option<StaffField> {
+fn located() -> Option<StaffSpot> {
    *FLAGS.get()?
 }
 
@@ -73,7 +73,7 @@ pub unsafe fn apply(state: *mut c_void) {
    }
 }
 
-unsafe fn set(state: *mut c_void, field: &StaffField, wanted: bool) -> Result<bool, u32> {
+unsafe fn set(state: *mut c_void, field: &StaffSpot, wanted: bool) -> Result<bool, u32> {
    let (is_set, flags) = unsafe {
       (
          &mut *state.byte_add(field.tag).cast::<u32>(),
@@ -102,7 +102,7 @@ unsafe fn set(state: *mut c_void, field: &StaffField, wanted: bool) -> Result<bo
 mod tests {
    use super::*;
 
-   const FIELD: StaffField = StaffField {
+   const FIELD: StaffSpot = StaffSpot {
       tag:   16,
       value: 24,
    };

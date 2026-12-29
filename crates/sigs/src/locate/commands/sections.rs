@@ -1,7 +1,7 @@
 use super::{
-   BuiltinCode,
-   BuiltinTable,
    Callee,
+   CommandCode,
+   CommandTable,
    at_most,
    stored::{
       constants,
@@ -13,8 +13,8 @@ use super::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       RegSet,
       Step,
       compared,
@@ -39,7 +39,7 @@ pub struct SectionTags {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct BuiltinSections {
+pub struct CommandSections {
    pub browse:      Callee,
    pub typed:       usize,
    pub item_stride: usize,
@@ -47,11 +47,11 @@ pub struct BuiltinSections {
    pub tag:         SectionTags,
 }
 
-pub fn builtin_sections(
-   ix: &Index<'_>,
-   table: &BuiltinTable,
-   code: &BuiltinCode,
-) -> Found<BuiltinSections> {
+pub fn command_sections(
+   ix: &CodeMap<'_>,
+   table: &CommandTable,
+   code: &CommandCode,
+) -> Found<CommandSections> {
    const ITEM_HEAD: usize = 0x20;
    const APP_ID_AT: usize = 8;
    const NAME_AT: usize = 0x10;
@@ -91,7 +91,7 @@ pub fn builtin_sections(
    let typed = typed.one("list of typed built-in commands")?;
    at_most(ix, browse.start, 7, "list")?;
    at_most(ix, typed.start, 1, "typed list")?;
-   Ok(BuiltinSections {
+   Ok(CommandSections {
       browse:      Callee::of(ix, &browse),
       typed:       typed.start,
       item_stride: item_size,
@@ -113,7 +113,7 @@ fn loads(step: &Step, wanted: usize) -> bool {
    address.is_some_and(|(_, target)| target == wanted)
 }
 
-fn label(ix: &Index<'_>, matcher: usize) -> Found<usize> {
+fn label(ix: &CodeMap<'_>, matcher: usize) -> Found<usize> {
    const KEY: &[u8] = b"COMMAND_SECTION_BUILT_IN_NAME";
    let texts = ix.text(KEY).into_iter();
    let strs = texts.flat_map(|text| ix.strs_over(text).filter(move |slot| slot.ptr == text));
@@ -125,7 +125,7 @@ fn label(ix: &Index<'_>, matcher: usize) -> Found<usize> {
       .single("name of the built-in section")
 }
 
-fn reads_env_first(ix: &Index<'_>, func: &Func<'_>) -> bool {
+fn reads_env_first(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
    const ARGS: usize = 4;
    let mut given = RegSet::default();
    for arg in (0..ARGS).filter_map(|index| ix.isa.arg(index)) {
@@ -158,7 +158,7 @@ fn app_tag(browse: &[Step], builtin_tag: u64) -> Found<u64> {
       .agreed("tag of an app's section")
 }
 
-fn section_of(ix: &Index<'_>, browse: &[Step], label: usize) -> Found<(u64, usize)> {
+fn section_of(ix: &CodeMap<'_>, browse: &[Step], label: usize) -> Found<(u64, usize)> {
    const SMALLEST: u64 = 0x40;
    let labeled = browse.iter().rposition(|step| loads(step, label));
    let behind = &browse[labeled.ok_or("the list names no section")?..];

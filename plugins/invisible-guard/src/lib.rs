@@ -3,56 +3,35 @@ use std::{
    collections::HashSet,
 };
 
-use exports::velacord::plugin::{
-   discord_write_handler::RequestVerdict,
-   messages_handler::Verdict,
-};
-use velacord::plugin::{
-   discord::{
-      Interceptor,
+use velacord_sdk::{
+   Spot,
+   Tree,
+   Verdict,
+   app,
+   data,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   rest::{
+      self,
+      Endpoint,
       Method,
       Request,
       Route,
-      get,
    },
-   discord_write::intercept_requests,
-   entities::Body,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   screen,
+   typing::{
+      self,
+      Moment,
    },
-   host::{
-      defer,
-      now,
-      sleep,
-   },
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   messages::{
-      SendHook,
-      hook_send,
-   },
-   stores::{
-      Cell,
-      sql,
-   },
-   types::Place,
-   ui::{
-      insert_composer,
-      toast,
-   },
-};
-use velacord_sdk::{
-   Api,
-   Event,
 };
 
 const SETTINGS_PATH: &str = "/users/@me/settings-proto/1";
@@ -61,35 +40,35 @@ const CONFIRM_MS: u64 = 60_000;
 const RESTORE_DELAY_MS: u32 = 250;
 const ZERO_GUILD: &str = "00000000000000000000";
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Scope {
-   #[choice(value = "servers", label = "Only in server channels")]
+   #[offer(value = "servers", label = "Only in server channels")]
    Servers,
-   #[choice(value = "everywhere", label = "In servers and DMs")]
+   #[offer(value = "everywhere", label = "In servers and DMs")]
    Everywhere,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "hideTyping",
       title = "Hide typing while invisible",
-      description = "Others don't see that you are typing while your status is invisible",
-      default = true
+      about = "Others don't see that you are typing while your status is invisible",
+      usual = true
    )]
    hide_typing: bool,
-   #[setting(
+   #[option(
       key = "warnFirst",
       title = "Warn before my first message while invisible",
-      description = "Holds the first message you send while invisible, because sending shows that you are active. Press Enter again to send it",
-      default = true
+      about = "Holds the first message you send while invisible, because sending shows that you are active. Press Enter again to send it",
+      usual = true
    )]
    warn_first:  bool,
-   #[setting(
+   #[option(
       key = "warnWhere",
       title = "Warn where",
-      description = "Where the warning before your first message applies",
-      default = Scope::Servers
+      about = "Where the warning before your first message applies",
+      usual = Scope::Servers
    )]
    scope:       Scope,
 }
@@ -121,9 +100,9 @@ struct Held {
 
 #[derive(Default)]
 struct State {
-   hooks:          Vec<Subscription>,
-   typing:         Option<Interceptor>,
-   send:           Option<SendHook>,
+   hooks:          Vec<Listener>,
+   typing:         Option<rest::Watch>,
+   send:           Option<typing::Watch>,
    proto_status:   Option<String>,
    session_status: Option<String>,
    dms:            HashSet<u64>,
@@ -255,22 +234,15 @@ fn set_proto_status(status: String) {
    });
 }
 
-fn learn_proto(json: &Value) {
-   let Some(settings) = json.get("settings") else {
+fn learn_proto(json: &Tree) {
+   let Some(settings) = json.at("settings") else {
       return;
    };
-   if settings.get("type").and_then(|kind| kind.unsigned()) != Some(1) {
+   if settings.id("type") != Some(1) {
       return;
    }
-   let partial = json
-      .get("partial")
-      .and_then(|flag| flag.boolean())
-      .unwrap_or(false);
-   let Some(found) = settings
-      .get("proto")
-      .and_then(|proto| proto.text())
-      .and_then(|proto| status_in(&proto))
-   else {
+   let partial = json.truth("partial").unwrap_or(false);
+   let Some(found) = settings.text("proto").and_then(|proto| status_in(&proto)) else {
       return;
    };
    match found {
@@ -280,33 +252,32 @@ fn learn_proto(json: &Value) {
    }
 }
 
-fn learn_ready(json: &Value) {
+fn learn_ready(json: &Tree) {
    if let Some(found) = json
-      .get("user_settings_proto")
-      .and_then(|proto| proto.text())
+      .text("user_settings_proto")
       .and_then(|proto| status_in(&proto))
    {
       set_proto_status(found.unwrap_or_else(|| "online".to_owned()));
    }
-   if let Some(channels) = json.get("private_channels") {
+   if let Some(channels) = json.at("private_channels") {
       let found = channels
          .items()
          .iter()
-         .filter_map(|channel| channel.get("id")?.unsigned())
+         .filter_map(|channel| channel.id("id"))
          .collect::<Vec<_>>();
       STATE.with_borrow_mut(|state| state.dms.extend(found));
    }
 }
 
-fn learn_sessions(json: &Value) {
-   if json.kind() != JsonKind::Array {
+fn learn_sessions(json: &Tree) {
+   if json.sort() != data::Kind::List {
       return;
    }
    let status = json
       .items()
       .iter()
-      .find(|session| session.get("session_id").and_then(|id| id.text()).as_deref() == Some("all"))
-      .and_then(|session| session.get("status")?.text())
+      .find(|session| session.text("session_id").as_deref() == Some("all"))
+      .and_then(|session| session.text("status"))
       .filter(|status| !status.is_empty());
    if let Some(status) = status {
       STATE.with_borrow_mut(|state| {
@@ -322,11 +293,13 @@ async fn fetch_status() {
    if STATE.with_borrow(|state| state.proto_status.is_some()) {
       return;
    }
-   match get(SETTINGS_PATH.to_owned()).await {
+   match rest::get(SETTINGS_PATH.to_owned()).await {
       Ok(response) if (200..300).contains(&response.status) => {
-         let found = Value::parse(&response.body)
-            .and_then(|body| body.get("settings"))
-            .and_then(|proto| proto.text())
+         let found = response
+            .body
+            .tree()
+            .and_then(|body| body.at("settings"))
+            .and_then(|proto| proto.as_text())
             .and_then(|proto| status_in(&proto));
          if let Some(found) = found
             && STATE.with_borrow(|state| state.proto_status.is_none())
@@ -334,53 +307,58 @@ async fn fetch_status() {
             set_proto_status(found.unwrap_or_else(|| "online".to_owned()));
          }
       },
-      Ok(response) => write(Level::Info, &format!("invisible-guard: status HTTP {}", response.status)),
-      Err(err) => write(Level::Info, &format!("invisible-guard: status {err:?}")),
+      Ok(response) => app::note(&format!("invisible-guard: status HTTP {}", response.status)),
+      Err(err) => app::note(&format!("invisible-guard: status {err:?}")),
    }
 }
 
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
       _ => None,
    }
 }
 
 async fn load_dms() {
-   let rows = match sql(
-      "SELECT k FROM channels WHERE k LIKE ?".to_owned(),
-      vec![format!("{ZERO_GUILD}:%")],
-   )
+   let rows = match past::ask("SELECT k FROM channels WHERE k LIKE ?".to_owned(), vec![
+      format!("{ZERO_GUILD}:%"),
+   ])
    .await
    {
       Ok(rows) => rows,
       Err(err) => {
-         write(Level::Info, &format!("invisible-guard: no DM list: {err}"));
+         app::note(&format!("invisible-guard: no DM list: {err}"));
          return;
       },
    };
    let found = rows
       .rows
       .iter()
-      .filter_map(|row| cell_text(row.first())?.split_once(':')?.1.parse::<u64>().ok())
+      .filter_map(|row| {
+         cell_text(row.first())?
+            .split_once(':')?
+            .1
+            .parse::<u64>()
+            .ok()
+      })
       .collect::<Vec<_>>();
    STATE.with_borrow_mut(|state| state.dms.extend(found));
 }
 
-fn learn_channel(json: &Value) {
+fn learn_channel(json: &Tree) {
    let in_guild = json
-      .get("guild_id")
-      .is_some_and(|guild| guild.kind() != JsonKind::Null);
+      .at("guild_id")
+      .is_some_and(|guild| guild.sort() != data::Kind::Nothing);
    if in_guild {
       return;
    }
-   if let Some(channel) = json.get("id").and_then(|id| id.unsigned()) {
+   if let Some(channel) = json.id("id") {
       STATE.with_borrow_mut(|state| state.dms.insert(channel));
    }
 }
 
-fn on_send(text: &str, place: &Place) -> Verdict {
+fn on_send(text: &str, place: &Spot) -> Verdict {
    let options = settings();
    if !options.warn_first || !invisible() || text.trim().is_empty() {
       return Verdict::Keep;
@@ -392,7 +370,7 @@ fn on_send(text: &str, place: &Place) -> Verdict {
    if known || (is_dm && options.scope == Scope::Servers) {
       return Verdict::Keep;
    }
-   let at = now();
+   let at = app::clock();
    let again = STATE.with_borrow_mut(|state| {
       let again = state.held.as_ref().is_some_and(|held| {
          held.channel == channel && held.text == text && at.saturating_sub(held.at) < CONFIRM_MS
@@ -414,29 +392,31 @@ fn on_send(text: &str, place: &Place) -> Verdict {
       return Verdict::Keep;
    }
    if !is_dm {
-      defer(Hook::Channels.into(), channel);
+      app::later(Hook::Channels, channel);
    }
-   toast("You are invisible. Sending shows you are active. Press Enter again to send");
-   defer(Hook::Restore.into(), 0);
+   screen::toast("You are invisible. Sending shows you are active. Press Enter again to send");
+   app::later(Hook::Restore, 0);
    Verdict::Drop
 }
 
 async fn restore() {
-   sleep(RESTORE_DELAY_MS).await;
+   app::sleep(RESTORE_DELAY_MS).await;
    let Some(text) = STATE.with_borrow_mut(|state| state.restore.take()) else {
       return;
    };
-   if let Err(err) = insert_composer(&text) {
-      write(Level::Info, &format!("invisible-guard: could not put the text back: {}", err.name()));
-      toast("Your message was not sent. Type it again and press Enter to send it");
+   if let Err(err) = screen::write(&text) {
+      app::note(&format!(
+         "invisible-guard: could not put the text back: {}",
+         err.name()
+      ));
+      screen::toast("Your message was not sent. Type it again and press Enter to send it");
    }
 }
 
 struct InvisibleGuard;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_write, messages],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "While you are invisible, hides your typing and warns you before your first message gives you away",
    version: "1.0.0",
@@ -444,12 +424,8 @@ struct InvisibleGuard;
    enabled: false,
 )]
 impl Plugin for InvisibleGuard {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for (hook, event) in [
          (Hook::Ready, Event::Ready.name()),
@@ -457,16 +433,20 @@ impl Plugin for InvisibleGuard {
          (Hook::Sessions, "SESSIONS_REPLACE"),
          (Hook::ChannelCreate, Event::ChannelCreate.name()),
       ] {
-         match subscribe(hook.into(), event, all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Info, &format!("invisible-guard: {event} is not followed: {err:?}")),
+            Err(err) => {
+               app::note(&format!(
+                  "invisible-guard: {event} is not followed: {err:?}"
+               ))
+            },
          }
       }
-      let typing = intercept_requests(Hook::Typing.into(), &Route {
-         method:   Some(Method::Post),
-         endpoint: Api::Typing.into(),
-      });
-      let send = hook_send(Hook::Send.into());
+      let typing = rest::hold_requests(
+         Hook::Typing,
+         &Route::to(Endpoint::Typing).only(Method::Post),
+      );
+      let send = typing::follow(Hook::Send, Moment::Send)?;
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.typing = Some(typing);
@@ -478,8 +458,8 @@ impl Plugin for InvisibleGuard {
       Ok(())
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       match tag {
          Hook::Ready => learn_ready(&json),
          Hook::Proto => learn_proto(&json),
@@ -489,19 +469,19 @@ impl Plugin for InvisibleGuard {
       }
    }
 
-   fn discord_request(_tag: Hook, _request: Request, _body: &Body) -> RequestVerdict {
+   fn asked(_tag: Hook, _request: Request, _body: &Tree) -> Verdict {
       if settings().hide_typing && invisible() {
-         RequestVerdict::Drop
+         Verdict::Drop
       } else {
-         RequestVerdict::Keep
+         Verdict::Keep
       }
    }
 
-   fn send(_tag: Hook, text: String, place: Place) -> Verdict {
+   fn before_send(_tag: Hook, text: String, place: Spot) -> Verdict {
       on_send(&text, &place)
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       match tag {
          Hook::Restore => restore().await,
          Hook::Channels => load_dms().await,
@@ -509,7 +489,7 @@ impl Plugin for InvisibleGuard {
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| state.settings = Some(settings_from(&options)));
    }
 }

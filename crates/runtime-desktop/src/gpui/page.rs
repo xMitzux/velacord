@@ -24,8 +24,8 @@ use super::{
       Context,
    },
    raw::{
-      RawAnyElement,
       RawDiv,
+      RawElement,
       W_FULL,
       argb_to_hsla,
       gpui_px,
@@ -53,7 +53,7 @@ use crate::{
 
 const CONTENT_WIDTH: f32 = 920.0;
 
-pub(super) fn render(ui: &Ui, all: &[PluginInfo], place: *mut RawAnyElement, at: Click) {
+pub(super) fn render(ui: &Ui, all: &[PluginInfo], place: *mut RawElement, at: Click) {
    let context = Context::gather(all);
    let mut column = ui
       .stack(14.0)

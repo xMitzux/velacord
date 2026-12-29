@@ -4,28 +4,24 @@ mod voice;
 
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   audio::{
-      AudioError,
-      Sound,
-      play,
+use velacord_sdk::{
+   Trouble,
+   app,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   screen,
+   sound::{
+      self,
+      Clip,
    },
-   host::current_user,
-   log::{
-      Level,
-      write,
+   tone::{
+      Note,
+      melody,
    },
-   ui::notify,
-};
-use velacord_sdk::tone::{
-   Note,
-   melody,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -34,49 +30,64 @@ enum Hook {
    Relations,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "sound",
       title = "Play a soft tone",
-      description = "Play a short tone when someone who isn't your friend joins your voice channel",
-      default = true
+      about = "Play a short tone when someone who isn't your friend joins your voice channel",
+      usual = true
    )]
-   sound:    bool,
-   #[setting(
+   sound:  bool,
+   #[option(
       key = "notify",
       title = "Show who it is",
-      description = "Also show a notification with their name",
-      default = true
+      about = "Also show a notification with their name",
+      usual = true
    )]
-   notify:   bool,
-   #[setting(
+   notify: bool,
+   #[option(
       key = "dms",
       title = "Also in group calls",
-      description = "Warn in group DM calls too, not only in server voice channels",
-      default = true
+      about = "Warn in group DM calls too, not only in server voice channels",
+      usual = true
    )]
-   dms:      bool,
-   #[setting(
+   dms:    bool,
+   #[option(
       key = "volume",
       title = "Tone volume",
-      description = "From 5 to 100",
-      default = 50.0
+      about = "From 5 to 100",
+      usual = 50.0
    )]
-   volume:   f64,
+   volume: f64,
 }
 
 thread_local! {
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
 
 fn tone() -> Vec<u8> {
-   melody(&[Note::new(523.25, 140), Note::rest(60), Note::new(392.0, 220)], 0.45)
+   melody(
+      &[
+         Note::new(523.25, 140),
+         Note::rest(60),
+         Note::new(392.0, 220),
+      ],
+      0.45,
+   )
 }
 
-#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped first")]
+#[expect(
+   clippy::cast_possible_truncation,
+   clippy::cast_sign_loss,
+   reason = "clamped first"
+)]
 fn volume(options: &Options) -> u8 {
-   if options.volume.is_finite() { options.volume.clamp(5.0, 100.0) as u8 } else { 50 }
+   if options.volume.is_finite() {
+      options.volume.clamp(5.0, 100.0) as u8
+   } else {
+      50
+   }
 }
 
 async fn is_bot(user: u64) -> bool {
@@ -97,15 +108,22 @@ async fn warn(user: u64, channel: u64, guild: Option<u64>) {
       return;
    }
    if options.sound {
-      match play(Sound::Bytes(tone()), volume(&options)).await {
-         Ok(()) | Err(AudioError::Busy) => {},
-         Err(err) => write(Level::Info, &format!("voice-stranger-alert: play: {}", err.name())),
+      match sound::play(Clip::Bytes(tone()), volume(&options)).await {
+         Ok(()) | Err(Trouble::Busy) => {},
+         Err(err) => app::note(&format!("voice-stranger-alert: play: {}", err.name())),
       }
    }
    if options.notify {
       let name = cache::user_name(user).await;
-      let place = if guild.is_some() { cache::place_label(channel, guild).await } else { "your call".to_owned() };
-      notify("Someone new is listening", Some(&format!("{name} joined {place}. They aren't your friend")), false);
+      let place = if guild.is_some() {
+         cache::place_label(channel, guild).await
+      } else {
+         "your call".to_owned()
+      };
+      screen::notify(&screen::Note::new(
+         "Someone new is listening",
+         &format!("{name} joined {place}. They aren't your friend"),
+      ));
    }
 }
 
@@ -113,31 +131,36 @@ struct VoiceStrangerAlert;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, audio],
-   settings: Options,
+   options: Options,
    description: "Plays a soft tone when someone who isn't your friend joins the voice channel you are talking in, so nobody listens in unnoticed",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for VoiceStrangerAlert {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for event in voice::EVENTS {
-         match subscribe(Hook::Voice.into(), event, all) {
+         match events::listen(Hook::Voice, event, all) {
             Ok(held) => hooks.push(held),
-            Err(err) => write(Level::Info, &format!("voice-stranger-alert: no {event} events: {}", err.name())),
+            Err(err) => {
+               app::note(&format!(
+                  "voice-stranger-alert: no {event} events: {}",
+                  err.name()
+               ))
+            },
          }
       }
       for event in friends::EVENTS {
-         match subscribe(Hook::Relations.into(), event, all) {
+         match events::listen(Hook::Relations, event, all) {
             Ok(held) => hooks.push(held),
-            Err(err) => write(Level::Info, &format!("voice-stranger-alert: no {event} events: {}", err.name())),
+            Err(err) => {
+               app::note(&format!(
+                  "voice-stranger-alert: no {event} events: {}",
+                  err.name()
+               ))
+            },
          }
       }
       HOOKS.set(hooks);
@@ -145,17 +168,21 @@ impl Plugin for VoiceStrangerAlert {
       Ok(())
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       if tag == Hook::Relations {
-         friends::handle(&payload.event(), &json);
+         friends::handle(&payload.name.clone(), &json);
          return;
       }
-      let Some(me) = current_user() else {
+      let Some(me) = app::me() else {
          return;
       };
-      for change in voice::handle(&payload.event(), &json) {
-         if change.seeding || change.user == me || !friends::loaded() || friends::is_friend(change.user) {
+      for change in voice::handle(&payload.name.clone(), &json) {
+         if change.seeding
+            || change.user == me
+            || !friends::loaded()
+            || friends::is_friend(change.user)
+         {
             continue;
          }
          let Some(joined) = change.joined() else {

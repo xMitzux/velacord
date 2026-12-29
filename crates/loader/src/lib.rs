@@ -44,7 +44,6 @@ fn begin() {
    start_times::loaded();
    let before = Instant::now();
    guarded("hook Discord", || desktop::prepare(&home));
-   phoenix_runtime::native::load_early(&home);
    let took = before.elapsed();
    log::info!("hooked Discord in {took:?}");
    #[cfg(windows)]

@@ -9,8 +9,8 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
-   UiRefusal,
-   WasmCompletions,
+   Denied,
+   WasmHints,
 };
 use phoenix_sigs::locate::autocomplete::{
    Autocomplete,
@@ -30,13 +30,13 @@ use crate::{
    },
    located::{
       AUTOCOMPLETE,
-      LazyIndex,
+      LazyMap,
    },
    switches::Flag,
 };
 
 type Word = MaybeUninit<usize>;
-type BuildFn = unsafe extern "C" fn(
+type BuildMenuFn = unsafe extern "C" fn(
    *mut u8,
    Word,
    Word,
@@ -77,7 +77,7 @@ struct Offer {
 }
 
 impl Offer {
-   fn new(added: WasmCompletions) -> Self {
+   fn new(added: WasmHints) -> Self {
       let rows = added.rows.into_iter().map(|row| {
          Row {
             key:    row.name.to_lowercase(),
@@ -99,11 +99,11 @@ impl Offer {
 }
 
 static LAYOUT: OnceLock<Autocomplete> = OnceLock::new();
-static BUILD: Original<BuildFn> = Original::new();
+static BUILD: Original<BuildMenuFn> = Original::new();
 static OFFERS: RwLock<Vec<Offer>> = RwLock::new(Vec::new());
 static OFFERED: Flag = Flag::off();
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    if !X86_CODE {
       return;
    }
@@ -118,15 +118,15 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    }
 }
 
-pub fn added(completions: WasmCompletions) -> Result<(), UiRefusal> {
+pub fn added(completions: WasmHints) -> Result<(), Denied> {
    if !BUILD.is_hooked() || Heap::discord().is_none() {
-      return Err(UiRefusal::NotFoundInThisBuild);
+      return Err(Denied::NotFoundInThisBuild);
    }
    let mut offers = OFFERS.write().unwrap_or_else(PoisonError::into_inner);
    offers.push(Offer::new(completions));
    if !within_limits(&offers) {
       offers.pop();
-      return Err(UiRefusal::Failed);
+      return Err(Denied::Failed);
    }
    OFFERED.turn(true);
    drop(offers);
@@ -203,7 +203,7 @@ unsafe fn extend(layout: &Autocomplete, heap: Heap, state: *mut u8) {
 
 unsafe fn emoji_query(layout: &Autocomplete, state: *const u8) -> Option<String> {
    let number = |at: usize| unsafe { state.add(at).cast::<u32>().read_unaligned() };
-   if number(0) == layout.state.none || number(layout.state.trigger) != u32::from(':') {
+   if number(0) == layout.state.none || number(layout.state.opened_by) != u32::from(':') {
       return None;
    }
    let held = unsafe { Parts::at(state.add(layout.state.query)) };
@@ -313,10 +313,10 @@ mod tests {
       let layout = Autocomplete {
          build: 0,
          state: StateLayout {
-            none:    9,
-            trigger: 0,
-            query:   0,
-            items:   0,
+            none:      9,
+            opened_by: 0,
+            query:     0,
+            items:     0,
          },
          item:  ItemLayout {
             bytes:    ITEM,

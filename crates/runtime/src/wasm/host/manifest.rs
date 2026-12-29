@@ -8,7 +8,7 @@ use wasmparser::{
 use super::WasmError;
 use crate::{
    Header,
-   PluginPlatform,
+   PluginSystems,
    permissions::{
       Permission,
       Permissions,
@@ -16,17 +16,18 @@ use crate::{
 };
 
 const SECTION: &str = "velacord:manifest";
+const OLD_INTERFACE: &str = "velacord:plugin/";
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub(super) struct Manifest {
-   pub(super) platform: PluginPlatform,
-   description:         Option<String>,
-   version:             Option<String>,
-   author:              Option<String>,
-   enabled:             Option<bool>,
+   pub(super) platform: PluginSystems,
    min_velacord:        Option<String>,
    restart:             bool,
+   enabled:             Option<bool>,
+   version:             Option<String>,
+   author:              Option<String>,
+   description:         Option<String>,
 }
 
 impl Manifest {
@@ -93,26 +94,26 @@ pub(crate) fn min_velacord(bytes: &[u8]) -> Option<String> {
 }
 
 pub(super) fn needs(import: &str) -> Option<Option<Permission>> {
-   let interface = import.strip_prefix("velacord:plugin/")?;
+   let interface = import.strip_prefix("velacord:api/")?;
    let (interface, _) = interface.split_once('@').unwrap_or((interface, ""));
    let permission = match interface {
-      "gateway" | "stores" => Permission::Gateway,
-      "gateway-send" => Permission::GatewaySend,
-      "rewrite" => Permission::Rewrite,
-      "discord" => Permission::DiscordRead,
-      "discord-write" => Permission::DiscordWrite,
-      "messages" | "composer" => Permission::Messages,
-      "http" => Permission::Http,
-      "native" => Permission::Native,
-      "audio" => Permission::Audio,
-      "navigation" => Permission::Navigation,
+      "events" | "past" => Permission::Gateway,
+      "events-edit" => Permission::Rewrite,
+      "wire" => Permission::Outgoing,
+      "rest" => Permission::DiscordRead,
+      "rest-edit" => Permission::DiscordWrite,
+      "typing" => Permission::Messages,
+      "web" => Permission::Http,
+      "sound" => Permission::Audio,
+      "travel" => Permission::Navigation,
       "presence" => Permission::Presence,
-      "voice" => Permission::Voice,
-      "recording" => Permission::Recording,
-      "sharing" => Permission::Sharing,
-      "appearance" | "commands" | "entities" | "host" | "json" | "lifecycle" | "lists" | "log"
-      | "regex" | "settings" | "settings-handler" | "storage" | "system" | "tweaks" | "types"
-      | "ui" => return Some(None),
+      "calls" => Permission::Voice,
+      "replay" => Permission::Recording,
+      "share" => Permission::Sharing,
+      "app" | "base" | "chat" | "commands" | "data" | "desktop" | "lists" | "looks" | "marks"
+      | "menus" | "options" | "pattern" | "screen" | "store" | "tweaks" | "view" => {
+         return Some(None);
+      },
       _ => return None,
    };
    Some(Some(permission))
@@ -125,6 +126,14 @@ pub fn grants_of(name: &str, bytes: &[u8]) -> Result<Permissions, WasmError> {
          message: err.to_string(),
       }
    })?;
+   if imports
+      .iter()
+      .any(|import| import.starts_with(OLD_INTERFACE))
+   {
+      return Err(WasmError::Outdated {
+         name: name.to_owned(),
+      });
+   }
    let needed = imports.into_iter().filter_map(needs).flatten();
    Ok(Permissions(needed.collect()))
 }
@@ -186,15 +195,51 @@ pub(super) mod tests {
       assert!(Manifest::checked("a", &foreign).is_ok());
    }
 
+   pub(in super::super) fn importing(import: &str, manifest: &str) -> Vec<u8> {
+      let name = [&[0, u8::try_from(import.len()).unwrap()], import.as_bytes()].concat();
+      let types: &[u8] = &[7, 3, 1, 0x42, 0];
+      let imports = [&[1], &*name, &[5, 0]].concat();
+      let mut bytes = plugin_with(manifest);
+      bytes.extend_from_slice(types);
+      bytes.extend([10, u8::try_from(imports.len()).unwrap()]);
+      bytes.extend(imports);
+      bytes
+   }
+
    #[test]
    fn interfaces_need_their_permission_whatever_their_version() {
       assert_eq!(
-         needs("velacord:plugin/http@0.3.0"),
+         needs("velacord:api/web@1.0.0"),
          Some(Some(Permission::Http))
       );
-      assert_eq!(needs("velacord:plugin/http"), Some(Some(Permission::Http)));
-      assert_eq!(needs("velacord:plugin/ui@0.3.0"), Some(None));
-      assert_eq!(needs("velacord:plugin/kitchen@0.3.0"), None);
+      assert_eq!(needs("velacord:api/web"), Some(Some(Permission::Http)));
+      assert_eq!(needs("velacord:api/view@1.0.0"), Some(None));
+      assert_eq!(needs("velacord:api/kitchen@1.0.0"), None);
       assert_eq!(needs("wasi:http/types@0.2.0"), None);
+   }
+
+   #[test]
+   fn every_interface_a_plugin_can_call_is_known() {
+      let worlds = include_str!("../../../../../api/worlds.wit").replace('\r', "");
+      let world = worlds.split("world calls-out {").nth(1).unwrap();
+      let calls = world.split('}').next().unwrap().split(';');
+      let calls = calls.filter_map(|line| line.trim().strip_prefix("import "));
+      let known = calls.map(|name| (name, needs(&format!("velacord:api/{name}@1.0.0"))));
+      let known = known.collect::<Vec<_>>();
+      assert_eq!(known.len(), 30);
+      for (name, needed) in known {
+         assert!(needed.is_some(), "{name}");
+      }
+   }
+
+   #[test]
+   fn a_plugin_for_the_old_interface_is_known_by_its_imports() {
+      let web = importing("velacord:api/web@1.0.0", "{}");
+      assert_eq!(grants_of("a", &web).unwrap().declared(), [Permission::Http]);
+      let old = grants_of("a", &importing("velacord:plugin/http@0.1.0", "{}")).unwrap_err();
+      assert_eq!(
+         old.to_string(),
+         "a: made for an older Velacord, it needs a new version"
+      );
    }
 }

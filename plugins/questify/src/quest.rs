@@ -1,6 +1,6 @@
-use crate::velacord::plugin::json::{
-   Kind,
-   Value,
+use velacord_sdk::{
+   Tree,
+   data::Kind,
 };
 
 const MINUTE_MS: u64 = 60_000;
@@ -32,13 +32,18 @@ pub struct Quest {
    pub claimed:   bool,
 }
 
-pub fn field(value: &Value, path: &[&str]) -> Option<Value> {
-   let start = value.get(path.first()?)?;
-   path.iter().skip(1).try_fold(start, |inner, key| inner.get(key))
+pub fn field(value: &Tree, path: &[&str]) -> Option<Tree> {
+   let start = value.field(path.first()?)?;
+   path
+      .iter()
+      .skip(1)
+      .try_fold(start, |inner, key| inner.field(key))
 }
 
-fn text(value: &Value, path: &[&str]) -> Option<String> {
-   field(value, path)?.text().filter(|text| !text.trim().is_empty())
+fn text(value: &Tree, path: &[&str]) -> Option<String> {
+   field(value, path)?
+      .as_text()
+      .filter(|text| !text.trim().is_empty())
 }
 
 #[expect(
@@ -46,8 +51,10 @@ fn text(value: &Value, path: &[&str]) -> Option<String> {
    clippy::cast_sign_loss,
    reason = "progress counts whole seconds and is never negative"
 )]
-fn count(value: &Value, path: &[&str]) -> Option<u64> {
-   field(value, path)?.number().map(|number| number.max(0.0) as u64)
+fn count(value: &Tree, path: &[&str]) -> Option<u64> {
+   field(value, path)?
+      .as_number()
+      .map(|number| number.max(0.0) as u64)
 }
 
 fn new_year(year: i64) -> i64 {
@@ -76,13 +83,17 @@ pub fn time(text: &str) -> Option<u64> {
          let hours = zone.get(1..3)?.parse::<i64>().ok()?;
          let minutes = zone.get(4..6)?.parse::<i64>().ok()?;
          let distance = hours * 3_600 + minutes * 60;
-         Some(if zone.starts_with('-') { -distance } else { distance })
+         Some(if zone.starts_with('-') {
+            -distance
+         } else {
+            distance
+         })
       })
       .unwrap_or(0);
    u64::try_from((seconds - offset) * 1_000).ok()
 }
 
-fn time_at(value: &Value, path: &[&str]) -> u64 {
+fn time_at(value: &Tree, path: &[&str]) -> u64 {
    text(value, path).and_then(|text| time(&text)).unwrap_or(0)
 }
 
@@ -102,7 +113,7 @@ fn task_name(key: &str) -> &'static str {
    }
 }
 
-fn rewards(quest: &Value) -> String {
+fn rewards(quest: &Tree) -> String {
    field(quest, &["config", "rewards_config", "rewards"])
       .map(|rewards| rewards.items())
       .unwrap_or_default()
@@ -112,11 +123,11 @@ fn rewards(quest: &Value) -> String {
       .join(", ")
 }
 
-fn tasks(quest: &Value) -> Vec<(String, u64)> {
+fn tasks(quest: &Tree) -> Vec<(String, u64)> {
    ["task_config_v2", "task_config"]
       .into_iter()
       .filter_map(|config| field(quest, &["config", config, "tasks"]))
-      .find(|tasks| tasks.kind() == Kind::Object)
+      .find(|tasks| tasks.sort() == Kind::Object)
       .map(|tasks| {
          tasks
             .entries()
@@ -132,7 +143,7 @@ fn share(done: u64, target: u64) -> u64 {
 }
 
 impl Quest {
-   pub fn read(value: &Value) -> Option<Self> {
+   pub fn read(value: &Tree) -> Option<Self> {
       let id = text(value, &["id"])?;
       let tasks = tasks(value);
       let furthest = tasks
@@ -152,7 +163,8 @@ impl Quest {
          (key.clone(), done, target)
       });
       Some(Self {
-         name: text(value, &["config", "messages", "quest_name"]).unwrap_or_else(|| "Quest".to_owned()),
+         name: text(value, &["config", "messages", "quest_name"])
+            .unwrap_or_else(|| "Quest".to_owned()),
          game: text(value, &["config", "messages", "game_title"]).unwrap_or_default(),
          reward: rewards(value),
          task: task_name(&kind).to_owned(),
@@ -168,7 +180,7 @@ impl Quest {
       })
    }
 
-   pub fn follow(&mut self, status: &Value) {
+   pub fn follow(&mut self, status: &Tree) {
       if let Some(done) = count(status, &["progress", &self.kind, "value"]) {
          self.done = done;
       }

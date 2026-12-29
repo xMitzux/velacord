@@ -1,42 +1,40 @@
 mod clock;
-mod kit;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Tree,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      Outcome,
-      register,
+      Form,
    },
-   entities::Message,
-   host::now,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   navigation::open_message,
-   storage,
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      ButtonStyle,
+   menus::{
+      self,
       Choice,
-      MessageAction,
-      Mounted,
-      Node,
-      Space,
-      TextStyle,
-      add_message_action,
-      copy,
-      open_page,
-      toast,
+      Entry,
+      Menu,
+      Row,
    },
+   screen::{
+      self,
+      Shown,
+   },
+   store,
+   travel,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
+      Node,
+      Touch,
+   },
+   wording,
 };
 
 const PLUGIN: &str = "message-collections";
@@ -53,14 +51,14 @@ const LONGEST_TEXT: usize = 600;
 const MOST_COLLECTIONS: usize = 12;
 const MOST_SHOWN: usize = 300;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "collections",
       title = "Your collections",
-      description = "One name per line. They show when you pick Save to collection on a message",
-      default = "Favorites\nTo answer\nFunny\nUseful",
-      multiline
+      about = "One name per line. They show when you pick Save to collection on a message",
+      usual = "Favorites\nTo answer\nFunny\nUseful",
+      lines
    )]
    collections: String,
 }
@@ -78,13 +76,13 @@ struct Saved {
 
 #[derive(Default)]
 struct State {
-   saved:     Vec<Saved>,
-   names:     Vec<String>,
-   action:    Option<Action>,
-   command:   Option<Command>,
-   page:      Option<(Mounted, Node, Node)>,
-   filter:    String,
-   shown:     Vec<u64>,
+   saved:   Vec<Saved>,
+   names:   Vec<String>,
+   action:  Option<Entry>,
+   command: Option<Command>,
+   page:    Option<(Shown, Node, Node)>,
+   filter:  String,
+   shown:   Vec<u64>,
 }
 
 thread_local! {
@@ -127,7 +125,7 @@ fn collection_names(text: &str) -> Vec<String> {
 }
 
 fn load() -> Vec<Saved> {
-   let Some(list) = storage::get(KEY).and_then(|text| Value::parse(&text)) else {
+   let Some(list) = store::load::<Tree>(KEY) else {
       return Vec::new();
    };
    list
@@ -135,16 +133,18 @@ fn load() -> Vec<Saved> {
       .iter()
       .filter_map(|item| {
          let id = |key: &str| {
-            item.get(key).and_then(|value| value.unsigned().or_else(|| value.text()?.parse().ok()))
+            item
+               .field(key)
+               .and_then(|value| value.as_id().or_else(|| value.as_text()?.parse().ok()))
          };
          Some(Saved {
             id:         id("id")?,
             channel:    id("channel")?,
             guild:      id("guild").filter(|guild| *guild != 0),
-            author:     item.get("author").and_then(|value| value.text()).unwrap_or_default(),
-            text:       item.get("text").and_then(|value| value.text()).unwrap_or_default(),
+            author:     item.text("author").unwrap_or_default(),
+            text:       item.text("text").unwrap_or_default(),
             at:         id("at").unwrap_or(0),
-            collection: item.get("collection").and_then(|value| value.text())?,
+            collection: item.text("collection")?,
          })
       })
       .collect()
@@ -166,10 +166,10 @@ fn save(saved: &[Saved]) -> bool {
          )
       })
       .collect::<Vec<_>>();
-   match storage::set(KEY, &format!("[{}]", items.join(","))) {
+   match store::write(KEY, &format!("[{}]", items.join(","))) {
       Ok(()) => true,
       Err(err) => {
-         write(Level::Warn, &format!("{PLUGIN}: saving: {err:?}"));
+         app::warn(&format!("{PLUGIN}: saving: {err:?}"));
          false
       },
    }
@@ -178,25 +178,27 @@ fn save(saved: &[Saved]) -> bool {
 fn register_action(names: &[String]) {
    let children = names
       .iter()
-      .map(|name| Choice {
-         label:  name.clone(),
-         icon:   None,
-         danger: false,
+      .map(|name| {
+         Choice {
+            label:  name.clone(),
+            icon:   None,
+            danger: false,
+         }
       })
       .collect();
    let old = STATE.with_borrow_mut(|state| state.action.take());
    drop(old);
-   let action = add_message_action(ACTION, &MessageAction {
-      row: Choice {
+   let action = menus::add(ACTION, Menu::Message, &Row {
+      face: Choice {
          label:  "Save to collection".to_owned(),
-         icon:   Some(Icon::Mana("Collection".to_owned())),
+         icon:   Some(Icon::Named("Collection".to_owned())),
          danger: false,
       },
-      priority: 0,
-      conditional: false,
+      order: 0,
+      asks_first: false,
       children,
    })
-   .inspect_err(|err| write(Level::Warn, &format!("{PLUGIN}: no message action: {}", err.name())))
+   .inspect_err(|err| app::warn(&format!("{PLUGIN}: no message action: {}", err.name())))
    .ok();
    STATE.with_borrow_mut(|state| {
       state.action = action;
@@ -207,38 +209,41 @@ fn register_action(names: &[String]) {
 fn summary(message: &Message) -> String {
    let mut text = message.content().unwrap_or_default();
    let files = message
-      .attachments()
+      .list("attachments")
       .iter()
-      .filter_map(|attachment| attachment.filename())
+      .filter_map(|attachment| attachment.text("filename"))
       .collect::<Vec<_>>();
    if !files.is_empty() {
       let joined = files.join(", ");
-      text = if text.is_empty() { format!("[{joined}]") } else { format!("{text} [{joined}]") };
+      text = if text.is_empty() {
+         format!("[{joined}]")
+      } else {
+         format!("{text} [{joined}]")
+      };
    }
-   if text.is_empty() && !message.embeds().is_empty() {
+   if text.is_empty() && !message.list("embeds").is_empty() {
       text = "[embed]".to_owned();
    }
    text.chars().take(LONGEST_TEXT).collect()
 }
 
 fn author_of(message: &Message) -> String {
-   let json = message.json();
+   let json = message;
    json
-      .get("author")
+      .at("author")
       .and_then(|author| {
          author
-            .get("global_name")
-            .and_then(|name| name.text())
+            .text("global_name")
             .filter(|name| !name.is_empty())
-            .or_else(|| author.get("username").and_then(|name| name.text()))
+            .or_else(|| author.text("username"))
       })
-      .or_else(|| message.author().and_then(|author| author.username()))
+      .or_else(|| message.text("author/username"))
       .unwrap_or_else(|| "Someone".to_owned())
 }
 
 fn add(message: &Message, collection: String) {
-   let (Some(id), Some(channel)) = (message.id(), message.channel()) else {
-      toast("This message can't be saved yet");
+   let (Some(id), Some(channel)) = (message.id("id"), message.channel()) else {
+      screen::toast("This message can't be saved yet");
       return;
    };
    let entry = Saved {
@@ -247,11 +252,15 @@ fn add(message: &Message, collection: String) {
       guild: message.guild(),
       author: author_of(message),
       text: summary(message),
-      at: now(),
+      at: app::clock(),
       collection: collection.clone(),
    };
    let outcome = STATE.with_borrow_mut(|state| {
-      if state.saved.iter().any(|known| known.id == id && known.collection == collection) {
+      if state
+         .saved
+         .iter()
+         .any(|known| known.id == id && known.collection == collection)
+      {
          return Some(format!("Already in {collection}"));
       }
       if state.saved.len() >= MOST_SAVED {
@@ -265,7 +274,7 @@ fn add(message: &Message, collection: String) {
          Some("Couldn't save the message".to_owned())
       }
    });
-   toast(&outcome.unwrap_or_else(|| format!("Saved to {collection}")));
+   screen::toast(&outcome.unwrap_or_else(|| format!("Saved to {collection}")));
 }
 
 fn matches(entry: &Saved, filter: &str) -> bool {
@@ -279,7 +288,7 @@ fn matches(entry: &Saved, filter: &str) -> bool {
 }
 
 fn listing(saved: &[Saved], names: &[String], filter: &str) -> Option<(Node, Vec<u64>)> {
-   let column = kit::column(0, Space::Md)?;
+   let column = build::column(0, Gap::Medium)?;
    let mut shown = Vec::new();
    let mut groups = names.to_vec();
    for entry in saved {
@@ -295,33 +304,52 @@ fn listing(saved: &[Saved], names: &[String], filter: &str) -> Option<(Node, Vec
       if inside.is_empty() {
          continue;
       }
-      let card = kit::card(Some(&format!("{name} · {}", inside.len())), None)?;
+      let card = build::card(Some(&format!("{name} · {}", inside.len())), None)?;
       for entry in inside {
          if shown.len() >= MOST_SHOWN {
             break;
          }
          let offset = u32::try_from(shown.len()).ok()?;
          shown.push(entry.id);
-         let line = kit::row(0, Space::Sm)?;
-         let words = kit::column(0, Space::Xs)?;
-         kit::add(&words, kit::text(&kit::clip(&entry.text, 220), TextStyle::Body));
-         kit::add(
+         let line = build::row(0, Gap::Small)?;
+         let words = build::column(0, Gap::Tiny)?;
+         build::add(
             &words,
-            kit::text(
-               &format!("{} · written {}", entry.author, clock::short(clock::snowflake_ms(entry.id))),
-               TextStyle::Muted,
+            build::text(&wording::clip(&entry.text, 220), Lettering::Normal),
+         );
+         build::add(
+            &words,
+            build::text(
+               &format!(
+                  "{} · written {}",
+                  entry.author,
+                  clock::short(clock::snowflake_ms(entry.id))
+               ),
+               Lettering::Quiet,
             ),
          );
-         line.insert(&words, None);
-         kit::add(&line, kit::button(JUMP_BASE + offset, "Go to message", ButtonStyle::Ghost));
-         kit::add(&line, kit::icon_button(COPY_BASE + offset, "Copy text", "Copy"));
-         kit::add(&line, kit::icon_button(REMOVE_BASE + offset, "Remove from collection", "Trash"));
-         card.insert(&line, None);
+         line.put(&words, None);
+         build::add(
+            &line,
+            build::button(JUMP_BASE + offset, "Go to message", ButtonLook::Bare),
+         );
+         build::add(
+            &line,
+            build::symbol(COPY_BASE + offset, "Copy text", "Copy"),
+         );
+         build::add(
+            &line,
+            build::symbol(REMOVE_BASE + offset, "Remove from collection", "Trash"),
+         );
+         card.put(&line, None);
       }
-      column.insert(&card, None);
+      column.put(&card, None);
    }
    if shown.is_empty() {
-      kit::add(&column, kit::text("Nothing matches your search", TextStyle::Muted));
+      build::add(
+         &column,
+         build::text("Nothing matches your search", Lettering::Quiet),
+      );
    }
    Some((column, shown))
 }
@@ -333,38 +361,45 @@ fn open() {
       (state.saved.clone(), state.names.clone())
    });
    if saved.is_empty() {
-      toast("Nothing saved yet. Use Save to collection on a message");
+      screen::toast("Nothing saved yet. Use Save to collection on a message");
       return;
    }
    let built = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      kit::add(&root, kit::search(SEARCH, "", "Search saved messages"));
-      let body = kit::scroll()?;
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      build::add(&root, build::search(SEARCH, "", "Search saved messages"));
+      let body = build::scroll()?;
       let (list, shown) = listing(&saved, &names, "")?;
-      body.insert(&list, None);
-      root.insert(&body, None);
+      body.put(&list, None);
+      root.put(&body, None);
       Some((root, body, list, shown))
    })();
    let Some((root, body, list, shown)) = built else {
-      toast("Your collections could not be opened");
+      screen::toast("Your collections could not be opened");
       return;
    };
-   match open_page("Saved messages", &root) {
-      Ok(mounted) => STATE.with_borrow_mut(|state| {
-         state.shown = shown;
-         state.page = Some((mounted, body, list));
-         drop(root);
-      }),
+   match screen::open_page("Saved messages", &root) {
+      Ok(mounted) => {
+         STATE.with_borrow_mut(|state| {
+            state.shown = shown;
+            state.page = Some((mounted, body, list));
+            drop(root);
+         })
+      },
       Err(err) => {
-         write(Level::Warn, &format!("{PLUGIN}: page: {}", err.name()));
-         toast("Your collections could not be opened");
+         app::warn(&format!("{PLUGIN}: page: {}", err.name()));
+         screen::toast("Your collections could not be opened");
       },
    }
 }
 
 fn redraw() {
-   let (saved, names, filter) =
-      STATE.with_borrow(|state| (state.saved.clone(), state.names.clone(), state.filter.clone()));
+   let (saved, names, filter) = STATE.with_borrow(|state| {
+      (
+         state.saved.clone(),
+         state.names.clone(),
+         state.filter.clone(),
+      )
+   });
    let Some((list, shown)) = listing(&saved, &names, &filter) else {
       return;
    };
@@ -372,8 +407,8 @@ fn redraw() {
       let Some((_, body, old)) = state.page.as_mut() else {
          return;
       };
-      body.remove(old);
-      body.insert(&list, None);
+      body.take(old);
+      body.put(&list, None);
       *old = list;
       state.shown = shown;
    });
@@ -389,8 +424,7 @@ fn picked(tag: u32, base: u32) -> Option<Saved> {
 struct MessageCollections;
 
 #[velacord_sdk::plugin(
-   grants: [navigation],
-   settings: Options,
+   options: Options,
    description: "Saves messages into your own named collections on this device and lists them with /collections",
    version: "1.0.3",
    warning: "Saves the text, author name and place of each message you save on this PC",
@@ -398,70 +432,88 @@ struct MessageCollections;
    enabled: false,
 )]
 impl Plugin for MessageCollections {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let saved = load();
       STATE.with_borrow_mut(|state| state.saved = saved);
       register_action(&collection_names(&Options::load().collections));
-      let command = register(COMMAND, "collections", "Show your saved messages", None)
-         .inspect_err(|err| write(Level::Info, &format!("{PLUGIN}: no command: {}", err.name())))
-         .ok();
+      let command = commands::add(
+         COMMAND,
+         "collections",
+         "Show your saved messages",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("{PLUGIN}: no command: {}", err.name())))
+      .ok();
       STATE.with_borrow_mut(|state| state.command = command);
       Ok(())
    }
 
-   async fn message_action(_tag: u32, child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, child: Option<u32>, message: &Message) {
       let names = STATE.with_borrow(|state| state.names.clone());
-      let index = child.and_then(|child| usize::try_from(child).ok()).unwrap_or(0);
+      let index = child
+         .and_then(|child| usize::try_from(child).ok())
+         .unwrap_or(0);
       match names.get(index) {
          Some(name) => add(message, name.clone()),
-         None => toast("Pick a collection from the list"),
+         None => screen::toast("Pick a collection from the list"),
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open();
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => STATE.with_borrow_mut(|state| state.page = None),
-         (SEARCH, Event::Input(text) | Event::Submit(text)) => {
+         (PAGE_ROOT, Touch::Closed) => STATE.with_borrow_mut(|state| state.page = None),
+         (SEARCH, Touch::Typed(text) | Touch::Entered(text)) => {
             STATE.with_borrow_mut(|state| state.filter = text.trim().to_owned());
             redraw();
          },
-         (tag, Event::Press) if tag >= REMOVE_BASE => {
+         (tag, Touch::Pressed) if tag >= REMOVE_BASE => {
             let Some(entry) = picked(tag, REMOVE_BASE) else {
-               toast("That message is no longer listed");
+               screen::toast("That message is no longer listed");
                return;
             };
             let saved = STATE.with_borrow_mut(|state| {
-               state.saved.retain(|known| !(known.id == entry.id && known.collection == entry.collection));
+               state
+                  .saved
+                  .retain(|known| !(known.id == entry.id && known.collection == entry.collection));
                save(&state.saved)
             });
-            toast(if saved { "Removed" } else { "Couldn't save the change" });
+            screen::toast(if saved {
+               "Removed"
+            } else {
+               "Couldn't save the change"
+            });
             redraw();
          },
-         (tag, Event::Press) if tag >= COPY_BASE => match picked(tag, COPY_BASE) {
-            Some(entry) => {
-               copy(&entry.text);
-               toast("Copied");
-            },
-            None => toast("That message is no longer listed"),
+         (tag, Touch::Pressed) if tag >= COPY_BASE => {
+            match picked(tag, COPY_BASE) {
+               Some(entry) => {
+                  screen::copy(&entry.text);
+                  screen::toast("Copied");
+               },
+               None => screen::toast("That message is no longer listed"),
+            }
          },
-         (tag, Event::Press) if tag >= JUMP_BASE => match picked(tag, JUMP_BASE) {
-            Some(entry) => {
-               if open_message(entry.guild, entry.channel, entry.id).is_err() {
-                  toast("Couldn't jump to that message");
-               }
-            },
-            None => toast("That message is no longer listed"),
+         (tag, Touch::Pressed) if tag >= JUMP_BASE => {
+            match picked(tag, JUMP_BASE) {
+               Some(entry) => {
+                  if travel::to_message(entry.guild, entry.channel, entry.id).is_err() {
+                     screen::toast("Couldn't jump to that message");
+                  }
+               },
+               None => screen::toast("That message is no longer listed"),
+            }
          },
          _ => {},
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       register_action(&collection_names(&options.collections));
    }
 }

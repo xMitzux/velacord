@@ -1,10 +1,8 @@
 mod cache;
 mod clock;
-mod kit;
 mod opts;
 mod page;
 mod presence;
-
 use std::{
    cell::{
       Cell as Flag,
@@ -13,38 +11,30 @@ use std::{
    collections::BTreeMap,
 };
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   ui_handler::Event,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      register,
+      Form,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      defer,
-      now,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
-   settings::define,
-   types::Place,
-   ui::{
-      ButtonStyle,
+   options,
+   screen,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      toast,
+      Touch,
    },
 };
 
@@ -62,7 +52,7 @@ const RED: u32 = 0xED_4245;
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
+   hooks:   Vec<Listener>,
    command: Option<Command>,
 }
 
@@ -73,13 +63,15 @@ thread_local! {
 
 fn since(act: &presence::Act) -> String {
    match act.started {
-      Some(started) if started <= now() => format!(" \u{b7} for {}", clock::span(now() - started)),
+      Some(started) if started <= app::clock() => {
+         format!(" \u{b7} for {}", clock::span(app::clock() - started))
+      },
       _ => String::new(),
    }
 }
 
 async fn build() -> Option<Node> {
-   let column = kit::column(0, Space::Md)?;
+   let column = build::column(0, Gap::Medium)?;
    let friends = presence::everyone()
       .into_iter()
       .filter(|(user, presence)| presence::is_friend(*user) && presence.online())
@@ -90,7 +82,12 @@ async fn build() -> Option<Node> {
    for (user, presence) in &friends {
       for act in &presence.acts {
          match act.kind {
-            presence::PLAYING => games.entry(act.name.clone()).or_default().push((*user, act.clone())),
+            presence::PLAYING => {
+               games
+                  .entry(act.name.clone())
+                  .or_default()
+                  .push((*user, act.clone()))
+            },
             presence::LISTENING => music.push((*user, act.clone())),
             _ => other.push((*user, act.clone())),
          }
@@ -98,64 +95,96 @@ async fn build() -> Option<Node> {
    }
    let mut games = games.into_iter().collect::<Vec<_>>();
    games.sort_by_key(|(name, players)| (std::cmp::Reverse(players.len()), name.to_lowercase()));
-   let playing = games.iter().map(|(_, players)| players.len()).sum::<usize>();
-   let tiles = kit::row(0, Space::Sm)?;
-   kit::add(&tiles, kit::stat("Friends online", &friends.len().to_string(), None, Some(GREEN)));
-   kit::add(&tiles, kit::stat("Playing", &playing.to_string(), None, Some(VIOLET)));
-   kit::add(&tiles, kit::stat("Listening", &music.len().to_string(), None, Some(PINK)));
+   let playing = games
+      .iter()
+      .map(|(_, players)| players.len())
+      .sum::<usize>();
+   let tiles = build::row(0, Gap::Small)?;
+   build::add(
+      &tiles,
+      build::stat(
+         "Friends online",
+         &friends.len().to_string(),
+         None,
+         Some(GREEN),
+      ),
+   );
+   build::add(
+      &tiles,
+      build::stat("Playing", &playing.to_string(), None, Some(VIOLET)),
+   );
+   build::add(
+      &tiles,
+      build::stat("Listening", &music.len().to_string(), None, Some(PINK)),
+   );
    match games.first() {
       Some((name, players)) if players.len() > 1 => {
-         kit::add(
+         build::add(
             &tiles,
-            kit::stat("Most played now", name, Some(&format!("{} friends", players.len())), Some(BLUE)),
+            build::stat(
+               "Most played now",
+               name,
+               Some(&format!("{} friends", players.len())),
+               Some(BLUE),
+            ),
          );
       },
       _ => {},
    }
-   column.insert(&tiles, None);
-   kit::add(&column, kit::button(RELOAD, "Refresh", ButtonStyle::Ghost));
+   column.put(&tiles, None);
+   build::add(&column, build::button(RELOAD, "Refresh", ButtonLook::Bare));
    if friends.is_empty() {
-      kit::add(
+      build::add(
          &column,
-         kit::text(
+         build::text(
             if presence::seeded() {
                "None of your friends is online right now."
             } else {
                "Still learning what your friends are doing. This fills in a few seconds after Discord connects."
             },
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
       return Some(column);
    }
    for (game, players) in &games {
-      let card = kit::card(Some(&format!("{game} \u{b7} {}", players.len())), Some(VIOLET))?;
+      let card = build::card(
+         Some(&format!("{game} \u{b7} {}", players.len())),
+         Some(VIOLET),
+      )?;
       for (user, act) in players {
          let mut line = format!("{}{}", cache::user_name(*user).await, since(act));
          if let Some(state) = act.state.as_ref().or(act.details.as_ref()) {
             line.push_str(&format!(" \u{b7} {state}"));
          }
-         kit::add(&card, kit::text(&line, TextStyle::Body));
+         build::add(&card, build::text(&line, Lettering::Normal));
       }
-      column.insert(&card, None);
+      column.put(&card, None);
    }
    if !music.is_empty() {
-      let card = kit::card(Some("Listening"), Some(PINK))?;
+      let card = build::card(Some("Listening"), Some(PINK))?;
       for (user, act) in &music {
          let song = match (&act.details, &act.state) {
             (Some(title), Some(artist)) => format!("{title} by {artist}"),
             (Some(title), None) => title.clone(),
             _ => act.name.clone(),
          };
-         kit::add(
+         build::add(
             &card,
-            kit::text(&format!("{} \u{b7} {song} on {}", cache::user_name(*user).await, act.name), TextStyle::Body),
+            build::text(
+               &format!(
+                  "{} \u{b7} {song} on {}",
+                  cache::user_name(*user).await,
+                  act.name
+               ),
+               Lettering::Normal,
+            ),
          );
       }
-      column.insert(&card, None);
+      column.put(&card, None);
    }
    if !other.is_empty() {
-      let card = kit::card(Some("Watching, streaming and more"), Some(RED))?;
+      let card = build::card(Some("Watching, streaming and more"), Some(RED))?;
       for (user, act) in &other {
          let what = match act.kind {
             presence::STREAMING => "streaming",
@@ -163,21 +192,32 @@ async fn build() -> Option<Node> {
             presence::COMPETING => "competing in",
             _ => "using",
          };
-         let mut line = format!("{} \u{b7} {what} {}{}", cache::user_name(*user).await, act.name, since(act));
+         let mut line = format!(
+            "{} \u{b7} {what} {}{}",
+            cache::user_name(*user).await,
+            act.name,
+            since(act)
+         );
          if let Some(details) = &act.details {
             line.push_str(&format!(" \u{b7} {details}"));
          }
-         kit::add(&card, kit::text(&line, TextStyle::Body));
+         build::add(&card, build::text(&line, Lettering::Normal));
       }
-      column.insert(&card, None);
+      column.put(&card, None);
    }
-   let idle = friends.iter().filter(|(_, presence)| presence.acts.is_empty()).count();
+   let idle = friends
+      .iter()
+      .filter(|(_, presence)| presence.acts.is_empty())
+      .count();
    if idle > 0 {
-      kit::add(
+      build::add(
          &column,
-         kit::text(
-            &format!("{} online without an activity.", cache::plural(idle as u64, "friend is", "friends are")),
-            TextStyle::Muted,
+         build::text(
+            &format!(
+               "{} online without an activity.",
+               cache::plural(idle as u64, "friend is", "friends are")
+            ),
+            Lettering::Quiet,
          ),
       );
    }
@@ -200,33 +240,38 @@ async fn open() {
 struct NowPlaying;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Shows what your friends are doing right now on one page, grouped by game, with what they listen to and for how long, with /nowplaying",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for NowPlaying {
-   async fn init() -> Result<(), String> {
-      define(&[opts::button("open", "Open what friends are doing", "Shows what your friends are playing right now")]);
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      options::show(&[opts::button(
+         "open",
+         "Open what friends are doing",
+         "Shows what your friends are playing right now",
+      )]);
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for event in presence::EVENTS {
-         match subscribe(HOOK_PRESENCE, event, all) {
+         match events::listen(HOOK_PRESENCE, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("{event} is not followed: {err:?}")),
+            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
          }
       }
       if hooks.is_empty() {
          return Err("This Discord version doesn't share what friends are doing".to_owned());
       }
-      let command = register(COMMAND, "nowplaying", "See what your friends are playing right now", None)
-         .inspect_err(|err| write(Level::Info, &format!("no /nowplaying: {err:?}")))
-         .ok();
+      let command = commands::add(
+         COMMAND,
+         "nowplaying",
+         "See what your friends are playing right now",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("no /nowplaying: {err:?}")))
+      .ok();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.command = command;
@@ -235,38 +280,38 @@ impl Plugin for NowPlaying {
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let changed = presence::handle(&payload.event(), &payload.json());
+   async fn heard(_tag: u32, payload: &Heard) {
+      let changed = presence::handle(&payload.name.clone(), payload);
       if changed && page::is_open() && !WAITING.replace(true) {
-         defer(HOOK_REFRESH, 0);
+         app::later(HOOK_REFRESH, 0);
       }
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag == HOOK_REFRESH {
-         sleep(REFRESH_MS).await;
+         app::sleep(REFRESH_MS).await;
          WAITING.set(false);
          refresh().await;
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open().await;
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == "open" {
          open().await;
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => page::close(),
-         (RELOAD, Event::Press) => {
+         (PAGE_ROOT, Touch::Closed) => page::close(),
+         (RELOAD, Touch::Pressed) => {
             refresh().await;
-            toast("Updated");
+            screen::toast("Updated");
          },
          _ => {},
       }

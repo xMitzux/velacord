@@ -35,10 +35,10 @@ use crate::{
       sret_wrap,
    },
    gpui::{
-      RcFnVtbl,
+      ClosureTable,
       RcInner,
       Scratch,
-      SharedString,
+      TextRef,
       alloc_rc_u64,
       intern_str,
       pinned_rc_u64,
@@ -48,14 +48,14 @@ use crate::{
       WORD,
    },
    located::{
-      LazyIndex,
+      LazyMap,
       SUBMENU,
    },
 };
 
-pub(super) type Item = Scratch<{ layout::SCRATCH_CAP }>;
+pub(super) type Item = Scratch<{ layout::SCRATCH_BYTES }>;
 
-type PropsFn = unsafe extern "C" fn(*mut u8, *const SharedString, u8, u8) -> *mut u8;
+type PropsFn = unsafe extern "C" fn(*mut u8, *const TextRef, u8, u8) -> *mut u8;
 type IdFn = unsafe extern "C" fn(*mut Item, *mut Item, *const u8, usize) -> *mut Item;
 type IconFn = unsafe extern "C" fn(*mut Item, *mut Item, u16) -> *mut Item;
 type ColorFn = unsafe extern "C" fn(*mut Item, *mut Item, u8) -> *mut Item;
@@ -79,16 +79,16 @@ pub(super) struct Menu {
 static MENU: OnceLock<Menu> = OnceLock::new();
 
 pub(super) static CLICKS: Tokens<Click> = Tokens::new();
-pub(super) static CLICKED: RcFnVtbl = RcFnVtbl::for_u64(clicked as *const c_void);
+pub(super) static CLICKED: ClosureTable = ClosureTable::for_u64(clicked as *const c_void);
 
 static SUBMENUS: Tokens<(u64, Target)> = Tokens::new();
-static OPENED: OnceLock<RcFnVtbl> = OnceLock::new();
+static OPENED: OnceLock<ClosureTable> = OnceLock::new();
 
 pub(super) fn menu() -> Option<&'static Menu> {
    MENU.get()
 }
 
-pub(super) fn found(ix: &LazyIndex<'_>, menu: &MessageMenu) -> Result<(), &'static str> {
+pub(super) fn found(ix: &LazyMap<'_>, menu: &MessageMenu) -> Result<(), &'static str> {
    let mut menu = Menu {
       props:     function_at(sret_wrap(menu.calls.make)?),
       id:        function_at(sret_wrap(menu.calls.id)?),
@@ -100,7 +100,7 @@ pub(super) fn found(ix: &LazyIndex<'_>, menu: &MessageMenu) -> Result<(), &'stat
          .map(function_at),
       push:      function_at(menu.calls.add),
       separator: if X86_CODE {
-         Some(layout::MENU_ITEM_SEPARATOR_TAG)
+         Some(layout::SEPARATOR_TAG)
       } else {
          menu.divider
       },
@@ -113,7 +113,7 @@ pub(super) fn found(ix: &LazyIndex<'_>, menu: &MessageMenu) -> Result<(), &'stat
    Ok(())
 }
 
-fn submenu(ix: &LazyIndex<'_>) -> Option<SubmenuLayout> {
+fn submenu(ix: &LazyMap<'_>) -> Option<SubmenuLayout> {
    let found = SUBMENU.get(ix);
    let found = found
       .inspect_err(|err| log::warn!("desktop context menu: {err}, submenus show inline"))
@@ -126,7 +126,7 @@ fn submenu(ix: &LazyIndex<'_>) -> Option<SubmenuLayout> {
       };
       opened = callee;
    }
-   OPENED.get_or_init(|| RcFnVtbl::for_u64(ptr::with_exposed_provenance(opened)));
+   OPENED.get_or_init(|| ClosureTable::for_u64(ptr::with_exposed_provenance(opened)));
    Some(found)
 }
 
@@ -185,7 +185,7 @@ impl Menu {
       let look = &entry.look;
       let mark = Mark::of(look);
       let (kind, on) = mark.map_or((0, false), |mark| (mark.kind, mark.on));
-      let label = SharedString::from_str(&look.label);
+      let label = TextRef::from_str(&look.label);
       unsafe {
          (self.props)(
             item.as_mut_ptr().add(props),
@@ -279,7 +279,7 @@ impl Menu {
       let Some(held) = self.held(item).filter(|_| is_direct) else {
          return false;
       };
-      let Some(RcFnVtbl { align, call, .. }) = (unsafe { held.table() }) else {
+      let Some(ClosureTable { align, call, .. }) = (unsafe { held.table() }) else {
          return false;
       };
       let value = held
@@ -300,7 +300,7 @@ impl Menu {
    pub(super) fn held(&self, item: &[u8]) -> Option<Held> {
       let at = &self.at;
       let rc = ptr::with_exposed_provenance::<u8>(word(item, at.click.at));
-      let table = ptr::with_exposed_provenance::<RcFnVtbl>(word(item, at.click.at + WORD));
+      let table = ptr::with_exposed_provenance::<ClosureTable>(word(item, at.click.at + WORD));
       let is_action = word(item, 0) as u64 == at.action;
       (is_action && !rc.is_null()).then_some(Held { rc, table })
    }
@@ -308,7 +308,7 @@ impl Menu {
 
 pub(super) struct Held {
    rc:    *const u8,
-   table: *const RcFnVtbl,
+   table: *const ClosureTable,
 }
 
 impl Held {
@@ -316,7 +316,7 @@ impl Held {
       unsafe { self.rc.add(RC_HEAD).cast::<T>().read_unaligned() }
    }
 
-   pub(super) unsafe fn table(&self) -> Option<&'static RcFnVtbl> {
+   pub(super) unsafe fn table(&self) -> Option<&'static ClosureTable> {
       unsafe { self.table.as_ref() }.filter(|_| self.table.is_aligned())
    }
 }

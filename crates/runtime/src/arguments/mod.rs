@@ -17,7 +17,7 @@ pub use rules::{
 pub use tree::{
    Leaf,
    leaves,
-   parameters_at,
+   rules_at,
    split_name,
 };
 
@@ -143,7 +143,7 @@ pub struct Choice {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Parameter {
+pub struct ArgumentRule {
    pub kind:          ParameterKind,
    pub name:          String,
    pub description:   String,
@@ -151,16 +151,16 @@ pub struct Parameter {
    pub choices:       Vec<Choice>,
    pub suggested:     bool,
    pub channel_types: Vec<u16>,
-   pub min_value:     Option<f64>,
-   pub max_value:     Option<f64>,
-   pub min_length:    Option<u32>,
-   pub max_length:    Option<u32>,
+   pub floor_value:   Option<f64>,
+   pub ceiling_value: Option<f64>,
+   pub min_chars:     Option<u32>,
+   pub max_chars:     Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SubcommandKind {
    Group(Vec<Subcommand>),
-   Leaf(Vec<Parameter>),
+   Leaf(Vec<ArgumentRule>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

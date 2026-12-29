@@ -1,7 +1,4 @@
-use crate::velacord::plugin::host::{
-   local_offset,
-   now,
-};
+use velacord_sdk::app;
 
 const MONTHS: [&str; 12] = [
    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -9,7 +6,7 @@ const MONTHS: [&str; 12] = [
 const DAY_MS: i64 = 86_400_000;
 
 fn shifted(at: u64) -> i64 {
-   let offset = local_offset(at).unwrap_or(0);
+   let offset = app::utc_offset(at).unwrap_or(0);
    i64::try_from(at)
       .unwrap_or(i64::MAX)
       .saturating_add(i64::from(offset) * 1000)
@@ -30,7 +27,10 @@ fn month_lengths(year: i64) -> [i64; 12] {
 }
 
 pub fn day_number(year: i64, month: usize, day: i64) -> i64 {
-   let earlier_months = month_lengths(year).iter().take(month.saturating_sub(1)).sum::<i64>();
+   let earlier_months = month_lengths(year)
+      .iter()
+      .take(month.saturating_sub(1))
+      .sum::<i64>();
    new_year(year) + earlier_months + day - 1
 }
 
@@ -60,7 +60,7 @@ pub fn time(at: u64) -> String {
 }
 
 pub fn stamp(at: u64) -> String {
-   if day(at) == day(now()) {
+   if day(at) == day(app::clock()) {
       format!("Today, {}", time(at))
    } else {
       format!("{}, {}", date(at), time(at))

@@ -1,9 +1,9 @@
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Funcs,
-      Index,
+      FuncList,
       Isa,
       Op,
       Reg,
@@ -37,7 +37,7 @@ pub struct DeleteAsk {
    pub ask: usize,
 }
 
-pub fn hover_delete(ix: &Index<'_>) -> Found<HoverDelete> {
+pub fn hover_delete(ix: &CodeMap<'_>) -> Found<HoverDelete> {
    if ix.isa != (Isa::X86_64 { win64: true }) {
       return Err("the hover bar trash is only mapped for Windows".to_owned());
    }
@@ -73,7 +73,7 @@ pub fn hover_delete(ix: &Index<'_>) -> Found<HoverDelete> {
    })
 }
 
-pub fn delete_ask(ix: &Index<'_>) -> Found<DeleteAsk> {
+pub fn delete_ask(ix: &CodeMap<'_>) -> Found<DeleteAsk> {
    if ix.isa != (Isa::X86_64 { win64: true }) {
       return Err("the delete question is only mapped for Windows".to_owned());
    }
@@ -91,7 +91,7 @@ pub fn delete_ask(ix: &Index<'_>) -> Found<DeleteAsk> {
    Ok(DeleteAsk { ask: ask.start })
 }
 
-fn bar_render<'ix>(ix: &'ix Index<'_>, labels: Vec<usize>) -> Found<Func<'ix>> {
+fn bar_render<'ix>(ix: &'ix CodeMap<'_>, labels: Vec<usize>) -> Found<Func<'ix>> {
    let mut callers = labels
       .iter()
       .filter_map(|&label| ix.func(label).ok()?.callers().one("").ok())
@@ -107,7 +107,7 @@ fn bar_render<'ix>(ix: &'ix Index<'_>, labels: Vec<usize>) -> Found<Func<'ix>> {
    ix.func(one("hover bar render", &shared)?)
 }
 
-fn delete_flag(steps: &[Step], labels: &Funcs<'_>) -> Found<(Reg, isize)> {
+fn delete_flag(steps: &[Step], labels: &FuncList<'_>) -> Found<(Reg, isize)> {
    let calls = steps
       .iter()
       .enumerate()
@@ -121,10 +121,12 @@ fn delete_flag(steps: &[Step], labels: &Funcs<'_>) -> Found<(Reg, isize)> {
    let next = steps[at + 1..]
       .iter()
       .position(|step| matches!(step.op, Op::Call(_)))
-      .map(|offset| at + 1 + offset)
+      .map(|disp| at + 1 + disp)
       .ok_or("nothing follows the delete button")?;
    if flag_before(steps, next) != Some((base, delete + 1)) {
-      return Err(format!("the more button does not follow the delete flag {delete:#x}"));
+      return Err(format!(
+         "the more button does not follow the delete flag {delete:#x}"
+      ));
    }
    Ok((base, delete))
 }
@@ -133,31 +135,35 @@ fn flag_before(steps: &[Step], at: usize) -> Option<(Reg, isize)> {
    steps[at.saturating_sub(NEAR)..at]
       .iter()
       .rev()
-      .find_map(|step| match step.op {
-         Op::Load {
-            base,
-            offset,
-            size: 1,
-            ..
-         } if base != FRAME && base != STACK => Some((base, offset)),
-         _ => None,
+      .find_map(|step| {
+         match step.op {
+            Op::Load {
+               base,
+               disp,
+               size: 1,
+               ..
+            } if base != FRAME && base != STACK => Some((base, disp)),
+            _ => None,
+         }
       })
 }
 
-fn first_arg_load(ix: &Index<'_>, steps: &[Step], arg: usize, size: u8) -> Option<isize> {
+fn first_arg_load(ix: &CodeMap<'_>, steps: &[Step], arg: usize, size: u8) -> Option<isize> {
    let reg = ix.isa.arg(arg)?;
-   steps.iter().find_map(|step| match step.op {
-      Op::Load {
-         base,
-         offset,
-         size: loaded,
-         ..
-      } if base == reg && loaded == size => Some(offset),
-      _ => None,
+   steps.iter().find_map(|step| {
+      match step.op {
+         Op::Load {
+            base,
+            disp,
+            size: loaded,
+            ..
+         } if base == reg && loaded == size => Some(disp),
+         _ => None,
+      }
    })
 }
 
-fn hookable_site(ix: &Index<'_>, callee: usize, what: &str) -> Found<usize> {
+fn hookable_site(ix: &CodeMap<'_>, callee: usize, what: &str) -> Found<usize> {
    let site = only(ix.call_sites(callee), &format!("{what} call"))?;
    let caller = ix
       .function(site)
@@ -179,22 +185,23 @@ fn twice_called(func: &Func<'_>) -> Option<usize> {
       .copied()
       .filter(|&callee| calls.iter().filter(|&&other| other == callee).count() == 2)
       .collect::<Vec<_>>();
-   twice.sort_unstable();
-   twice.dedup();
+   crate::distinct(&mut twice);
    match twice.as_slice() {
       [only] => Some(*only),
       _ => None,
    }
 }
 
-fn perms_base(ix: &Index<'_>, update: &Func<'_>) -> Found<isize> {
+fn perms_base(ix: &CodeMap<'_>, update: &Func<'_>) -> Found<isize> {
    let props = ix.isa.arg(0).ok_or("no first argument")?;
    update
       .steps()
       .iter()
-      .find_map(|step| match step.op {
-         Op::Offset { reg, base, offset } if base == props && reg != base => Some(offset),
-         _ => None,
+      .find_map(|step| {
+         match step.op {
+            Op::Offset { reg, base, disp } if base == props && reg != base => Some(disp),
+            _ => None,
+         }
       })
       .ok_or_else(|| "the hover bar update takes no permissions".to_owned())
 }
@@ -203,25 +210,27 @@ fn action_delete(action_set: &Func<'_>) -> Found<(isize, isize)> {
    let steps = action_set.steps();
    let stores = steps
       .iter()
-      .filter_map(|step| match step.op {
-         Op::Store {
-            value: Value::Reg(reg),
-            base,
-            offset,
-            size: 1,
-         } => Some((reg, base, offset)),
-         _ => None,
+      .filter_map(|step| {
+         match step.op {
+            Op::Store {
+               value: Value::Reg(reg),
+               base,
+               disp,
+               size: 1,
+            } => Some((reg, base, disp)),
+            _ => None,
+         }
       })
       .collect::<Vec<_>>();
    let mut pairs = stores
       .iter()
       .enumerate()
-      .filter_map(|(at, &(reg, base, offset))| {
+      .filter_map(|(at, &(reg, base, disp))| {
          stores[at + 1..]
             .iter()
             .take(PAIR_GAP)
-            .any(|&(other, into, next)| other == reg && into == base && next == offset + 1)
-            .then_some((reg, offset))
+            .any(|&(other, into, next)| other == reg && into == base && next == disp + 1)
+            .then_some((reg, disp))
       })
       .collect::<Vec<_>>();
    pairs.dedup();
@@ -230,21 +239,22 @@ fn action_delete(action_set: &Func<'_>) -> Found<(isize, isize)> {
    };
    let mut perms = steps
       .iter()
-      .filter_map(|step| match step.op {
-         Op::Load {
-            reg: loaded,
-            base,
-            offset,
-            size: 1,
-         } if loaded == *reg && base != FRAME && base != STACK => Some(offset),
-         _ => None,
+      .filter_map(|step| {
+         match step.op {
+            Op::Load {
+               reg: loaded,
+               base,
+               disp,
+               size: 1,
+            } if loaded == *reg && base != FRAME && base != STACK => Some(disp),
+            _ => None,
+         }
       })
       .collect::<Vec<_>>();
-   perms.sort_unstable();
-   perms.dedup();
+   crate::distinct(&mut perms);
    Ok((*block_delete, one("the delete permission", &perms)?))
 }
 
-fn unsigned(offset: isize) -> Found<usize> {
-   usize::try_from(offset).map_err(|_| format!("negative field offset {offset:#x}"))
+fn unsigned(disp: isize) -> Found<usize> {
+   usize::try_from(disp).map_err(|_| format!("negative field offset {disp:#x}"))
 }

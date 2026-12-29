@@ -11,7 +11,7 @@ use iced_x86::{
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Isa,
    },
    locate::CodePatch,
@@ -28,15 +28,23 @@ pub struct VoiceSlot {
    pub gate: Option<CodePatch>,
 }
 
-pub fn voice_slot(ix: &Index<'_>, render: usize) -> Found<VoiceSlot> {
+pub fn voice_slot(ix: &CodeMap<'_>, render: usize) -> Found<VoiceSlot> {
    let named_in = match ix.isa {
       Isa::X86_64 { win64: true } => Register::RDX,
       Isa::X86_64 { win64: false } => Register::RSI,
       _ => return Err("voice panel slots are only located on x86".to_owned()),
    };
    let mut found = Vec::new();
-   for func in ix.literal(VOICE_PANEL).iter().filter(|func| func.start == render) {
-      let Some(code) = func.end.checked_sub(func.start).and_then(|len| ix.image.read(func.start, len)) else {
+   for func in ix
+      .literal(VOICE_PANEL)
+      .iter()
+      .filter(|func| func.start == render)
+   {
+      let Some(code) = func
+         .end
+         .checked_sub(func.start)
+         .and_then(|len| ix.image.read(func.start, len))
+      else {
          continue;
       };
       let code = Decoder::with_ip(64, code, func.start as u64, DecoderOptions::NONE)
@@ -50,7 +58,12 @@ pub fn voice_slot(ix: &Index<'_>, render: usize) -> Found<VoiceSlot> {
          let before = code[at.saturating_sub(LOOK_BACK)..at]
             .iter()
             .rev()
-            .take_while(|prev| !matches!(prev.flow_control(), FlowControl::Call | FlowControl::IndirectCall));
+            .take_while(|prev| {
+               !matches!(
+                  prev.flow_control(),
+                  FlowControl::Call | FlowControl::IndirectCall
+               )
+            });
          let named = before.into_iter().any(|prev| {
             prev.code() == Code::Lea_r64_m
                && prev.op0_register() == named_in
@@ -73,7 +86,7 @@ pub fn voice_slot(ix: &Index<'_>, render: usize) -> Found<VoiceSlot> {
    }
 }
 
-fn gate(ix: &Index<'_>, code: &[Instruction], call: usize) -> Option<CodePatch> {
+fn gate(ix: &CodeMap<'_>, code: &[Instruction], call: usize) -> Option<CodePatch> {
    let start = call.saturating_sub(LOOK_BACK);
    let (at, skip) = code[start..call]
       .iter()

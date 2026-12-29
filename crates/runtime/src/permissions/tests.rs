@@ -17,13 +17,13 @@ fn every_permission_has_its_own_words() {
 }
 
 #[test]
-fn full_access_leaves_native_code_out() {
+fn full_access_covers_every_other_permission() {
    let hooks = with(&[Permission::Hooks]);
    for (permission, _) in EVERY {
-      assert_eq!(hooks.allows(permission), permission != Permission::Native);
+      assert!(hooks.allows(permission), "{permission}");
    }
-   let newer = with(&[Permission::Hooks, Permission::Native, Permission::Http]);
-   assert_eq!(hooks.widened(&newer), [Permission::Native]);
+   let newer = with(&[Permission::Hooks, Permission::Sharing, Permission::Http]);
+   assert!(hooks.widened(&newer).is_empty());
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn a_changed_message_may_only_gain_links_with_web_requests() {
    let before = message("hi");
    let after = message("https://example.org/ https://exa%6dple.org/ https://[::1]/ http://x.y");
    let refused = |permissions: &Permissions| permissions.added(&before, &after, |_| false);
-   assert_eq!(refused(&with(&[])), Some(UrlHost::Named("x.y".to_owned())));
+   assert_eq!(refused(&with(&[])), Some(LinkHost::Named("x.y".to_owned())));
    for permissions in [with(&[Permission::Http]), with(&[Permission::Hooks])] {
       assert!(permissions.points_anywhere());
       assert_eq!(refused(&permissions), None);

@@ -10,22 +10,23 @@ use phoenix_sigs::locate::gif_picker;
 use crate::{
    composer::input,
    detour::Original,
-   discord::RawVec,
+   discord::VecParts,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    switches::Flag,
 };
 
-type SendFn = unsafe extern "C" fn(usize, usize, *const RawVec, usize, usize, usize, usize, usize);
+type SendFn =
+   unsafe extern "C" fn(usize, usize, *const VecParts, usize, usize, usize, usize, usize);
 
 const LONGEST_LINK: usize = 4 << 10;
 
 static SEND: Original<SendFn> = Original::new();
 static INTO_BOX: Flag = Flag::off();
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    match located::get("gif_picker::gif_send", || gif_picker::gif_send(ix)) {
       Ok(place) => {
          if unsafe { SEND.at_entry(image, place, picked, "gif send") } {
@@ -44,13 +45,13 @@ pub fn enable(on: bool) {
    INTO_BOX.turn(on);
 }
 
-unsafe fn link_in(text: Option<&RawVec>) -> Option<&str> {
+unsafe fn link_in(text: Option<&VecParts>) -> Option<&str> {
    let text = text.filter(|text| !text.ptr.is_null() && text.len <= text.cap.min(LONGEST_LINK))?;
    let link = str::from_utf8(unsafe { slice::from_raw_parts(text.ptr, text.len) }).ok()?;
    link.starts_with("https://").then_some(link)
 }
 
-unsafe fn into_message_box(text: *const RawVec) -> bool {
+unsafe fn into_message_box(text: *const VecParts) -> bool {
    let Some(link) = (unsafe { link_in(text.as_ref()) }) else {
       log::warn!("gif paste: no link where expected");
       return false;
@@ -65,7 +66,7 @@ unsafe fn into_message_box(text: *const RawVec) -> bool {
 unsafe extern "C" fn picked(
    pane: usize,
    b: usize,
-   link: *const RawVec,
+   link: *const VecParts,
    d: usize,
    e: usize,
    f: usize,
@@ -84,8 +85,8 @@ unsafe extern "C" fn picked(
 mod tests {
    use super::*;
 
-   fn raw(text: &mut [u8], cap: usize) -> RawVec {
-      RawVec {
+   fn raw(text: &mut [u8], cap: usize) -> VecParts {
+      VecParts {
          cap,
          ptr: text.as_mut_ptr(),
          len: text.len(),

@@ -16,8 +16,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Line,
       Native,
       Op,
@@ -49,10 +49,10 @@ pub struct Autocomplete {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StateLayout {
-   pub none:    u32,
-   pub trigger: usize,
-   pub query:   usize,
-   pub items:   usize,
+   pub none:      u32,
+   pub opened_by: usize,
+   pub query:     usize,
+   pub items:     usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -74,7 +74,7 @@ fn ranges(size: usize, fields: &mut [(usize, usize)]) -> Found<()> {
    last.map(drop)
 }
 
-pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
+pub fn autocomplete(ix: &CodeMap<'_>) -> Found<Autocomplete> {
    let func = builder(ix)?;
    if stack_arity(ix, &func).is_none_or(|args| args > BUILD_ARGS) {
       return Err("the autocomplete builder takes other arguments".to_owned());
@@ -91,14 +91,14 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
       .filter_map(|callee| Selection::read(ix, &ix.func(callee).ok()?))
       .agreed("autocomplete selection")?;
    let Selection {
-      trigger,
+      opened_by,
       query,
       items,
       item_size,
    } = selection;
    ranges(state_size, &mut [
       (0, 4),
-      (trigger, 4),
+      (opened_by, 4),
       (query, STRING),
       (items, STRING),
    ])?;
@@ -114,7 +114,7 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
       build: func.start,
       state: StateLayout {
          none,
-         trigger,
+         opened_by,
          query,
          items,
       },
@@ -122,7 +122,7 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
    })
 }
 
-fn returned_state(ix: &Index<'_>, body: &Body) -> Found<(usize, isize)> {
+fn returned_state(ix: &CodeMap<'_>, body: &Body) -> Found<(usize, isize)> {
    let spills = body.lines().filter_map(|line| {
       let (value, into) = line.op().store()?;
       let is_out = into.size == 8 && line.value(value).given() == Some(0);
@@ -131,7 +131,7 @@ fn returned_state(ix: &Index<'_>, body: &Body) -> Found<(usize, isize)> {
    let spills = spills.collect::<BTreeSet<_>>();
    let copies = body.copies(ix).filter_map(|copy| {
       let goes_out = match copy.to {
-         Val::Spilled { slot, bias: 0 } => spills.contains(&slot),
+         Val::Parked { slot, shift_by: 0 } => spills.contains(&slot),
          Val::Unknown => returned(ix, &body.steps, copy.at),
          _ => false,
       };
@@ -143,7 +143,7 @@ fn returned_state(ix: &Index<'_>, body: &Body) -> Found<(usize, isize)> {
    copies.agreed("autocomplete state copied out")
 }
 
-fn returned(ix: &Index<'_>, steps: &[Step], copy: usize) -> bool {
+fn returned(ix: &CodeMap<'_>, steps: &[Step], copy: usize) -> bool {
    const EPILOGUE: usize = 20;
    let Some(first) = ix.isa.arg(0) else {
       return false;
@@ -178,7 +178,7 @@ fn returned(ix: &Index<'_>, steps: &[Step], copy: usize) -> bool {
       .is_some_and(|step| step.op == Op::Ret)
 }
 
-fn builder<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+fn builder<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
    const TRIGGERS: &[u8] = b"#:@";
    let knows_triggers = |func: &Func<'_>| {
       let steps = func.steps();
@@ -191,7 +191,7 @@ fn builder<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
       let compared = compared.collect::<BTreeSet<_>>();
       TRIGGERS
          .iter()
-         .all(|&trigger| compared.contains(&u64::from(trigger)))
+         .all(|&opened_by| compared.contains(&u64::from(opened_by)))
    };
    ix.source("autocomplete_query.rs")
       .filter(knows_triggers)
@@ -200,20 +200,20 @@ fn builder<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Selection {
-   trigger:   usize,
+   opened_by: usize,
    query:     usize,
    items:     usize,
    item_size: usize,
 }
 
 impl Selection {
-   fn read(ix: &Index<'_>, func: &Func<'_>) -> Option<Self> {
+   fn read(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<Self> {
       const HEAD: usize = 48;
       let (state, chosen) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
       let body = Body::given(ix, func.head(HEAD), &[(state, 0)]);
-      let (mut trigger, mut query, mut query_len) = (None, None, None);
+      let (mut opened_by, mut query, mut query_len) = (None, None, None);
       for line in body.lines().skip(1) {
-         if trigger.is_some() && query.is_none() && flow::calls(line.step) {
+         if opened_by.is_some() && query.is_none() && flow::calls(line.step) {
             let passed = line.reg(state).given().map(usize::try_from);
             query = match passed {
                Some(Ok(at)) => Some(at),
@@ -230,8 +230,8 @@ impl Selection {
                };
                let field = line.in_given(place).and_then(|at| usize::try_from(at).ok());
                if with.is_gpr32() && gpr(with) == Some(chosen) {
-                  trigger = field;
-               } else if with.is_gpr64() && trigger.is_some() {
+                  opened_by = field;
+               } else if with.is_gpr64() && opened_by.is_some() {
                   query_len = field;
                }
             },
@@ -245,7 +245,7 @@ impl Selection {
                   return None;
                };
                return Some(Self {
-                  trigger:   trigger?,
+                  opened_by: opened_by?,
                   query:     query?,
                   items:     string_with_len(&body, line, usize::try_from(len).ok()?)?,
                   item_size: usize::try_from(insn.immediate(2)).ok()?,
@@ -274,7 +274,7 @@ fn string_with_len(body: &Body, before: Line<'_>, len: usize) -> Option<usize> {
       .flatten()
 }
 
-fn mention(ix: &Index<'_>, size: usize) -> Found<ItemLayout> {
+fn mention(ix: &CodeMap<'_>, size: usize) -> Found<ItemLayout> {
    const WORD: usize = size_of::<u64>();
    const PLAIN: [(&[u8], usize); 7] = [
       (b"id", 16),
@@ -297,13 +297,13 @@ fn mention(ix: &Index<'_>, size: usize) -> Found<ItemLayout> {
    ];
    let item = serde_layout::serializer(ix, b"AutocompleteItem", &[b"name", b"insert"])?;
    let shows = |key: &[u8]| String::from_utf8_lossy(key).into_owned();
-   let absent_when = |key: &[u8], offset: isize, size: u8, none: u64| {
+   let absent_when = |key: &[u8], disp: isize, size: u8, none: u64| {
       let writer = ix.func(item.writer(key)?)?;
       let body = Body::given(ix, writer.steps(), &[(ix.isa.takes(3)?, 0)]);
       let checks = |line: Line<'_>| {
          let compared = line.op().compares();
          compared.is_some_and(|(place, value)| {
-            (place.size, value) == (size, none) && line.in_given(place) == Some(offset)
+            (place.size, value) == (size, none) && line.in_given(place) == Some(disp)
          })
       };
       if body.lines().any(checks) {
@@ -369,19 +369,22 @@ fn mention(ix: &Index<'_>, size: usize) -> Found<ItemLayout> {
    })
 }
 
-const VOLATILE: [Register; 7] = [
-   Register::RAX,
-   Register::RCX,
-   Register::RDX,
-   Register::R8,
-   Register::R9,
-   Register::R10,
-   Register::R11,
-];
+const VOLATILE: [Register; 7] = {
+   use Register::{
+      R8,
+      R9,
+      R10,
+      R11,
+      RAX,
+      RCX,
+      RDX,
+   };
+   [RAX, RCX, RDX, R8, R9, R10, R11]
+};
 const SERVER_AVATAR: usize = 32;
 const MAX_DROP: usize = 0x400;
 
-fn code_of(ix: &Index<'_>, start: usize, max: usize) -> Option<Vec<Instruction>> {
+fn code_of(ix: &CodeMap<'_>, start: usize, max: usize) -> Option<Vec<Instruction>> {
    let func = ix.function(start)?;
    if func.start != start || func.size() > max {
       return None;
@@ -400,7 +403,7 @@ fn target_of(insn: &Instruction) -> Option<usize> {
       .flatten()
 }
 
-fn first_arg(ix: &Index<'_>) -> Option<Register> {
+fn first_arg(ix: &CodeMap<'_>) -> Option<Register> {
    let first = ix.isa.arg(0)?;
    Register::values().find(|&reg| reg.is_gpr64() && gpr(reg) == Some(first))
 }
@@ -428,7 +431,7 @@ fn guard(
    (skipped && forward && code[index].mnemonic() == Mnemonic::Je).then_some((at, target))
 }
 
-fn passed(ix: &Index<'_>, start: usize, arg: Register) -> Option<Vec<Passed>> {
+fn passed(ix: &CodeMap<'_>, start: usize, arg: Register) -> Option<Vec<Passed>> {
    let code = code_of(ix, start, MAX_DROP)?;
    let end = start + ix.function(start)?.size();
    let mut regs = HashMap::from([(arg, 0isize)]);
@@ -566,7 +569,7 @@ fn compares_niche(insn: &Instruction, arg: Register, disp: u64) -> bool {
       && insn.immediate(1) == u64::MAX
 }
 
-fn option_drop(ix: &Index<'_>, start: usize, arg: Register) -> Option<usize> {
+fn option_drop(ix: &CodeMap<'_>, start: usize, arg: Register) -> Option<usize> {
    let code = code_of(ix, start, 0x40)?;
    let [cmp, jne, ret, ..] = code.as_slice() else {
       return None;
@@ -578,7 +581,7 @@ fn option_drop(ix: &Index<'_>, start: usize, arg: Register) -> Option<usize> {
       .flatten()
 }
 
-fn nested_drop(ix: &Index<'_>, start: usize, arg: Register) -> Option<usize> {
+fn nested_drop(ix: &CodeMap<'_>, start: usize, arg: Register) -> Option<usize> {
    let code = code_of(ix, start, 0x40)?;
    let [cmp, je, add, jmp, ..] = code.as_slice() else {
       return None;
@@ -606,7 +609,7 @@ struct Dropped {
    nested:  Option<usize>,
 }
 
-fn item_layout(ix: &Index<'_>, drop: usize, arg: Register, size: usize) -> Option<Dropped> {
+fn item_layout(ix: &CodeMap<'_>, drop: usize, arg: Register, size: usize) -> Option<Dropped> {
    const NESTED_TAG: usize = size_of::<u64>();
    let calls = passed(ix, drop, arg)?;
    let mut strings = Vec::new();
@@ -675,7 +678,7 @@ fn item_layout(ix: &Index<'_>, drop: usize, arg: Register, size: usize) -> Optio
    })
 }
 
-fn item_drop(ix: &Index<'_>, build: &Func<'_>, arg: Register, size: usize) -> Found<Dropped> {
+fn item_drop(ix: &CodeMap<'_>, build: &Func<'_>, arg: Register, size: usize) -> Found<Dropped> {
    let mut seen = BTreeSet::from([build.start]);
    let mut layer = vec![build.start];
    let mut strided = BTreeSet::new();
@@ -723,7 +726,7 @@ fn item_drop(ix: &Index<'_>, build: &Func<'_>, arg: Register, size: usize) -> Fo
    }
 }
 
-fn dropped(ix: &Index<'_>, build: &Func<'_>, steps: &[Step], size: usize) -> Found<ItemLayout> {
+fn dropped(ix: &CodeMap<'_>, build: &Func<'_>, steps: &[Step], size: usize) -> Found<ItemLayout> {
    let arg = first_arg(ix).ok_or("no first argument register")?;
    let layout = item_drop(ix, build, arg, size)?;
    let strings = || layout.strings.iter().copied();
@@ -743,7 +746,7 @@ fn dropped(ix: &Index<'_>, build: &Func<'_>, steps: &[Step], size: usize) -> Fou
    })
 }
 
-fn rewrites_mention(ix: &Index<'_>, steps: &[Step], insert: usize) -> bool {
+fn rewrites_mention(ix: &CodeMap<'_>, steps: &[Step], insert: usize) -> bool {
    const ARM: usize = 36;
    const REACH: usize = 5;
    let Some(first) = ix.isa.arg(0) else {
@@ -772,9 +775,9 @@ fn rewrites_mention(ix: &Index<'_>, steps: &[Step], insert: usize) -> bool {
    })
 }
 
-fn tag_arm(ix: &Index<'_>, steps: &[Step], branch: usize) -> Option<usize> {
+fn tag_arm(ix: &CodeMap<'_>, steps: &[Step], branch: usize) -> Option<usize> {
    const WINDOW: usize = 4;
-   let Op::Branch(arm) = steps[branch].op else {
+   let Op::Fork(arm) = steps[branch].op else {
       return None;
    };
    if !matches!(steps[branch].native, Native::X86(Mnemonic::Je)) {
@@ -784,7 +787,7 @@ fn tag_arm(ix: &Index<'_>, steps: &[Step], branch: usize) -> Option<usize> {
       before.last().is_some_and(|step| {
          matches!(
             step.op,
-            Op::Load { reg, offset: 0, size: 8, .. } | Op::LoadIndexed { reg, offset: 0, size: 8, .. }
+            Op::Load { reg, disp: 0, size: 8, .. } | Op::LoadAt { reg, disp: 0, size: 8, .. }
                if reg == tag
          )
       })
@@ -825,10 +828,10 @@ fn tag_arm(ix: &Index<'_>, steps: &[Step], branch: usize) -> Option<usize> {
    is_tag.then_some(arm)
 }
 
-fn insert_address(ix: &Index<'_>, step: &Step, insert: usize) -> Option<Reg> {
+fn insert_address(ix: &CodeMap<'_>, step: &Step, insert: usize) -> Option<Reg> {
    match (step.op, step.native) {
-      (Op::Offset { reg, base, offset }, _) => {
-         (reg == base && usize::try_from(offset) == Ok(insert)).then_some(reg)
+      (Op::Offset { reg, base, disp }, _) => {
+         (reg == base && usize::try_from(disp) == Ok(insert)).then_some(reg)
       },
       (_, Native::X86(Mnemonic::Lea)) => {
          let lea = ix.x86(step)?;

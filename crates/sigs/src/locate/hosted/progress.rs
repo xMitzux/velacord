@@ -1,7 +1,7 @@
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Op,
       Step,
    },
@@ -25,7 +25,7 @@ pub struct Progress {
    pub most:    usize,
 }
 
-pub fn progress(ix: &Index<'_>) -> Found<Option<Progress>> {
+pub fn progress(ix: &CodeMap<'_>) -> Found<Option<Progress>> {
    const HUNDRED: u64 = 100.0_f32.to_bits() as u64;
    const LARGEST: u64 = 3;
    const NO_TEXT: u64 = 0xFF;

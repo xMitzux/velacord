@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
    Ask,
-   NotifyCaps,
+   NoticePowers,
    Progress,
    notices,
 };
@@ -87,11 +87,11 @@ fn start() -> Option<Sender<Job>> {
    is_ready.recv().unwrap_or(false).then_some(jobs)
 }
 
-pub fn caps() -> NotifyCaps {
-   static CAPS: OnceLock<NotifyCaps> = OnceLock::new();
+pub fn caps() -> NoticePowers {
+   static CAPS: OnceLock<NoticePowers> = OnceLock::new();
    *CAPS.get_or_init(|| {
       let progress = work(|toasts| Ok(toasts.notifier.wanted_as(&NOTIFIER_2).is_ok()));
-      let caps = NotifyCaps {
+      let caps = NoticePowers {
          actions:  progress.is_some(),
          progress: progress.unwrap_or(false),
       };
@@ -115,7 +115,7 @@ pub fn ask(ask: &Ask<'_>) -> bool {
 
 pub fn progress(progress: &Progress<'_>) -> bool {
    let (tag, status) = (progress.tag.to_owned(), progress.status.to_owned());
-   let value = format!("{:.3}", progress.fraction.clamp(0.0, 1.0));
+   let value = format!("{:.3}", progress.share_done.clamp(0.0, 1.0));
    let xml = page(
       &format!(
          r#"<text>{}</text><progress value="{{progressValue}}" status="{{progressStatus}}"/>"#,

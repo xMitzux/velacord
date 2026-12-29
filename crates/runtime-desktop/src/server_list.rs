@@ -51,8 +51,8 @@ use crate::{
    },
    gpui::{
       self,
-      RawAnyElement,
       RawDiv,
+      RawElement,
       gpui_px,
       h_row,
       push_any,
@@ -68,7 +68,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
       RAIL_ENTRIES,
       RAIL_ITEM,
       RAIL_LIST,
@@ -102,7 +102,7 @@ type ListFn = unsafe extern "C" fn(
    app: *mut c_void,
 ) -> *mut u8;
 type EntryFn = unsafe extern "C" fn(
-   out: *mut RawAnyElement,
+   out: *mut RawElement,
    rail: *mut u8,
    index: usize,
    usize,
@@ -110,7 +110,7 @@ type EntryFn = unsafe extern "C" fn(
    state: usize,
    window: usize,
    app: usize,
-) -> *mut RawAnyElement;
+) -> *mut RawElement;
 type MeasureFn = unsafe extern "C" fn(list: *mut u8);
 type HandleFn = unsafe extern "C" fn() -> usize;
 type SetOffsetFn = unsafe extern "C" fn(*const usize, f32, f32);
@@ -185,7 +185,7 @@ thread_local! {
 
 const NO_ENTRY: usize = usize::MAX;
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    match hook_rail(image, ix) {
       Ok(true) => {},
       Ok(false) => return,
@@ -208,7 +208,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    }
 }
 
-fn hook_rail(image: &Image<'static>, ix: &LazyIndex<'_>) -> Result<bool, String> {
+fn hook_rail(image: &Image<'static>, ix: &LazyMap<'_>) -> Result<bool, String> {
    if !gpui::supports_push_any() {
       return Err("GPUI push primitives unavailable".to_owned());
    }
@@ -237,11 +237,11 @@ pub fn measures() -> bool {
 }
 
 pub fn refilter() {
-   remeasure();
+   measure_anew();
    invalidate();
 }
 
-pub fn remeasure() {
+pub fn measure_anew() {
    MEASURE_AGAIN.turn(true);
 }
 
@@ -329,7 +329,7 @@ unsafe fn measure_again(rail: *mut u8) -> bool {
          && state.addr().is_multiple_of(align_of::<usize>())
          && read::<usize>(state, found.borrow) == 0;
       if is_free {
-         function_at::<MeasureFn>(found.remeasure)(list);
+         function_at::<MeasureFn>(found.measure_anew)(list);
       }
       is_free
    }
@@ -371,7 +371,7 @@ pub unsafe fn native_row(
    index: usize,
    window: *mut c_void,
    app: *mut c_void,
-) -> Option<RawAnyElement> {
+) -> Option<RawElement> {
    let draw = ENTRY.known()?;
    let [window, app] = [window, app].map(<*mut c_void>::expose_provenance);
    let mut row = MaybeUninit::uninit();
@@ -574,7 +574,7 @@ fn keep(index: usize, given: usize) -> usize {
    before
 }
 
-fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawAnyElement> {
+fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawElement> {
    let at = ENTRIES.get()?;
    let count = unsafe { read::<usize>(rail, at.len) }.min(MOST_FLAT);
    let fresh = HELD.with_borrow(|held| held.len() == count);
@@ -650,7 +650,7 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawAnyEle
          continue;
       }
       MARK.set(Some((0, 0)));
-      let mut built = MaybeUninit::<RawAnyElement>::uninit();
+      let mut built = MaybeUninit::<RawElement>::uninit();
       let state = if fresh { lend(index) } else { 0 };
       let (_, entry) = crate::arrange::watch_entry(|| {
          without_hidden(rail, index, || unsafe {
@@ -837,19 +837,19 @@ fn search_field(cells: Cells) -> Option<RawDiv> {
       s.length(s.at.size[0], gpui_px(SEARCH_ROOM - 2.0 * SEARCH_EDGE));
       s.length(s.at.size[1], gpui_px(SEARCH_TALL.min(cells.bar)));
       s.lengths(&[s.at.margin[1], s.at.margin[3]], gpui_px(SEARCH_EDGE));
-      s.solid_background(color_to_hsla(palette.bg_surface, None));
+      s.solid_background(color_to_hsla(palette.raised_back, None));
    });
    #[cfg(all(windows, x86_desktop))]
    gpui::hover_background(
       &mut field,
       "velacord-server-bar-search",
-      color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None),
+      color_to_hsla(palette.raised_back.mix(palette.text, 0.10), None),
    );
    field = push_div(
       field,
       small_text(
          "Find or start a conversation",
-         color_to_hsla(palette.text_muted, None),
+         color_to_hsla(palette.quiet_text, None),
          SEARCH_FONT,
       )?,
    );
@@ -860,7 +860,7 @@ fn search_field(cells: Cells) -> Option<RawDiv> {
 fn tall_cell(
    cells: Cells,
    index: usize,
-   built: &mut RawAnyElement,
+   built: &mut RawElement,
    entry: crate::arrange::Entry,
 ) -> Option<RawDiv> {
    let mut cell = v_stack(0.0)?;
@@ -1050,7 +1050,7 @@ pub fn mark_loose(tile: &mut RawDiv) {
 fn flat_cell(
    cells: Cells,
    index: usize,
-   built: &mut RawAnyElement,
+   built: &mut RawElement,
    entry: crate::arrange::Entry,
 ) -> Option<RawDiv> {
    let mut holder = raw_div()?;
@@ -1140,7 +1140,7 @@ unsafe extern "C" fn mark_detour(out: *mut u8, mark: *mut u8, a2: usize, a3: usi
    unsafe { build(out, mark, a2, a3) }
 }
 
-fn install_mark(image: &Image<'static>, ix: &LazyIndex<'_>) {
+fn install_mark(image: &Image<'static>, ix: &LazyMap<'_>) {
    match RAIL_PILL.get(ix) {
       Ok(found) => {
          MARK_STATE.get_or_init(|| found.state);
@@ -1151,7 +1151,7 @@ fn install_mark(image: &Image<'static>, ix: &LazyIndex<'_>) {
 }
 
 unsafe extern "C" fn item(
-   out: *mut RawAnyElement,
+   out: *mut RawElement,
    rail: *mut u8,
    index: usize,
    a3: usize,
@@ -1159,12 +1159,12 @@ unsafe extern "C" fn item(
    a5: usize,
    window: usize,
    app: usize,
-) -> *mut RawAnyElement {
+) -> *mut RawElement {
    let original = ENTRY.function();
    if !crate::arrange::own_bar() || rail.is_null() {
       let held = HELD.with_borrow_mut(Vec::pop);
       if let Some(held) = held.filter(|held| *held != 0) {
-         let mut unused = MaybeUninit::<RawAnyElement>::uninit();
+         let mut unused = MaybeUninit::<RawElement>::uninit();
          unsafe {
             original(
                unused.as_mut_ptr(),
@@ -1199,7 +1199,7 @@ unsafe extern "C" fn item(
          HELD.with_borrow_mut(|held| (held.len() > count).then(|| held.pop()).flatten())
    {
       refilter();
-      let mut unused = MaybeUninit::<RawAnyElement>::uninit();
+      let mut unused = MaybeUninit::<RawElement>::uninit();
       unsafe {
          original(
             unused.as_mut_ptr(),
@@ -1217,11 +1217,11 @@ unsafe extern "C" fn item(
 }
 
 fn entry(
-   out: *mut RawAnyElement,
+   out: *mut RawElement,
    rail: *mut u8,
    index: usize,
    [a3, a4, state, window, app]: [usize; 5],
-) -> *mut RawAnyElement {
+) -> *mut RawElement {
    let shown = shown_index(rail.cast_const(), index);
    let draw = || unsafe { ENTRY.function()(out, rail, shown, a3, a4, state, window, app) };
    #[cfg(all(windows, x86_desktop))]

@@ -150,7 +150,7 @@ pub fn pick(pick: &Pick, save_as: Option<&str>) -> Option<PathBuf> {
    } else {
       kdialog.extend(["--getopenfilename".to_owned(), ".".to_owned()]);
    }
-   if !pick.extensions.is_empty() {
+   if !pick.suffixes.is_empty() {
       zenity.push(format!("--file-filter={} | {patterns}", pick.label));
    }
    if save_as.is_none() {

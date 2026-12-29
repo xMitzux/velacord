@@ -10,32 +10,22 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      defer,
-      now,
-      sleep,
+use velacord_sdk::{
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
    lists::{
-      Mark,
-      Marked,
-      Rules,
-      SideList,
-      abilities,
-      rules_for,
-   },
-   log::{
-      Level,
-      write,
+      self,
+      Label,
+      RuleSet,
+      Which,
    },
 };
-use velacord_sdk::Event;
 
 const REFRESH_EVERY_MS: u32 = 20_000;
 const MINUTE_MS: u64 = 60_000;
@@ -43,14 +33,14 @@ const MOST_COUNTED: usize = 999;
 const MOST_MARKS: usize = 5_000;
 const FLAME_ORANGE: u32 = 0xFFFF_7A45;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
 enum Window {
-   #[choice(value = "5", label = "5 minutes")]
+   #[offer(value = "5", label = "5 minutes")]
    Five,
    #[default]
-   #[choice(value = "10", label = "10 minutes")]
+   #[offer(value = "10", label = "10 minutes")]
    Ten,
-   #[choice(value = "30", label = "30 minutes")]
+   #[offer(value = "30", label = "30 minutes")]
    Thirty,
 }
 
@@ -64,18 +54,18 @@ impl Window {
    }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
 enum Threshold {
-   #[choice(value = "5", label = "5 messages")]
+   #[offer(value = "5", label = "5 messages")]
    Five,
-   #[choice(value = "10", label = "10 messages")]
+   #[offer(value = "10", label = "10 messages")]
    Ten,
    #[default]
-   #[choice(value = "15", label = "15 messages")]
+   #[offer(value = "15", label = "15 messages")]
    Fifteen,
-   #[choice(value = "25", label = "25 messages")]
+   #[offer(value = "25", label = "25 messages")]
    TwentyFive,
-   #[choice(value = "50", label = "50 messages")]
+   #[offer(value = "50", label = "50 messages")]
    Fifty,
 }
 
@@ -91,20 +81,20 @@ impl Threshold {
    }
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "window",
       title = "Count messages from the last",
-      description = "How far back messages count toward a busy channel",
-      default = Window::Ten
+      about = "How far back messages count toward a busy channel",
+      usual = Window::Ten
    )]
    window:    Window,
-   #[setting(
+   #[option(
       key = "threshold",
       title = "Busy from",
-      description = "How many messages in that time make a channel busy",
-      default = Threshold::Fifteen
+      about = "How many messages in that time make a channel busy",
+      usual = Threshold::Fifteen
    )]
    threshold: Threshold,
 }
@@ -120,9 +110,9 @@ struct State {
    seen:      HashMap<u64, VecDeque<u64>>,
    window_ms: u64,
    threshold: usize,
-   rules:     Option<Rules>,
+   rules:     Option<RuleSet>,
    shown:     Vec<(u64, String)>,
-   hooks:     Vec<Subscription>,
+   hooks:     Vec<Listener>,
 }
 
 thread_local! {
@@ -130,14 +120,14 @@ thread_local! {
    static ROUND: Counter<u64> = const { Counter::new(0) };
 }
 
-fn counted(payload: &Payload) {
+fn counted(payload: &Heard) {
    if payload.guild().is_none() {
       return;
    }
    let Some(channel) = payload.channel() else {
       return;
    };
-   let at = now();
+   let at = app::clock();
    STATE.with_borrow_mut(|state| {
       let times = state.seen.entry(channel).or_default();
       times.push_back(at);
@@ -148,7 +138,7 @@ fn counted(payload: &Payload) {
 }
 
 fn refresh() {
-   let oldest = now();
+   let oldest = app::clock();
    STATE.with_borrow_mut(|state| {
       let oldest = oldest.saturating_sub(state.window_ms);
       state.seen.retain(|_, times| {
@@ -175,18 +165,16 @@ fn refresh() {
       let marks = wanted
          .iter()
          .map(|(channel, text)| {
-            Marked {
-               id:   *channel,
-               mark: Mark {
-                  text:  text.clone(),
-                  color: Some(FLAME_ORANGE),
-               },
+            Label {
+               about: *channel,
+               text:  text.clone(),
+               color: Some(FLAME_ORANGE),
             }
          })
          .collect::<Vec<_>>();
-      match rules.mark(&marks) {
+      match rules.label(&marks) {
          Ok(()) => state.shown = wanted,
-         Err(err) => write(Level::Warn, &format!("marking busy channels: {}", err.name())),
+         Err(err) => app::warn(&format!("marking busy channels: {}", err.name())),
       }
    });
 }
@@ -202,8 +190,7 @@ struct BusyChannels;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Shows a flame and the message count next to channels that are busy right now",
    version: "1.0.0",
@@ -211,18 +198,14 @@ struct BusyChannels;
    enabled: false,
 )]
 impl Plugin for BusyChannels {
-   async fn init() -> Result<(), String> {
-      if !abilities(SideList::Channels).mark {
-         write(Level::Info, "this Discord build cannot label the channel list");
+   async fn start() -> Result<(), String> {
+      if !lists::powers(Which::Channels).mark {
+         app::note("this Discord build cannot label the channel list");
          return Ok(());
       }
-      let list_rules = rules_for(SideList::Channels).map_err(|err| err.name().to_owned())?;
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let hooks = subscribe(Hook::Created.into(), Event::MessageCreate.name(), all)
+      let list_rules = lists::rules(Which::Channels).map_err(|err| err.name().to_owned())?;
+      let all = Only::ALL;
+      let hooks = events::listen(Hook::Created, Event::MessageCreate, all)
          .map_err(|err| format!("no message events: {err:?}"))?;
       take_options(&Options::load());
       STATE.with_borrow_mut(|state| {
@@ -232,26 +215,26 @@ impl Plugin for BusyChannels {
       });
       let round = ROUND.get() + 1;
       ROUND.set(round);
-      defer(Hook::Refresh.into(), round);
+      app::later(Hook::Refresh, round);
       Ok(())
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       if tag != Hook::Refresh {
          return;
       }
       while ROUND.get() == id {
-         sleep(REFRESH_EVERY_MS).await;
+         app::sleep(REFRESH_EVERY_MS).await;
          refresh();
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       take_options(&options);
       refresh();
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       if tag == Hook::Created {
          counted(payload);
       }

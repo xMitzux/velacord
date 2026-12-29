@@ -6,38 +6,28 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::{
-      Cell,
-      sql,
-   },
-   ui::{
-      Decorator,
-      Piece,
-      Rendered,
-      current_place,
-      decorate,
-      place_moved,
-   },
-};
 use velacord_sdk::{
-   Decoration,
-   Event,
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   screen,
 };
 
 const BESIDE_ROLE_ICON: i32 = 100;
@@ -46,22 +36,27 @@ const CACHE_LIMIT: usize = 20_000;
 const PLAIN_COLOR: u32 = 0xFF94_9BA4;
 const OPAQUE: u32 = 0xFF00_0000;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "roleColors",
       title = "Use role colors",
-      description = "Show the role name in the role's own color",
-      default = true
+      about = "Show the role name in the role's own color",
+      usual = true
    )]
    role_colors: bool,
-   #[setting(key = "skipBots", title = "Skip bots", description = "Don't show roles for bot accounts", default = false)]
+   #[option(
+      key = "skipBots",
+      title = "Skip bots",
+      about = "Don't show roles for bot accounts",
+      usual = false
+   )]
    skip_bots:   bool,
-   #[setting(
+   #[option(
       key = "skipRoles",
       title = "Roles to skip (role IDs)",
-      description = "Role IDs separated by commas. The next highest role shows in their place",
-      default = ""
+      about = "Role IDs separated by commas. The next highest role shows in their place",
+      usual = ""
    )]
    skip_roles:  String,
 }
@@ -115,8 +110,8 @@ struct State {
    queued:    HashSet<(u64, u64)>,
    guild:     Option<u64>,
    me:        Option<u64>,
-   decorator: Option<Decorator>,
-   hooks:     Vec<Subscription>,
+   decorator: Option<Marker>,
+   hooks:     Vec<Listener>,
    watching:  bool,
 }
 
@@ -132,7 +127,7 @@ fn with_settings<T>(read: impl FnOnce(&Cached) -> T) -> T {
 fn invalidate(user: Option<u64>) {
    STATE.with_borrow(|state| {
       if let Some(decorator) = &state.decorator {
-         decorator.invalidate(user);
+         decorator.refresh(user);
       }
    });
 }
@@ -140,29 +135,29 @@ fn invalidate(user: Option<u64>) {
 fn text_of(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
 }
 
-async fn row(table: &str, key: String) -> Option<Value> {
-   let rows = sql(format!("SELECT CAST(v AS TEXT) FROM {table} WHERE k = ? LIMIT 1"), vec![key])
-      .await
-      .ok()?;
-   Value::parse(&text_of(rows.rows.first()?.first())?)
+async fn row(table: &str, key: String) -> Option<Tree> {
+   let rows = past::ask(
+      format!("SELECT CAST(v AS TEXT) FROM {table} WHERE k = ? LIMIT 1"),
+      vec![key],
+   )
+   .await
+   .ok()?;
+   Tree::parse(&text_of(rows.rows.first()?.first())?)
 }
 
-fn id_of(value: &Value) -> Option<u64> {
-   value.unsigned().or_else(|| value.text()?.parse().ok())
+fn id_of(value: &Tree) -> Option<u64> {
+   value.as_id().or_else(|| value.as_text()?.parse().ok())
 }
 
-fn role_color(role: &Value) -> u32 {
-   let direct = role.get("color").and_then(|color| color.unsigned());
-   let nested = role
-      .get("colors")
-      .and_then(|colors| colors.get("primary_color"))
-      .and_then(|color| color.unsigned());
+fn role_color(role: &Tree) -> u32 {
+   let direct = role.id("color");
+   let nested = role.id("colors/primary_color");
    direct
       .filter(|color| *color != 0)
       .or(nested)
@@ -173,12 +168,18 @@ fn role_color(role: &Value) -> u32 {
 async fn load(guild: u64, user: u64) -> Option<Facts> {
    let member = row("members", format!("{guild:020}:{user:020}")).await?;
    let held = member
-      .get("roles")
-      .map(|roles| roles.items().iter().filter_map(id_of).collect::<HashSet<_>>())
+      .at("roles")
+      .map(|roles| {
+         roles
+            .items()
+            .iter()
+            .filter_map(id_of)
+            .collect::<HashSet<_>>()
+      })
       .unwrap_or_default();
    let bot = row("users", format!("{user:020}"))
       .await
-      .and_then(|account| account.get("bot")?.boolean())
+      .and_then(|account| account.truth("bot"))
       .unwrap_or(false);
    if held.is_empty() {
       return Some(Facts {
@@ -188,17 +189,15 @@ async fn load(guild: u64, user: u64) -> Option<Facts> {
    }
    let server = row("guilds", format!("{guild:020}")).await?;
    let mut roles = server
-      .get("roles")
-      .map(|roles| roles.items())
-      .unwrap_or_default()
+      .list("roles")
       .iter()
       .filter_map(|role| {
-         let id = role.get("id").as_ref().and_then(id_of)?;
+         let id = role.at("id").as_ref().and_then(id_of)?;
          if id == guild || !held.contains(&id) {
             return None;
          }
-         let position = role.get("position").and_then(|position| position.integer()).unwrap_or(0);
-         let name = role.get("name")?.text()?;
+         let position = role.whole("position").unwrap_or(0);
+         let name = role.text("name")?;
          Some((position, Role {
             id,
             name,
@@ -217,21 +216,26 @@ fn pick(facts: &Facts, settings: &Cached) -> Option<Piece> {
    if facts.bot && settings.skip_bots {
       return None;
    }
-   let role = facts.roles.iter().find(|role| !settings.skip_roles.contains(&role.id))?;
-   let color = if settings.role_colors && role.color != 0 { OPAQUE | role.color } else { PLAIN_COLOR };
+   let role = facts
+      .roles
+      .iter()
+      .find(|role| !settings.skip_roles.contains(&role.id))?;
+   let color = if settings.role_colors && role.color != 0 {
+      OPAQUE | role.color
+   } else {
+      PLAIN_COLOR
+   };
    Some(Piece {
-      text:  role.name.clone(),
-      color: Some(color),
-      icons: Vec::new(),
+      text:    role.name.clone(),
+      color:   Some(color),
+      symbols: Vec::new(),
    })
 }
 
 struct ShowRolesInChat;
 
 #[velacord_sdk::plugin(
-   min_velacord: "2026.12.23.1200",
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Shows each person's highest role next to their name in server chats",
    version: "1.0.3",
@@ -239,35 +243,35 @@ struct ShowRolesInChat;
    enabled: false,
 )]
 impl Plugin for ShowRolesInChat {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for (hook, event) in [
          (Hook::MemberUpdate, Event::GuildMemberUpdate.name()),
          (Hook::RoleUpdate, "GUILD_ROLE_UPDATE"),
       ] {
-         match subscribe(hook.into(), event, all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Info, &format!("show-roles-in-chat: {event} is not tracked: {err:?}")),
+            Err(err) => {
+               app::note(&format!(
+                  "show-roles-in-chat: {event} is not tracked: {err:?}"
+               ))
+            },
          }
       }
-      let decorator = decorate(Hook::Author.into(), Decoration::AuthorRole.name(), BESIDE_ROLE_ICON)
-         .or_else(|_| decorate(Hook::Author.into(), Decoration::AuthorName.name(), BESIDE_ROLE_ICON))
+      let decorator = marks::add(Hook::Author, Place::AuthorRole, BESIDE_ROLE_ICON)
+         .or_else(|_| marks::add(Hook::Author, Place::AuthorName, BESIDE_ROLE_ICON))
          .map_err(|err| err.name().to_owned())?;
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.decorator = Some(decorator);
-         state.me = current_user();
+         state.me = app::me();
       });
-      defer(Hook::Watch.into(), 0);
+      app::later(Hook::Watch, 0);
       Ok(())
    }
 
-   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+   fn draw(_tag: Hook, id: u64) -> Option<Drawing> {
       let found = STATE.with_borrow_mut(|state| {
          if state.me == Some(id) {
             return None;
@@ -278,20 +282,20 @@ impl Plugin for ShowRolesInChat {
             None => {
                if state.queued.insert((guild, id)) {
                   state.pending.push((guild, id));
-                  defer(Hook::Load.into(), id);
+                  app::later(Hook::Load, id);
                }
                None
             },
          }
       })?;
       let piece = with_settings(|settings| pick(&found, settings))?;
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![piece],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       match tag {
          Hook::Load => {
             let batch = STATE.with_borrow_mut(|state| std::mem::take(&mut state.pending));
@@ -312,10 +316,10 @@ impl Plugin for ShowRolesInChat {
                return;
             }
             loop {
-               let guild = current_place().guild;
+               let guild = screen::here().guild;
                let moved = STATE.with_borrow_mut(|state| {
                   if state.me.is_none() {
-                     state.me = current_user();
+                     state.me = app::me();
                   }
                   let moved = state.guild != guild;
                   state.guild = guild;
@@ -324,18 +328,23 @@ impl Plugin for ShowRolesInChat {
                if moved {
                   invalidate(None);
                }
-               place_moved(WATCH_MS).await;
+               screen::moved(WATCH_MS).await;
             }
          },
          _ => {},
       }
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       match tag {
          Hook::MemberUpdate => {
-            let json = payload.json();
-            let Some(user) = json.get("user").and_then(|user| user.get("id")).as_ref().and_then(id_of) else {
+            let json = payload;
+            let Some(user) = json
+               .at("user")
+               .and_then(|user| user.at("id"))
+               .as_ref()
+               .and_then(id_of)
+            else {
                return;
             };
             STATE.with_borrow_mut(|state| state.facts.retain(|(_, cached), _| *cached != user));
@@ -343,14 +352,16 @@ impl Plugin for ShowRolesInChat {
          },
          Hook::RoleUpdate => {
             let guild = payload.guild();
-            STATE.with_borrow_mut(|state| state.facts.retain(|(cached, _), _| Some(*cached) != guild));
+            STATE.with_borrow_mut(|state| {
+               state.facts.retain(|(cached, _), _| Some(*cached) != guild)
+            });
             invalidate(None);
          },
          _ => {},
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       SETTINGS.set(Some(options.into()));
       invalidate(None);
    }

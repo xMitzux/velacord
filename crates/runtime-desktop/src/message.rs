@@ -13,7 +13,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -29,7 +29,7 @@ use value::{
 static FOUND: OnceLock<MessageJson> = OnceLock::new();
 static ENTRY: OnceLock<Entry> = OnceLock::new();
 
-pub fn install(ix: &LazyIndex<'_>) {
+pub fn install(ix: &LazyMap<'_>) {
    match located::get("message::message_json", || message_json(ix)) {
       Ok(found) => {
          log::info!("message json: to_value @ {:#x}", found.read);

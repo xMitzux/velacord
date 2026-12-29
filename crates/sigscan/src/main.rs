@@ -19,11 +19,11 @@ use phoenix_sigs::{
       Machine,
    },
    index::{
-      Index,
+      CodeMap,
       Isa,
    },
    locate,
-   registry::GatewayRegistry,
+   registry::EventTable,
 };
 
 const USAGE: &str = "\
@@ -53,7 +53,6 @@ const fn isa(image: &Image<'_>, machine: Machine) -> Isa {
          }
       },
       Machine::Aarch64 => Isa::Aarch64,
-      Machine::Arm => Isa::Thumb2,
    }
 }
 
@@ -67,7 +66,7 @@ fn main() -> misstep::Result<()> {
    let bytes = fs::read(&path).with_context(|| format!("reading {path}"))?;
    let file = BinaryFile::parse(&path, &bytes)?;
    let (image, machine) = (file.image(), file.machine());
-   let index = || Index::new(image, isa(image, machine));
+   let index = || CodeMap::new(image, isa(image, machine));
    let look = look::Look {
       image,
       arm64: machine == Machine::Aarch64,
@@ -94,7 +93,7 @@ fn main() -> misstep::Result<()> {
    match task.as_str() {
       "" => overview(image, &index())?,
       "events" => {
-         GatewayRegistry::locate(image)?
+         EventTable::locate(image)?
             .iter()
             .for_each(|(_, entry)| println!("{}", entry.name))
       },
@@ -117,14 +116,14 @@ fn main() -> misstep::Result<()> {
    Ok(())
 }
 
-fn overview(image: &Image<'_>, index: &Index<'_>) -> misstep::Result<()> {
+fn overview(image: &Image<'_>, index: &CodeMap<'_>) -> misstep::Result<()> {
    let build = image.build_id.map_or_else(
       || "without a build ID".to_owned(),
       |id| format!("build {id}"),
    );
    println!("{} {build}", image.file_name());
 
-   let registry = GatewayRegistry::locate(image)?;
+   let registry = EventTable::locate(image)?;
    let mut names: HashMap<usize, Vec<&str>> = HashMap::new();
    for (_, entry) in registry.iter() {
       names.entry(entry.handler).or_default().push(&entry.name);

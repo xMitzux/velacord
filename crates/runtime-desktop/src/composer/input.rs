@@ -20,8 +20,8 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
+   Denied,
    Platform,
-   UiRefusal,
 };
 use phoenix_sigs::locate::gpui::composer_input::{
    ComposerInput,
@@ -36,17 +36,17 @@ use crate::{
       Original,
       function_at,
    },
-   gpui::RawAnyElement,
+   gpui::RawElement,
    host::Parts,
    located::{
       COMPOSER_INPUT,
-      LazyIndex,
+      LazyMap,
    },
    place,
    switches::locked,
 };
 
-type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> RawAnyElement;
+type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> RawElement;
 type InsertFn = unsafe extern "C" fn(*const u8, *mut c_void, *const Parts);
 type UpdateFn =
    unsafe extern "C" fn(*mut c_void, *const u8, *const u8, usize, *mut Change, *const u8);
@@ -87,19 +87,19 @@ pub(super) fn saw(what: impl FnOnce(&mut Drawn)) {
    SEEN.set(seen);
 }
 
-pub(super) fn in_field() -> bool {
-   IN_FIELD.get()
+pub fn located() -> bool {
+   INPUT.get().is_some()
 }
 
 pub(super) fn bar_draws_field() -> bool {
    INPUT.get().is_some_and(|input| input.field.is_none())
 }
 
-pub fn located() -> bool {
-   INPUT.get().is_some()
+pub(super) fn in_field() -> bool {
+   IN_FIELD.get()
 }
 
-pub(super) fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub(super) fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let input = match COMPOSER_INPUT.get(ix) {
       Ok(input) => input,
       Err(err) => return log::warn!("composer insertion: {err}"),
@@ -119,7 +119,7 @@ unsafe extern "C" fn draw_field(
    c: usize,
    window: usize,
    cx: usize,
-) -> RawAnyElement {
+) -> RawElement {
    let (field, seen) = watch(|| {
       let outer = IN_FIELD.replace(true);
       let field = unsafe { (FIELD.function())(pane, channel, c, window, cx) };
@@ -184,28 +184,28 @@ impl Edits {
       text: &str,
       patience: Duration,
       redraw: impl FnOnce(),
-   ) -> Result<(), UiRefusal> {
+   ) -> Result<(), Denied> {
       let (ticket, answer) = self.add(channel, text);
       redraw();
       let inserted = match answer.recv_timeout(patience) {
          Ok(()) => true,
          Err(_) => !self.take_back(ticket) && answer.recv().is_ok(),
       };
-      inserted.then_some(()).ok_or(UiRefusal::Failed)
+      inserted.then_some(()).ok_or(Denied::Failed)
    }
 }
 
-pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
+pub fn insert(desktop: &Desktop, text: &str) -> Result<(), Denied> {
    if !located() {
-      return Err(UiRefusal::NotFoundInThisBuild);
+      return Err(Denied::NotFoundInThisBuild);
    }
    let here = thread::current().id();
    if DRAWS_ON.get().is_none_or(|&drawing| drawing == here) {
-      return Err(UiRefusal::Failed);
+      return Err(Denied::Failed);
    }
    let channel = desktop.here().channel.and_then(|id| id.parse().ok());
    EDITS.insert(
-      channel.ok_or(UiRefusal::Failed)?,
+      channel.ok_or(Denied::Failed)?,
       text,
       PATIENCE,
       redraw_composers,
@@ -338,7 +338,7 @@ mod tests {
    fn a_text_nobody_took_is_taken_back() {
       let edits = Edits::new();
       let result = edits.insert(1, "hi", Duration::from_millis(1), || {});
-      assert_eq!(result, Err(UiRefusal::Failed));
+      assert_eq!(result, Err(Denied::Failed));
       assert!(edits.take(1).is_empty());
    }
 
@@ -356,7 +356,7 @@ mod tests {
       });
       assert_eq!(result, Ok(()));
       let dropped = edits.insert(1, "hi", Duration::from_millis(1), || drop(edits.take(1)));
-      assert_eq!(dropped, Err(UiRefusal::Failed));
+      assert_eq!(dropped, Err(Denied::Failed));
    }
 
    #[test]

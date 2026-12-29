@@ -7,25 +7,25 @@ mod sessions;
 use std::time::Duration;
 
 pub use hooks::{
-   RequestFilter,
+   CallFilter,
    add_request_hook,
    add_response_hook,
    remove_request_hook,
    remove_response_hook,
 };
 pub use requests::{
-   RequestAction,
-   observe_request,
+   RequestVerdict,
+   watch_request,
 };
 pub use responses::{
    Checked,
-   InFlight,
+   PendingCall,
    check_response,
    log_response_headers,
    run_response_hooks,
    take_response,
    track_response,
-   watch_logged,
+   watch_call,
    watch_response,
 };
 use serde_json::{
@@ -48,7 +48,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(30);
 pub const AUTHORIZE_TIMEOUT: Duration = Duration::from_mins(10);
 
 #[derive(Debug, flub::Error)]
-pub enum DiscordError {
+pub enum ApiFault {
    #[error("phoenix has not started")]
    NotStarted,
    #[error("Phoenix has not made an API request as this account yet, so there is no session")]
@@ -79,8 +79,8 @@ pub enum DiscordError {
    NotAuthorized,
 }
 
-fn platform() -> Result<&'static dyn Platform, DiscordError> {
-   crate::platform().ok_or(DiscordError::NotStarted)
+fn platform() -> Result<&'static dyn Platform, ApiFault> {
+   crate::platform().ok_or(ApiFault::NotStarted)
 }
 
 fn api(url: &str) -> Option<(&str, &str)> {
@@ -105,14 +105,14 @@ pub fn send(
    path: &str,
    headers: Vec<(String, String)>,
    body: Vec<u8>,
-) -> Result<Response, DiscordError> {
+) -> Result<Response, ApiFault> {
    platform()?.discord(method, path, headers, body)
 }
 
-pub fn command(name: &str, args: &str) -> Result<String, DiscordError> {
+pub fn command(name: &str, args: &str) -> Result<String, ApiFault> {
    let failed = |message: String| {
       let name = name.to_owned();
-      DiscordError::Command { name, message }
+      ApiFault::Command { name, message }
    };
    let mut request: Map<String, Value> = serde_json::from_str(args)
       .map_err(|error| failed(format!("arguments are not a JSON object: {error}")))?;
@@ -127,14 +127,14 @@ pub fn command(name: &str, args: &str) -> Result<String, DiscordError> {
    }
 }
 
-pub struct Authorization {
-   pub client_id:     String,
-   pub redirect_uri:  String,
-   pub scopes:        Vec<String>,
-   pub response_type: String,
+pub struct AppConsent {
+   pub client_id:   String,
+   pub return_to:   String,
+   pub scopes:      Vec<String>,
+   pub answer_type: String,
 }
 
-pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
+pub fn authorize(request: &AppConsent) -> Result<String, ApiFault> {
    platform()?.authorize(request)
 }
 

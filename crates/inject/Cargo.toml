@@ -1,16 +1,16 @@
 [package]
-name              = "phoenix-inject"
-description       = "The Velacord launcher: installs Velacord, keeps it up to date and starts Discord with it"
-edition.workspace = true
-license.workspace = true
+name = "phoenix-inject"
+description = "The Velacord launcher: installs Velacord, keeps it up to date and starts Discord with it"
 version.workspace = true
+license.workspace = true
+edition.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-base64        = { workspace = true }
-crc32fast     = { workspace = true }
-ed25519-dalek = { workspace = true }
-sha2          = { default-features = false, version = "0.11" }
-windows-sys   = { workspace = true, features = [
+base64.workspace = true
+crc32fast.workspace = true
+ed25519-dalek.workspace = true
+sha2 = { version = "0.11", default-features = false }
+windows-sys = { workspace = true, features = [
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_GdiPlus",
@@ -27,7 +27,7 @@ windows-sys   = { workspace = true, features = [
   "Win32_UI_HiDpi",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
-  "Win32_UI_WindowsAndMessaging"
+  "Win32_UI_WindowsAndMessaging",
 ] }
 
 [lints]

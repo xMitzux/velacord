@@ -1,28 +1,21 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::messages_handler::Verdict;
-use velacord::plugin::{
-   host::{
-      local_offset,
-      now,
+use velacord_sdk::{
+   Spot,
+   Verdict,
+   app,
+   screen,
+   typing::{
+      self,
+      Moment,
    },
-   log::{
-      Level,
-      write,
-   },
-   messages::{
-      SendHook,
-      hook_send,
-   },
-   types::Place,
-   ui::toast,
 };
 
 const OUTGOING: u32 = 1;
 const DAY_SECONDS: i64 = 24 * 60 * 60;
 
 thread_local! {
-   static HOOK: RefCell<Option<SendHook>> = const { RefCell::new(None) };
+   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
 }
 
 struct NoTimeZone;
@@ -63,13 +56,13 @@ fn seconds_after_midnight(code: &str) -> Option<i64> {
 fn offset_at(seconds: i64) -> Result<i64, NoTimeZone> {
    u64::try_from(seconds)
       .ok()
-      .and_then(|seconds| local_offset(seconds * 1000))
+      .and_then(|seconds| app::utc_offset(seconds * 1000))
       .map(i64::from)
       .ok_or(NoTimeZone)
 }
 
 fn next_moment(after_midnight: i64) -> Result<i64, NoTimeZone> {
-   let current = i64::try_from(now() / 1000).map_err(|_| NoTimeZone)?;
+   let current = i64::try_from(app::clock() / 1000).map_err(|_| NoTimeZone)?;
    let offset = offset_at(current)?;
    let here = current + offset;
    let midnight = here - here.rem_euclid(DAY_SECONDS);
@@ -136,25 +129,24 @@ fn with_timestamps(text: &str) -> Result<String, NoTimeZone> {
 struct SendTimestamps;
 
 #[velacord_sdk::plugin(
-   grants: [messages],
    description: "Write a time like `20:00` between backticks and everyone sees it in their own time zone",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for SendTimestamps {
-   async fn init() -> Result<(), String> {
-      HOOK.set(Some(hook_send(OUTGOING)));
+   async fn start() -> Result<(), String> {
+      HOOK.set(Some(typing::follow(OUTGOING, Moment::Send)?));
       Ok(())
    }
 
-   fn send(_tag: u32, text: String, _place: Place) -> Verdict {
+   fn before_send(_tag: u32, text: String, _place: Spot) -> Verdict {
       match with_timestamps(&text) {
-         Ok(changed) if changed != text => Verdict::Replace(changed),
+         Ok(changed) if changed != text => Verdict::Swap(changed),
          Ok(_) => Verdict::Keep,
          Err(NoTimeZone) => {
-            write(Level::Warn, "send-timestamps: the time zone of this device could not be read");
-            toast("Couldn't read your time zone, so the time was sent as you typed it");
+            app::warn("send-timestamps: the time zone of this device could not be read");
+            screen::toast("Couldn't read your time zone, so the time was sent as you typed it");
             Verdict::Keep
          },
       }

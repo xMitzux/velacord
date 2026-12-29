@@ -8,47 +8,36 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   discord::{
-      Endpoint,
-      Interceptor,
-      Method,
-      Pattern,
-      Request,
-      Response,
-      Route,
+use velacord_sdk::{
+   Tree,
+   app::{
+      self,
    },
-   discord_write::intercept_responses,
-   entities::Body,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-      running_on,
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Place,
    },
-   http::require_grant,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
-   types::Platform,
-   ui::{
-      Decorator,
-      Rendered,
-      decorate,
+   rest::{
+      self,
+      Method,
+      Request,
+      Route,
+      Target,
    },
+   web,
 };
-use velacord_sdk::Decoration;
 
 use crate::devices::Online;
 
@@ -79,62 +68,61 @@ const EVENTS: [(Hook, &str); 7] = [
    (Hook::Message, "MESSAGE_CREATE"),
 ];
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "memberList",
       title = "Show in the member list",
-      description = "The devices after a name in the member list and in your list of direct messages",
-      default = true
+      about = "The devices after a name in the member list and in your list of direct messages",
+      usual = true
    )]
    member_list:     bool,
-   #[setting(
+   #[option(
       key = "messageHeaders",
       title = "Show in message headers",
-      description = "The devices after the name above a message",
-      default = true
+      about = "The devices after the name above a message",
+      usual = true
    )]
    message_headers: bool,
-   #[setting(
+   #[option(
       key = "profileBadges",
       title = "Show on profiles",
-      description = "One badge for each device when you open someone's profile",
-      default = true
+      about = "One badge for each device when you open someone's profile",
+      usual = true
    )]
    profile_badges:  bool,
-   #[setting(
+   #[option(
       key = "ignoreBots",
       title = "Ignore bots",
-      description = "Bots get no device icons",
-      default = true
+      about = "Bots get no device icons",
+      usual = true
    )]
    ignore_bots:     bool,
-   #[setting(
+   #[option(
       key = "showSelf",
       title = "Show my own",
-      description = "You also see the devices you are signed in on yourself",
-      default = true
+      about = "You also see the devices you are signed in on yourself",
+      usual = true
    )]
    show_self:       bool,
 }
 
 struct State {
    options:       Options,
-   pixels:        bool,
    people:        HashMap<u64, Online>,
    bots:          HashSet<u64>,
    drawn:         HashSet<u64>,
    sessions_know: Option<u64>,
-   members:       Option<Decorator>,
-   headers:       Option<Decorator>,
-   _profiles:     Interceptor,
-   hooks:         Vec<Subscription>,
+   members:       Option<Marker>,
+   headers:       Option<Marker>,
+   _profiles:     rest::Watch,
+   hooks:         Vec<Listener>,
 }
 
 impl State {
    fn redraw(&self, user: Option<u64>) {
       for decorator in [&self.members, &self.headers].into_iter().flatten() {
-         decorator.invalidate(user);
+         decorator.refresh(user);
       }
    }
 
@@ -175,19 +163,19 @@ impl State {
       }
    }
 
-   fn read_user(&mut self, user: &Value) -> Option<u64> {
-      let id = user.get("id")?.unsigned()?;
-      if user.get("bot").and_then(|bot| bot.boolean()).unwrap_or(false) {
+   fn read_user(&mut self, user: &Tree) -> Option<u64> {
+      let id = user.id("id")?;
+      if user.truth("bot").unwrap_or(false) {
          self.note_bot(id);
       }
       Some(id)
    }
 
-   fn read_presence(&mut self, presence: &Value, owner: Option<u64>) {
+   fn read_presence(&mut self, presence: &Tree, owner: Option<u64>) {
       let user = presence
-         .get("user")
+         .at("user")
          .and_then(|user| self.read_user(&user))
-         .or_else(|| presence.get("user_id")?.unsigned())
+         .or_else(|| presence.id("user_id"))
          .or(owner);
       let Some(user) = user else {
          return;
@@ -200,18 +188,18 @@ impl State {
       }
    }
 
-   fn read_member(&mut self, member: &Value) {
-      let user = member.get("user").and_then(|user| self.read_user(&user));
-      if let Some(presence) = member.get("presence") {
+   fn read_member(&mut self, member: &Tree) {
+      let user = member.at("user").and_then(|user| self.read_user(&user));
+      if let Some(presence) = member.at("presence") {
          self.read_presence(&presence, user);
       }
    }
 
-   fn read_list(&mut self, list: &Value) {
+   fn read_list(&mut self, list: &Tree) {
       for change in items(list, "ops") {
-         let one = change.get("item");
+         let one = change.at("item");
          for item in items(&change, "items").iter().chain(&one) {
-            if let Some(member) = item.get("member") {
+            if let Some(member) = item.at("member") {
                self.read_member(&member);
             }
          }
@@ -222,7 +210,7 @@ impl State {
       if self.options.ignore_bots && self.bots.contains(&user) {
          return None;
       }
-      if !self.options.show_self && current_user() == Some(user) {
+      if !self.options.show_self && app::me() == Some(user) {
          return None;
       }
       self.people.get(&user)
@@ -233,36 +221,36 @@ thread_local! {
    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
-fn items(json: &Value, key: &str) -> Vec<Value> {
-   json.get(key).map(|list| list.items()).unwrap_or_default()
+fn items(json: &Tree, key: &str) -> Vec<Tree> {
+   json.field(key).map(|list| list.items()).unwrap_or_default()
 }
 
 fn with_state<T>(run: impl FnOnce(&mut State) -> T) -> Option<T> {
    STATE.with_borrow_mut(|state| state.as_mut().map(run))
 }
 
-fn beside_names(spot: Hook, decoration: Decoration) -> Option<Decorator> {
-   match decorate(spot.into(), decoration.name(), 0) {
+fn beside_names(spot: Hook, decoration: Place) -> Option<Marker> {
+   match marks::add(spot, decoration, 0) {
       Ok(decorator) => Some(decorator),
       Err(err) => {
-         write(
-            Level::Info,
-            &format!("no devices at {} here: {}", decoration.name(), err.name()),
-         );
+         app::note(&format!(
+            "no devices at {} here: {}",
+            decoration.name(),
+            err.name()
+         ));
          None
       },
    }
 }
 
 async fn read_bots() {
-   let query = "SELECT CAST(json_extract(CAST(v AS TEXT), '$.id') AS TEXT) FROM users \
-                WHERE json_extract(CAST(v AS TEXT), '$.bot') = 1";
-   match sql(query.to_owned(), Vec::new()).await {
+   let query = "SELECT CAST(json_extract(CAST(v AS TEXT), '$.id') AS TEXT) FROM users WHERE json_extract(CAST(v AS TEXT), '$.bot') = 1";
+   match past::ask(query.to_owned(), Vec::new()).await {
       Ok(found) => {
          let bots = found.rows.iter().filter_map(|row| {
             match row.first()? {
                Cell::Text(id) => id.parse::<u64>().ok(),
-               Cell::Null | Cell::Integer(_) | Cell::Real(_) | Cell::Blob(_) => None,
+               Cell::Nothing | Cell::Whole(_) | Cell::Number(_) | Cell::Bytes(_) => None,
             }
          });
          with_state(|state| {
@@ -271,11 +259,11 @@ async fn read_bots() {
             }
          });
       },
-      Err(err) => write(Level::Info, &format!("the known bots can't be read yet: {err}")),
+      Err(err) => app::note(&format!("the known bots can't be read yet: {err}")),
    }
 }
 
-fn follow(state: &mut State, tag: Hook, event: &Value) {
+fn follow(state: &mut State, tag: Hook, event: &Tree) {
    match tag {
       Hook::Presence => state.read_presence(event, None),
       Hook::Presences => {
@@ -292,26 +280,26 @@ fn follow(state: &mut State, tag: Hook, event: &Value) {
          }
       },
       Hook::SignIn => {
-         if let Some(merged) = event.get("merged_presences") {
+         if let Some(merged) = event.at("merged_presences") {
             let servers = items(&merged, "guilds");
             for presence in items(&merged, "friends")
                .into_iter()
-               .chain(servers.iter().flat_map(Value::items))
+               .chain(servers.iter().flat_map(Tree::items))
             {
                state.read_presence(&presence, None);
             }
          }
-         defer(Hook::ReadBots.into(), 0);
+         app::later(Hook::ReadBots, 0);
       },
       Hook::List => state.read_list(event),
       Hook::Sessions => {
-         if let Some(me) = current_user() {
+         if let Some(me) = app::me() {
             state.sessions_know = Some(me);
             state.put(me, Online::from_sessions(&event.items()));
          }
       },
       Hook::Message => {
-         if let Some(author) = event.get("author") {
+         if let Some(author) = event.at("author") {
             state.read_user(&author);
          }
       },
@@ -322,52 +310,47 @@ fn follow(state: &mut State, tag: Hook, event: &Value) {
 struct PlatformIndicators;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_write, http],
    description: "Shows if people are on their PC, phone, browser, console or VR headset, and their status on each of them",
    version: "1.0.7",
    author: "Velacord",
    warning: "Downloads its device icons from velacord.dev, which sees your IP address. No IDs or names are sent",
    enabled: false,
    tags: Hook,
-   settings: Options,
+   options: Options,
 )]
 impl Plugin for PlatformIndicators {
-   async fn init() -> Result<(), String> {
-      require_grant();
-      let profiles = intercept_responses(Hook::Profile.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Endpoint::Path(Pattern {
-            prefix: "/users/".to_owned(),
-            suffix: Some("/profile".to_owned()),
-         }),
-      });
+   async fn start() -> Result<(), String> {
+      web::needed();
+      let profiles = rest::hold_answers(
+         Hook::Profile,
+         &Route::to(Target::Around((
+            "/users/".to_owned(),
+            "/profile".to_owned(),
+         )))
+         .only(Method::Get),
+      );
       STATE.set(Some(State {
          options:       Options::load(),
-         pixels:        matches!(running_on(), Platform::Android | Platform::Ios),
          people:        HashMap::new(),
          bots:          HashSet::new(),
          drawn:         HashSet::new(),
          sessions_know: None,
-         members:       beside_names(Hook::Members, Decoration::MemberName),
-         headers:       beside_names(Hook::Headers, Decoration::AuthorName),
+         members:       beside_names(Hook::Members, Place::MemberName),
+         headers:       beside_names(Hook::Headers, Place::AuthorName),
          _profiles:     profiles,
          hooks:         Vec::new(),
       }));
       for (tag, event) in EVENTS {
-         let everywhere = Filter {
-            channel: None,
-            guild:   None,
-            author:  None,
-         };
-         match subscribe(tag.into(), event, everywhere) {
+         let everywhere = Only::ALL;
+         match events::listen(tag, event, everywhere) {
             Ok(hook) => {
                with_state(|state| state.hooks.push(hook));
             },
             Err(err) => {
-               write(
-                  Level::Warn,
-                  &format!("{event} can't be read, some devices may be missing: {}", err.name()),
-               );
+               app::warn(&format!(
+                  "{event} can't be read, some devices may be missing: {}",
+                  err.name()
+               ));
             },
          }
       }
@@ -375,18 +358,18 @@ impl Plugin for PlatformIndicators {
       Ok(())
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let event = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let event = payload;
       with_state(|state| follow(state, tag, &event));
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       if tag == Hook::ReadBots {
          read_bots().await;
       }
    }
 
-   fn render(tag: Hook, user: u64) -> Option<Rendered> {
+   fn draw(tag: Hook, user: u64) -> Option<Drawing> {
       with_state(|state| {
          let wanted = match tag {
             Hook::Members => state.options.member_list,
@@ -399,53 +382,46 @@ impl Plugin for PlatformIndicators {
          if state.drawn.len() < MOST_PEOPLE {
             state.drawn.insert(user);
          }
-         let pieces = state.shown(user)?.pieces(state.pixels);
-         Some(Rendered { pieces, tint: None })
+         let pieces = state.shown(user)?.pieces();
+         Some(Drawing { pieces, wash: None })
       })?
    }
 
-   async fn discord_rewrite_response(
-      _tag: Hook,
-      request: Request,
-      status: u16,
-      body: &Body,
-   ) -> Option<Response> {
+   async fn held(_tag: Hook, request: Request, status: u16, body: &Tree) -> Option<(u16, String)> {
       if !(200..300).contains(&status) {
          return None;
       }
-      let profile = body.json()?;
+      let profile = body.at("")?;
       let badges = with_state(|state| {
          let user = profile
-            .get("user")
+            .at("user")
             .and_then(|user| state.read_user(&user))
             .or(request.user)?;
          if !state.options.profile_badges {
             return None;
          }
-         Some(state.shown(user)?.badges(state.pixels))
+         Some(state.shown(user)?.badges())
       })??;
       if badges.is_empty() {
          return None;
       }
       let all = badges
          .into_iter()
-         .chain(items(&profile, "badges").iter().map(Value::to_text))
+         .chain(items(&profile, "badges").iter().map(|it| it.json(false)))
          .collect::<Vec<_>>()
          .join(",");
-      profile.set("badges", &format!("[{all}]")).then(|| Response {
-         status,
-         body: profile.to_text(),
-      })
+      profile.change("badges", &format!("[{all}]"));
+      None
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       with_state(|state| {
          state.options = options;
          state.redraw(None);
       });
    }
 
-   async fn account_switched(_user: u64) {
+   async fn account(_user: u64) {
       with_state(|state| {
          state.sessions_know = None;
          state.redraw(None);

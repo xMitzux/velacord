@@ -16,8 +16,8 @@ use super::parts::{
 };
 use crate::{
    gpui::{
-      RawAnyElement,
       RawDiv,
+      RawElement,
       chrome::{
          Hsla,
          faded,
@@ -125,7 +125,7 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-   fn text(&mut self, text: &str) -> Option<RawAnyElement> {
+   fn text(&mut self, text: &str) -> Option<RawElement> {
       if !selectable::ready() {
          return self.canvas.ui.kit.text(text);
       }
@@ -191,7 +191,7 @@ impl Canvas {
       let mut writer = Writer {
          canvas:   self,
          plain:    self.ui.colors.text,
-         is_light: velacord_palette().bg_code.relative_luminance() > LIGHT,
+         is_light: velacord_palette().code_back.relative_luminance() > LIGHT,
          key:      0,
       };
       let is_json = code.highlight && highlight::looks_like_json(code.text);

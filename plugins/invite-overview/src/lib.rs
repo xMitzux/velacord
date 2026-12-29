@@ -1,44 +1,37 @@
 mod clock;
-mod kit;
-
 use std::{
    cell::RefCell,
    collections::HashMap,
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   discord::{
-      RequestError,
-      get,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      ButtonStyle,
+use velacord_sdk::{
+   Icon,
+   Spot,
+   Tree,
+   Trouble,
+   app,
+   build,
+   menus::{
+      self,
       Choice,
-      Component,
+      Entry,
+      On,
+      Row,
+   },
+   rest,
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      MenuAction,
-      MenuTarget,
-      Mounted,
+   },
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
+      Part,
       Scroll,
-      Space,
-      TextStyle,
-      add_menu_action,
-      copy,
-      open_dialog,
-      toast,
+      Touch,
    },
 };
 
@@ -63,12 +56,12 @@ struct Invite {
 }
 
 struct Shown {
-   _mounted: Mounted,
+   _mounted: screen::Shown,
    links:    Vec<String>,
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
    static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
 }
 
@@ -97,29 +90,32 @@ fn iso_millis(text: &str) -> Option<u64> {
    u64::try_from((((days * 24 + hour) * 60 + minute) * 60 + second - offset) * 1000).ok()
 }
 
-fn number(value: &Value, key: &str) -> u64 {
-   value.get(key).and_then(|found| found.unsigned()).unwrap_or(0)
+fn number(value: &Tree, key: &str) -> u64 {
+   value
+      .field(key)
+      .and_then(|found| found.as_id())
+      .unwrap_or(0)
 }
 
-fn word(value: &Value, key: &str) -> Option<String> {
+fn word(value: &Tree, key: &str) -> Option<String> {
    value
-      .get(key)
-      .and_then(|found| found.text())
+      .field(key)
+      .and_then(|found| found.as_text())
       .filter(|text| !text.trim().is_empty())
 }
 
-fn person(user: &Value) -> Option<(u64, String)> {
-   let id = user.get("id").and_then(|id| id.unsigned())?;
+fn person(user: &Tree) -> Option<(u64, String)> {
+   let id = user.id("id")?;
    let name = word(user, "global_name")
       .or_else(|| word(user, "username"))
       .unwrap_or_else(|| format!("User {id}"));
    Some((id, name))
 }
 
-fn read_invite(invite: &Value) -> Option<Invite> {
+fn read_invite(invite: &Tree) -> Option<Invite> {
    let code = word(invite, "code")?;
    let channel = invite
-      .get("channel")
+      .at("channel")
       .and_then(|channel| word(&channel, "name"))
       .map_or_else(|| "Unknown channel".to_owned(), |name| format!("#{name}"));
    let max_age = number(invite, "max_age");
@@ -134,11 +130,11 @@ fn read_invite(invite: &Value) -> Option<Invite> {
    Some(Invite {
       code,
       channel,
-      creator: invite.get("inviter").and_then(|user| person(&user)),
+      creator: invite.at("inviter").and_then(|user| person(&user)),
       uses: number(invite, "uses"),
       max_uses: number(invite, "max_uses"),
       expires,
-      temporary: invite.get("temporary").and_then(|flag| flag.boolean()).unwrap_or(false),
+      temporary: invite.truth("temporary").unwrap_or(false),
    })
 }
 
@@ -151,37 +147,57 @@ fn uses_text(invite: &Invite) -> String {
 }
 
 fn invite_card(invite: &Invite, index: u32) -> Option<Node> {
-   let accent = if invite.expires.is_none() { ORANGE } else { BLUE };
-   let card = kit::card(Some(&format!("discord.gg/{}", invite.code)), Some(accent))?;
+   let accent = if invite.expires.is_none() {
+      ORANGE
+   } else {
+      BLUE
+   };
+   let card = build::card(Some(&format!("discord.gg/{}", invite.code)), Some(accent))?;
    let creator = invite
       .creator
       .as_ref()
-      .map_or("Created by an unknown person".to_owned(), |(_, name)| format!("Created by {name}"));
-   kit::add(&card, kit::text(&format!("{} \u{b7} {creator}", invite.channel), TextStyle::Body));
-   kit::add(&card, kit::text(&uses_text(invite), TextStyle::Body));
+      .map_or("Created by an unknown person".to_owned(), |(_, name)| {
+         format!("Created by {name}")
+      });
+   build::add(
+      &card,
+      build::text(
+         &format!("{} \u{b7} {creator}", invite.channel),
+         Lettering::Normal,
+      ),
+   );
+   build::add(&card, build::text(&uses_text(invite), Lettering::Normal));
    let expiry = match invite.expires {
       Some(at) => format!("Expires {}", clock::stamp(at)),
       None => "Never expires".to_owned(),
    };
-   kit::add(&card, kit::text(&expiry, TextStyle::Muted));
-   let line = kit::row(0, Space::Sm)?;
+   build::add(&card, build::text(&expiry, Lettering::Quiet));
+   let line = build::row(0, Gap::Small)?;
    if invite.temporary {
-      kit::add(&line, kit::badge("Temporary membership", ORANGE));
+      build::add(&line, build::badge("Temporary membership", ORANGE));
    }
-   kit::add(&line, kit::button(ROWS + index, "Copy invite link", ButtonStyle::Secondary));
-   card.insert(&line, None);
+   build::add(
+      &line,
+      build::button(ROWS + index, "Copy invite link", ButtonLook::Second),
+   );
+   card.put(&line, None);
    Some(card)
 }
 
 fn build(server: &str, invites: &[Invite]) -> Option<(Node, Node)> {
-   let root = kit::column(ROOT, Space::Md)?;
-   let tiles = kit::row(0, Space::Sm)?;
+   let root = build::column(ROOT, Gap::Medium)?;
+   let tiles = build::row(0, Gap::Small)?;
    let total: u64 = invites.iter().map(|invite| invite.uses).sum();
-   let never = invites.iter().filter(|invite| invite.expires.is_none()).count();
+   let never = invites
+      .iter()
+      .filter(|invite| invite.expires.is_none())
+      .count();
    let mut by_creator: HashMap<u64, (String, u64, u64)> = HashMap::new();
    for invite in invites {
       if let Some((id, name)) = &invite.creator {
-         let entry = by_creator.entry(*id).or_insert_with(|| (name.clone(), 0, 0));
+         let entry = by_creator
+            .entry(*id)
+            .or_insert_with(|| (name.clone(), 0, 0));
          entry.1 += invite.uses;
          entry.2 += 1;
       }
@@ -190,54 +206,96 @@ fn build(server: &str, invites: &[Invite]) -> Option<(Node, Node)> {
       .values()
       .max_by_key(|(_, uses, count)| (*uses, *count))
       .cloned();
-   kit::add(&tiles, kit::stat("Invites", &invites.len().to_string(), Some("active right now"), Some(VIOLET)));
-   kit::add(&tiles, kit::stat("Total uses", &total.to_string(), Some("people who joined with them"), Some(GREEN)));
-   kit::add(&tiles, kit::stat("Never expire", &never.to_string(), Some("work until deleted"), Some(ORANGE)));
+   build::add(
+      &tiles,
+      build::stat(
+         "Invites",
+         &invites.len().to_string(),
+         Some("active right now"),
+         Some(VIOLET),
+      ),
+   );
+   build::add(
+      &tiles,
+      build::stat(
+         "Total uses",
+         &total.to_string(),
+         Some("people who joined with them"),
+         Some(GREEN),
+      ),
+   );
+   build::add(
+      &tiles,
+      build::stat(
+         "Never expire",
+         &never.to_string(),
+         Some("work until deleted"),
+         Some(ORANGE),
+      ),
+   );
    let (top_name, top_hint) = match top {
-      Some((name, uses, _)) => (name, Some(if uses == 1 { "1 use".to_owned() } else { format!("{uses} uses") })),
+      Some((name, uses, _)) => {
+         (
+            name,
+            Some(if uses == 1 {
+               "1 use".to_owned()
+            } else {
+               format!("{uses} uses")
+            }),
+         )
+      },
       None => ("\u{2014}".to_owned(), None),
    };
-   kit::add(&tiles, kit::stat("Top inviter", &top_name, top_hint.as_deref(), Some(BLUE)));
-   root.insert(&tiles, None);
-   let scroll = Node::create(
+   build::add(
+      &tiles,
+      build::stat("Top inviter", &top_name, top_hint.as_deref(), Some(BLUE)),
+   );
+   root.put(&tiles, None);
+   let scroll = Node::new(
       0,
-      &Component::Scroll(Scroll {
-         max_height: Some(460),
-         columns:    1,
+      &Part::Scroll(Scroll {
+         tallest: Some(460),
+         columns: 1,
       }),
    )
    .ok()?;
-   let list = kit::column(0, Space::Sm)?;
+   let list = build::column(0, Gap::Small)?;
    if invites.is_empty() {
-      kit::add(&list, kit::text(&format!("{server} has no active invites."), TextStyle::Muted));
-   }
-   for (index, invite) in (0u32..).zip(invites.iter().take(SHOWN_LIMIT)) {
-      kit::add(&list, invite_card(invite, index));
-   }
-   if invites.len() > SHOWN_LIMIT {
-      kit::add(
+      build::add(
          &list,
-         kit::text(
-            &format!("And {} more with fewer uses.", invites.len() - SHOWN_LIMIT),
-            TextStyle::Muted,
+         build::text(
+            &format!("{server} has no active invites."),
+            Lettering::Quiet,
          ),
       );
    }
-   scroll.insert(&list, None);
-   root.insert(&scroll, None);
-   let footer = kit::row(0, Space::Sm)?;
-   kit::add(&footer, kit::button(CLOSE, "Close", ButtonStyle::Primary));
+   for (index, invite) in (0u32..).zip(invites.iter().take(SHOWN_LIMIT)) {
+      build::add(&list, invite_card(invite, index));
+   }
+   if invites.len() > SHOWN_LIMIT {
+      build::add(
+         &list,
+         build::text(
+            &format!("And {} more with fewer uses.", invites.len() - SHOWN_LIMIT),
+            Lettering::Quiet,
+         ),
+      );
+   }
+   scroll.put(&list, None);
+   root.put(&scroll, None);
+   let footer = build::row(0, Gap::Small)?;
+   build::add(&footer, build::button(CLOSE, "Close", ButtonLook::Main));
    Some((root, footer))
 }
 
 async fn open(guild: u64) {
-   toast("Loading invites");
-   let response = match get(format!("/guilds/{guild}/invites")).await {
+   screen::toast("Loading invites");
+   let response = match rest::get(format!("/guilds/{guild}/invites")).await {
       Ok(response) => response,
       Err(err) => {
-         write(Level::Warn, &format!("invite-overview: {}", err.name()));
-         toast(match err {
-            RequestError::NoSessionYet => "Discord is still starting. Try again in a moment",
+         app::warn(&format!("invite-overview: {}", err.name()));
+         screen::toast(match err {
+            Trouble::NotReady => "Discord is still starting. Try again in a moment",
             _ => "Couldn't load the invites. Try again in a moment",
          });
          return;
@@ -246,32 +304,37 @@ async fn open(guild: u64) {
    match response.status {
       200 => {},
       403 => {
-         toast("You need the Manage Server permission to see this server's invites");
+         screen::toast("You need the Manage Server permission to see this server's invites");
          return;
       },
       429 => {
-         toast("Discord asked to slow down. Try again in a few seconds");
+         screen::toast("Discord asked to slow down. Try again in a few seconds");
          return;
       },
       other => {
-         write(Level::Warn, &format!("invite-overview: HTTP {other}"));
-         toast("Couldn't load the invites. Try again in a moment");
+         app::warn(&format!("invite-overview: HTTP {other}"));
+         screen::toast("Couldn't load the invites. Try again in a moment");
          return;
       },
    }
-   let Some(list) = Value::parse(&response.body) else {
-      toast("Couldn't read the invites");
+   let Some(list) = response.body.tree() else {
+      screen::toast("Couldn't read the invites");
       return;
    };
    let items = list.items();
    let server = items
       .iter()
-      .find_map(|invite| invite.get("guild").and_then(|guild| word(&guild, "name")))
+      .find_map(|invite| invite.at("guild").and_then(|guild| word(&guild, "name")))
       .unwrap_or_else(|| "This server".to_owned());
    let mut invites = items.iter().filter_map(read_invite).collect::<Vec<_>>();
-   invites.sort_by(|left, right| right.uses.cmp(&left.uses).then_with(|| left.code.cmp(&right.code)));
+   invites.sort_by(|left, right| {
+      right
+         .uses
+         .cmp(&left.uses)
+         .then_with(|| left.code.cmp(&right.code))
+   });
    let Some((root, footer)) = build(&server, &invites) else {
-      toast("Couldn't open the invite overview");
+      screen::toast("Couldn't open the invite overview");
       return;
    };
    let subtitle = match invites.len() {
@@ -280,7 +343,7 @@ async fn open(guild: u64) {
       count => format!("{server} \u{b7} {count} active invites, most used first"),
    };
    SHOWN.set(None);
-   match open_dialog(
+   match screen::open_dialog(
       &Dialog {
          title:    "Invites".to_owned(),
          subtitle: Some(subtitle),
@@ -300,8 +363,8 @@ async fn open(guild: u64) {
          }));
       },
       Err(err) => {
-         write(Level::Warn, &format!("invite-overview: dialog: {}", err.name()));
-         toast("Couldn't open the invite overview");
+         app::warn(&format!("invite-overview: dialog: {}", err.name()));
+         screen::toast("Couldn't open the invite overview");
       },
    }
 }
@@ -309,37 +372,36 @@ async fn open(guild: u64) {
 struct InviteOverview;
 
 #[velacord_sdk::plugin(
-   grants: [discord_read],
    description: "Adds an Invite overview row to the server menu that lists every invite with its uses, creator and expiry",
    version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for InviteOverview {
-   async fn init() -> Result<(), String> {
-      let action = add_menu_action(MENU, MenuTarget::Guild, &MenuAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let action = menus::add(MENU, On::Guild, &Row {
+         face:       Choice {
             label:  "Invite overview".to_owned(),
-            icon:   Some(Icon::Mana("GroupPlus".to_owned())),
+            icon:   Some(Icon::Named("GroupPlus".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: false,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: false,
+         children:   Vec::new(),
       })
       .map_err(|err| err.name().to_owned())?;
       ACTION.set(Some(action));
       Ok(())
    }
 
-   async fn menu_action(_tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: u32, _child: Option<u32>, _target: On, id: u64) {
       open(id).await;
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (CLOSE, Event::Press) | (_, Event::Dismissed) => SHOWN.set(None),
-         (tag, Event::Press) if tag >= ROWS => {
+         (CLOSE, Touch::Pressed) | (_, Touch::Closed) => SHOWN.set(None),
+         (tag, Touch::Pressed) if tag >= ROWS => {
             let link = SHOWN.with_borrow(|shown| {
                shown
                   .as_ref()?
@@ -348,8 +410,8 @@ impl Plugin for InviteOverview {
                   .cloned()
             });
             if let Some(link) = link {
-               copy(&link);
-               toast("Invite link copied");
+               screen::copy(&link);
+               screen::toast("Invite link copied");
             }
          },
          _ => {},

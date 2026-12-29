@@ -112,9 +112,10 @@ fn answer() {
 
 fn tell(user: u64) {
    log::info!("account: another signed-in account came to the front");
-   if let Some(host) = crate::wasm::host() {
-      host.account_switched(user);
-   }
+   let Some(host) = crate::wasm::host() else {
+      return;
+   };
+   host.account_switched(user);
 }
 
 #[cfg(test)]

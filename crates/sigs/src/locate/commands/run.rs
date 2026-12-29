@@ -4,8 +4,8 @@ use std::collections::{
 };
 
 use super::{
-   BuiltinCode,
    Callee,
+   CommandCode,
    at_most,
    stored::{
       Constant,
@@ -17,8 +17,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Isa,
       Line,
       Op,
@@ -49,14 +49,14 @@ pub struct ResultShape {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct BuiltinRun {
+pub struct CommandRunner {
    pub execute: Callee,
    pub runner:  Callee,
    pub clear:   Clear,
    pub result:  ResultShape,
 }
 
-pub fn builtin_run(ix: &Index<'_>, code: &BuiltinCode) -> Found<BuiltinRun> {
+pub fn command_runner(ix: &CodeMap<'_>, code: &CommandCode) -> Found<CommandRunner> {
    const JUMP: usize = 4;
    const ARGS: Option<usize> = Some(7);
    let executor = executor(ix, code)?;
@@ -88,7 +88,7 @@ pub fn builtin_run(ix: &Index<'_>, code: &BuiltinCode) -> Found<BuiltinRun> {
    if let Clear::Direct(clear) = clear {
       at_most(ix, clear, 3, "draft clearing")?;
    }
-   Ok(BuiltinRun {
+   Ok(CommandRunner {
       execute,
       runner,
       clear,
@@ -99,7 +99,7 @@ pub fn builtin_run(ix: &Index<'_>, code: &BuiltinCode) -> Found<BuiltinRun> {
    })
 }
 
-fn executor<'ix>(ix: &'ix Index<'_>, code: &BuiltinCode) -> Found<Func<'ix>> {
+fn executor<'ix>(ix: &'ix CodeMap<'_>, code: &CommandCode) -> Found<Func<'ix>> {
    const SMALLEST: usize = 1500;
    let callees = |at: usize| ix.function(at).map_or_else(Vec::new, |func| func.calls());
    let matches = |at: usize| callees(at).contains(&code.matcher.call.at);
@@ -117,7 +117,7 @@ fn executor<'ix>(ix: &'ix Index<'_>, code: &BuiltinCode) -> Found<Func<'ix>> {
    executors.one("executor of built-in commands")
 }
 
-fn clears_draft(ix: &Index<'_>, body: &Body, resolver: &[usize]) -> Option<Clear> {
+fn clears_draft(ix: &CodeMap<'_>, body: &Body, resolver: &[usize]) -> Option<Clear> {
    const LEAVE: u64 = 1;
    const SCHEDULE: u64 = 9;
    const NEAR: usize = 6;
@@ -145,13 +145,13 @@ fn clears_draft(ix: &Index<'_>, body: &Body, resolver: &[usize]) -> Option<Clear
    cleared.into_iter().lone()
 }
 
-fn is_dispatch(ix: &Index<'_>, func: usize) -> bool {
+fn is_dispatch(ix: &CodeMap<'_>, func: usize) -> bool {
    const JUMP: usize = 4;
    let func = ix.function(func);
    func.is_none_or(|func| func.size() <= JUMP && func.calls().is_empty())
 }
 
-fn clear_handler(ix: &Index<'_>, body: &Body, pickers: usize, leave: usize) -> Option<Clear> {
+fn clear_handler(ix: &CodeMap<'_>, body: &Body, pickers: usize, leave: usize) -> Option<Clear> {
    const REACH: usize = 20;
    const LARGEST: isize = 0x80;
    let from = leave.saturating_sub(REACH).max(pickers);
@@ -197,7 +197,7 @@ struct ResultLayout {
 }
 
 impl ResultLayout {
-   fn of(ix: &Index<'_>, executor: &Func<'_>, slot: Reg) -> Found<Self> {
+   fn of(ix: &CodeMap<'_>, executor: &Func<'_>, slot: Reg) -> Found<Self> {
       const ERROR_TAG: u64 = u64::MAX;
       const FEWEST: usize = 5;
       let steps = executor.flat_steps();
@@ -205,14 +205,14 @@ impl ResultLayout {
       let stored = constants(ix, &steps);
       let tags = |wanted: u64| {
          stored.iter().any(|stored| {
-            stored.value == wanted && stored.place.offset == 0 && outs.has(stored.place.base)
+            stored.value == wanted && stored.place.disp == 0 && outs.has(stored.place.base)
          })
       };
       let (fails, wrapped) = (tags(ERROR_TAG), tags(OK_TAG));
       let mut longest = 0;
       let mut filled = HashMap::<Reg, BTreeSet<isize>>::new();
       for step in &steps {
-         if matches!(step.op, Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Ret) {
+         if matches!(step.op, Op::Call(_) | Op::Jump(_) | Op::Fork(_) | Op::Ret) {
             filled.clear();
          }
          for (_, into) in step.op.stores() {
@@ -220,7 +220,7 @@ impl ResultLayout {
                continue;
             }
             let words = filled.entry(into.base).or_default();
-            words.insert(into.offset);
+            words.insert(into.disp);
             let run = (0..).step_by(8).zip(words.range(0..));
             longest = longest.max(run.take_while(|(at, word)| at == *word).count());
          }
@@ -237,7 +237,7 @@ impl ResultLayout {
    }
 }
 
-fn action_at(ix: &Index<'_>, resolver: &Func<'_>) -> Found<isize> {
+fn action_at(ix: &CodeMap<'_>, resolver: &Func<'_>) -> Found<isize> {
    const NEAR: usize = 3;
    const ACTIONS: std::ops::RangeInclusive<u64> = PICKERS..=PICKERS + 1;
    let slot = Callee::of(ix, resolver).slot(ix)?;
@@ -247,15 +247,15 @@ fn action_at(ix: &Index<'_>, resolver: &Func<'_>) -> Found<isize> {
    stored.retain(|stored| outs.has(stored.place.base));
    let is_wrapped = |action: &Constant| {
       stored.iter().any(|tag| {
-         tag.place.offset == 0 && tag.value == OK_TAG && tag.at.abs_diff(action.at) <= NEAR
+         tag.place.disp == 0 && tag.value == OK_TAG && tag.at.abs_diff(action.at) <= NEAR
       })
    };
    let actions = stored
       .iter()
       .filter(|action| ACTIONS.contains(&action.value));
    let actions = actions
-      .filter(|action| action.place.offset == 0 || action.place.offset == 8 && is_wrapped(action));
+      .filter(|action| action.place.disp == 0 || action.place.disp == 8 && is_wrapped(action));
    actions
-      .map(|action| action.place.offset)
+      .map(|action| action.place.disp)
       .agreed("place of the resolver's action")
 }

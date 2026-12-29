@@ -3,49 +3,46 @@ use std::{
    collections::BTreeMap,
 };
 
-use velacord::plugin::{
-   log::{
-      Level,
-      write,
-   },
+use velacord_sdk::{
+   app,
    tweaks::{
-      Held,
-      hide,
+      self,
+      Kept,
    },
 };
 
 thread_local! {
-   static GONE: RefCell<BTreeMap<&'static str, Held>> = const { RefCell::new(BTreeMap::new()) };
+   static GONE: RefCell<BTreeMap<&'static str, Kept>> = const { RefCell::new(BTreeMap::new()) };
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "nitro",
       title = "Hide the Nitro row",
-      description = "The Nitro row above your DMs",
-      default = true
+      about = "The Nitro row above your DMs",
+      usual = true
    )]
    nitro:  bool,
-   #[setting(
+   #[option(
       key = "shop",
       title = "Hide the Shop row",
-      description = "The Shop row above your DMs",
-      default = true
+      about = "The Shop row above your DMs",
+      usual = true
    )]
    shop:   bool,
-   #[setting(
+   #[option(
       key = "quests",
       title = "Hide the Quests row",
-      description = "The Quests row above your DMs",
-      default = true
+      about = "The Quests row above your DMs",
+      usual = true
    )]
    quests: bool,
-   #[setting(
+   #[option(
       key = "gift",
       title = "Hide the Gift button",
-      description = "The Gift button next to the message box",
-      default = true
+      about = "The Gift button next to the message box",
+      usual = true
    )]
    gift:   bool,
 }
@@ -70,15 +67,15 @@ fn apply(options: &Options) {
       if GONE.with_borrow(|gone| gone.contains_key(offer)) {
          continue;
       }
-      match hide(offer) {
+      match tweaks::hide(offer) {
          Ok(held) => {
             GONE.with_borrow_mut(|gone| gone.insert(offer, held));
          },
          Err(err) => {
-            write(
-               Level::Warn,
-               &format!("{offer} can't be hidden here and stays visible: {}", err.name()),
-            );
+            app::warn(&format!(
+               "{offer} can't be hidden here and stays visible: {}",
+               err.name()
+            ));
          },
       }
    }
@@ -87,15 +84,14 @@ fn apply(options: &Options) {
 struct NoAds;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [],
+   options: Options,
    description: "Clears Nitro, Shop and Quests from above your DMs and the Gift button from the message box",
    version: "0.1.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for NoAds {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let options = Options::load();
       apply(&options);
       let wanted = options.offers().iter().any(|(_, unwanted)| *unwanted);
@@ -105,7 +101,7 @@ impl Plugin for NoAds {
       Ok(())
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       apply(&options);
    }
 }

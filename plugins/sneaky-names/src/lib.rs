@@ -4,25 +4,21 @@ mod marks;
 
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::current_user,
-   json::Value,
-   lists::SideList,
-   log::{
-      Level,
-      write,
-   },
-   ui::Rendered,
-};
 use velacord_sdk::{
-   Decoration,
-   Event,
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   lists::Which,
+   marks::{
+      Drawing,
+      Place,
+   },
 };
 
 const AMBER: u32 = 0xFFF0_A020;
@@ -35,33 +31,33 @@ enum Hook {
    Members,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "hidden",
       title = "Hidden and reversed characters",
-      description = "Mark names with invisible characters or characters that flip the text direction",
-      default = true
+      about = "Mark names with invisible characters or characters that flip the text direction",
+      usual = true
    )]
    hidden: bool,
-   #[setting(
+   #[option(
       key = "mixed",
       title = "Mixed alphabets",
-      description = "Mark names that slip Cyrillic or Greek letters into a Latin word, like a Cyrillic a in Pаypal",
-      default = true
+      about = "Mark names that slip Cyrillic or Greek letters into a Latin word, like a Cyrillic a in Pаypal",
+      usual = true
    )]
    mixed:  bool,
-   #[setting(
+   #[option(
       key = "lists",
       title = "Also in member and DM lists",
-      description = "Show the mark in the member list and your DM list, not only in chat",
-      default = true
+      about = "Show the mark in the member list and your DM list, not only in chat",
+      usual = true
    )]
    lists:  bool,
 }
 
 thread_local! {
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
 
 fn verdict(name: &str, options: &Options) -> Option<(&'static str, u32)> {
@@ -78,7 +74,7 @@ fn verdict(name: &str, options: &Options) -> Option<(&'static str, u32)> {
 }
 
 fn judge(user: u64, names: &[Option<String>], options: &Options) -> Option<(u64, String, u32)> {
-   if Some(user) == current_user() {
+   if Some(user) == app::me() {
       return None;
    }
    names
@@ -88,8 +84,8 @@ fn judge(user: u64, names: &[Option<String>], options: &Options) -> Option<(u64,
       .map(|(text, color)| (user, text.to_owned(), color))
 }
 
-fn raw(json: &Value, key: &str) -> Option<String> {
-   json.get(key)?.text().filter(|text| !text.is_empty())
+fn raw(json: &Tree, key: &str) -> Option<String> {
+   json.field(key)?.as_text().filter(|text| !text.is_empty())
 }
 
 async fn scan_cache(options: &Options) {
@@ -102,7 +98,11 @@ async fn scan_cache(options: &Options) {
       .iter()
       .filter_map(|row| {
          let user = cache::cell_text(row.first())?.parse::<u64>().ok()?;
-         judge(user, &[cache::cell_text(row.get(1)), cache::cell_text(row.get(2))], options)
+         judge(
+            user,
+            &[cache::cell_text(row.get(1)), cache::cell_text(row.get(2))],
+            options,
+         )
       })
       .collect::<Vec<_>>();
    let nicks = cache::rows(
@@ -118,39 +118,42 @@ async fn scan_cache(options: &Options) {
    marks::set_many(found);
 }
 
-fn lists(on: bool) -> Vec<SideList> {
-   if on { vec![SideList::Members, SideList::DirectMessages] } else { Vec::new() }
+fn lists(on: bool) -> Vec<Which> {
+   if on {
+      vec![Which::Members, Which::Chats]
+   } else {
+      Vec::new()
+   }
 }
 
 struct SneakyNames;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    description: "Marks people whose name hides invisible characters, flips the text direction or mixes alphabets to look like someone else",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for SneakyNames {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let options = Options::load();
-      marks::start(Hook::Name.into(), Some(Decoration::AuthorName.name()), &lists(options.lists));
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      marks::start(
+         Hook::Name.into(),
+         Some(Place::AuthorName.name()),
+         &lists(options.lists),
+      );
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for (hook, event) in [
          (Hook::Messages, Event::MessageCreate.name()),
          (Hook::Members, "GUILD_MEMBER_ADD"),
          (Hook::Members, Event::GuildMemberUpdate.name()),
       ] {
-         match subscribe(hook.into(), event, all) {
+         match events::listen(hook, event, all) {
             Ok(held) => hooks.push(held),
-            Err(err) => write(Level::Info, &format!("sneaky-names: no {event} events: {}", err.name())),
+            Err(err) => app::note(&format!("sneaky-names: no {event} events: {}", err.name())),
          }
       }
       HOOKS.set(hooks);
@@ -158,35 +161,48 @@ impl Plugin for SneakyNames {
       Ok(())
    }
 
-   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+   fn draw(_tag: Hook, id: u64) -> Option<Drawing> {
       marks::render(id)
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       let (user, nick) = match tag {
-         Hook::Messages => (json.get("author"), json.get("member").and_then(|member| raw(&member, "nick"))),
-         _ => (json.get("user"), raw(&json, "nick")),
+         Hook::Messages => {
+            (
+               json.at("author"),
+               json.at("member").and_then(|member| raw(&member, "nick")),
+            )
+         },
+         _ => (json.at("user"), raw(&json, "nick")),
       };
       let Some(user) = user else {
          return;
       };
-      let Some(id) = user.get("id").and_then(|id| id.unsigned()) else {
+      let Some(id) = user.id("id") else {
          return;
       };
       if marks::has(id) {
          return;
       }
       let options = Options::load();
-      if let Some((user, text, color)) = judge(id, &[raw(&user, "global_name"), raw(&user, "username"), nick], &options) {
+      if let Some((user, text, color)) = judge(
+         id,
+         &[raw(&user, "global_name"), raw(&user, "username"), nick],
+         &options,
+      ) {
          marks::set(user, &text, color);
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       marks::stop_lists();
       marks::clear();
-      marks::start(Hook::Name.into(), Some(Decoration::AuthorName.name()), &lists(options.lists));
+      marks::start(
+         Hook::Name.into(),
+         Some(Place::AuthorName.name()),
+         &lists(options.lists),
+      );
       scan_cache(&options).await;
    }
 }

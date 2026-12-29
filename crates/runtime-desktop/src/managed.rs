@@ -69,10 +69,10 @@ pub fn loader() -> &'static Loader {
 }
 
 pub fn managed() -> Option<&'static Path> {
-   match loader() {
-      Loader::Managed(path) => Some(path),
-      Loader::Development(_) => None,
-   }
+   let Loader::Managed(ours) = loader() else {
+      return None;
+   };
+   Some(ours)
 }
 
 fn folder(variable: &str) -> Option<PathBuf> {

@@ -1,34 +1,34 @@
 use std::cell::RefCell;
 
+use velacord_sdk::{
+   app,
+   screen::{
+      self,
+      Dialog,
+      DialogSize,
+      Shown,
+   },
+   view::{
+      Align,
+      Button,
+      ButtonLook,
+      Gap,
+      Input,
+      InputLook,
+      Lettering,
+      Node,
+      Part,
+      Stack,
+      Touch,
+      Words,
+   },
+};
+
 use crate::{
    Hook,
    check_pin,
-   exports::velacord::plugin::ui_handler::Event,
    finish,
    set_pin,
-   velacord::plugin::{
-      log::{
-         Level,
-         write,
-      },
-      ui::{
-         Align,
-         Button,
-         ButtonStyle,
-         Component,
-         Dialog,
-         DialogSize,
-         Input,
-         InputStyle,
-         Mounted,
-         Node,
-         Space,
-         Stack,
-         Text,
-         TextStyle,
-         open_dialog,
-      },
-   },
 };
 
 const DOT: char = '•';
@@ -48,16 +48,16 @@ pub enum Done {
 }
 
 struct Open {
-   _mounted: Mounted,
-   mode:     Mode,
-   done:     Done,
-   pin:      String,
-   repeat:   String,
-   busy:     bool,
-   pin_node: Node,
+   _mounted:    Shown,
+   mode:        Mode,
+   done:        Done,
+   pin:         String,
+   repeat:      String,
+   busy:        bool,
+   pin_node:    Node,
    repeat_node: Option<Node>,
-   error:    Node,
-   submit:   Node,
+   error:       Node,
+   submit:      Node,
 }
 
 thread_local! {
@@ -65,55 +65,55 @@ thread_local! {
 }
 
 fn column(tag: Hook) -> Option<Node> {
-   Node::create(
+   Node::new(
       tag.into(),
-      &Component::Column(Stack {
-         gap:   Space::Md,
+      &Part::Column(Stack {
+         gap:   Gap::Medium,
          align: Align::Stretch,
-         wrap:  false,
+         wraps: false,
       }),
    )
    .ok()
 }
 
 fn row() -> Option<Node> {
-   Node::create(
+   Node::new(
       Hook::Inert.into(),
-      &Component::Row(Stack {
-         gap:   Space::Sm,
+      &Part::Row(Stack {
+         gap:   Gap::Small,
          align: Align::End,
-         wrap:  false,
+         wraps: false,
       }),
    )
    .ok()
 }
 
 fn input(tag: Hook, placeholder: &str) -> Option<Node> {
-   Node::create(
+   Node::new(
       tag.into(),
-      &Component::Input(Input {
-         initial:     String::new(),
-         placeholder: placeholder.to_owned(),
-         style:       InputStyle::Plain,
-         multiline:   false,
+      &Part::Input(Input {
+         text:       String::new(),
+         hint:       placeholder.to_owned(),
+         look:       InputLook::Normal,
+         many_lines: false,
       }),
    )
    .ok()
 }
 
-fn error_text(text: &str) -> Component {
-   Component::Text(Text {
-      value: text.to_owned(),
-      style: TextStyle::Body,
-      color: Some(0x00F2_3F43),
+fn error_text(text: &str) -> Part {
+   Part::Words(Words {
+      text:      text.to_owned(),
+      lettering: Lettering::Normal,
+      color:     Some(0x00F2_3F43),
    })
 }
 
-fn button(label: &str, style: ButtonStyle, disabled: bool) -> Component {
-   Component::Button(Button {
+fn button(label: &str, style: ButtonLook, disabled: bool) -> Part {
+   Part::Button(Button {
       label: label.to_owned(),
       icon: None,
-      style,
+      look: style,
       active: false,
       disabled,
    })
@@ -133,39 +133,47 @@ pub fn ask(mode: Mode, done: Done) {
    let opened = (|| {
       let root = column(Hook::PinRoot)?;
       if mode == Mode::Set {
-         let note = Node::create(
+         let note = Node::new(
             Hook::Inert.into(),
-            &Component::Text(Text {
-               value: "You unlock Hidden Chats with this PIN. Only a hash of it is stored, never the PIN itself."
+            &Part::Words(Words {
+               text: "You unlock Hidden Chats with this PIN. Only a hash of it is stored, never the PIN itself."
                   .to_owned(),
-               style: TextStyle::Muted,
+               lettering: Lettering::Quiet,
                color: None,
             }),
          )
          .ok()?;
-         root.insert(&note, None);
+         root.put(&note, None);
       }
       let pin_node = input(Hook::PinInput, "PIN")?;
-      root.insert(&pin_node, None);
+      root.put(&pin_node, None);
       let repeat_node = if mode == Mode::Set {
          let repeat = input(Hook::PinRepeat, "Repeat PIN")?;
-         root.insert(&repeat, None);
+         root.put(&repeat, None);
          Some(repeat)
       } else {
          None
       };
-      let error = Node::create(Hook::Inert.into(), &error_text("")).ok()?;
-      root.insert(&error, None);
+      let error = Node::new(Hook::Inert.into(), &error_text("")).ok()?;
+      root.put(&error, None);
       let footer = row()?;
-      let cancel = Node::create(Hook::PinCancel.into(), &button("Cancel", ButtonStyle::Secondary, false)).ok()?;
-      footer.insert(&cancel, None);
-      let submit = Node::create(Hook::PinSubmit.into(), &button(submit_label(mode), ButtonStyle::Primary, false)).ok()?;
-      footer.insert(&submit, None);
+      let cancel = Node::new(
+         Hook::PinCancel.into(),
+         &button("Cancel", ButtonLook::Second, false),
+      )
+      .ok()?;
+      footer.put(&cancel, None);
+      let submit = Node::new(
+         Hook::PinSubmit.into(),
+         &button(submit_label(mode), ButtonLook::Main, false),
+      )
+      .ok()?;
+      footer.put(&submit, None);
       let title = match mode {
          Mode::Set => "🔒 Set your Hidden Chats PIN",
          Mode::Unlock => "🔒 Unlock Hidden Chats",
       };
-      let mounted = open_dialog(
+      let mounted = screen::open_dialog(
          &Dialog {
             title:    title.to_owned(),
             subtitle: None,
@@ -174,7 +182,7 @@ pub fn ask(mode: Mode, done: Done) {
          &root,
          Some(&footer),
       )
-      .inspect_err(|err| write(Level::Warn, &format!("PIN dialog: {}", err.name())))
+      .inspect_err(|err| app::warn(&format!("PIN dialog: {}", err.name())))
       .ok()?;
       Some(Open {
          _mounted: mounted,
@@ -198,7 +206,10 @@ fn close() {
 
 fn masked(real: &mut String, shown: &str) -> Option<String> {
    let kept = shown.chars().filter(|&letter| letter == DOT).count();
-   let added = shown.chars().filter(|&letter| letter != DOT).collect::<String>();
+   let added = shown
+      .chars()
+      .filter(|&letter| letter != DOT)
+      .collect::<String>();
    let mut next = real.chars().take(kept).collect::<String>();
    next.push_str(&added);
    *real = next;
@@ -220,7 +231,7 @@ fn typed(repeat: bool, shown: &str) {
          (&mut open.pin, &open.pin_node)
       };
       if let Some(dots) = masked(real, shown) {
-         node.set_input(&dots);
+         node.fill_in(&dots);
       }
    });
 }
@@ -228,7 +239,7 @@ fn typed(repeat: bool, shown: &str) {
 fn show_error(text: &str) {
    OPEN.with_borrow(|open| {
       if let Some(open) = open.as_ref() {
-         let _ = open.error.update(&error_text(text));
+         let _ = open.error.change(&error_text(text));
       }
    });
 }
@@ -237,7 +248,9 @@ fn set_busy(busy: bool) {
    OPEN.with_borrow_mut(|open| {
       if let Some(open) = open.as_mut() {
          open.busy = busy;
-         let _ = open.submit.update(&button(submit_label(open.mode), ButtonStyle::Primary, busy));
+         let _ = open
+            .submit
+            .change(&button(submit_label(open.mode), ButtonLook::Main, busy));
       }
    });
 }
@@ -272,7 +285,7 @@ async fn submit() {
       OPEN.with_borrow_mut(|open| {
          if let Some(open) = open.as_mut() {
             open.pin.clear();
-            open.pin_node.set_input("");
+            open.pin_node.fill_in("");
          }
       });
       show_error("Wrong PIN.");
@@ -282,16 +295,16 @@ async fn submit() {
    finish(done).await;
 }
 
-pub async fn event(tag: Hook, event: Event) {
+pub async fn event(tag: Hook, event: Touch) {
    match (tag, event) {
-      (Hook::PinInput, Event::Input(shown)) => typed(false, &shown),
-      (Hook::PinRepeat, Event::Input(shown)) => typed(true, &shown),
-      (Hook::PinInput | Hook::PinRepeat, Event::Submit(shown)) => {
+      (Hook::PinInput, Touch::Typed(shown)) => typed(false, &shown),
+      (Hook::PinRepeat, Touch::Typed(shown)) => typed(true, &shown),
+      (Hook::PinInput | Hook::PinRepeat, Touch::Entered(shown)) => {
          typed(tag == Hook::PinRepeat, &shown);
          submit().await;
       },
-      (Hook::PinSubmit, Event::Press) => submit().await,
-      (Hook::PinCancel, Event::Press) | (Hook::PinRoot, Event::Dismissed) => close(),
+      (Hook::PinSubmit, Touch::Pressed) => submit().await,
+      (Hook::PinCancel, Touch::Pressed) | (Hook::PinRoot, Touch::Closed) => close(),
       _ => {},
    }
 }

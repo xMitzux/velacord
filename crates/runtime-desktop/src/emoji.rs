@@ -7,7 +7,7 @@ use crate::{
    detour::Original,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    switches::Flag,
 };
@@ -19,15 +19,15 @@ const NEEDS_NITRO: u8 = 2;
 const NO_REASON: u8 = u8::MAX;
 
 struct Context {
-   argument:  usize,
-   intention: usize,
+   argument: usize,
+   wants:    usize,
 }
 
-static REASON: Original<ReasonFn> = Original::new();
+static CAUSE: Original<ReasonFn> = Original::new();
 static CONTEXT: OnceLock<Context> = OnceLock::new();
 static UNLOCKED: Flag = Flag::off();
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = match located::get("locate::emoji_check", || locate::emoji_check(ix)) {
       Ok(found) => found,
       Err(err) => return log::warn!("emoji check: {err}, Nitro-locked emojis stay locked"),
@@ -41,11 +41,11 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    }
    CONTEXT.get_or_init(|| {
       Context {
-         argument:  found.context,
-         intention: found.intention,
+         argument: found.context,
+         wants:    found.wants,
       }
    });
-   if unsafe { REASON.at_entry(image, found.func, reason, "emoji check") } {
+   if unsafe { CAUSE.at_entry(image, found.func, reason, "emoji check") } {
       log::info!("emoji check: hooked @ {:#x}", found.func);
    }
 }
@@ -64,14 +64,14 @@ unsafe extern "C" fn reason(
    g: usize,
    h: usize,
 ) -> u8 {
-   let ask = REASON.function();
+   let ask = CAUSE.function();
    let reason = unsafe { ask(a, b, c, d, e, f, g, h) };
    if reason == NEEDS_NITRO
       && UNLOCKED.is_on()
       && let Some(context) = CONTEXT.get()
    {
       let at = [a, b, c, d, e, f, g, h][context.argument] as *const u8;
-      if unsafe { *at.byte_add(context.intention) } == IN_A_MESSAGE {
+      if unsafe { *at.byte_add(context.wants) } == IN_A_MESSAGE {
          return NO_REASON;
       }
    }

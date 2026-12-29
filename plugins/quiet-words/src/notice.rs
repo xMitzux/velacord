@@ -1,15 +1,13 @@
-
-use crate::{
-   cache,
-   velacord::plugin::{
-      entities::MessageFlags,
-      gateway::Payload,
-      json::{
-         Kind as JsonKind,
-         Value,
-      },
+use velacord_sdk::{
+   Tree,
+   data::{
+      self,
+      mark,
    },
+   events::Heard,
 };
+
+use crate::cache;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ping {
@@ -22,47 +20,55 @@ pub enum Ping {
    Plain,
 }
 
-pub fn guild_of(json: &Value) -> Option<u64> {
-   json.get("guild_id")
-      .filter(|guild| guild.kind() != JsonKind::Null)
-      .and_then(|guild| guild.unsigned())
+pub fn guild_of(json: &Tree) -> Option<u64> {
+   json
+      .at("guild_id")
+      .filter(|guild| guild.sort() != data::Kind::Nothing)
+      .and_then(|guild| guild.as_id())
 }
 
-fn ids(json: &Value, key: &str) -> Vec<u64> {
-   json.get(key)
+fn ids(json: &Tree, key: &str) -> Vec<u64> {
+   json
+      .field(key)
       .map(|list| {
-         list.items()
+         list
+            .items()
             .iter()
-            .filter_map(|item| item.unsigned().or_else(|| cache::id(item, "id")))
+            .filter_map(|item| item.as_id().or_else(|| cache::id(item, "id")))
             .collect()
       })
       .unwrap_or_default()
 }
 
-pub fn mentions_me(json: &Value, me: u64) -> bool {
+pub fn mentions_me(json: &Tree, me: u64) -> bool {
    ids(json, "mentions").contains(&me)
 }
 
-pub fn replies_to_me(json: &Value, me: u64) -> bool {
-   json.get("referenced_message")
-      .and_then(|message| message.get("author"))
+pub fn replies_to_me(json: &Tree, me: u64) -> bool {
+   json
+      .at("referenced_message")
+      .and_then(|message| message.at("author"))
       .and_then(|author| cache::id(&author, "id"))
       == Some(me)
 }
 
-pub fn role_mentions(json: &Value) -> Vec<u64> {
+pub fn role_mentions(json: &Tree) -> Vec<u64> {
    ids(json, "mention_roles")
 }
 
-pub fn classify(json: &Value, me: u64) -> Ping {
+pub fn classify(json: &Tree, me: u64) -> Ping {
    if guild_of(json).is_none() {
-      return match json.get("channel_type").and_then(|kind| kind.integer()) {
+      return match json.whole("channel_type") {
          Some(cache::GROUP_DM) => Ping::Group,
          _ => Ping::Direct,
       };
    }
    if mentions_me(json, me) {
-      return if replies_to_me(json, me) { Ping::Reply } else { Ping::Mention };
+      return if replies_to_me(json, me) {
+         Ping::Reply
+      } else {
+         Ping::Mention
+      };
    }
    if cache::truthy(json, "mention_everyone") {
       return Ping::Everyone;
@@ -73,16 +79,15 @@ pub fn classify(json: &Value, me: u64) -> Ping {
    Ping::Plain
 }
 
-pub fn silence(payload: &Payload) -> bool {
+pub fn silence(payload: &Heard) -> bool {
    let Some(message) = payload.message() else {
       return false;
    };
-   message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS).is_ok()
+   message.set_marks(message.marks() | mark::SILENT).is_ok()
 }
 
-pub fn already_silent(payload: &Payload) -> bool {
+pub fn already_silent(payload: &Heard) -> bool {
    payload
       .message()
-      .is_some_and(|message| message.flags().contains(MessageFlags::SUPPRESS_NOTIFICATIONS))
+      .is_some_and(|message| message.marked(mark::SILENT))
 }
-

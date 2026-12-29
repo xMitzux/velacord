@@ -31,31 +31,31 @@ const SHADER_WORDS: &str =
 pub type Picked = BTreeMap<String, Value>;
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
-pub struct Param {
+pub struct Knob {
    pub name:  String,
    #[serde(default)]
    pub label: String,
    #[serde(flatten)]
-   pub kind:  ParamKind,
+   pub kind:  KnobKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
-pub enum ParamKind {
-   Number {
-      default: f64,
-      min:     Option<f64>,
-      max:     Option<f64>,
-   },
-   Color {
-      #[serde(deserialize_with = "hex_color")]
-      default: [u8; 3],
-   },
+pub enum KnobKind {
    Switch {
       default: bool,
    },
    Select {
       options: Vec<String>,
+   },
+   Color {
+      #[serde(deserialize_with = "hex_color")]
+      default: [u8; 3],
+   },
+   Number {
+      max:     Option<f64>,
+      default: f64,
+      min:     Option<f64>,
    },
 }
 
@@ -92,7 +92,7 @@ fn fits_a_shader(name: &str) -> bool {
       && SHADER_WORDS.split(' ').all(|word| word != name)
 }
 
-impl Param {
+impl Knob {
    pub(crate) fn variable(&self) -> String {
       format!("--param-{}", self.name)
    }
@@ -100,19 +100,19 @@ impl Param {
    #[must_use]
    pub fn accept(&self, value: &Value) -> Option<Value> {
       match &self.kind {
-         ParamKind::Number { min, max, .. } => {
+         KnobKind::Number { min, max, .. } => {
             value
                .as_f64()
                .map(|number| between(number, *min, *max).into())
          },
-         ParamKind::Color { .. } => {
+         KnobKind::Color { .. } => {
             value
                .as_str()
                .and_then(parse_hex)
                .map(|color| to_hex(color).into())
          },
-         ParamKind::Switch { .. } => value.as_bool().map(Value::Bool),
-         ParamKind::Select { options } => {
+         KnobKind::Switch { .. } => value.as_bool().map(Value::Bool),
+         KnobKind::Select { options } => {
             options
                .iter()
                .find(|option| value == option.as_str())
@@ -126,10 +126,10 @@ impl Param {
       let own = picked.get(&self.name).and_then(|value| self.accept(value));
       own.unwrap_or_else(|| {
          match &self.kind {
-            ParamKind::Number { default, .. } => (*default).into(),
-            ParamKind::Color { default } => to_hex(*default).into(),
-            ParamKind::Switch { default } => (*default).into(),
-            ParamKind::Select { options } => {
+            KnobKind::Number { default, .. } => (*default).into(),
+            KnobKind::Color { default } => to_hex(*default).into(),
+            KnobKind::Switch { default } => (*default).into(),
+            KnobKind::Select { options } => {
                options
                   .first()
                   .map_or(Value::Null, |option| option.as_str().into())
@@ -161,26 +161,26 @@ impl Param {
                },
                Some(_) => return None,
             };
-            ParamKind::Number {
+            KnobKind::Number {
                default: value.parse().ok()?,
                min,
                max,
             }
          },
          "color" => {
-            ParamKind::Color {
+            KnobKind::Color {
                default: parse_hex(value)?,
             }
          },
          "switch" => {
             match value.to_ascii_lowercase().as_str() {
-               "on" | "true" => ParamKind::Switch { default: true },
-               "off" | "false" => ParamKind::Switch { default: false },
+               "on" | "true" => KnobKind::Switch { default: true },
+               "off" | "false" => KnobKind::Switch { default: false },
                _ => return None,
             }
          },
          "select" => {
-            ParamKind::Select {
+            KnobKind::Select {
                options: value.split('|').map(str::to_owned).collect(),
             }
          },
@@ -195,7 +195,7 @@ impl Param {
 
    fn checked(mut self) -> Option<Self> {
       match &mut self.kind {
-         ParamKind::Number { default, min, max } => {
+         KnobKind::Number { default, min, max } => {
             if ![Some(*default), *min, *max]
                .into_iter()
                .flatten()
@@ -208,13 +208,13 @@ impl Param {
             }
             *default = between(*default, *min, *max);
          },
-         ParamKind::Select { options } => {
+         KnobKind::Select { options } => {
             options.retain(|option| !option.is_empty());
             if !(1..=MOST).contains(&options.len()) {
                return None;
             }
          },
-         ParamKind::Color { .. } | ParamKind::Switch { .. } => {},
+         KnobKind::Color { .. } | KnobKind::Switch { .. } => {},
       }
       if self.label.trim().is_empty() {
          self.label.clone_from(&self.name);
@@ -223,8 +223,8 @@ impl Param {
    }
 }
 
-pub fn add(params: &mut Vec<Param>, new: impl IntoIterator<Item = Param>) {
-   for param in new.into_iter().filter_map(Param::checked) {
+pub fn add(params: &mut Vec<Knob>, new: impl IntoIterator<Item = Knob>) {
+   for param in new.into_iter().filter_map(Knob::checked) {
       if params.len() < MOST && params.iter().all(|known| known.name != param.name) {
          params.push(param);
       }
@@ -237,15 +237,15 @@ mod tests {
 
    use super::*;
 
-   fn read(tag: &str) -> Option<Param> {
+   fn read(tag: &str) -> Option<Knob> {
       let mut params = Vec::new();
-      add(&mut params, Param::read(tag));
+      add(&mut params, Knob::read(tag));
       params.pop()
    }
 
-   fn number(default: f64, range: Option<(f64, f64)>) -> ParamKind {
+   fn number(default: f64, range: Option<(f64, f64)>) -> KnobKind {
       let (min, max) = range.unzip();
-      ParamKind::Number { default, min, max }
+      KnobKind::Number { default, min, max }
    }
 
    #[test]
@@ -273,24 +273,24 @@ mod tests {
          ),
          (
             "glow color #f80 Glow",
-            ParamKind::Color {
+            KnobKind::Color {
                default: [0xFF, 0x88, 0x00],
             },
             "Glow",
          ),
          (
             "trails switch on",
-            ParamKind::Switch { default: true },
+            KnobKind::Switch { default: true },
             "trails",
          ),
          (
             "trails switch FALSE",
-            ParamKind::Switch { default: false },
+            KnobKind::Switch { default: false },
             "trails",
          ),
          (
             "mood select calm||wild",
-            ParamKind::Select {
+            KnobKind::Select {
                options: vec!["calm".into(), "wild".into()],
             },
             "mood",
@@ -341,7 +341,7 @@ mod tests {
       let mut params = Vec::new();
       let tags = ["a number 1", "a switch on"].map(str::to_owned).into_iter();
       let tags = tags.chain((0..2 * MOST).map(|n| format!("p{n} switch on")));
-      add(&mut params, tags.filter_map(|tag| Param::read(&tag)));
+      add(&mut params, tags.filter_map(|tag| Knob::read(&tag)));
       assert_eq!(params.len(), MOST);
       assert_eq!(params[0].kind, number(1.0, None));
       assert_eq!(params[MOST - 1].name, format!("p{}", MOST - 2));
@@ -388,19 +388,19 @@ mod tests {
 
    #[test]
    fn a_manifest_writes_settings_as_json() {
-      let params: Vec<Param> = serde_json::from_value(json!([
+      let params: Vec<Knob> = serde_json::from_value(json!([
          { "name": "glow", "label": "Glow", "kind": "color", "default": "#ff7a3c" },
          { "name": "speed", "kind": "number", "default": 2, "max": 3.5 },
       ]))
       .unwrap();
       assert_eq!(params[0], read("glow color #ff7a3c Glow").unwrap());
-      assert_eq!(params[1].kind, ParamKind::Number {
+      assert_eq!(params[1].kind, KnobKind::Number {
          default: 2.0,
          min:     None,
          max:     Some(3.5),
       });
       assert!(
-         serde_json::from_value::<Param>(
+         serde_json::from_value::<Knob>(
             json!({ "name": "glow", "kind": "color", "default": "red" })
          )
          .is_err()

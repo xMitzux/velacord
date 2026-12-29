@@ -30,19 +30,27 @@ fn swallows_the_rest(text: &str) -> bool {
 }
 
 fn right_to_left(text: &str) -> bool {
-   text
-      .chars()
-      .any(|letter| matches!(u32::from(letter), 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFC))
+   text.chars().any(
+      |letter| matches!(u32::from(letter), 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFC),
+   )
 }
 
 fn before_the_note(text: &str) -> &'static str {
-   if right_to_left(text) { "\n" } else { " \u{b7} " }
+   if right_to_left(text) {
+      "\n"
+   } else {
+      " \u{b7} "
+   }
 }
 
 fn with_markdown(change: &Change) -> String {
    let time = time_mark(change.at);
    if change.removed {
-      return format!("Removed {}{}{time}", escaped(&change.text), before_the_note(&change.text));
+      return format!(
+         "Removed {}{}{time}",
+         escaped(&change.text),
+         before_the_note(&change.text)
+      );
    }
    if change.text.trim().is_empty() {
       return format!("{EMPTY} \u{b7} edited {time}");
@@ -50,24 +58,50 @@ fn with_markdown(change: &Change) -> String {
    if swallows_the_rest(&change.text) {
       return format!("{}\nedited {time}", change.text);
    }
-   format!("{}{}edited {time}", change.text, before_the_note(&change.text))
+   format!(
+      "{}{}edited {time}",
+      change.text,
+      before_the_note(&change.text)
+   )
 }
 
-fn without_markdown(change: &Change, names: &impl Known, clock: Clock, time: fn(u64) -> String) -> String {
+fn without_markdown(
+   change: &Change,
+   names: &impl Known,
+   clock: Clock,
+   time: fn(u64) -> String,
+) -> String {
    let time = time(change.at);
    if change.removed {
-      return format!("Removed {}{}{time}", change.text, before_the_note(&change.text));
+      return format!(
+         "Removed {}{}{time}",
+         change.text,
+         before_the_note(&change.text)
+      );
    }
    let text = markup::plain(&change.text, names, clock);
-   let text = if text.trim().is_empty() { EMPTY } else { text.as_str() };
+   let text = if text.trim().is_empty() {
+      EMPTY
+   } else {
+      text.as_str()
+   };
    format!("{text}{}edited {time}", before_the_note(text))
 }
 
 pub fn earlier_marked(changes: &[Change]) -> String {
-   changes.iter().map(with_markdown).collect::<Vec<_>>().join("\n")
+   changes
+      .iter()
+      .map(with_markdown)
+      .collect::<Vec<_>>()
+      .join("\n")
 }
 
-pub fn earlier_plain(changes: &[Change], names: &impl Known, clock: Clock, time: fn(u64) -> String) -> String {
+pub fn earlier_plain(
+   changes: &[Change],
+   names: &impl Known,
+   clock: Clock,
+   time: fn(u64) -> String,
+) -> String {
    changes
       .iter()
       .map(|change| without_markdown(change, names, clock, time))
@@ -112,8 +146,7 @@ mod tests {
       ]);
       assert_eq!(
          lines,
-         "**see** you \u{b7} edited <t:1765000000:t>\nhi\n# Big\nedited <t:1765000000:t>\n-# small\nedited \
-          <t:1765000000:t>\n```\nx\n```\nedited <t:1765000000:t>\n(empty) \u{b7} edited <t:1765000000:t>"
+         "**see** you \u{b7} edited <t:1765000000:t>\nhi\n# Big\nedited <t:1765000000:t>\n-# small\nedited <t:1765000000:t>\n```\nx\n```\nedited <t:1765000000:t>\n(empty) \u{b7} edited <t:1765000000:t>"
       );
    }
 
@@ -133,8 +166,7 @@ mod tests {
       ];
       assert_eq!(
          earlier_marked(&changes),
-         "\u{645}\u{631}\u{62d}\u{628}\u{627}\nedited <t:1765000000:t>\nRemoved \
-          \u{5e9}\u{5dc}\u{5d5}\u{5dd}\n<t:1765000000:t>"
+         "\u{645}\u{631}\u{62d}\u{628}\u{627}\nedited <t:1765000000:t>\nRemoved \u{5e9}\u{5dc}\u{5d5}\u{5dd}\n<t:1765000000:t>"
       );
       let clock = Clock {
          now:    0,
@@ -142,8 +174,7 @@ mod tests {
       };
       assert_eq!(
          earlier_plain(&changes, &Nobody, clock, |_| "05:46".to_owned()),
-         "\u{645}\u{631}\u{62d}\u{628}\u{627}\nedited 05:46\nRemoved \
-          \u{5e9}\u{5dc}\u{5d5}\u{5dd}\n05:46"
+         "\u{645}\u{631}\u{62d}\u{628}\u{627}\nedited 05:46\nRemoved \u{5e9}\u{5dc}\u{5d5}\u{5dd}\n05:46"
       );
    }
 
@@ -154,7 +185,11 @@ mod tests {
          offset: |_| None,
       };
       let lines = earlier_plain(
-         &[change("**see** <@1>", false), change("", false), change("a_b_c.png", true)],
+         &[
+            change("**see** <@1>", false),
+            change("", false),
+            change("a_b_c.png", true),
+         ],
          &Nobody,
          clock,
          |_| "05:46".to_owned(),

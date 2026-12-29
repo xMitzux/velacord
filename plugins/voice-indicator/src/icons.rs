@@ -2,15 +2,13 @@ use base64::{
    Engine,
    prelude::BASE64_STANDARD,
 };
-
-use crate::{
-   velacord::plugin::ui::{
-      Glyph,
-      GlyphArt,
-      Piece,
-   },
-   voices::Sound,
+use velacord_sdk::marks::{
+   Art,
+   Piece,
+   Symbol,
 };
+
+use crate::voices::Sound;
 
 const GREEN: u32 = 0xFF23_A55A;
 const RED: u32 = 0xFFF2_3F43;
@@ -58,18 +56,21 @@ impl Drawing {
          text,
          color,
          svg,
-         png: format!("data:image/png;base64,{}#velacord-tip={tip}", BASE64_STANDARD.encode(png)),
+         png: format!(
+            "data:image/png;base64,{}#velacord-tip={tip}",
+            BASE64_STANDARD.encode(png)
+         ),
       }
    }
 
    fn piece(&self) -> Piece {
       Piece {
-         text:  self.text.to_owned(),
-         color: Some(self.color),
-         icons: vec![Glyph {
-            art:   GlyphArt::Svg(self.svg.to_owned()),
+         text:    self.text.to_owned(),
+         color:   Some(self.color),
+         symbols: vec![Symbol {
+            art:   Art::Still(self.svg.to_owned()),
             color: Some(self.color),
-            uri:   Some(self.png.clone()),
+            link:  Some(self.png.clone()),
          }],
       }
    }
@@ -86,7 +87,13 @@ impl Drawings {
       Self {
          open:     Drawing::new(SPEAKER, GREEN, SPEAKER_SVG, SPEAKER_PNG, "In voice"),
          muted:    Drawing::new(STRUCK, RED, MUTED_SVG, MUTED_PNG, "In voice, muted"),
-         deafened: Drawing::new(STRUCK, RED, DEAFENED_SVG, DEAFENED_PNG, "In voice, deafened"),
+         deafened: Drawing::new(
+            STRUCK,
+            RED,
+            DEAFENED_SVG,
+            DEAFENED_PNG,
+            "In voice, deafened",
+         ),
       }
    }
 

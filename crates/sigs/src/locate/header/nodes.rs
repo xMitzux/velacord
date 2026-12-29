@@ -10,8 +10,8 @@ use super::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       RegSet,
@@ -36,7 +36,7 @@ pub struct NodeTooltip {
    pub tooltip: usize,
 }
 
-fn makes_text(ix: &Index<'_>, header: &MessageHeader) -> Found<usize> {
+fn makes_text(ix: &CodeMap<'_>, header: &MessageHeader) -> Found<usize> {
    const HEAD: usize = 16;
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("images and tooltips of nodes are x86 only so far".to_owned());
@@ -48,7 +48,7 @@ fn makes_text(ix: &Index<'_>, header: &MessageHeader) -> Found<usize> {
       .ok_or_else(|| "node svg_new makes no text for its path".to_owned())
 }
 
-pub fn node_image(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeLeaf> {
+pub fn node_image(ix: &CodeMap<'_>, header: &MessageHeader) -> Found<NodeLeaf> {
    const REACH: usize = 31;
    const FEWEST: usize = 2;
    let text = makes_text(ix, header)?;
@@ -78,7 +78,7 @@ pub fn node_image(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeLeaf> {
    })
 }
 
-fn image_size(ix: &Index<'_>, func: &Func<'_>, text: usize) -> Option<usize> {
+fn image_size(ix: &CodeMap<'_>, func: &Func<'_>, text: usize) -> Option<usize> {
    const LONGEST: usize = 0xC0;
    const LARGEST: usize = 0x100;
    const URL: isize = 0x18;
@@ -100,7 +100,7 @@ fn image_size(ix: &Index<'_>, func: &Func<'_>, text: usize) -> Option<usize> {
    })?;
    let url = before.iter().find_map(|step| {
       match step.op {
-         Op::Offset { reg, base, offset } if [reg, base] == [this; 2] => Some(offset),
+         Op::Offset { reg, base, disp } if [reg, base] == [this; 2] => Some(disp),
          _ => None,
       }
    })?;
@@ -115,18 +115,18 @@ fn image_size(ix: &Index<'_>, func: &Func<'_>, text: usize) -> Option<usize> {
       let stores = insn.mnemonic() == Mnemonic::Movss && insn.op1_kind() == OpKind::Register;
       ix.changed(step).filter(|into| stores && into.base == kept)
    });
-   let floats = floats.map(|into| into.offset).collect::<Vec<_>>();
+   let floats = floats.map(|into| into.disp).collect::<Vec<_>>();
    let width = *floats.iter().min()?;
    if floats.len() != 2 || !floats.contains(&(width + 4)) || width <= url {
       return None;
    }
-   let ends = stores.iter().map(|(_, into)| into.next().offset);
+   let ends = stores.iter().map(|(_, into)| into.next().disp);
    let end = ends.chain([url + URL, width + WORD]).max()?;
    let size = usize::try_from(end).ok()?.next_multiple_of(8);
    (unset && size <= LARGEST && (URL..LARGEST.cast_signed()).contains(&url)).then_some(size)
 }
 
-fn boxes_leaf(ix: &Index<'_>, push: usize, size: usize) -> bool {
+fn boxes_leaf(ix: &CodeMap<'_>, push: usize, size: usize) -> bool {
    const DEPTH: usize = 3;
    const LONGEST: usize = 0x400;
    const COUNTS: usize = 0x10;
@@ -149,7 +149,7 @@ fn boxes_leaf(ix: &Index<'_>, push: usize, size: usize) -> bool {
    false
 }
 
-pub fn node_tooltip(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeTooltip> {
+pub fn node_tooltip(ix: &CodeMap<'_>, header: &MessageHeader) -> Found<NodeTooltip> {
    let text = makes_text(ix, header)?;
    let keys = ix.text(b"SUPPRESS_NOTIFICATIONS_TOOLTIP").into_iter();
    let users = keys.flat_map(|key| ix.flat_loaders(key..key + 1).starts());
@@ -165,7 +165,7 @@ pub fn node_tooltip(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeTooltip
    })
 }
 
-fn sets_id(ix: &Index<'_>, func: &Func<'_>, text: usize) -> bool {
+fn sets_id(ix: &CodeMap<'_>, func: &Func<'_>, text: usize) -> bool {
    const HEAD: usize = 24;
    let (Some(id), Some(len)) = (ix.isa.arg(1), ix.isa.arg(2)) else {
       return false;
@@ -177,17 +177,18 @@ fn sets_id(ix: &Index<'_>, func: &Func<'_>, text: usize) -> bool {
    };
    steps.truncate(call);
    let holds = RegSet::along(ix.isa, &steps, id);
-   let loads = |reg: u8, offset: isize| {
+   let loads = |reg: u8, disp: isize| {
       steps.iter().zip(&holds).any(|(step, holds)| {
-         step.op.loads_word().is_some_and(|(into, from)| {
-            into == reg && from.offset == offset && holds.has(from.base)
-         })
+         step
+            .op
+            .loads_word()
+            .is_some_and(|(into, from)| into == reg && from.disp == disp && holds.has(from.base))
       })
    };
    loads(id, WORD) && loads(len, 2 * WORD)
 }
 
-fn sets_tooltip(ix: &Index<'_>, func: &Func<'_>) -> bool {
+fn sets_tooltip(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
    const LONGEST: usize = 0x40;
    const NONE: Val = Val::Imm(0);
    if func.size() > LONGEST {

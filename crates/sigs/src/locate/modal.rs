@@ -12,8 +12,8 @@ use phoenix_hook::arm64::Insn;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Native,
       Op,
@@ -60,25 +60,25 @@ pub struct Modal {
    pub push:     VecPush,
    pub window:   WindowCalls,
    pub name_div: usize,
-   pub dismiss:  Dismiss,
+   pub dismiss:  CloseWay,
    pub places:   ModalLayout,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ModalLayout {
-   pub subtitle: usize,
-   pub closed:   usize,
    pub scale:    usize,
+   pub closed:   usize,
+   pub subtitle: usize,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Scope {
-   pub arg:   usize,
    pub value: u8,
+   pub arg:   usize,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct Dismiss {
+pub struct CloseWay {
    pub listeners: Listeners,
    pub hovered:   usize,
    pub passes_on: usize,
@@ -87,13 +87,13 @@ pub struct Dismiss {
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct HitboxBehavior {
-   pub offset:        usize,
+   pub disp:          usize,
    pub should_insert: usize,
    pub insert_hitbox: usize,
 }
 
 pub fn hitbox_behavior(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    div: &DivLayout,
    mouse_down_listeners: usize,
 ) -> Found<HitboxBehavior> {
@@ -104,24 +104,24 @@ pub fn hitbox_behavior(
    const BEFORE_INSERT: usize = 6;
    let first = ix.isa.arg(0).ok_or("no argument registers")?;
    let behavior_check = |step: &Step| -> Option<usize> {
-      let offset = match step.op {
+      let disp = match step.op {
          Op::CmpMem {
             base,
-            offset,
+            disp,
             size: 1,
             value: 0,
          }
          | Op::Load {
             base,
-            offset,
+            disp,
             size: 1,
             ..
-         } if base == first => offset,
+         } if base == first => disp,
          _ => return None,
       };
-      usize::try_from(offset)
+      usize::try_from(disp)
          .ok()
-         .filter(|&offset| offset > mouse_down_listeners && offset < div.interactivity.bytes)
+         .filter(|&disp| disp > mouse_down_listeners && disp < div.interactivity.bytes)
    };
    let listener_len = mouse_down_listeners..mouse_down_listeners + 0x18;
    let checks_listeners = |steps: &[Step]| {
@@ -130,22 +130,22 @@ pub fn hitbox_behavior(
       for step in steps {
          if let Op::CmpMem {
             base,
-            offset,
+            disp,
             size: 8 | 4,
             value: 0,
          }
          | Op::Load {
             base,
-            offset,
+            disp,
             size: 8 | 4,
             ..
          } = step.op
             && base == first
-            && let Ok(offset) = usize::try_from(offset)
-            && offset < div.interactivity.bytes
+            && let Ok(disp) = usize::try_from(disp)
+            && disp < div.interactivity.bytes
          {
-            down |= listener_len.contains(&offset);
-            wide.insert(offset);
+            down |= listener_len.contains(&disp);
+            wide.insert(disp);
          }
       }
       down && wide.len() >= MIN_CHECKS
@@ -160,7 +160,7 @@ pub fn hitbox_behavior(
       .filter(|func| func.size() <= MAX_SIZE && checks_listeners(&func.steps()));
    let mut found = Vec::new();
    for func in candidates.iter() {
-      let Some(offset) = func.head(HEAD).iter().take(2).find_map(behavior_check) else {
+      let Some(disp) = func.head(HEAD).iter().take(2).find_map(behavior_check) else {
          continue;
       };
       let mut inserts = BTreeSet::new();
@@ -172,8 +172,8 @@ pub fn hitbox_behavior(
             }
             let window = &steps[at + 1..steps.len().min(at + 1 + AFTER_CHECK)];
             let Some(load) = window.iter().position(|step| {
-               matches!(step.op, Op::Load { reg, offset: read, size: 1, .. }
-                  if usize::try_from(read) == Ok(offset)
+               matches!(step.op, Op::Load { reg, disp: read, size: 1, .. }
+                  if usize::try_from(read) == Ok(disp)
                      && ix.isa.position(reg).is_some())
             }) else {
                continue;
@@ -192,7 +192,7 @@ pub fn hitbox_behavior(
       }
       if let [insert_hitbox] = inserts.into_iter().collect::<Vec<_>>()[..] {
          found.push(HitboxBehavior {
-            offset,
+            disp,
             should_insert: func.start,
             insert_hitbox,
          });
@@ -200,7 +200,7 @@ pub fn hitbox_behavior(
    }
    let offsets = found
       .iter()
-      .map(|found| found.offset)
+      .map(|found| found.disp)
       .collect::<BTreeSet<_>>();
    if offsets.len() != 1 {
       return Err(format!("hitbox behavior: {found:x?}"));
@@ -211,7 +211,7 @@ pub fn hitbox_behavior(
       .ok_or_else(|| "hitbox behavior not found".to_owned())
 }
 
-pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Modal> {
+pub fn modal(ix: &CodeMap<'_>, div_into_any: usize, div: &DivLayout) -> Found<Modal> {
    let modal_new = modal_new(ix)?;
    let (modal_into_any, size) = fields::boxed(ix, &hosted_type(ix, "modal::Modal"), "Modal")?;
    let (button_into_any, _) = fields::boxed(ix, &ix.text(BUTTON_TYPE), "Button")?;
@@ -261,7 +261,7 @@ pub struct Deferred {
    pub priority: usize,
 }
 
-pub fn deferred(ix: &Index<'_>) -> Found<Deferred> {
+pub fn deferred(ix: &CodeMap<'_>) -> Found<Deferred> {
    const TOP_BAND: u64 = 0x5000_0000;
    const REACH: usize = 60;
    let child = ix.isa.slot_arg(0).ok_or("no argument registers")?;
@@ -282,10 +282,10 @@ pub fn deferred(ix: &Index<'_>) -> Found<Deferred> {
                Op::Store {
                   value: Value::Reg(value),
                   base,
-                  offset,
+                  disp,
                   size: 8,
-               } if value == band => priority = Some((base, offset)),
-               Op::Offset { reg, base, offset } if reg == child => element = Some((base, offset)),
+               } if value == band => priority = Some((base, disp)),
+               Op::Offset { reg, base, disp } if reg == child => element = Some((base, disp)),
                Op::Move { dst, src } if dst == child => element = Some((src, 0)),
                Op::Call(target) => {
                   if let (Some((base, at)), Some((from, start))) = (priority, element)
@@ -310,10 +310,10 @@ pub fn deferred(ix: &Index<'_>) -> Found<Deferred> {
    Ok(Deferred { into_any, priority })
 }
 
-pub fn dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Dismiss> {
+pub fn dismiss(ix: &CodeMap<'_>, div: &DivLayout) -> Found<CloseWay> {
    let of_backdrop = |outlined: bool| {
       let draw = overlay_draw(ix)?;
-      backdrop_dismiss(ix, &draw, div, outlined)
+      outside_click(ix, &draw, div, outlined)
    };
    let of_div = |err: String| interactivity_dismiss(ix, div)?.ok_or(err);
    of_backdrop(false)
@@ -321,7 +321,7 @@ pub fn dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Dismiss> {
       .or_else(|err| of_backdrop(true).map_err(|_| err))
 }
 
-fn interactivity_dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Option<Dismiss>> {
+fn interactivity_dismiss(ix: &CodeMap<'_>, div: &DivLayout) -> Found<Option<CloseWay>> {
    const CLEARED_ARENA: &[u8] = b"attempted to dereference an ArenaRef after its Arena was cleared";
    const SHORT: usize = 24;
    const REACH: usize = 5;
@@ -330,7 +330,7 @@ fn interactivity_dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Option<Dismis
       let read = steps[0].op.load();
       let is_field = read.is_some_and(|(reg, field)| {
          reg == ix.isa.ret()
-            && field == Place::word(element, field.offset)
+            && field == Place::word(element, field.disp)
             && field.field() == Some(div.interactivity.at)
       });
       let unframes = |step: &&Step| {
@@ -371,7 +371,7 @@ fn interactivity_dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Option<Dismis
    let Some(&(top, best)) = firsts.first() else {
       return Ok(None);
    };
-   let helpers = |found: &Dismiss| (found.hovered, found.passes_on);
+   let helpers = |found: &CloseWay| (found.hovered, found.passes_on);
    let agree = firsts
       .iter()
       .all(|(_, found)| helpers(found) == helpers(&best));
@@ -393,7 +393,7 @@ pub struct Overlay {
 }
 
 impl Overlay {
-   fn find(ix: &Index<'_>) -> Found<Self> {
+   fn find(ix: &CodeMap<'_>) -> Found<Self> {
       const ARGS: std::ops::RangeInclusive<usize> = 4..=12;
       let overlay = Self::of_main_window(ix)?;
       if ARGS.contains(&overlay.args) {
@@ -405,7 +405,7 @@ impl Overlay {
       ))
    }
 
-   fn of_main_window(ix: &Index<'_>) -> Found<Self> {
+   fn of_main_window(ix: &CodeMap<'_>) -> Found<Self> {
       const THUNK: usize = 0x40;
       const UNSPILLED: usize = 5;
       let draw = overlay_draw(ix)?;
@@ -480,13 +480,13 @@ fn shifted_args(isa: Isa, setup: &[Step]) -> Option<usize> {
    in_turn.then_some(args)
 }
 
-fn overlay_draw<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+fn overlay_draw<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
    const LAYER: &[u8] = b"nav-overlay-popout-layer";
    let layer = ix.text(LAYER).into_iter().single("overlay layer")?;
    ix.loaders(layer..layer + 1).one("overlay draw")
 }
 
-fn modal_new(ix: &Index<'_>) -> Found<usize> {
+fn modal_new(ix: &CodeMap<'_>) -> Found<usize> {
    const ID: &[u8] = b"mana-modal";
    const CTOR: usize = 0x800;
    const PAGE: usize = 0x4000;
@@ -504,7 +504,7 @@ fn modal_new(ix: &Index<'_>) -> Found<usize> {
    Err(format!("Modal::new {modal_new:#x} takes no shared title"))
 }
 
-fn takes_shared_title(ix: &Index<'_>, modal_new: usize) -> Found<bool> {
+fn takes_shared_title(ix: &CodeMap<'_>, modal_new: usize) -> Found<bool> {
    let Some(title) = ix.isa.slot_arg(0) else {
       return Ok(false);
    };
@@ -515,7 +515,7 @@ fn takes_shared_title(ix: &Index<'_>, modal_new: usize) -> Found<bool> {
       .zip(&titles)
       .take_while(|(step, _)| !matches!(step.op, Op::Call(_)))
       .any(|(step, held)| {
-         matches!(step.op, Op::Load { base, offset: 16, size: 8, .. } if held.has(base))
+         matches!(step.op, Op::Load { base, disp: 16, size: 8, .. } if held.has(base))
       }))
 }
 
@@ -529,7 +529,7 @@ fn copies(isa: Isa, steps: &[Step], size: usize) -> bool {
 
 type Pusher = (usize, VecPush, usize);
 
-fn pushers(ix: &Index<'_>, element_into_any: usize, size: usize) -> Vec<Pusher> {
+fn pushers(ix: &CodeMap<'_>, element_into_any: usize, size: usize) -> Vec<Pusher> {
    let func = ix.func(element_into_any).ok();
    let steps = func.map_or_else(Vec::new, |func| func.steps());
    let thunked = match steps[..] {
@@ -559,8 +559,8 @@ fn pushers(ix: &Index<'_>, element_into_any: usize, size: usize) -> Vec<Pusher> 
    inlined.settled()
 }
 
-fn pushed_vec(offset: isize) -> Option<usize> {
-   let vec = usize::try_from(offset).ok();
+fn pushed_vec(disp: isize) -> Option<usize> {
+   let vec = usize::try_from(disp).ok();
    vec.filter(|vec| (1..0x100).contains(vec))
 }
 
@@ -571,16 +571,16 @@ fn shared_pusher(func: &Func<'_>) -> Option<Pusher> {
    body.lines().find_map(|line| {
       let push = line.op().goes_to()?;
       let before = &body.steps[line.at.saturating_sub(REACH)..line.at];
-      let Op::Offset { reg, base, offset } = before[last_write(before, list)?].op else {
+      let Op::Offset { reg, base, disp } = before[last_write(before, list)?].op else {
          return None;
       };
       let passes = matches!(line.arg(1), Val::Stack(_)) && reg == list && line.off_stack(base);
-      let vec = pushed_vec(offset).filter(|_| passes)?;
+      let vec = pushed_vec(disp).filter(|_| passes)?;
       Some((func.start, VecPush::Call(push), vec))
    })
 }
 
-fn inlined_pusher(ix: &Index<'_>, func: &Func<'_>, entries: &[usize]) -> Option<Pusher> {
+fn inlined_pusher(ix: &CodeMap<'_>, func: &Func<'_>, entries: &[usize]) -> Option<Pusher> {
    const ELEMENT: u64 = 32;
    const LEN: isize = 16;
    let (list, element) = (ix.isa.arg(0)?, ix.isa.slot_arg(0)?);
@@ -589,14 +589,13 @@ fn inlined_pusher(ix: &Index<'_>, func: &Func<'_>, entries: &[usize]) -> Option<
    let calls = steps.iter().enumerate();
    let mut calls = calls.filter_map(|(at, step)| Some((at, step.op.callee()?)));
    let ((converted, into_any), (grown, grow)) = (calls.next()?, calls.next()?);
-   let Op::Offset { reg, base, offset } = steps[grown - 1].op else {
+   let Op::Offset { reg, base, disp } = steps[grown - 1].op else {
       return None;
    };
    let reads_len = steps[converted..grown].iter().any(|step| {
       let read = step.op.load().map(|(_, from)| from);
-      read.is_some_and(|from| {
-         from.base != ix.isa.sp() && from == Place::word(from.base, offset + LEN)
-      })
+      read
+         .is_some_and(|from| from.base != ix.isa.sp() && from == Place::word(from.base, disp + LEN))
    });
    let is_pusher = entries.contains(&into_any)
       && elements[converted].has(element)
@@ -604,11 +603,11 @@ fn inlined_pusher(ix: &Index<'_>, func: &Func<'_>, entries: &[usize]) -> Option<
       && base != ix.isa.sp()
       && reads_len
       && grows_elements(ix, grow, list, ELEMENT);
-   let vec = pushed_vec(offset).filter(|_| is_pusher)?;
+   let vec = pushed_vec(disp).filter(|_| is_pusher)?;
    Some((func.start, VecPush::Grow(grow), vec))
 }
 
-pub fn div_id(ix: &Index<'_>) -> Found<usize> {
+pub fn div_id(ix: &CodeMap<'_>) -> Found<usize> {
    const CAROUSEL: &[u8] = b"game-server-shop-carousel";
    const NONE: u64 = 0xFF;
    let texts = ix.text(CAROUSEL);
@@ -639,7 +638,7 @@ pub fn div_id(ix: &Index<'_>) -> Found<usize> {
    ))
 }
 
-fn subtitle(ix: &Index<'_>, setters: &[Func<'_>], size: usize) -> Found<usize> {
+fn subtitle(ix: &CodeMap<'_>, setters: &[Func<'_>], size: usize) -> Found<usize> {
    const STRING: usize = 24;
    let modal = ix.isa.takes(0)?;
    let ranked = setters.iter().filter_map(|setter| {
@@ -651,21 +650,21 @@ fn subtitle(ix: &Index<'_>, setters: &[Func<'_>], size: usize) -> Found<usize> {
    ranked.ahead("Modal subtitle setter", 2)
 }
 
-fn replaced_text(ix: &Index<'_>, steps: &[Step], modal: Reg) -> Option<isize> {
+fn replaced_text(ix: &CodeMap<'_>, steps: &[Step], modal: Reg) -> Option<isize> {
    (0..steps.len()).find_map(|at| {
       if let Some(tag) = tested_tag(&steps[at..]) {
          let moved = match steps[..at].last().map(|step| step.op) {
-            Some(Op::Offset { reg, base, offset }) if [reg, base] == [tag.base; 2] => offset,
+            Some(Op::Offset { reg, base, disp }) if [reg, base] == [tag.base; 2] => disp,
             _ => 0,
          };
-         return Some(tag.offset + moved);
+         return Some(tag.disp + moved);
       }
-      let Op::Offset { reg, base, offset } = steps[at].op else {
+      let Op::Offset { reg, base, disp } = steps[at].op else {
          return None;
       };
       let helper = steps.get(at + 1)?.op.callee()?;
       let tag = tested_tag(&ix.func(helper).ok()?.head(2))?;
-      ([reg, base] == [modal; 2] && tag == Place::byte(modal, 0)).then_some(offset)
+      ([reg, base] == [modal; 2] && tag == Place::byte(modal, 0)).then_some(disp)
    })
 }
 
@@ -705,7 +704,7 @@ fn on_close(setters: &[Func<'_>], size: usize, sp: Reg) -> Found<usize> {
       .ahead("Modal on_close store", 4)
 }
 
-fn scale(ix: &Index<'_>, modal_new: usize, size: usize) -> Found<usize> {
+fn scale(ix: &CodeMap<'_>, modal_new: usize, size: usize) -> Found<usize> {
    const REACH: usize = 12;
    let callers = ix.func(modal_new)?.callers().into_iter();
    let set = callers.flat_map(|caller| {
@@ -728,12 +727,12 @@ fn scale(ix: &Index<'_>, modal_new: usize, size: usize) -> Found<usize> {
    set.tally().into_iter().ahead("Modal size store", 4)
 }
 
-fn backdrop_dismiss(
-   ix: &Index<'_>,
+fn outside_click(
+   ix: &CodeMap<'_>,
    overlay: &Func<'_>,
    div: &DivLayout,
    outlined: bool,
-) -> Found<Dismiss> {
+) -> Found<CloseWay> {
    const REACH: usize = 0x400;
    const LEVELS: usize = 3;
    let mut level = behind_backdrop(ix, overlay, REACH)?;
@@ -758,7 +757,7 @@ fn backdrop_dismiss(
    Err("no on_mouse_down behind the backdrop".to_owned())
 }
 
-fn behind_backdrop(ix: &Index<'_>, overlay: &Func<'_>, reach: usize) -> Found<Vec<usize>> {
+fn behind_backdrop(ix: &CodeMap<'_>, overlay: &Func<'_>, reach: usize) -> Found<Vec<usize>> {
    const BACKDROP: &[u8] = b"backdrop";
    let steps = overlay.steps();
    let names_backdrop = |step: &&Step| {
@@ -774,12 +773,12 @@ fn behind_backdrop(ix: &Index<'_>, overlay: &Func<'_>, reach: usize) -> Found<Ve
 }
 
 fn on_mouse_down(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    func: &Func<'_>,
-   interactivity_size: usize,
+   input_bytes: usize,
    outlined: bool,
-) -> Option<Dismiss> {
-   let (vtable, listeners) = registration(ix, func, interactivity_size)?;
+) -> Option<CloseWay> {
+   let (vtable, listeners) = registration(ix, func, input_bytes)?;
    let listener = ix.func(ix.image.read_usize(vtable + 0x28)?).ok()?;
    let code = if outlined {
       listener.flat_steps()
@@ -790,25 +789,25 @@ fn on_mouse_down(
 }
 
 fn registration(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    func: &Func<'_>,
-   interactivity_size: usize,
+   input_bytes: usize,
 ) -> Option<(usize, Listeners)> {
    let (element, phase) = (ix.isa.arg(0)?, ix.isa.arg(2)?);
    ix.isa.arg(1)?;
    ix.isa.arg(3)?;
    let steps = func.flat_steps();
-   shared_push(ix, func, &steps, [element, phase], interactivity_size)
-      .or_else(|| inlined_push(ix, &steps, element, interactivity_size))
+   shared_push(ix, func, &steps, [element, phase], input_bytes)
+      .or_else(|| inlined_push(ix, &steps, element, input_bytes))
 }
 
-fn heard_by(ix: &Index<'_>, code: &[Step], listeners: Listeners) -> Option<Dismiss> {
+fn heard_by(ix: &CodeMap<'_>, code: &[Step], listeners: Listeners) -> Option<CloseWay> {
    const HEAD: usize = 6;
    const NEAR: usize = 3;
    const REACH: usize = 6;
    let isa = ix.isa;
    let (element, event) = (isa.arg(0)?, isa.arg(1)?);
-   let (phase, hitbox) = (isa.arg(2)?, isa.arg(3)?);
+   let (phase, hit_area) = (isa.arg(2)?, isa.arg(3)?);
    if !code
       .iter()
       .take(HEAD)
@@ -818,7 +817,7 @@ fn heard_by(ix: &Index<'_>, code: &[Step], listeners: Listeners) -> Option<Dismi
    }
    let passes_hitbox = Op::Move {
       dst: element,
-      src: hitbox,
+      src: hit_area,
    };
    let passed = code.iter().position(|step| step.op == passes_hitbox)?;
    let (at, hovered) = code
@@ -839,7 +838,7 @@ fn heard_by(ix: &Index<'_>, code: &[Step], listeners: Listeners) -> Option<Dismi
    let after = &code[at + 1..code.len().min(at + 1 + REACH)];
    let branch = after.iter().position(|step| step.op.is_branch())?;
    let passes_on = cleared_byte(isa, &after[branch + 1..])?;
-   Some(Dismiss {
+   Some(CloseWay {
       listeners,
       hovered,
       passes_on,
@@ -847,7 +846,7 @@ fn heard_by(ix: &Index<'_>, code: &[Step], listeners: Listeners) -> Option<Dismi
    })
 }
 
-fn tests_register(ix: &Index<'_>, step: &Step, wanted: Reg) -> bool {
+fn tests_register(ix: &CodeMap<'_>, step: &Step, wanted: Reg) -> bool {
    match step.native {
       Native::X86(Mnemonic::Test) => {
          ix.x86(step).is_some_and(|insn| {
@@ -879,18 +878,18 @@ fn cleared_byte(isa: Isa, steps: &[Step]) -> Option<usize> {
    None
 }
 
-fn listeners_at(offset: isize, interactivity_size: usize) -> Option<usize> {
+fn listeners_at(disp: isize, input_bytes: usize) -> Option<usize> {
    const VEC: usize = 0x18;
-   let list = usize::try_from(offset).ok();
-   list.filter(|&list| list > 0 && list + VEC <= interactivity_size)
+   let list = usize::try_from(disp).ok();
+   list.filter(|&list| list > 0 && list + VEC <= input_bytes)
 }
 
 fn shared_push(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    func: &Func<'_>,
    steps: &[Step],
    [element, phase]: [Reg; 2],
-   interactivity_size: usize,
+   input_bytes: usize,
 ) -> Option<(usize, Listeners)> {
    let passes_vtable = |step: &Step| step.op.address().filter(|&(reg, _)| reg == phase);
    let at = steps
@@ -900,9 +899,7 @@ fn shared_push(
    let held = RegSet::along(ix.isa, steps, element);
    let listeners = steps.iter().zip(held).find_map(|(step, held)| {
       match step.op {
-         Op::Offset { base, offset, .. } if held.has(base) => {
-            listeners_at(offset, interactivity_size)
-         },
+         Op::Offset { base, disp, .. } if held.has(base) => listeners_at(disp, input_bytes),
          _ => None,
       }
    })?;
@@ -920,24 +917,23 @@ fn shared_push(
 }
 
 fn inlined_push(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    steps: &[Step],
    element: Reg,
-   interactivity_size: usize,
+   input_bytes: usize,
 ) -> Option<(usize, Listeners)> {
    const LEN: isize = 16;
    let held = RegSet::along(ix.isa, steps, element);
    let (at, listeners, grow) = (1..steps.len()).find_map(|at| {
       let grow = steps[at].op.callee()?;
-      let Op::Offset { reg, base, offset } = steps[at - 1].op else {
+      let Op::Offset { reg, base, disp } = steps[at - 1].op else {
          return None;
       };
-      let listeners = listeners_at(offset, interactivity_size)?;
+      let listeners = listeners_at(disp, input_bytes)?;
       let mut before = steps[..at - 1].iter().zip(&held);
       let reads_len = before.any(|(step, held)| {
          let read = step.op.load().map(|(_, from)| from);
-         read
-            .is_some_and(|from| held.has(from.base) && from == Place::word(from.base, offset + LEN))
+         read.is_some_and(|from| held.has(from.base) && from == Place::word(from.base, disp + LEN))
       });
       (reg == element && held[at - 1].has(base) && reads_len).then_some((at, listeners, grow))
    })?;
@@ -950,14 +946,14 @@ fn inlined_push(
    Some((vtable, listeners))
 }
 
-pub fn animation_frame(ix: &Index<'_>) -> Found<usize> {
+pub fn animation_frame(ix: &CodeMap<'_>) -> Found<usize> {
    const NEAR: usize = 28;
    const INLINED: usize = 64;
    animation_frame_within(ix, NEAR)
       .or_else(|err| animation_frame_within(ix, INLINED).map_err(|_| err))
 }
 
-fn animation_frame_within(ix: &Index<'_>, root_steps: usize) -> Found<usize> {
+fn animation_frame_within(ix: &CodeMap<'_>, root_steps: usize) -> Found<usize> {
    const LEVELS: usize = 4;
    const MOST_SEEN: usize = 96;
    const MOST_FRAME: usize = 260;
@@ -1029,7 +1025,7 @@ fn passes_window(func: &Func<'_>, notify: usize) -> bool {
    })
 }
 
-pub(super) fn notifies(ix: &Index<'_>, start: usize) -> bool {
+pub(super) fn notifies(ix: &CodeMap<'_>, start: usize) -> bool {
    const SIZES: std::ops::RangeInclusive<usize> = 80..=640;
    const ENTITY: [Val; 2] = [Val::Imm(12), Val::Imm(4)];
    let func = ix.func(start).ok();

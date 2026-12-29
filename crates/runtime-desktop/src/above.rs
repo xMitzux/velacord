@@ -20,8 +20,8 @@ use crate::{
    arrange,
    gpui::{
       self,
-      RawAnyElement,
-      RcFnVtbl,
+      ClosureTable,
+      RawElement,
       RcInner,
    },
    located,
@@ -34,7 +34,7 @@ type DrawnFn = unsafe extern "C" fn(
    *const u8,
    usize,
    *mut RcInner,
-   *const RcFnVtbl,
+   *const ClosureTable,
    *mut c_void,
 ) -> *mut u8;
 
@@ -52,9 +52,9 @@ struct Parts {
 
 static PARTS: OnceLock<Parts> = OnceLock::new();
 static LEFT_OUT: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
-static LINES: RcFnVtbl = RcFnVtbl::for_u64(lines as *const c_void);
+static LINES: ClosureTable = ClosureTable::for_u64(lines as *const c_void);
 
-pub fn install(ix: &located::LazyIndex<'_>) {
+pub fn install(ix: &located::LazyMap<'_>) {
    match locate(ix) {
       Ok(parts) => {
          log::info!("above: lines can go above a message {:x?}", parts.own);
@@ -64,7 +64,7 @@ pub fn install(ix: &located::LazyIndex<'_>) {
    }
 }
 
-fn locate(ix: &located::LazyIndex<'_>) -> Result<Parts, String> {
+fn locate(ix: &located::LazyMap<'_>) -> Result<Parts, String> {
    let fill = located::POST_FILL.get(ix)?;
    let child_node = located::HEADER.get(ix)?.add_child;
    unsafe {
@@ -175,11 +175,11 @@ unsafe fn leaf(parts: &Parts, mut slot: *mut u8) -> Option<u32> {
 }
 
 unsafe extern "C" fn lines(
-   out: *mut RawAnyElement,
+   out: *mut RawElement,
    message: *const u64,
    _window: usize,
    app: *mut c_void,
-) -> *mut RawAnyElement {
+) -> *mut RawElement {
    let message = unsafe { message.read() };
    let shown = catch_unwind(|| {
       gpui::with_app(app, || {

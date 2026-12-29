@@ -1,24 +1,23 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   entities::Message,
-   types::Icon,
-   ui::{
-      Action,
+use velacord_sdk::{
+   Icon,
+   Message,
+   menus::{
+      self,
       Choice,
-      MessageAction,
-      add_message_action,
-      choose,
-      copy,
-      toast,
+      Entry,
+      Menu,
+      Row,
    },
+   screen,
 };
 
 const FENCE: &str = "```";
 const MOST_CHOICES: usize = 12;
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
 }
 
 struct Block {
@@ -56,7 +55,9 @@ fn fenced(text: &str) -> Vec<Block> {
       let first_word = first.trim();
       let looks_like_language = !first_word.is_empty()
          && first_word.len() <= 20
-         && first_word.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '+' | '#' | '-' | '_' | '.'));
+         && first_word.chars().all(|letter| {
+            letter.is_ascii_alphanumeric() || matches!(letter, '+' | '#' | '-' | '_' | '.')
+         });
       let (language, code) = if inner.contains('\n') && looks_like_language {
          (Some(first_word.to_owned()), body)
       } else if inner.contains('\n') && first_word.is_empty() {
@@ -66,10 +67,7 @@ fn fenced(text: &str) -> Vec<Block> {
       };
       let code = code.trim_end_matches(['\n', '\r']).to_owned();
       if !code.trim().is_empty() {
-         blocks.push(Block {
-            language,
-            code,
-         });
+         blocks.push(Block { language, code });
       }
       rest = &after[close + FENCE.len()..];
    }
@@ -98,51 +96,56 @@ fn inline(text: &str) -> Vec<Block> {
 
 fn blocks_in(text: &str) -> Vec<Block> {
    let found = fenced(text);
-   if found.is_empty() { inline(text) } else { found }
+   if found.is_empty() {
+      inline(text)
+   } else {
+      found
+   }
 }
 
 fn copied(block: &Block) {
-   copy(&block.code);
+   screen::copy(&block.code);
    match block.lines() {
-      1 => toast("Code copied"),
-      lines => toast(&format!("Code copied ({lines} lines)")),
+      1 => screen::toast("Code copied"),
+      lines => screen::toast(&format!("Code copied ({lines} lines)")),
    }
 }
 
 struct CopyCodeBlocks;
 
 #[velacord_sdk::plugin(
-   grants: [],
    description: "Copies the code from code blocks in a message without the backticks, from the message menu",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for CopyCodeBlocks {
-   async fn init() -> Result<(), String> {
-      let action = add_message_action(0, &MessageAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let action = menus::add(0u32, Menu::Message, &Row {
+         face:       Choice {
             label:  "Copy code".to_owned(),
-            icon:   Some(Icon::Mana("AngleBrackets".to_owned())),
+            icon:   Some(Icon::Named("AngleBrackets".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       })
       .map_err(|err| err.name().to_owned())?;
       ACTION.set(Some(action));
       Ok(())
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
-      message.content().is_some_and(|text| text.contains('`') && !blocks_in(&text).is_empty())
+   fn message_fits(_tag: u32, message: &Message) -> bool {
+      message
+         .content()
+         .is_some_and(|text| text.contains('`') && !blocks_in(&text).is_empty())
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       let blocks = blocks_in(&message.content().unwrap_or_default());
       match blocks.len() {
-         0 => toast("This message has no code"),
+         0 => screen::toast("This message has no code"),
          1 => copied(&blocks[0]),
          count => {
             let mut rows: Vec<Choice> = blocks
@@ -163,14 +166,19 @@ impl Plugin for CopyCodeBlocks {
                danger: false,
             });
             let all = rows.len() - 1;
-            let Some(picked) = choose(Some("Copy which code?".to_owned()), None, rows).await else {
+            let Some(picked) = screen::ask(Some("Copy which code?".to_owned()), None, rows).await
+            else {
                return;
             };
             let picked = usize::try_from(picked).unwrap_or(usize::MAX);
             if picked == all {
-               let joined = blocks.iter().map(|block| block.code.as_str()).collect::<Vec<_>>().join("\n\n");
-               copy(&joined);
-               toast(&format!("Copied all {count} code blocks"));
+               let joined = blocks
+                  .iter()
+                  .map(|block| block.code.as_str())
+                  .collect::<Vec<_>>()
+                  .join("\n\n");
+               screen::copy(&joined);
+               screen::toast(&format!("Copied all {count} code blocks"));
             } else if let Some(block) = blocks.get(picked) {
                copied(block);
             }

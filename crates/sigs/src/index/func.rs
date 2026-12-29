@@ -3,7 +3,7 @@ use std::fmt;
 use phoenix_hook::arm64::Insn;
 
 use super::{
-   Index,
+   CodeMap,
    Native,
    Op,
    Step,
@@ -16,7 +16,7 @@ use crate::{
 
 #[derive(Clone, Copy)]
 pub struct Func<'ix> {
-   pub(super) ix: &'ix Index<'ix>,
+   pub(super) ix: &'ix CodeMap<'ix>,
    pub start:     usize,
    pub end:       usize,
 }
@@ -117,12 +117,12 @@ impl<'ix> Func<'ix> {
    }
 
    #[must_use]
-   pub fn callers(&self) -> Funcs<'ix> {
+   pub fn callers(&self) -> FuncList<'ix> {
       self.ix.funcs(self.ix.call_sites(self.start))
    }
 
    #[must_use]
-   pub fn flat_callers(&self) -> Funcs<'ix> {
+   pub fn flat_callers(&self) -> FuncList<'ix> {
       self.ix.funcs(self.flat_call_sites())
    }
 
@@ -169,11 +169,11 @@ fn returns_here(stub: &mut Vec<Step>) {
    }
 }
 
-pub struct Funcs<'ix> {
+pub struct FuncList<'ix> {
    list: Vec<Func<'ix>>,
 }
 
-impl<'ix> Funcs<'ix> {
+impl<'ix> FuncList<'ix> {
    pub(super) fn new(mut list: Vec<Func<'ix>>) -> Self {
       list.sort_unstable_by_key(|func| func.start);
       list.dedup_by_key(|func| func.start);
@@ -227,9 +227,9 @@ impl<'ix> Funcs<'ix> {
    }
 }
 
-impl<'ix> IntoIterator for Funcs<'ix> {
-   type IntoIter = std::vec::IntoIter<Func<'ix>>;
+impl<'ix> IntoIterator for FuncList<'ix> {
    type Item = Func<'ix>;
+   type IntoIter = std::vec::IntoIter<Func<'ix>>;
 
    fn into_iter(self) -> Self::IntoIter {
       self.list.into_iter()

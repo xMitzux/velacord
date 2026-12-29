@@ -3,7 +3,6 @@ use phoenix_sigs::locate;
 use super::{
    Place,
    Search,
-   get,
 };
 
 macro_rules! places {
@@ -35,7 +34,7 @@ places! {
    #[cfg(target_arch = "x86_64")]
    PLUGIN_REQUESTS: locate::http::PluginRequests = "http::plugin_requests", EARLY,
       |ix| {
-         let transport = get("http::http_transport", || locate::http::http_transport(ix))?;
+         let transport = super::get("http::http_transport", || locate::http::http_transport(ix))?;
          locate::http::plugin_requests(ix, &transport)
       };
    VOICE_NAME: locate::voice_name::VoiceName = "voice_name::styled", EARLY,
@@ -49,9 +48,6 @@ places! {
          let rows = rows.ok_or("the server menu has no item rows")?;
          locate::emoji_menu::picker_menu(ix, rows.make, rows.bytes)
       };
-   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
-   WINDOW_FRAMES: locate::frames::WindowFrames = "frames::window_frames", EARLY,
-      |ix| locate::frames::window_frames(ix);
    MESSAGE_CONTEXT_MENU: locate::menu::MessageMenu = "menu::message_context_menu", EARLY,
       |ix| locate::menu::message_context_menu(ix);
    LOCK_BADGES: Vec<locate::CodePatch> = "sticker::lock_badges2", EARLY,
@@ -75,7 +71,7 @@ places! {
 
    ACCESS_GATE: usize = "locate::access_gate", EARLY,
       |ix| Ok(locate::access_gate(ix)?.start);
-   BUILD_EXPIRY: locate::build_expiry::BuildExpiry = "build_expiry::state", EARLY,
+   BUILD_EXPIRY: locate::build_expiry::ExpiryState = "build_expiry::state", EARLY,
       |ix| locate::build_expiry::state(ix);
 
    GPUI: locate::gpui::Gpui = "locate::gpui::gpui", LATER,
@@ -101,10 +97,10 @@ places! {
    LINUX_CLIPBOARD: locate::clipboard::Clipboard = "clipboard::clipboard", EARLY,
       |ix| locate::clipboard::clipboard(ix);
    #[cfg(target_os = "linux")]
-   PRIMARY_DISPLAY: locate::LinuxPrimaryDisplay = "locate::linux_primary_display", EARLY,
-      |ix| locate::linux_primary_display(ix);
+   PRIMARY_DISPLAY: locate::MainScreen = "locate::linux_primary_display", EARLY,
+      |ix| locate::main_screen(ix);
    #[cfg(target_os = "linux")]
-   WAYLAND_FRAME: locate::WaylandFrame = "locate::wayland_frame", EARLY,
+   WAYLAND_FRAME: locate::FrameLoop = "locate::wayland_frame", EARLY,
       |ix| locate::wayland_frame(ix);
 
    MODAL: locate::modal::Modal = "modal::modal", EARLY,
@@ -121,7 +117,7 @@ places! {
       |ix| locate::modal::deferred(ix);
    ANIMATION_FRAME: usize = "modal::animation_frame", EARLY,
       |ix| locate::modal::animation_frame(ix);
-   DISMISS_STACK: locate::dismiss_stack::DismissStack = "dismiss_stack::dismiss_stack", EARLY,
+   DISMISS_STACK: locate::dismiss_stack::DismissOrder = "dismiss_stack::dismiss_stack", EARLY,
       |ix| locate::dismiss_stack::dismiss_stack(ix);
    TEXT_FIELDS: locate::fields::TextFields = "fields::text_fields", EARLY,
       |ix| locate::fields::text_fields(ix);
@@ -138,9 +134,9 @@ places! {
       |ix| locate::blur::blur(ix);
    MANA_THEME: locate::mana_theme::ManaTheme = "mana_theme::mana_theme", EARLY,
       |ix| locate::mana_theme::mana_theme(ix);
-   SCENE_DRAW: locate::mana_theme::SceneDraw = "mana_theme::scene_draw", EARLY,
+   SCENE_DRAW: locate::mana_theme::ScenePaint = "mana_theme::scene_draw", EARLY,
       |ix| locate::mana_theme::scene_draw(ix);
-   VIEWS: locate::views::Views = "views::views", EARLY,
+   VIEWS: locate::views::ViewList = "views::views", EARLY,
       |ix| locate::views::views(ix);
 
    SUBMENU: locate::menu::SubmenuLayout = "menu::submenu", EARLY,
@@ -169,25 +165,25 @@ places! {
       |ix| locate::commands::commands(ix);
    SUBMIT: locate::commands::Callee = "commands::submit", EARLY,
       |ix| locate::commands::submit(ix);
-   BUILTIN_TABLE: locate::commands::BuiltinTable = "commands::builtin_table", EARLY,
-      |ix| locate::commands::builtin_table(ix);
-   BUILTIN_CODE: locate::commands::BuiltinCode = "commands::builtin_code", EARLY,
-      |ix| locate::commands::builtin_code(ix, &BUILTIN_TABLE.get(ix)?);
-   BUILTIN_RUN: locate::commands::BuiltinRun = "commands::builtin_run", EARLY,
-      |ix| locate::commands::builtin_run(ix, &BUILTIN_CODE.get(ix)?);
-   BUILTIN_LOOKUP: locate::commands::BuiltinLookup = "commands::builtin_lookup", EARLY,
+   BUILTIN_TABLE: locate::commands::CommandTable = "commands::builtin_table", EARLY,
+      |ix| locate::commands::command_table(ix);
+   BUILTIN_CODE: locate::commands::CommandCode = "commands::builtin_code", EARLY,
+      |ix| locate::commands::command_code(ix, &BUILTIN_TABLE.get(ix)?);
+   BUILTIN_RUN: locate::commands::CommandRunner = "commands::builtin_run", EARLY,
+      |ix| locate::commands::command_runner(ix, &BUILTIN_CODE.get(ix)?);
+   BUILTIN_LOOKUP: locate::commands::CommandLookup = "commands::builtin_lookup", EARLY,
       |ix| {
          let (table, run) = (BUILTIN_TABLE.get(ix)?, BUILTIN_RUN.get(ix)?);
-         locate::commands::builtin_lookup(ix, &table, &run, SUBMIT.get(ix)?)
+         locate::commands::command_lookup(ix, &table, &run, SUBMIT.get(ix)?)
       };
    BUILTIN_ANALYTICS: locate::commands::Callee = "commands::builtin_analytics", EARLY,
-      |ix| locate::commands::builtin_analytics(ix, &BUILTIN_LOOKUP.get(ix)?);
-   BUILTIN_CHOICES: locate::commands::BuiltinChoices = "commands::builtin_choices", EARLY,
-      |ix| locate::commands::builtin_choices(ix, &BUILTIN_CODE.get(ix)?);
+      |ix| locate::commands::command_analytics(ix, &BUILTIN_LOOKUP.get(ix)?);
+   BUILTIN_CHOICES: locate::commands::CommandChoices = "commands::builtin_choices", EARLY,
+      |ix| locate::commands::command_choices(ix, &BUILTIN_CODE.get(ix)?);
    BUILTIN_OPTIONS: locate::commands::OptionLayout = "commands::builtin_option_layout", EARLY,
-      |ix| locate::commands::builtin_option_layout(ix, &BUILTIN_CHOICES.get(ix)?);
-   BUILTIN_SECTIONS: locate::commands::BuiltinSections = "commands::builtin_sections", EARLY,
-      |ix| locate::commands::builtin_sections(ix, &BUILTIN_TABLE.get(ix)?, &BUILTIN_CODE.get(ix)?);
+      |ix| locate::commands::command_option_layout(ix, &BUILTIN_CHOICES.get(ix)?);
+   BUILTIN_SECTIONS: locate::commands::CommandSections = "commands::builtin_sections", EARLY,
+      |ix| locate::commands::command_sections(ix, &BUILTIN_TABLE.get(ix)?, &BUILTIN_CODE.get(ix)?);
    AUTOCOMPLETE: locate::autocomplete::Autocomplete = "autocomplete::autocomplete", ON_X86,
       |ix| locate::autocomplete::autocomplete(ix);
 
@@ -212,8 +208,8 @@ places! {
       |ix| locate::rows::dm_row(ix);
    PENDING_COUNTS: locate::counts::PendingCounts = "counts::pending_counts", EARLY,
       |ix| locate::counts::pending_counts(ix);
-   CHANNEL_SIDEBAR: locate::channel::ChannelSidebar = "channel::channel_sidebar", EARLY,
-      |ix| locate::channel::channel_sidebar(ix);
+   CHANNEL_SIDEBAR: locate::channel::ChannelColumn = "channel::channel_sidebar", EARLY,
+      |ix| locate::channel::channel_column(ix);
    BODY_LAYOUT: locate::body_layout::BodyLayout = "body_layout::body_layout", EARLY,
       |ix| {
          let style = GPUI_LAYOUTS.get(ix)?.style;
@@ -224,7 +220,7 @@ places! {
    PAGE: usize = "side_panel::page", EARLY,
       |ix| locate::side_panel::page(ix, GPUI.get(ix)?.div.make);
 
-   PANE_COMMANDS: locate::chat::PaneCommands = "chat::pane_commands", EARLY,
+   PANE_COMMANDS: locate::chat::PaneActions = "chat::pane_commands", EARLY,
       |ix| locate::chat::pane_commands(ix);
    MESSAGE_ROW: locate::message::MessageRow = "message::message_row", ON_X86,
       |ix| locate::message::message_row(ix);
@@ -249,16 +245,16 @@ places! {
    OWN_DRAWING: locate::own_drawing::OwnDrawing = "own_drawing::own_drawing", LATER,
       |ix| locate::own_drawing::own_drawing(ix, POST_FILL.get(ix)?.drawn, HEADER.get(ix)?.add_child);
 
-   AVATAR_VIEWER: locate::media_viewer::AvatarViewer = "media_viewer::avatar_viewer", EARLY,
-      |ix| locate::media_viewer::avatar_viewer(ix);
+   AVATAR_VIEWER: locate::media_viewer::PictureViewer = "media_viewer::avatar_viewer", EARLY,
+      |ix| locate::media_viewer::picture_viewer(ix);
    #[cfg(x86_desktop)]
    FORGET_MEDIA: locate::image::ForgetMedia = "image::forget_media", EARLY,
       |ix| locate::image::forget_media(ix, &APP_BORROW.get(ix)?);
-   GUILD_AFK: locate::call_idle::GuildAfk = "call_idle::guild_afk", EARLY,
+   GUILD_AFK: locate::call_idle::ServerAfk = "call_idle::guild_afk", EARLY,
       |ix| locate::call_idle::guild_afk(ix);
    CAMERA_PICTURE: usize = "camera::picture_decoder", EARLY,
       |ix| locate::camera::picture_decoder(ix);
-   STREAM_QUALITY: locate::stream::StreamQuality = "stream::stream_quality", EARLY,
+   STREAM_QUALITY: locate::stream::QualityGates = "stream::stream_quality", EARLY,
       |ix| locate::stream::stream_quality(ix);
    STREAM_SHAPE: locate::stream_picture::StreamShape = "stream_picture::shape", EARLY,
       |ix| locate::stream_picture::shape(ix);

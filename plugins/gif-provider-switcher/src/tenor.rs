@@ -148,7 +148,11 @@ pub async fn suggest(ask: &Ask) -> Result<Vec<String>, String> {
 }
 
 pub async fn categories(ask: &Ask) -> Result<Vec<Category>, String> {
-   let parameters = [("key", KEY), ("locale", &language(&ask.locale)), ("type", "featured")];
+   let parameters = [
+      ("key", KEY),
+      ("locale", &language(&ask.locale)),
+      ("type", "featured"),
+   ];
    let answer = read::<Categories>(&format!("{SERVICE}/categories"), &parameters).await?;
    Ok(answer
       .tags

@@ -1,13 +1,13 @@
 [package]
-name              = "phoenix-ui-desktop"
-description       = "What Velacord needs from the computer: tray, clipboard, files, links, notifications, start with the computer"
-edition.workspace = true
-license.workspace = true
+name = "phoenix-ui-desktop"
+description = "What Velacord needs from the computer: tray, clipboard, files, links, notifications, start with the computer"
 version.workspace = true
+license.workspace = true
+edition.workspace = true
 
 [dependencies]
-flub = { workspace = true }
-log  = { workspace = true }
+flub.workspace = true
+log.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
@@ -23,7 +23,7 @@ windows-sys = { workspace = true, features = [
   "Win32_UI_Controls_Dialogs",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
-  "Win32_UI_WindowsAndMessaging"
+  "Win32_UI_WindowsAndMessaging",
 ] }
 
 [lints]

@@ -2,8 +2,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       Reg,
@@ -16,19 +16,19 @@ use crate::{
 
 #[derive(Clone, Copy)]
 struct Takes {
-   object:  Reg,
-   key:     Reg,
-   key_len: Reg,
-   value:   Reg,
+   object:    Reg,
+   key:       Reg,
+   key_bytes: Reg,
+   value:     Reg,
 }
 
 impl Takes {
    fn of(isa: Isa) -> Found<Self> {
       Ok(Self {
-         object:  isa.takes_after_slot(0)?,
-         key:     isa.takes(1)?,
-         key_len: isa.takes(2)?,
-         value:   isa.takes(3)?,
+         object:    isa.takes_after_slot(0)?,
+         key:       isa.takes(1)?,
+         key_bytes: isa.takes(2)?,
+         value:     isa.takes(3)?,
       })
    }
 
@@ -36,7 +36,7 @@ impl Takes {
       let latest = || before_call.iter().rev().map(|step| step.op);
       let mut addresses = latest().filter_map(Op::address);
       let (_, text) = addresses.find(|&(reg, _)| reg == self.key)?;
-      let mut len = self.key_len;
+      let mut len = self.key_bytes;
       for op in latest() {
          match op {
             Op::Imm { reg, value } if reg == len => {
@@ -64,7 +64,7 @@ pub struct Written<'ix> {
 }
 
 impl<'ix> Written<'ix> {
-   fn new(ix: &'ix Index<'ix>, func: Func<'ix>, steps: Vec<Step>) -> Found<Self> {
+   fn new(ix: &'ix CodeMap<'ix>, func: Func<'ix>, steps: Vec<Step>) -> Found<Self> {
       let takes = Takes::of(ix.isa)?;
       let calls = steps.iter().enumerate();
       let calls = calls.filter_map(|(at, step)| Some((at, step.op.callee()?)));
@@ -98,8 +98,8 @@ impl<'ix> Written<'ix> {
       let at = self.entry(key)?.at;
       let value = self.body.regs[at][usize::from(self.takes.value)];
       let value = self.body.resolved(at, value).given();
-      let offset = value.and_then(|offset| usize::try_from(offset).ok());
-      offset.ok_or_else(|| format!("field {} was not serialized", String::from_utf8_lossy(key)))
+      let disp = value.and_then(|disp| usize::try_from(disp).ok());
+      disp.ok_or_else(|| format!("field {} was not serialized", String::from_utf8_lossy(key)))
    }
 
    fn has(&self, keys: &[&[u8]]) -> bool {
@@ -112,14 +112,14 @@ fn single<'ix>(found: Vec<Written<'ix>>, name: &[u8]) -> Found<Written<'ix>> {
    found.into_iter().single(&format!("{name} serializer"))
 }
 
-pub fn written_with<'ix>(ix: &'ix Index<'ix>, key: &[u8]) -> Found<Written<'ix>> {
+pub fn written_with<'ix>(ix: &'ix CodeMap<'ix>, key: &[u8]) -> Found<Written<'ix>> {
    let what = format!("function that writes {}", String::from_utf8_lossy(key));
    let func = ix.text_users(key).one(&what)?;
    Written::new(ix, func, func.steps())
 }
 
 pub fn serializers<'ix>(
-   ix: &'ix Index<'ix>,
+   ix: &'ix CodeMap<'ix>,
    name: &[u8],
    keys: &[&[u8]],
 ) -> Found<Vec<Written<'ix>>> {
@@ -131,12 +131,12 @@ pub fn serializers<'ix>(
    Ok(found)
 }
 
-pub fn serializer<'ix>(ix: &'ix Index<'ix>, name: &[u8], keys: &[&[u8]]) -> Found<Written<'ix>> {
+pub fn serializer<'ix>(ix: &'ix CodeMap<'ix>, name: &[u8], keys: &[&[u8]]) -> Found<Written<'ix>> {
    single(serializers(ix, name, keys)?, name)
 }
 
 pub fn struct_serializer<'ix>(
-   ix: &'ix Index<'ix>,
+   ix: &'ix CodeMap<'ix>,
    name: &[u8],
    keys: &[&[u8]],
 ) -> Found<Written<'ix>> {
@@ -150,7 +150,7 @@ pub fn struct_serializer<'ix>(
    single(found, name)
 }
 
-pub fn serializes_string(ix: &Index<'_>, func: usize) -> Found<bool> {
+pub fn serializes_string(ix: &CodeMap<'_>, func: usize) -> Found<bool> {
    const PTR: isize = 8;
    const LEN: isize = 16;
    let takes = Takes::of(ix.isa)?;
@@ -158,17 +158,17 @@ pub fn serializes_string(ix: &Index<'_>, func: usize) -> Found<bool> {
       .function(func)
       .ok_or("String serializer is not a function")?
       .steps();
-   let loads = |step: &Step, wanted: Reg, offset: isize| {
+   let loads = |step: &Step, wanted: Reg, disp: isize| {
       let (reg, place) = step.op.load()?;
-      (reg == wanted && place.offset == offset && place.size == 8).then_some(place.base)
+      (reg == wanted && place.disp == disp && place.size == 8).then_some(place.base)
    };
    Ok(steps.windows(2).any(|pair| {
       let ptr = loads(&pair[0], takes.key, PTR);
-      ptr.is_some() && ptr == loads(&pair[1], takes.key_len, LEN)
+      ptr.is_some() && ptr == loads(&pair[1], takes.key_bytes, LEN)
    }))
 }
 
-pub fn variant(ix: &Index<'_>, func: Func<'_>, name: &[u8]) -> Found<u64> {
+pub fn variant(ix: &CodeMap<'_>, func: Func<'_>, name: &[u8]) -> Found<u64> {
    let variant = Variant {
       ix,
       name,
@@ -187,7 +187,7 @@ pub fn variant(ix: &Index<'_>, func: Func<'_>, name: &[u8]) -> Found<u64> {
 }
 
 struct Variant<'v> {
-   ix:    &'v Index<'v>,
+   ix:    &'v CodeMap<'v>,
    name:  &'v [u8],
    index: Reg,
    steps: Vec<Step>,
@@ -219,7 +219,7 @@ impl Variant<'_> {
                at = self.steps.iter().position(|step| step.at == target)?;
                continue;
             },
-            Op::Branch(_) | Op::Ret => return None,
+            Op::Fork(_) | Op::Ret => return None,
             _ => {},
          }
          for (reg, value) in (0..).zip(&mut known) {

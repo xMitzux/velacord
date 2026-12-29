@@ -5,7 +5,7 @@ use crate::{
    discord_version,
    health::{
       self,
-      PatchHealth,
+      HookHealth,
    },
    os,
 };
@@ -23,7 +23,7 @@ pub fn facts() -> Vec<(&'static str, String)> {
    facts
 }
 
-fn patches(health: &PatchHealth) -> String {
+fn patches(health: &HookHealth) -> String {
    let all = health.patches.len();
    let mut failed = health.critical_failures();
    failed.extend(health.feature_failures());

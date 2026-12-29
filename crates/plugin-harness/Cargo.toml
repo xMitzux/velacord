@@ -1,23 +1,23 @@
 [package]
 name = "plugin-harness"
 description = "Starts finished plugins beside a pretend Discord and lists what each of them does"
-edition.workspace = true
-license.workspace = true
 version.workspace = true
+license.workspace = true
+edition.workspace = true
 
 [dependencies]
-libc            = { workspace = true }
-log             = { workspace = true }
-misstep         = { workspace = true }
-phoenix-hook    = { workspace = true }
-phoenix-runtime = { features = [ "sqlite" ], workspace = true }
-phoenix-sigs    = { workspace = true }
-rusqlite        = { workspace = true }
-base64          = { workspace = true }
-serde           = { workspace = true }
-serde_json      = { workspace = true }
-sha1_smol       = { workspace = true }
-syn             = { features = [ "full" ], workspace = true }
+misstep.workspace = true
+phoenix-hook.workspace = true
+phoenix-runtime = { workspace = true, features = ["sqlite"] }
+phoenix-sigs.workspace = true
+base64.workspace = true
+libc.workspace = true
+log.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1_smol.workspace = true
+syn = { workspace = true, features = ["full"] }
 
 [[test]]
 name = "plugins"

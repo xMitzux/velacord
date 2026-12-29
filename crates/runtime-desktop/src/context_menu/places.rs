@@ -49,7 +49,7 @@ use crate::{
    },
    located::{
       FOLDER_MENU,
-      LazyIndex,
+      LazyMap,
       STREAM_MENUS,
       get,
    },
@@ -92,7 +92,7 @@ fn hooked(what: &str, at: usize) {
    log::info!("desktop context menu: hooked {what} @ {at:#x}");
 }
 
-pub(super) fn install_streams(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub(super) fn install_streams(image: &Image<'static>, ix: &LazyMap<'_>) {
    let menus = match STREAM_MENUS.get(ix) {
       Ok(menus) => menus,
       Err(err) => return log::warn!("desktop context menu: {err}, no rows on streams"),
@@ -190,7 +190,7 @@ unsafe extern "C" fn boxed(list: *mut Parts) -> *mut c_void {
    unsafe { BOXED.function()(list) }
 }
 
-pub(super) fn install_folders(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub(super) fn install_folders(image: &Image<'static>, ix: &LazyMap<'_>) {
    let menu = match FOLDER_MENU.get(ix) {
       Ok(menu) => FOLDERS_AT.get_or_init(|| menu),
       Err(err) => return log::warn!("desktop context menu: {err}, no rows on folders"),
@@ -266,7 +266,7 @@ unsafe extern "C" fn folder_opened(
    out
 }
 
-pub(super) fn install_roles(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub(super) fn install_roles(image: &Image<'static>, ix: &LazyMap<'_>) {
    let at = match get("menu::role_menu", || role_menu(ix)) {
       Ok(found) => found.opened,
       Err(err) => return log::warn!("desktop context menu: {err}, no rows on roles"),

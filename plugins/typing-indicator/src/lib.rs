@@ -3,31 +3,25 @@ use std::{
    collections::HashMap,
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-      sleep,
-   },
-   ui::{
-      Decorator,
-      Frames,
-      Glyph,
-      GlyphArt,
-      Piece,
-      Rendered,
-      decorate,
-   },
-};
 use velacord_sdk::{
-   Decoration,
-   Event,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Art,
+      Drawing,
+      Film,
+      Marker,
+      Piece,
+      Place,
+      Symbol,
+   },
 };
 
 const ROW: u32 = 1;
@@ -46,8 +40,8 @@ const DOT_DELAY: usize = 2;
 struct State {
    typists: HashMap<(u64, u64), u64>,
    notes:   u64,
-   rows:    Option<Decorator>,
-   hooks:   Vec<Subscription>,
+   rows:    Option<Marker>,
+   hooks:   Vec<Listener>,
 }
 
 impl State {
@@ -57,7 +51,7 @@ impl State {
 
    fn redraw(&self, channel: u64) {
       if let Some(rows) = &self.rows {
-         rows.invalidate(Some(channel));
+         rows.refresh(Some(channel));
       }
    }
 }
@@ -77,7 +71,7 @@ fn someone_types(channel: u64, user: u64) {
       }
       note
    });
-   defer(FADED, note);
+   app::later(FADED, note);
 }
 
 fn stops_typing(channel: u64, user: u64) {
@@ -104,20 +98,23 @@ fn picture(step: usize) -> String {
       .enumerate()
       .map(|(dot, across)| {
          let hop = HOPS[(step + HOPS.len() - dot * DOT_DELAY) % HOPS.len()];
-         format!(r##"<circle cx="{across}" cy="{}" r="2.5" fill="#fff"/>"##, 15 - hop)
+         format!(
+            r##"<circle cx="{across}" cy="{}" r="2.5" fill="#fff"/>"##,
+            15 - hop
+         )
       })
       .collect::<String>();
    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{dots}</svg>"#)
 }
 
-fn hopping_dots() -> Glyph {
-   Glyph {
-      art:   GlyphArt::Frames(Frames {
-         svgs:     (0..HOPS.len()).map(picture).collect(),
+fn hopping_dots() -> Symbol {
+   Symbol {
+      art:   Art::Film(Film {
+         frames:   (0..HOPS.len()).map(picture).collect(),
          frame_ms: FRAME_MS,
       }),
       color: Some(DOT_COLOR),
-      uri:   None,
+      link:  None,
    }
 }
 
@@ -125,23 +122,18 @@ struct TypingIndicator;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [gateway],
    description: "Puts three moving dots at the end of a channel in the channel list while somebody is typing there (desktop app)",
    version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for TypingIndicator {
-   async fn init() -> Result<(), String> {
-      let rows = decorate(ROW, Decoration::ChannelEnd.name(), 0)?;
-      let everywhere = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let rows = marks::add(ROW, Place::ChannelEnd, 0)?;
+      let everywhere = Only::ALL;
       let hooks = vec![
-         subscribe(STARTED, Event::TypingStart.name(), everywhere)?,
-         subscribe(SENT, Event::MessageCreate.name(), everywhere)?,
+         events::listen(STARTED, Event::TypingStart, everywhere)?,
+         events::listen(SENT, Event::MessageCreate, everywhere)?,
       ];
       STATE.with_borrow_mut(|state| {
          state.rows = Some(rows);
@@ -150,21 +142,21 @@ impl Plugin for TypingIndicator {
       Ok(())
    }
 
-   fn render(_tag: u32, channel: u64) -> Option<Rendered> {
+   fn draw(_tag: u32, channel: u64) -> Option<Drawing> {
       if !STATE.with_borrow(|state| state.busy(channel)) {
          return None;
       }
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
-            text:  "…".to_owned(),
-            color: Some(DOT_COLOR),
-            icons: vec![hopping_dots()],
+            text:    "…".to_owned(),
+            color:   Some(DOT_COLOR),
+            symbols: vec![hopping_dots()],
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn gateway_event(tag: u32, payload: &Payload) {
+   async fn heard(tag: u32, payload: &Heard) {
       let Some(channel) = payload.channel() else {
          return;
       };
@@ -174,26 +166,26 @@ impl Plugin for TypingIndicator {
          }
          return;
       }
-      let typist = payload.json().get("user_id").and_then(|user| user.unsigned());
+      let typist = payload.id("user_id");
       if let Some(user) = typist
-         && typist != current_user()
+         && typist != app::me()
       {
          someone_types(channel, user);
       }
    }
 
-   async fn deferred(_tag: u32, note: u64) {
-      sleep(TYPING_LASTS_MS).await;
+   async fn later(_tag: u32, note: u64) {
+      app::sleep(TYPING_LASTS_MS).await;
       if let Some((channel, user)) = typist_of(note) {
          stops_typing(channel, user);
       }
    }
 
-   async fn account_switched(_user: u64) {
+   async fn account(_user: u64) {
       STATE.with_borrow_mut(|state| {
          state.typists.clear();
          if let Some(rows) = &state.rows {
-            rows.invalidate(None);
+            rows.refresh(None);
          }
       });
    }

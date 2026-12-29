@@ -1,46 +1,44 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Tree,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      Outcome,
-      register,
+      Form,
    },
-   entities::Message,
-   host::local_offset,
-   json::Value,
-   log::{
-      Level,
-      write,
+   menus::{
+      self,
+      Choice,
+      Entry,
+      Menu,
+      Row,
    },
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
-   types::{
-      Icon,
-      Place,
+   screen::{
+      self,
+      Shown,
    },
-   ui::{
-      Action,
+   view::{
       Align,
       Button,
-      ButtonStyle,
+      ButtonLook,
       Card,
-      Choice,
-      Component,
-      MessageAction,
-      Mounted,
+      Gap,
+      Lettering,
       Node,
-      Space,
+      Part,
       Stack,
-      Text,
-      TextStyle,
-      add_message_action,
-      copy,
-      open_page,
-      toast,
+      Touch,
+      Words,
    },
 };
 
@@ -58,13 +56,13 @@ enum Hook {
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    text:     String,
 }
 
 #[derive(Default)]
 struct State {
-   action:   Option<Action>,
+   action:   Option<Entry>,
    contacts: Option<Command>,
    page:     Option<Page>,
 }
@@ -99,7 +97,11 @@ fn days_to_date(days: i64) -> (i64, u32, u32) {
 }
 
 fn date_to_days(year: i64, month: u32, day: u32) -> i64 {
-   let earlier_months = month_lengths(year).into_iter().zip(1..month).map(|(length, _)| length).sum::<i64>();
+   let earlier_months = month_lengths(year)
+      .into_iter()
+      .zip(1..month)
+      .map(|(length, _)| length)
+      .sum::<i64>();
    new_year(year) + earlier_months + i64::from(day) - 1
 }
 
@@ -114,9 +116,19 @@ fn parse_iso(stamp: &str) -> Option<i64> {
    let mut seconds = date_to_days(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second;
    let zone = stamp.get(19..).unwrap_or_default();
    let zone = zone.trim_start_matches(|letter: char| letter == '.' || letter.is_ascii_digit());
-   if let Some(sign) = zone.chars().next().filter(|sign| *sign == '+' || *sign == '-') {
-      let hours = zone.get(1..3).and_then(|text| text.parse::<i64>().ok()).unwrap_or(0);
-      let minutes = zone.get(4..6).and_then(|text| text.parse::<i64>().ok()).unwrap_or(0);
+   if let Some(sign) = zone
+      .chars()
+      .next()
+      .filter(|sign| *sign == '+' || *sign == '-')
+   {
+      let hours = zone
+         .get(1..3)
+         .and_then(|text| text.parse::<i64>().ok())
+         .unwrap_or(0);
+      let minutes = zone
+         .get(4..6)
+         .and_then(|text| text.parse::<i64>().ok())
+         .unwrap_or(0);
       let offset = hours * 3600 + minutes * 60;
       seconds -= if sign == '+' { offset } else { -offset };
    }
@@ -129,7 +141,7 @@ fn local_time(stamp: &str) -> String {
    };
    let offset = u64::try_from(seconds)
       .ok()
-      .and_then(|at| local_offset(at.saturating_mul(1000)))
+      .and_then(|at| app::utc_offset(at.saturating_mul(1000)))
       .map_or(0, i64::from);
    let local = seconds + offset;
    let (year, month, day) = days_to_date(local.div_euclid(86_400));
@@ -141,25 +153,35 @@ fn local_time(stamp: &str) -> String {
    )
 }
 
-fn field(value: &Value, key: &str) -> Option<String> {
-   value.get(key).and_then(|found| found.text()).filter(|text| !text.is_empty())
+fn field(value: &Tree, key: &str) -> Option<String> {
+   value
+      .field(key)
+      .and_then(|found| found.as_text())
+      .filter(|text| !text.is_empty())
 }
 
-fn as_text(message: &Value) -> String {
-   let author = message.get("author");
+fn as_text(message: &Tree) -> String {
+   let author = message.at("author");
    let name = author
       .as_ref()
       .and_then(|author| {
          let username = field(author, "username")?;
-         Some(match field(author, "discriminator").filter(|tag| tag != "0") {
-            Some(tag) => format!("{username}#{tag}"),
-            None => username,
-         })
+         Some(
+            match field(author, "discriminator").filter(|tag| tag != "0") {
+               Some(tag) => format!("{username}#{tag}"),
+               None => username,
+            },
+         )
       })
       .unwrap_or_else(|| "unknown".to_owned());
-   let when = field(message, "timestamp").map(|stamp| local_time(&stamp)).unwrap_or_default();
-   let mut out = format!("[{when}] {name}: {}", field(message, "content").unwrap_or_default());
-   let attachments = message.get("attachments").map(|list| list.items()).unwrap_or_default();
+   let when = field(message, "timestamp")
+      .map(|stamp| local_time(&stamp))
+      .unwrap_or_default();
+   let mut out = format!(
+      "[{when}] {name}: {}",
+      field(message, "content").unwrap_or_default()
+   );
+   let attachments = message.list("attachments");
    if !attachments.is_empty() {
       out.push_str("\n  Attachments:");
       for attachment in &attachments {
@@ -170,11 +192,15 @@ fn as_text(message: &Value) -> String {
          ));
       }
    }
-   let embeds = message.get("embeds").map(|list| list.items()).unwrap_or_default();
+   let embeds = message.list("embeds");
    if !embeds.is_empty() {
       out.push_str("\n  Embeds:");
       for embed in &embeds {
-         for (key, label) in [("title", "Title"), ("description", "Description"), ("url", "URL")] {
+         for (key, label) in [
+            ("title", "Title"),
+            ("description", "Description"),
+            ("url", "URL"),
+         ] {
             if let Some(value) = field(embed, key) {
                out.push_str(&format!("\n    {label}: {value}"));
             }
@@ -184,25 +210,28 @@ fn as_text(message: &Value) -> String {
    out
 }
 
-fn node(tag: u32, component: &Component) -> Option<Node> {
-   Node::create(tag, component)
-      .inspect_err(|err| write(Level::Warn, &format!("building the export page: {}", err.name())))
+fn node(tag: u32, component: &Part) -> Option<Node> {
+   Node::new(tag, component)
+      .inspect_err(|err| app::warn(&format!("building the export page: {}", err.name())))
       .ok()
 }
 
 fn holder() -> Option<Node> {
-   Node::create_card(0, &Card {
-      title:  Some("Message".to_owned()),
-      accent: Some(VIOLET),
-   })
+   Node::new(
+      0,
+      &Part::Card(Card {
+         title: Some("Message".to_owned()),
+         edge:  Some(VIOLET),
+      }),
+   )
    .ok()
    .or_else(|| {
       node(
          0,
-         &Component::Column(Stack {
-            gap:   Space::Sm,
+         &Part::Column(Stack {
+            gap:   Gap::Small,
             align: Align::Stretch,
-            wrap:  false,
+            wraps: false,
          }),
       )
    })
@@ -211,48 +240,48 @@ fn holder() -> Option<Node> {
 fn show(text: String) -> Option<()> {
    let root = node(
       Hook::Page.into(),
-      &Component::Column(Stack {
-         gap:   Space::Md,
+      &Part::Column(Stack {
+         gap:   Gap::Medium,
          align: Align::Stretch,
-         wrap:  false,
+         wraps: false,
       }),
    )?;
    let message = holder()?;
-   message.insert(
+   message.put(
       &node(
          0,
-         &Component::Text(Text {
-            value: text.clone(),
-            style: TextStyle::Code,
-            color: None,
+         &Part::Words(Words {
+            text:      text.clone(),
+            lettering: Lettering::Code,
+            color:     None,
          }),
       )?,
       None,
    );
-   root.insert(&message, None);
+   root.put(&message, None);
    let footer = node(
       0,
-      &Component::Row(Stack {
-         gap:   Space::Sm,
-         align: Align::Center,
-         wrap:  true,
+      &Part::Row(Stack {
+         gap:   Gap::Small,
+         align: Align::Middle,
+         wraps: true,
       }),
    )?;
-   footer.insert(
+   footer.put(
       &node(
          Hook::PageCopy.into(),
-         &Component::Button(Button {
+         &Part::Button(Button {
             label:    "Copy this text".to_owned(),
-            icon:     Some(Icon::Mana("Copy".to_owned())),
-            style:    ButtonStyle::Secondary,
+            icon:     Some(Icon::Named("Copy".to_owned())),
+            look:     ButtonLook::Second,
             active:   false,
             disabled: false,
          }),
       )?,
       None,
    );
-   root.insert(&footer, None);
-   let mounted = open_page("Exported message", &root).ok()?;
+   root.put(&footer, None);
+   let mounted = screen::open_page("Exported message", &root).ok()?;
    STATE.with_borrow_mut(|state| {
       state.page = Some(Page {
          _mounted: mounted,
@@ -265,7 +294,7 @@ fn show(text: String) -> Option<()> {
 fn text_of(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
       _ => None,
    }
 }
@@ -287,7 +316,7 @@ fn quoted(text: &str) -> String {
 }
 
 async fn contacts() -> Result<(usize, String), String> {
-   let rows = sql(
+   let rows = past::ask(
       "SELECT json_extract(CAST(r.v AS TEXT), '$.type') AS kind, \
        json_extract(CAST(u.v AS TEXT), '$.username') AS name, r.k AS id \
        FROM relationships r LEFT JOIN users u ON u.k = r.k"
@@ -298,18 +327,32 @@ async fn contacts() -> Result<(usize, String), String> {
    let mut groups: [Vec<String>; 4] = Default::default();
    for row in &rows.rows {
       let kind = match row.first() {
-         Some(Cell::Integer(kind)) => *kind,
-         other => text_of(other).and_then(|text| text.parse().ok()).unwrap_or(0),
+         Some(Cell::Whole(kind)) => *kind,
+         other => {
+            text_of(other)
+               .and_then(|text| text.parse().ok())
+               .unwrap_or(0)
+         },
       };
       let name = text_of(row.get(1))
          .or_else(|| text_of(row.get(2)).map(|id| id.trim_start_matches('0').to_owned()))
          .unwrap_or_default();
-      if let Some(group) = usize::try_from(kind - 1).ok().and_then(|index| groups.get_mut(index)) {
+      if let Some(group) = usize::try_from(kind - 1)
+         .ok()
+         .and_then(|index| groups.get_mut(index))
+      {
          group.push(name);
       }
    }
    let list = |names: &[String]| {
-      format!("[{}]", names.iter().map(|name| quoted(name)).collect::<Vec<_>>().join(","))
+      format!(
+         "[{}]",
+         names
+            .iter()
+            .map(|name| quoted(name))
+            .collect::<Vec<_>>()
+            .join(",")
+      )
    };
    let json = format!(
       r#"{{"friendsAdded":{},"blockedUsers":{},"incomingFriendRequests":{},"outgoingFriendRequests":{}}}"#,
@@ -324,37 +367,43 @@ async fn contacts() -> Result<(usize, String), String> {
 struct ExportMessages;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    tags: Hook,
    description: "Copies any message as plain text or JSON, and your friends list with /exportcontacts",
    version: "1.1.1",
    author: "Velacord",
 )]
 impl Plugin for ExportMessages {
-   async fn init() -> Result<(), String> {
-      let child = |label: &str| Choice {
-         label:  label.to_owned(),
-         icon:   None,
-         danger: false,
+   async fn start() -> Result<(), String> {
+      let child = |label: &str| {
+         Choice {
+            label:  label.to_owned(),
+            icon:   None,
+            danger: false,
+         }
       };
-      let action = add_message_action(Hook::Export.into(), &MessageAction {
-         row:         Choice {
+      let action = menus::add(Hook::Export, Menu::Message, &Row {
+         face:       Choice {
             label:  "Export message".to_owned(),
-            icon:   Some(Icon::Mana("Copy".to_owned())),
+            icon:   Some(Icon::Named("Copy".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: false,
-         children:    vec![child("Copy as text"), child("Copy as JSON"), child("Show as text")],
+         order:      0,
+         asks_first: false,
+         children:   vec![
+            child("Copy as text"),
+            child("Copy as JSON"),
+            child("Show as text"),
+         ],
       })
       .map_err(|err| format!("no message menu: {}", err.name()))?;
-      let contacts = register(
-         Hook::Contacts.into(),
+      let contacts = commands::add(
+         Hook::Contacts,
          "exportcontacts",
          "Copies your friends, blocked people and friend requests as JSON",
          None,
+         &Form::Words,
       )
-      .inspect_err(|err| write(Level::Info, &format!("no /exportcontacts: {err:?}")))
+      .inspect_err(|err| app::note(&format!("no /exportcontacts: {err:?}")))
       .ok();
       STATE.with_borrow_mut(|state| {
          state.action = Some(action);
@@ -363,47 +412,53 @@ impl Plugin for ExportMessages {
       Ok(())
    }
 
-   async fn message_action(_tag: Hook, child: Option<u32>, message: &Message) {
-      let json = message.json();
+   async fn message_chosen(_tag: Hook, child: Option<u32>, message: &Message) {
+      let json = message;
       match child.unwrap_or(COPY_TEXT) {
          COPY_JSON => {
-            copy(&json.to_pretty_text());
-            toast("Copied the message as JSON");
+            screen::copy(&json.json(true));
+            screen::toast("Copied the message as JSON");
          },
          SHOW_TEXT => {
             if show(as_text(&json)).is_none() {
-               toast("Couldn't open the export");
+               screen::toast("Couldn't open the export");
             }
          },
          _ => {
-            copy(&as_text(&json));
-            toast("Copied the message as text");
+            screen::copy(&as_text(&json));
+            screen::toast("Copied the message as text");
          },
       }
    }
 
-   async fn command(_tag: Hook, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: Hook, _call: Call) -> commands::Answer {
       match contacts().await {
          Ok((friends, json)) => {
-            copy(&json);
-            toast("Contacts copied");
-            Outcome::Reply(format!("Copied your contacts ({friends} friends) to the clipboard."))
+            screen::copy(&json);
+            screen::toast("Contacts copied");
+            commands::Answer::Reply(format!(
+               "Copied your contacts ({friends} friends) to the clipboard."
+            ))
          },
          Err(err) => {
-            write(Level::Warn, &format!("reading contacts: {err}"));
-            toast("Couldn't read your contacts");
-            Outcome::Reply("Couldn't read your contacts. Try again in a moment.".to_owned())
+            app::warn(&format!("reading contacts: {err}"));
+            screen::toast("Couldn't read your contacts");
+            commands::Answer::Reply(
+               "Couldn't read your contacts. Try again in a moment.".to_owned(),
+            )
          },
       }
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: Place) {
+   async fn touched(tag: Hook, event: Touch, _place: Spot) {
       match (tag, event) {
-         (Hook::Page, Event::Dismissed) => STATE.with_borrow_mut(|state| state.page = None),
-         (Hook::PageCopy, Event::Press) => {
-            if let Some(text) = STATE.with_borrow(|state| state.page.as_ref().map(|page| page.text.clone())) {
-               copy(&text);
-               toast("Copied");
+         (Hook::Page, Touch::Closed) => STATE.with_borrow_mut(|state| state.page = None),
+         (Hook::PageCopy, Touch::Pressed) => {
+            if let Some(text) =
+               STATE.with_borrow(|state| state.page.as_ref().map(|page| page.text.clone()))
+            {
+               screen::copy(&text);
+               screen::toast("Copied");
             }
          },
          _ => {},

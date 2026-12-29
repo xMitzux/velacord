@@ -1,8 +1,8 @@
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       Reg,
@@ -19,14 +19,14 @@ pub struct ReadySource {
    pub text:    usize,
 }
 
-pub fn source(ix: &Index<'_>, ready: usize) -> Found<ReadySource> {
+pub fn source(ix: &CodeMap<'_>, ready: usize) -> Found<ReadySource> {
    let parse = first_call(ix, ready)?;
    let (handler, text) = parsed_text(ix, &parse)
       .or_else(|err| size_checked_text(ix, &parse).map_err(|other| format!("{err}; {other}")))?;
    Ok(ReadySource { handler, text })
 }
 
-pub fn supplemental_parse(ix: &Index<'_>, handler: usize) -> Found<usize> {
+pub fn supplemental_parse(ix: &CodeMap<'_>, handler: usize) -> Found<usize> {
    let parse = first_call(ix, handler)?.start;
    let elsewhere = fed_with(ix, parse)?
       .iter()
@@ -36,11 +36,11 @@ pub fn supplemental_parse(ix: &Index<'_>, handler: usize) -> Found<usize> {
    })
 }
 
-fn first_call<'ix>(ix: &'ix Index<'ix>, handler: usize) -> Found<Func<'ix>> {
+fn first_call<'ix>(ix: &'ix CodeMap<'ix>, handler: usize) -> Found<Func<'ix>> {
    ix.func(handler)?.call(0)
 }
 
-fn parsed_text(ix: &Index<'_>, parse: &Func<'_>) -> Found<(usize, usize)> {
+fn parsed_text(ix: &CodeMap<'_>, parse: &Func<'_>) -> Found<(usize, usize)> {
    const LEAST_CALLERS: usize = 3;
    let callers = parse.callers();
    if callers.len() < LEAST_CALLERS {
@@ -58,14 +58,10 @@ fn parsed_text(ix: &Index<'_>, parse: &Func<'_>) -> Found<(usize, usize)> {
       .agreed("READY text source")
 }
 
-fn size_checked_text(ix: &Index<'_>, parse: &Func<'_>) -> Found<(usize, usize)> {
+fn size_checked_text(ix: &CodeMap<'_>, parse: &Func<'_>) -> Found<(usize, usize)> {
    const LARGEST: [u64; 2] = [0x20_0000, 0x20_0001];
    const REACH: usize = 4;
-   let len: Reg = if matches!(ix.isa, Isa::Aarch64 | Isa::Thumb2) {
-      1
-   } else {
-      2
-   };
+   let len: Reg = if ix.isa == Isa::Aarch64 { 1 } else { 2 };
    let checks_size =
       |op| matches!(op, Op::Cmp { reg, value } if reg == len && LARGEST.contains(&value));
    let handlers = parse
@@ -91,7 +87,7 @@ fn size_checked_text(ix: &Index<'_>, parse: &Func<'_>) -> Found<(usize, usize)> 
    texts.agreed("READY text size check")
 }
 
-fn fed_with(ix: &Index<'_>, callee: usize) -> Found<Vec<(usize, usize)>> {
+fn fed_with(ix: &CodeMap<'_>, callee: usize) -> Found<Vec<(usize, usize)>> {
    let ptr = ix.isa.takes_after_slot(0)?;
    let source = |site: usize| {
       let caller = ix.function(site)?;

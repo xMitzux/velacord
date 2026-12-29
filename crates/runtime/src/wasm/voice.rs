@@ -15,17 +15,17 @@ use wasmtime::component::{
 };
 
 use crate::{
-   VoiceRefusal,
    permissions::Permission,
    wasm::{
       Guest,
-      bindings::velacord::plugin::voice::{
-         self,
-         VoiceError,
-      },
+      bindings::velacord::api::calls,
       calls::owner,
       media::allowed,
-      session::off_thread,
+      session::aside,
+      trouble::{
+         Trouble,
+         platform,
+      },
    },
 };
 
@@ -41,32 +41,23 @@ fn paced(now: Instant, last: &mut Option<Instant>) -> bool {
    true
 }
 
-impl voice::Host for Guest {}
+impl calls::Host for Guest {}
 
-impl<T: Send> voice::HostWithStore<T> for HasSelf<Guest> {
-   async fn join(accessor: &Accessor<T, Self>, channel: u64) -> Result<(), VoiceError> {
+impl<T: Send> calls::HostWithStore<T> for HasSelf<Guest> {
+   async fn join(accessor: &Accessor<T, Self>, channel: u64) -> Result<(), Trouble> {
       let plugin = owner(accessor);
       if !allowed(&plugin, Permission::Voice) || channel == 0 {
-         return Err(VoiceError::Refused);
+         return Err(Trouble::NotAllowed);
       }
-      let platform = crate::platform().ok_or(VoiceError::NotOnThisPlatform)?;
+      let platform = platform()?;
       if !paced(
          Instant::now(),
          &mut LAST_JOIN.lock().unwrap_or_else(PoisonError::into_inner),
       ) {
-         return Err(VoiceError::TooFast);
+         return Err(Trouble::TooSoon);
       }
-      off_thread(&plugin, move || {
-         platform.join_voice(channel).map_err(|refusal| {
-            match refusal {
-               VoiceRefusal::NotOnThisPlatform => VoiceError::NotOnThisPlatform,
-               VoiceRefusal::NotReady => VoiceError::NotReady,
-               VoiceRefusal::Failed => VoiceError::Failed,
-            }
-         })
-      })
-      .await
-      .ok_or(VoiceError::Failed)?
+      let joined = aside(&plugin, move || platform.join_voice(channel)).await;
+      Ok(joined.ok_or(Trouble::Failed)??)
    }
 }
 

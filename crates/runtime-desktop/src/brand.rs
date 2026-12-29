@@ -1,4 +1,4 @@
-use phoenix_runtime::IconSpec;
+use phoenix_runtime::IconChoice;
 
 use crate::gpui::{
    self,
@@ -14,11 +14,15 @@ const STAR: u32 = 0xFFF6_C453;
 const POSITION_RELATIVE: u8 = 0;
 const POSITION_ABSOLUTE: u8 = 1;
 
-const V_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><path d=\"M30 41 L50 77 L70 41\" fill=\"none\" stroke=\"#fff\" stroke-width=\"13\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>";
-const STAR_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><path d=\"M50 13Q50 26 63 26Q50 26 50 39Q50 26 37 26Q50 26 50 13Z\" fill=\"#fff\"/></svg>";
+const V_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><path \
+                     d=\"M30 41 L50 77 L70 41\" fill=\"none\" stroke=\"#fff\" stroke-width=\"13\" \
+                     stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>";
+const STAR_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><path \
+                        d=\"M50 13Q50 26 63 26Q50 26 50 39Q50 26 37 26Q50 26 50 13Z\" \
+                        fill=\"#fff\"/></svg>";
 
 fn layer(svg: &str, size: f32, argb: u32) -> Option<RawDiv> {
-   let path = crate::icons::path(&IconSpec::Svg(svg.to_owned()))?;
+   let path = crate::icons::path(&IconChoice::Svg(svg.to_owned()))?;
    let mut shape = gpui::svg_any(path, gpui_px(size), argb_to_hsla(argb))?;
    let mut holder = gpui::raw_div()?;
    gpui::style_div(&mut holder, |s| {

@@ -1,24 +1,54 @@
 use std::{
    cell::RefCell,
-   collections::{HashMap, HashSet, VecDeque},
-};
-
-use exports::velacord::plugin::ui_handler::Event as UiEvent;
-use velacord::plugin::{
-   discord::get as discord_get,
-   gateway::{Filter, Payload, Subscription, subscribe},
-   host::{current_user, defer, local_offset, now, sleep},
-   json::{Kind as JsonKind, Value as Json},
-   log::{Level, write},
-   settings::{Kind, Spec, SwitchSpec, Value, define, get},
-   stores::{Cell as SqlCell, sql},
-   types::Place,
-   ui::{
-      Align, Button, ButtonStyle, Component, Mounted, Node, Panel, PanelButton, Space, Stack,
-      Text, TextStyle, UserPanel, add_user_panel, notify, open_page, toast,
+   collections::{
+      HashMap,
+      HashSet,
+      VecDeque,
    },
 };
-use velacord_sdk::Event;
+
+use velacord_sdk::{
+   Spot,
+   Tree,
+   app,
+   data,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   options::{
+      self,
+      Control,
+      OptionRow,
+      Switch,
+      Value,
+   },
+   past,
+   rest,
+   screen::{
+      self,
+      Note,
+      Panel,
+      PanelButton,
+      Shown,
+      UserPanel,
+   },
+   view::{
+      self,
+      Align,
+      Button,
+      ButtonLook,
+      Gap,
+      Lettering,
+      Node,
+      Part,
+      Stack,
+      Words,
+   },
+};
 
 const ONLY_FRIENDS: &str = "onlyFriends";
 const IGNORE_SELF: &str = "ignoreSelf";
@@ -56,10 +86,10 @@ enum Hook {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Voice {
    channel: u64,
-   guild: Option<u64>,
-   mute: bool,
-   deaf: bool,
-   stream: bool,
+   guild:   Option<u64>,
+   mute:    bool,
+   deaf:    bool,
+   stream:  bool,
 }
 
 #[derive(Clone, Copy)]
@@ -90,50 +120,50 @@ impl Change {
 }
 
 struct Entry {
-   at: u64,
+   at:   u64,
    text: String,
 }
 
 #[derive(Default)]
 struct State {
-   hooks: Vec<Subscription>,
+   hooks:   Vec<Listener>,
    friends: HashSet<u64>,
-   names: HashMap<u64, String>,
-   voices: HashMap<u64, Voice>,
-   labels: HashMap<u64, String>,
-   guilds: HashMap<u64, String>,
+   names:   HashMap<u64, String>,
+   voices:  HashMap<u64, Voice>,
+   labels:  HashMap<u64, String>,
+   guilds:  HashMap<u64, String>,
    history: VecDeque<Entry>,
-   panel: Option<UserPanel>,
-   page: Option<Mounted>,
+   panel:   Option<UserPanel>,
+   page:    Option<Shown>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-fn switch(key: &str, title: &str, description: &str, default: bool) -> Spec {
-   Spec {
-      key: key.to_owned(),
-      title: title.to_owned(),
-      description: Some(description.to_owned()),
-      kind: Kind::Switch(SwitchSpec {
-         default,
+fn switch(key: &str, title: &str, description: &str, default: bool) -> OptionRow {
+   OptionRow {
+      key:     key.to_owned(),
+      title:   title.to_owned(),
+      about:   Some(description.to_owned()),
+      control: Control::Switch(Switch {
+         on:    default,
          holds: None,
       }),
    }
 }
 
-fn button_spec(key: &str, title: &str, description: &str) -> Spec {
-   Spec {
-      key: key.to_owned(),
-      title: title.to_owned(),
-      description: Some(description.to_owned()),
-      kind: Kind::Button(None),
+fn button_spec(key: &str, title: &str, description: &str) -> OptionRow {
+   OptionRow {
+      key:     key.to_owned(),
+      title:   title.to_owned(),
+      about:   Some(description.to_owned()),
+      control: Control::Button(None),
    }
 }
 
 fn define_settings() {
-   define(&[
+   options::show(&[
       switch(
          ONLY_FRIENDS,
          "Only Friends",
@@ -182,13 +212,18 @@ fn define_settings() {
          "Also send an OS notification alongside the toast",
          false,
       ),
-      Spec {
-         key: HISTORY_LIMIT.to_owned(),
-         title: "History Limit".to_owned(),
-         description: Some("How many events to keep in the internal log".to_owned()),
-         kind: Kind::Number(200.0),
+      OptionRow {
+         key:     HISTORY_LIMIT.to_owned(),
+         title:   "History Limit".to_owned(),
+         about:   Some("How many events to keep in the internal log".to_owned()),
+         control: Control::Number(200.0),
       },
-      switch(IGNORE_SELF, "Ignore Self", "Ignore your own voice events", true),
+      switch(
+         IGNORE_SELF,
+         "Ignore Self",
+         "Ignore your own voice events",
+         true,
+      ),
       switch(
          SHOW_PANEL,
          "Latest Activity Panel",
@@ -200,53 +235,57 @@ fn define_settings() {
          "Show voice history",
          "Open the list of recent voice activity.",
       ),
-      button_spec(CLEAR_HISTORY, "Clear history", "Forget all recent voice activity."),
+      button_spec(
+         CLEAR_HISTORY,
+         "Clear history",
+         "Forget all recent voice activity.",
+      ),
    ]);
 }
 
 fn flag(key: &str, default: bool) -> bool {
-   match get(key) {
+   match options::read(key) {
       Value::Switch(on) => on,
       _ => default,
    }
 }
 
 fn history_limit() -> usize {
-   match get(HISTORY_LIMIT) {
+   match options::read(HISTORY_LIMIT) {
       Value::Number(limit) if limit.is_finite() => limit.clamp(10.0, 5000.0) as usize,
       _ => 200,
    }
 }
 
-fn id(json: &Json, key: &str) -> Option<u64> {
-   json.get(key)?.unsigned()
+fn id(json: &Tree, key: &str) -> Option<u64> {
+   json.field(key)?.as_id()
 }
 
-fn truthy(json: &Json, key: &str) -> bool {
+fn truthy(json: &Tree, key: &str) -> bool {
    json
-      .get(key)
-      .and_then(|value| value.boolean())
+      .field(key)
+      .and_then(|value| value.as_truth())
       .unwrap_or(false)
 }
 
-fn text(json: &Json, key: &str) -> Option<String> {
-   json.get(key)?.text().filter(|text| !text.is_empty())
+fn text(json: &Tree, key: &str) -> Option<String> {
+   json.field(key)?.as_text().filter(|text| !text.is_empty())
 }
 
-fn user_name(user: &Json) -> Option<String> {
+fn user_name(user: &Tree) -> Option<String> {
    text(user, "global_name").or_else(|| text(user, "username"))
 }
 
-fn cell_text(cell: &SqlCell) -> Option<String> {
+fn cell_text(cell: &past::Cell) -> Option<String> {
    match cell {
-      SqlCell::Text(text) => Some(text.clone()),
-      SqlCell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      past::Cell::Text(text) => Some(text.clone()),
+      past::Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
       _ => None,
    }
 }
 
 async fn stored_name(table: &str, path: &str, key: u64) -> Option<String> {
-   let rows = sql(
+   let rows = past::ask(
       format!(
          "SELECT json_extract(CAST(v AS TEXT), '$.{path}') FROM {table} WHERE k LIKE ? OR k = ?"
       ),
@@ -280,17 +319,19 @@ async fn channel_label(channel: u64, guild: Option<u64>) -> String {
    let mut name = stored_name("channels", "name", channel).await;
    let mut guild = guild;
    if name.is_none()
-      && let Ok(response) = discord_get(format!("/channels/{channel}")).await
+      && let Ok(response) = rest::get(format!("/channels/{channel}")).await
       && (200..300).contains(&response.status)
-      && let Some(found) = Json::parse(&response.body)
+      && let Some(found) = response.body.tree()
    {
       name = text(&found, "name");
       guild = guild.or_else(|| id(&found, "guild_id"));
    }
    let label = match (name, guild) {
-      (Some(name), Some(guild)) => match guild_name(guild).await {
-         Some(server) => format!("{name} ({server})"),
-         None => name,
+      (Some(name), Some(guild)) => {
+         match guild_name(guild).await {
+            Some(server) => format!("{name} ({server})"),
+            None => name,
+         }
       },
       (Some(name), None) => name,
       (None, Some(_)) => "a voice channel".to_owned(),
@@ -300,24 +341,24 @@ async fn channel_label(channel: u64, guild: Option<u64>) -> String {
    label
 }
 
-fn collect(json: &Json, guild: Option<u64>, found: &mut Vec<(Json, Option<u64>)>) {
-   match json.kind() {
-      JsonKind::Array => {
+fn collect(json: &Tree, guild: Option<u64>, found: &mut Vec<(Tree, Option<u64>)>) {
+   match json.sort() {
+      data::Kind::List => {
          for item in json.items() {
             collect(&item, guild, found);
          }
       },
-      JsonKind::Object => {
+      data::Kind::Object => {
          let guild = id(json, "guild_id").or(guild);
-         if json.get("user_id").is_some() {
-            if let Some(copy) = Json::parse(&json.to_text()) {
-               found.push((copy, guild));
+         if json.at("user_id").is_some() {
+            if let Some(state) = json.at("") {
+               found.push((state, guild));
             }
             return;
          }
          let inner = id(json, "id").or(guild);
          for key in ["voice_states", "guilds"] {
-            if let Some(list) = json.get(key) {
+            if let Some(list) = json.field(key) {
                collect(&list, if key == "guilds" { None } else { inner }, found);
             }
          }
@@ -326,10 +367,10 @@ fn collect(json: &Json, guild: Option<u64>, found: &mut Vec<(Json, Option<u64>)>
    }
 }
 
-fn remember_name(user: u64, state: &Json) {
-   let name = state.get("member").and_then(|member| {
+fn remember_name(user: u64, state: &Tree) {
+   let name = state.at("member").and_then(|member| {
       member
-         .get("user")
+         .at("user")
          .and_then(|user| user_name(&user))
          .or_else(|| text(&member, "nick"))
    });
@@ -341,16 +382,18 @@ fn remember_name(user: u64, state: &Json) {
 }
 
 fn tracked(user: u64) -> bool {
-   if flag(IGNORE_SELF, true) && current_user() == Some(user) {
+   if flag(IGNORE_SELF, true) && app::me() == Some(user) {
       return false;
    }
    !flag(ONLY_FRIENDS, true) || STATE.with_borrow(|state| state.friends.contains(&user))
 }
 
 fn apply(user: u64, now_in: Option<Voice>) -> Vec<Change> {
-   let before = STATE.with_borrow_mut(|state| match now_in {
-      Some(voice) => state.voices.insert(user, voice),
-      None => state.voices.remove(&user),
+   let before = STATE.with_borrow_mut(|state| {
+      match now_in {
+         Some(voice) => state.voices.insert(user, voice),
+         None => state.voices.remove(&user),
+      }
    });
    let mut changes = Vec::new();
    match (before, now_in) {
@@ -375,7 +418,7 @@ fn apply(user: u64, now_in: Option<Voice>) -> Vec<Change> {
    changes
 }
 
-fn voice_of(state: &Json, guild: Option<u64>) -> Option<Voice> {
+fn voice_of(state: &Tree, guild: Option<u64>) -> Option<Voice> {
    Some(Voice {
       channel: id(state, "channel_id")?,
       guild,
@@ -385,7 +428,7 @@ fn voice_of(state: &Json, guild: Option<u64>) -> Option<Voice> {
    })
 }
 
-fn seed(json: &Json) {
+fn seed(json: &Tree) {
    let mut found = Vec::new();
    collect(json, None, &mut found);
    for (state, guild) in found {
@@ -415,10 +458,16 @@ async fn display_name(user: u64) -> String {
 async fn describe(name: &str, change: Change, guild: Option<u64>) -> String {
    match change {
       Change::Joined(channel) => {
-         format!("\u{1F50A} {name} joined {}", channel_label(channel, guild).await)
+         format!(
+            "\u{1F50A} {name} joined {}",
+            channel_label(channel, guild).await
+         )
       },
       Change::Left(channel) => {
-         format!("\u{1F6AA} {name} left {}", channel_label(channel, guild).await)
+         format!(
+            "\u{1F6AA} {name} left {}",
+            channel_label(channel, guild).await
+         )
       },
       Change::Moved(from, to) => {
          format!(
@@ -459,7 +508,7 @@ async fn describe(name: &str, change: Change, guild: Option<u64>) -> String {
 }
 
 fn clock(at: u64) -> String {
-   let offset = i64::from(local_offset(at).unwrap_or(0)) * 1000;
+   let offset = i64::from(app::utc_offset(at).unwrap_or(0)) * 1000;
    let local = at.checked_add_signed(offset).unwrap_or(at) / 1000;
    let seconds = local % 86_400;
    format!(
@@ -472,14 +521,14 @@ fn clock(at: u64) -> String {
 
 fn panel(latest: &str) -> Panel {
    Panel {
-      image: None,
-      title: "Voice activity".to_owned(),
+      picture:  None,
+      title:    "Voice activity".to_owned(),
       subtitle: latest.to_owned(),
-      progress: None,
-      buttons: vec![PanelButton {
-         tag: Hook::PanelHistory.into(),
-         label: "Show voice history".to_owned(),
-         icon: None,
+      bar:      None,
+      buttons:  vec![PanelButton {
+         tag:    Hook::PanelHistory.into(),
+         label:  "Show voice history".to_owned(),
+         icon:   None,
          active: false,
       }],
    }
@@ -495,33 +544,36 @@ fn show_panel(on: bool) {
    }
    let latest = STATE.with_borrow(|state| state.history.back().map(|entry| entry.text.clone()));
    let made = match &latest {
-      Some(text) => add_user_panel(Some(&panel(text))),
-      None => add_user_panel(None),
+      Some(text) => screen::add_panel(Some(&panel(text))),
+      None => screen::add_panel(None),
    };
    match made {
       Ok(made) => STATE.with_borrow_mut(|state| state.panel = Some(made)),
-      Err(err) => write(Level::Info, &format!("no activity panel: {}", err.name())),
+      Err(err) => app::note(&format!("no activity panel: {}", err.name())),
    }
 }
 
 fn announce(text: String) {
-   toast(&text);
+   screen::toast(&text);
    if flag(SYSTEM_NOTIFICATIONS, false) {
-      notify("VoiceSpy", Some(&text), false);
+      screen::notify(&Note::new("VoiceSpy", &text));
    }
    let limit = history_limit();
    STATE.with_borrow_mut(|state| {
       if let Some(shown) = &state.panel {
-         shown.update(Some(&panel(&text)));
+         shown.show(Some(&panel(&text)));
       }
-      state.history.push_back(Entry { at: now(), text });
+      state.history.push_back(Entry {
+         at: app::clock(),
+         text,
+      });
       while state.history.len() > limit {
          state.history.pop_front();
       }
    });
 }
 
-async fn handle(state: &Json, guild: Option<u64>) {
+async fn handle(state: &Tree, guild: Option<u64>) {
    let Some(user) = id(state, "user_id") else {
       return;
    };
@@ -548,14 +600,14 @@ async fn report(user: u64, changes: Vec<Change>, guild: Option<u64>) {
    }
 }
 
-fn read_friends(list: &Json) {
+fn read_friends(list: &Tree) {
    let mut friends = HashSet::new();
    let mut names = Vec::new();
    for relationship in list.items() {
-      if relationship.get("type").and_then(|kind| kind.integer()) != Some(FRIEND) {
+      if relationship.whole("type") != Some(FRIEND) {
          continue;
       }
-      let user = relationship.get("user");
+      let user = relationship.at("user");
       let Some(friend) =
          id(&relationship, "id").or_else(|| user.as_ref().and_then(|user| id(user, "id")))
       else {
@@ -575,23 +627,22 @@ fn read_friends(list: &Json) {
 }
 
 async fn load_friends() -> bool {
-   match discord_get("/users/@me/relationships".to_owned()).await {
-      Ok(response) if (200..300).contains(&response.status) => match Json::parse(&response.body) {
-         Some(list) => {
-            read_friends(&list);
-            true
-         },
-         None => false,
+   match rest::get("/users/@me/relationships".to_owned()).await {
+      Ok(response) if (200..300).contains(&response.status) => {
+         match response.body.tree() {
+            Some(list) => {
+               read_friends(&list);
+               true
+            },
+            None => false,
+         }
       },
       Ok(response) => {
-         write(
-            Level::Warn,
-            &format!("friends list: code {}", response.status),
-         );
+         app::warn(&format!("friends list: code {}", response.status));
          false
       },
       Err(err) => {
-         write(Level::Warn, &format!("friends list: {}", err.name()));
+         app::warn(&format!("friends list: {}", err.name()));
          false
       },
    }
@@ -599,36 +650,36 @@ async fn load_friends() -> bool {
 
 async fn retry_friends() {
    for _ in 0..FRIEND_TRIES {
-      sleep(FRIEND_RETRY_MS).await;
+      app::sleep(FRIEND_RETRY_MS).await;
       if STATE.with_borrow(|state| !state.friends.is_empty()) || load_friends().await {
          return;
       }
    }
-   toast("VoiceSpy couldn't load your friends list. Restart Discord to try again.");
+   screen::toast("VoiceSpy couldn't load your friends list. Restart Discord to try again.");
 }
 
-fn text_node(value: &str, style: TextStyle) -> Result<Node, String> {
-   Node::create(
+fn text_node(value: &str, style: Lettering) -> Result<Node, String> {
+   Node::new(
       Hook::PageRoot.into(),
-      &Component::Text(Text {
-         value: value.to_owned(),
-         style,
-         color: None,
+      &Part::Words(Words {
+         text:      value.to_owned(),
+         lettering: style,
+         color:     None,
       }),
    )
    .map_err(|err| err.name().to_owned())
 }
 
-fn stack(gap: Space, align: Align, wrap: bool) -> Stack {
+fn stack(gap: Gap, align: Align, wrap: bool) -> Stack {
    Stack {
       gap,
       align,
-      wrap,
+      wraps: wrap,
    }
 }
 
-fn layout(component: &Component) -> Result<Node, String> {
-   Node::create(Hook::PageRoot.into(), component).map_err(|err| err.name().to_owned())
+fn layout(component: &Part) -> Result<Node, String> {
+   Node::new(Hook::PageRoot.into(), component).map_err(|err| err.name().to_owned())
 }
 
 fn open_history() -> Result<(), String> {
@@ -641,38 +692,38 @@ fn open_history() -> Result<(), String> {
          .collect::<Vec<_>>()
    });
    if lines.is_empty() {
-      toast("VoiceSpy: no history yet");
+      screen::toast("VoiceSpy: no history yet");
       return Ok(());
    }
-   let root = layout(&Component::Column(stack(Space::Md, Align::Stretch, false)))?;
-   root.insert(
+   let root = layout(&Part::Column(stack(Gap::Medium, Align::Stretch, false)))?;
+   root.put(
       &text_node(
          &format!("{} events, kept while Discord is open", lines.len()),
-         TextStyle::Muted,
+         Lettering::Quiet,
       )?,
       None,
    );
-   let list = layout(&Component::Column(stack(Space::Sm, Align::Stretch, false)))?;
+   let list = layout(&Part::Column(stack(Gap::Small, Align::Stretch, false)))?;
    for (time, line) in &lines {
-      let entry = layout(&Component::Row(stack(Space::Md, Align::Start, false)))?;
-      entry.insert(&text_node(time, TextStyle::Muted)?, None);
-      entry.insert(&text_node(line, TextStyle::Body)?, None);
-      list.insert(&entry, None);
+      let entry = layout(&Part::Row(stack(Gap::Medium, Align::Start, false)))?;
+      entry.put(&text_node(time, Lettering::Quiet)?, None);
+      entry.put(&text_node(line, Lettering::Normal)?, None);
+      list.put(&entry, None);
    }
-   root.insert(&list, None);
-   let clear = Node::create(
+   root.put(&list, None);
+   let clear = Node::new(
       Hook::PageClear.into(),
-      &Component::Button(Button {
-         label: "Clear history".to_owned(),
-         icon: None,
-         style: ButtonStyle::Secondary,
-         active: false,
+      &Part::Button(Button {
+         label:    "Clear history".to_owned(),
+         icon:     None,
+         look:     ButtonLook::Second,
+         active:   false,
          disabled: false,
       }),
    )
    .map_err(|err| err.name())?;
-   root.insert(&clear, None);
-   let mounted = open_page("Voice history", &root).map_err(|err| err.name())?;
+   root.put(&clear, None);
+   let mounted = screen::open_page("Voice history", &root).map_err(|err| err.name())?;
    STATE.with_borrow_mut(|state| state.page = Some(mounted));
    Ok(())
 }
@@ -683,17 +734,17 @@ fn clear_history() {
       state.history.clear();
       state.page = None;
       if let Some(shown) = &state.panel {
-         shown.update(None);
+         shown.show(None);
       }
       count
    });
-   toast(&format!("History cleared ({count} events)"));
+   screen::toast(&format!("History cleared ({count} events)"));
 }
 
 fn show_history() {
    if let Err(reason) = open_history() {
-      write(Level::Warn, &format!("history page: {reason}"));
-      toast("Could not open the voice history");
+      app::warn(&format!("history page: {reason}"));
+      screen::toast("Could not open the voice history");
    }
 }
 
@@ -701,24 +752,15 @@ struct VoiceSpy;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, discord_read],
    description: "Live tracker for your friends' voice activity in the servers you share with them. See who joins, leaves, mutes, deafens or streams. It only reads what Discord already sends you.",
    version: "1.1.2",
    author: "Velacord",
 )]
 impl Plugin for VoiceSpy {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       define_settings();
-      let all = Filter {
-         channel: None,
-         guild: None,
-         author: None,
-      };
-      let mut hooks = vec![subscribe(
-         Hook::Voice.into(),
-         Event::VoiceStateUpdate.name(),
-         all,
-      )?];
+      let all = Only::ALL;
+      let mut hooks = vec![events::listen(Hook::Voice, Event::VoiceStateUpdate, all)?];
       for (hook, event) in [
          (Hook::Batch, Event::VoiceStateUpdateBatch),
          (Hook::Passive, Event::PassiveUpdateV2),
@@ -728,30 +770,27 @@ impl Plugin for VoiceSpy {
          (Hook::RelationshipAdd, Event::RelationshipAdd),
          (Hook::RelationshipRemove, Event::RelationshipRemove),
       ] {
-         match subscribe(hook.into(), event.name(), all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(
-               Level::Info,
-               &format!("{} is not followed: {err:?}", event.name()),
-            ),
+            Err(err) => app::note(&format!("{} is not followed: {err:?}", event.name())),
          }
       }
       STATE.with_borrow_mut(|state| state.hooks = hooks);
       show_panel(flag(SHOW_PANEL, false));
       if !load_friends().await {
-         defer(Hook::FriendsRetry.into(), 0);
+         app::later(Hook::FriendsRetry, 0);
       }
       Ok(())
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       if matches!(tag, Hook::FriendsRetry) {
          retry_friends().await;
       }
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       match tag {
          Hook::Voice => {
             let guild = id(&json, "guild_id");
@@ -766,19 +805,11 @@ impl Plugin for VoiceSpy {
          },
          Hook::Passive => {
             let guild = id(&json, "guild_id");
-            for state in json
-               .get("updated_voice_states")
-               .map(|list| list.items())
-               .unwrap_or_default()
-            {
+            for state in json.list("updated_voice_states") {
                handle(&state, guild).await;
             }
-            for user in json
-               .get("removed_voice_states")
-               .map(|list| list.items())
-               .unwrap_or_default()
-            {
-               let Some(user) = user.unsigned() else {
+            for user in json.list("removed_voice_states") {
+               let Some(user) = user.as_id() else {
                   continue;
                };
                let here = STATE.with_borrow(|state| {
@@ -794,17 +825,17 @@ impl Plugin for VoiceSpy {
             }
          },
          Hook::Ready => {
-            if let Some(list) = json.get("relationships") {
+            if let Some(list) = json.at("relationships") {
                read_friends(&list);
             }
             seed(&json);
          },
          Hook::Supplemental | Hook::GuildCreate => seed(&json),
          Hook::RelationshipAdd => {
-            if json.get("type").and_then(|kind| kind.integer()) == Some(FRIEND)
+            if json.whole("type") == Some(FRIEND)
                && let Some(friend) = id(&json, "id")
             {
-               let name = json.get("user").and_then(|user| user_name(&user));
+               let name = json.at("user").and_then(|user| user_name(&user));
                STATE.with_borrow_mut(|state| {
                   state.friends.insert(friend);
                   if let Some(name) = name {
@@ -822,8 +853,8 @@ impl Plugin for VoiceSpy {
       }
    }
 
-   async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
-      if !matches!(event, UiEvent::Press) {
+   async fn touched(tag: Hook, event: view::Touch, _place: Spot) {
+      if !matches!(event, view::Touch::Pressed) {
          return;
       }
       match tag {
@@ -833,7 +864,7 @@ impl Plugin for VoiceSpy {
       }
    }
 
-   async fn setting_changed(key: String, _value: Value) {
+   async fn changed(key: String, _value: Value) {
       match key.as_str() {
          SHOW_PANEL => show_panel(flag(SHOW_PANEL, false)),
          HISTORY_LIMIT => {
@@ -848,7 +879,7 @@ impl Plugin for VoiceSpy {
       }
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       match key.as_str() {
          SHOW_HISTORY => show_history(),
          CLEAR_HISTORY => clear_history(),

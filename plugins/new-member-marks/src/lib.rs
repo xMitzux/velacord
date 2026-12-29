@@ -6,32 +6,19 @@ use std::{
    collections::BTreeMap,
 };
 
-use velacord::plugin::{
-   host::{
-      current_user,
-      defer,
-      now,
-   },
+use velacord_sdk::{
+   app,
    lists::{
-      Mark,
-      Marked,
-      Rules,
-      SideList,
-      abilities,
-      rules_for,
+      self,
+      Label,
+      RuleSet,
+      Which,
    },
-   log::{
-      Level,
-      write,
-   },
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
-   ui::{
-      current_place,
-      place_moved,
-   },
+   screen,
 };
 
 const LOOK_EVERY_MS: u32 = 2_000;
@@ -41,16 +28,16 @@ const DAY_MS: u64 = 86_400_000;
 const FRESH_GREEN: u32 = 0xFF2E_CC71;
 const MOST_MARKS: usize = 5_000;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
 enum Recent {
-   #[choice(value = "1", label = "1 day")]
+   #[offer(value = "1", label = "1 day")]
    Day,
-   #[choice(value = "3", label = "3 days")]
+   #[offer(value = "3", label = "3 days")]
    ThreeDays,
    #[default]
-   #[choice(value = "7", label = "1 week")]
+   #[offer(value = "7", label = "1 week")]
    Week,
-   #[choice(value = "30", label = "30 days")]
+   #[offer(value = "30", label = "30 days")]
    Month,
 }
 
@@ -65,13 +52,13 @@ impl Recent {
    }
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "recent",
       title = "Count as new for",
-      description = "How long after joining someone keeps the new mark",
-      default = Recent::Week
+      about = "How long after joining someone keeps the new mark",
+      usual = Recent::Week
    )]
    recent: Recent,
 }
@@ -83,7 +70,7 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   rules:      Option<Rules>,
+   rules:      Option<RuleSet>,
    server:     Option<u64>,
    checked_at: u64,
    days:       u64,
@@ -98,8 +85,8 @@ thread_local! {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Integer(number) => Some(number.to_string()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
       _ => None,
    }
 }
@@ -155,7 +142,7 @@ fn label(age_ms: u64) -> String {
 async fn newcomers(server: u64, days: u64) -> BTreeMap<u64, String> {
    let query = "SELECT substr(k, 22), json_extract(CAST(v AS TEXT), '$.joined_at') FROM members \
                 WHERE k > ? AND k < ?";
-   let rows = match sql(query.to_owned(), vec![
+   let rows = match past::ask(query.to_owned(), vec![
       format!("{server:020}:"),
       format!("{server:020};"),
    ])
@@ -163,12 +150,12 @@ async fn newcomers(server: u64, days: u64) -> BTreeMap<u64, String> {
    {
       Ok(rows) => rows,
       Err(err) => {
-         write(Level::Warn, &format!("reading server members: {err}"));
+         app::warn(&format!("reading server members: {err}"));
          return BTreeMap::new();
       },
    };
-   let at = now();
-   let me = current_user();
+   let at = app::clock();
+   let me = app::me();
    rows
       .rows
       .iter()
@@ -194,25 +181,23 @@ fn publish(marks: BTreeMap<u64, String>) {
       let list = wanted
          .iter()
          .map(|(user, text)| {
-            Marked {
-               id:   *user,
-               mark: Mark {
-                  text:  text.clone(),
-                  color: Some(FRESH_GREEN),
-               },
+            Label {
+               about: *user,
+               text:  text.clone(),
+               color: Some(FRESH_GREEN),
             }
          })
          .collect::<Vec<_>>();
-      match rules.mark(&list) {
+      match rules.label(&list) {
          Ok(()) => state.shown = wanted,
-         Err(err) => write(Level::Warn, &format!("marking new members: {}", err.name())),
+         Err(err) => app::warn(&format!("marking new members: {}", err.name())),
       }
    });
 }
 
 async fn look() {
-   let server = current_place().guild;
-   let at = now();
+   let server = screen::here().guild;
+   let at = app::clock();
    let (due, days) = STATE.with_borrow(|state| {
       (
          state.server != server || at.saturating_sub(state.checked_at) >= REFRESH_EVERY_MS,
@@ -238,10 +223,8 @@ async fn look() {
 struct NewMemberMarks;
 
 #[velacord_sdk::plugin(
-   min_velacord: "2026.12.23.1200",
    platform: "desktop",
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Marks people in the member list who joined the open server recently, like new · 2d",
    version: "1.0.2",
@@ -249,12 +232,12 @@ struct NewMemberMarks;
    enabled: false,
 )]
 impl Plugin for NewMemberMarks {
-   async fn init() -> Result<(), String> {
-      if !abilities(SideList::Members).mark {
-         write(Level::Info, "this Discord build cannot label the member list");
+   async fn start() -> Result<(), String> {
+      if !lists::powers(Which::Members).mark {
+         app::note("this Discord build cannot label the member list");
          return Ok(());
       }
-      let list_rules = rules_for(SideList::Members).map_err(|err| err.name().to_owned())?;
+      let list_rules = lists::rules(Which::Members).map_err(|err| err.name().to_owned())?;
       let days = Options::load().recent.days();
       STATE.with_borrow_mut(|state| {
          state.rules = Some(list_rules);
@@ -265,21 +248,21 @@ impl Plugin for NewMemberMarks {
       });
       let round = ROUND.get() + 1;
       ROUND.set(round);
-      defer(Hook::Watch.into(), round);
+      app::later(Hook::Watch, round);
       Ok(())
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       if tag != Hook::Watch {
          return;
       }
       while ROUND.get() == id {
          look().await;
-         place_moved(LOOK_EVERY_MS).await;
+         screen::moved(LOOK_EVERY_MS).await;
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| {
          state.days = options.recent.days();
          state.checked_at = 0;

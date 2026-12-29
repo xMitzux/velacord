@@ -7,33 +7,24 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::find_message,
-   ui::{
-      Decorator,
-      Piece,
-      Rendered,
-      decorate,
-   },
-};
 use velacord_sdk::{
-   Decoration,
-   Event,
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+   },
+   past,
 };
 
 const PLUGIN: &str = "reply-marks";
@@ -44,17 +35,17 @@ const LOOKUP: u32 = 4;
 const KEPT: usize = 8192;
 const AUTHORS_KEPT: usize = 4096;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Shade {
-   #[choice(value = "blue", label = "Blue")]
+   #[offer(value = "blue", label = "Blue")]
    Blue,
-   #[choice(value = "green", label = "Green")]
+   #[offer(value = "green", label = "Green")]
    Green,
-   #[choice(value = "pink", label = "Pink")]
+   #[offer(value = "pink", label = "Pink")]
    Pink,
-   #[choice(value = "gold", label = "Gold")]
+   #[offer(value = "gold", label = "Gold")]
    Gold,
-   #[choice(value = "purple", label = "Purple")]
+   #[offer(value = "purple", label = "Purple")]
    Purple,
 }
 
@@ -70,29 +61,29 @@ impl Shade {
    }
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "shade",
       title = "Color",
-      description = "The color of the mark",
-      default = Shade::Blue
+      about = "The color of the mark",
+      usual = Shade::Blue
    )]
-   shade:   Shade,
-   #[setting(
+   shade:  Shade,
+   #[option(
       key = "tint",
       title = "Color the message text too",
-      description = "Gives the text of replies to you a light shade of the same color",
-      default = false
+      about = "Gives the text of replies to you a light shade of the same color",
+      usual = false
    )]
-   tint:    bool,
-   #[setting(
+   tint:   bool,
+   #[option(
       key = "pinged",
       title = "Also mark replies that pinged you",
-      description = "Discord already highlights those, so they are left alone unless you turn this on",
-      default = false
+      about = "Discord already highlights those, so they are left alone unless you turn this on",
+      usual = false
    )]
-   pinged:  bool,
+   pinged: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,16 +94,16 @@ enum Verdict {
 
 #[derive(Default)]
 struct State {
-   verdicts:  HashMap<u64, Verdict>,
-   order:     VecDeque<u64>,
-   pending:   HashSet<u64>,
-   authors:   HashMap<u64, u64>,
-   color:     u32,
-   tint:      bool,
-   pinged:    bool,
-   header:    Option<Decorator>,
-   body:      Option<Decorator>,
-   hooks:     Vec<Subscription>,
+   verdicts: HashMap<u64, Verdict>,
+   order:    VecDeque<u64>,
+   pending:  HashSet<u64>,
+   authors:  HashMap<u64, u64>,
+   color:    u32,
+   tint:     bool,
+   pinged:   bool,
+   header:   Option<Marker>,
+   body:     Option<Marker>,
+   hooks:    Vec<Listener>,
 }
 
 thread_local! {
@@ -121,7 +112,7 @@ thread_local! {
 
 fn invalidate(state: &State, id: Option<u64>) {
    for decorator in [&state.header, &state.body].into_iter().flatten() {
-      decorator.invalidate(id);
+      decorator.refresh(id);
    }
 }
 
@@ -134,9 +125,9 @@ fn apply(options: &Options) {
    });
 }
 
-fn id_of(value: Option<Value>) -> Option<u64> {
+fn id_of(value: Option<Tree>) -> Option<u64> {
    let value = value?;
-   value.unsigned().or_else(|| value.text()?.parse().ok())
+   value.as_id().or_else(|| value.as_text()?.parse().ok())
 }
 
 fn learn_author(id: u64, author: u64) {
@@ -166,42 +157,46 @@ fn remember(id: u64, verdict: Verdict) {
    });
 }
 
-fn pinged(message: &Value, me: u64) -> bool {
+fn pinged(message: &Tree, me: u64) -> bool {
    message
-      .get("mentions")
-      .map(|list| list.items())
-      .unwrap_or_default()
+      .list("mentions")
       .iter()
-      .any(|user| id_of(user.get("id")) == Some(me))
+      .any(|user| id_of(user.at("id")) == Some(me))
 }
 
-async fn judge(message: &Value) -> Verdict {
-   let Some(me) = current_user() else {
+async fn judge(message: &Tree) -> Verdict {
+   let Some(me) = app::me() else {
       return Verdict::Plain;
    };
-   let author = message.get("author").and_then(|author| id_of(author.get("id")));
+   let author = message
+      .at("author")
+      .and_then(|author| id_of(author.at("id")));
    if author == Some(me) {
       return Verdict::Plain;
    }
-   let Some(target) = id_of(message.get("message_reference").and_then(|reference| reference.get("message_id"))) else {
+   let Some(target) = id_of(
+      message
+         .at("message_reference")
+         .and_then(|reference| reference.at("message_id")),
+   ) else {
       return Verdict::Plain;
    };
-   let kind = message.get("type").and_then(|kind| kind.unsigned()).unwrap_or(0);
+   let kind = message.id("type").unwrap_or(0);
    if kind != 19 {
       return Verdict::Plain;
    }
    let mut replied_to = message
-      .get("referenced_message")
-      .and_then(|reference| reference.get("author"))
-      .and_then(|author| id_of(author.get("id")));
+      .at("referenced_message")
+      .and_then(|reference| reference.at("author"))
+      .and_then(|author| id_of(author.at("id")));
    if replied_to.is_none() {
       replied_to = STATE.with_borrow(|state| state.authors.get(&target).copied());
    }
    if replied_to.is_none() {
-      replied_to = find_message(target)
+      replied_to = past::message(target)
          .await
-         .and_then(|original| original.json().get("author"))
-         .and_then(|author| id_of(author.get("id")));
+         .and_then(|original| original.at("author"))
+         .and_then(|author| id_of(author.at("id")));
    }
    if replied_to == Some(me) {
       Verdict::ToMe {
@@ -215,28 +210,24 @@ async fn judge(message: &Value) -> Verdict {
 struct ReplyMarks;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    description: "Marks replies to your messages in a color of your choice, also the ones that didn't ping you",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for ReplyMarks {
-   async fn init() -> Result<(), String> {
-      let header = decorate(HEADER, Decoration::MessageHeader.name(), 4).map_err(|err| err.name().to_owned())?;
-      let body = decorate(BODY, Decoration::MessageText.name(), 0)
-         .inspect_err(|err| write(Level::Info, &format!("{PLUGIN}: no text color: {}", err.name())))
+   async fn start() -> Result<(), String> {
+      let header =
+         marks::add(HEADER, Place::MessageHeader, 4).map_err(|err| err.name().to_owned())?;
+      let body = marks::add(BODY, Place::MessageText, 0)
+         .inspect_err(|err| app::note(&format!("{PLUGIN}: no text color: {}", err.name())))
          .ok();
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let hooks = match subscribe(CREATED, Event::MessageCreate.name(), all) {
+      let all = Only::ALL;
+      let hooks = match events::listen(CREATED, Event::MessageCreate, all) {
          Ok(hook) => vec![hook],
          Err(err) => {
-            write(Level::Info, &format!("{PLUGIN}: no new messages: {err:?}"));
+            app::note(&format!("{PLUGIN}: no new messages: {err:?}"));
             Vec::new()
          },
       };
@@ -249,11 +240,11 @@ impl Plugin for ReplyMarks {
       Ok(())
    }
 
-   fn render(tag: u32, id: u64) -> Option<Rendered> {
+   fn draw(tag: u32, id: u64) -> Option<Drawing> {
       STATE.with_borrow_mut(|state| {
          let Some(verdict) = state.verdicts.get(&id).copied() else {
             if state.pending.insert(id) {
-               defer(LOOKUP, id);
+               app::later(LOOKUP, id);
             }
             return None;
          };
@@ -264,45 +255,47 @@ impl Plugin for ReplyMarks {
             return None;
          }
          if tag == BODY {
-            return state.tint.then(|| Rendered {
-               pieces: Vec::new(),
-               tint:   Some(0x6600_0000 | state.color),
+            return state.tint.then(|| {
+               Drawing {
+                  pieces: Vec::new(),
+                  wash:   Some(0x6600_0000 | state.color),
+               }
             });
          }
-         Some(Rendered {
+         Some(Drawing {
             pieces: vec![Piece {
-               text:  "replied to you".to_owned(),
-               color: Some(0xFF00_0000 | state.color),
-               icons: Vec::new(),
+               text:    "replied to you".to_owned(),
+               color:   Some(0xFF00_0000 | state.color),
+               symbols: Vec::new(),
             }],
-            tint:   None,
+            wash:   None,
          })
       })
    }
 
-   async fn deferred(_tag: u32, id: u64) {
-      let Some(message) = find_message(id).await else {
+   async fn later(_tag: u32, id: u64) {
+      let Some(message) = past::message(id).await else {
          remember(id, Verdict::Plain);
          return;
       };
-      let json = message.json();
+      let json = message;
       let verdict = judge(&json).await;
       remember(id, verdict);
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let json = payload.json();
-      let Some(id) = id_of(json.get("id")) else {
+   async fn heard(_tag: u32, payload: &Heard) {
+      let json = payload;
+      let Some(id) = id_of(json.at("id")) else {
          return;
       };
-      if let Some(author) = json.get("author").and_then(|author| id_of(author.get("id"))) {
+      if let Some(author) = json.at("author").and_then(|author| id_of(author.at("id"))) {
          learn_author(id, author);
       }
       let verdict = judge(&json).await;
       remember(id, verdict);
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       apply(&options);
    }
 }

@@ -1,25 +1,27 @@
-use crate::{
-   kit,
-   velacord::plugin::ui::{
-      Mounted,
+use velacord_sdk::{
+   build,
+   screen::{
+      self,
+      Shown,
+   },
+   view::{
+      Gap,
       Node,
-      Space,
-      open_page,
    },
 };
 
 pub struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    body:     Node,
    content:  Option<Node>,
 }
 
 impl Page {
    pub fn open(title: &str, root_tag: u32) -> Option<Self> {
-      let root = kit::column(root_tag, Space::Md)?;
-      let body = kit::scroll()?;
-      root.insert(&body, None);
-      let mounted = open_page(title, &root).ok()?;
+      let root = build::column(root_tag, Gap::Medium)?;
+      let body = build::scroll()?;
+      root.put(&body, None);
+      let mounted = screen::open_page(title, &root).ok()?;
       Some(Self {
          _mounted: mounted,
          body,
@@ -29,9 +31,9 @@ impl Page {
 
    pub fn fill(&mut self, fresh: Node) {
       if let Some(old) = self.content.take() {
-         self.body.remove(&old);
+         self.body.take(&old);
       }
-      self.body.insert(&fresh, None);
+      self.body.put(&fresh, None);
       self.content = Some(fresh);
    }
 }

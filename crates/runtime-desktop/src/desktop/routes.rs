@@ -18,8 +18,8 @@ use crate::{
    mana_theme,
    modal::{
       self,
-      ChoiceOption,
-      ModalSection,
+      ChoiceRow,
+      DialogSection,
    },
 };
 
@@ -39,12 +39,12 @@ type Answer = Result<Reply, (&'static str, String)>;
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Asked {
-   title:     Option<String>,
-   message:   Option<String>,
-   text:      Option<String>,
-   monospace: Option<bool>,
-   highlight: Option<bool>,
    options:   Option<Vec<Offered>>,
+   title:     Option<String>,
+   text:      Option<String>,
+   message:   Option<String>,
+   highlight: Option<bool>,
+   monospace: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -58,7 +58,7 @@ enum Offered {
    },
 }
 
-impl From<Offered> for ChoiceOption {
+impl From<Offered> for ChoiceRow {
    fn from(offered: Offered) -> Self {
       let (label, danger) = match offered {
          Offered::Plain(label) => (label, false),
@@ -122,7 +122,7 @@ fn read_dialog(body: &[u8]) -> Result<Asked, (&'static str, String)> {
 
 fn choose(mut asked: Asked) -> Answer {
    let text = asked.message.take();
-   let section = text.map(|text| ModalSection::Text { title: None, text });
+   let section = text.map(|text| DialogSection::Text { title: None, text });
    ask(asked, section, "a choose dialog needs a message or options")
 }
 
@@ -130,7 +130,7 @@ fn sheet(mut asked: Asked) -> Answer {
    let monospace = asked.monospace.unwrap_or_default();
    let highlight = asked.highlight.unwrap_or_default();
    let section = asked.text.take().map(|text| {
-      ModalSection::Code {
+      DialogSection::Code {
          title: None,
          text,
          monospace,
@@ -140,12 +140,12 @@ fn sheet(mut asked: Asked) -> Answer {
    ask(asked, section, "a sheet needs text")
 }
 
-fn ask(asked: Asked, section: Option<ModalSection>, empty: &str) -> Answer {
+fn ask(asked: Asked, section: Option<DialogSection>, empty: &str) -> Answer {
    let options = asked.options.unwrap_or_default();
    if section.is_none() && options.is_empty() {
       return refuse(BAD_REQUEST, empty);
    }
-   let options = options.into_iter().map(ChoiceOption::from).collect();
+   let options = options.into_iter().map(ChoiceRow::from).collect();
    let title = asked.title.unwrap_or_else(|| "Velacord".to_owned());
    let index = modal::ask(title, section, options, WAIT_FOR_AN_ANSWER);
    Ok(remote::ok_json(&json!({ "index": index })))
@@ -205,11 +205,11 @@ mod tests {
          br#"{"title":null,"options":["Yes",{"label":"No","danger":true},{"label":"Later"}]}"#;
       let asked = read_dialog(body).unwrap();
       assert_eq!(asked.title, None);
-      let options: Vec<ChoiceOption> = asked
+      let options: Vec<ChoiceRow> = asked
          .options
          .unwrap()
          .into_iter()
-         .map(ChoiceOption::from)
+         .map(ChoiceRow::from)
          .collect();
       let seen: Vec<_> = options
          .iter()

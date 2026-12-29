@@ -98,7 +98,7 @@ pub fn check(name: &str, code: &[u8]) -> Result<(), Error> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Replaced {
+pub enum Exchanged {
    Bundled,
    Installed {
       from: Option<String>,
@@ -107,7 +107,7 @@ pub enum Replaced {
    Nothing,
 }
 
-impl Replaced {
+impl Exchanged {
    #[must_use]
    pub fn of(before: Option<&PluginInfo>, to: Option<String>) -> Self {
       let Some(before) = before else {
@@ -124,16 +124,16 @@ impl Replaced {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Installed {
    pub name:     String,
-   pub replaced: Replaced,
+   pub replaced: Exchanged,
 }
 
 impl fmt::Display for Installed {
    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
       let name = &self.name;
       let versions = match &self.replaced {
-         Replaced::Nothing => return write!(f, "Installed {name}"),
-         Replaced::Bundled => return write!(f, "Installed {name} over the bundled one"),
-         Replaced::Installed { from, to } => from.as_ref().zip(to.as_ref()),
+         Exchanged::Nothing => return write!(f, "Installed {name}"),
+         Exchanged::Bundled => return write!(f, "Installed {name} over the bundled one"),
+         Exchanged::Installed { from, to } => from.as_ref().zip(to.as_ref()),
       };
       match versions {
          Some((from, to)) if from == to => write!(f, "Reinstalled {name} {to}"),
@@ -226,10 +226,10 @@ mod tests {
    #[test]
    fn an_installation_says_what_it_did() {
       let version = |version: &str| Some(version.to_owned());
-      let updated = |from, to| Replaced::Installed { from, to };
+      let updated = |from, to| Exchanged::Installed { from, to };
       for (replaced, expected) in [
-         (Replaced::Nothing, "Installed p"),
-         (Replaced::Bundled, "Installed p over the bundled one"),
+         (Exchanged::Nothing, "Installed p"),
+         (Exchanged::Bundled, "Installed p over the bundled one"),
          (updated(version("1"), version("2")), "Updated p 1 → 2"),
          (updated(version("2"), version("2")), "Reinstalled p 2"),
          (updated(None, version("2")), "Updated p"),

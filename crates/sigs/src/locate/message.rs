@@ -12,9 +12,9 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Funcs,
-      Index,
+      FuncList,
       Isa,
       Native,
       Op,
@@ -41,7 +41,7 @@ const ID: Range<isize> = 0x100..0x800;
 pub struct MessageRow {
    pub draw:          usize,
    pub makes_element: bool,
-   pub args:          Option<gpui::RenderArgs>,
+   pub args:          Option<gpui::PaintArgs>,
    pub id:            usize,
    pub message:       SharedMessage,
 }
@@ -55,7 +55,7 @@ pub struct SharedMessage {
 
 const TEMPLATE: &[u8] = b"\x10message-content-";
 
-pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
+pub fn message_row(ix: &CodeMap<'_>) -> Found<MessageRow> {
    const RENDER: &str = "MessageRow::render";
    let templates = ix.text(TEMPLATE);
    let helpers = ix.literal(TEMPLATE);
@@ -109,7 +109,7 @@ pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
    })
 }
 
-fn takes_row(ix: &Index<'_>, render: &Func<'_>, rc: usize) -> bool {
+fn takes_row(ix: &CodeMap<'_>, render: &Func<'_>, rc: usize) -> bool {
    const HEAD: usize = 64;
    let row = ix.isa.slot_arg(0);
    let steps = render.flat_steps();
@@ -129,7 +129,7 @@ impl Formats<'_> {
       let frame = RegSet::frame(isa, steps);
       let field = |step: &Step| {
          let field = match step.op {
-            Op::Offset { base, offset, .. } if !frame.has(base) => Some(offset),
+            Op::Offset { base, disp, .. } if !frame.has(base) => Some(disp),
             Op::Imm { value, .. } if self.constants => isize::try_from(value).ok(),
             _ => None,
          };
@@ -151,7 +151,7 @@ impl Formats<'_> {
    }
 }
 
-fn formatted(ix: &Index<'_>, steps: &[Step], templates: &[usize]) -> Option<usize> {
+fn formatted(ix: &CodeMap<'_>, steps: &[Step], templates: &[usize]) -> Option<usize> {
    let formats = Formats {
       templates,
       reach: 32,
@@ -161,7 +161,7 @@ fn formatted(ix: &Index<'_>, steps: &[Step], templates: &[usize]) -> Option<usiz
    usize::try_from(formats.field(ix.isa, steps)?).ok()
 }
 
-fn rc_deref(ix: &Index<'_>, steps: &[Step]) -> Option<(usize, usize)> {
+fn rc_deref(ix: &CodeMap<'_>, steps: &[Step]) -> Option<(usize, usize)> {
    const HEAD: usize = 64;
    const NEXT: usize = 12;
    const INNER: Range<isize> = 1..0x40;
@@ -172,7 +172,7 @@ fn rc_deref(ix: &Index<'_>, steps: &[Step]) -> Option<(usize, usize)> {
    };
    head.iter().enumerate().find_map(|(at, step)| {
       let (rc, from) = step.op.load().filter(|(_, from)| from.size == 8)?;
-      let is_field = FIELD.contains(&from.offset) && !frame.has(from.base);
+      let is_field = FIELD.contains(&from.disp) && !frame.has(from.base);
       if !is_field || is_loaded(&head[..at], from.base) {
          return None;
       }
@@ -181,8 +181,8 @@ fn rc_deref(ix: &Index<'_>, steps: &[Step]) -> Option<(usize, usize)> {
          next.take_while(|step| !matches!(step.op, Op::Call(_) | Op::Jump(_) | Op::Ret));
       let value = next.find_map(|step| {
          match step.op {
-            Op::Offset { base, offset, .. } if base == rc && INNER.contains(&offset) => {
-               Some(Some(offset))
+            Op::Offset { base, disp, .. } if base == rc && INNER.contains(&disp) => {
+               Some(Some(disp))
             },
             _ => step.sets(rc).then_some(None),
          }
@@ -200,7 +200,7 @@ pub struct MessageBody {
 
 const EDITED: &[u8] = b"\x0fmessage-edited-";
 
-fn body_builder<'ix>(ix: &'ix Index<'ix>, render_row: usize) -> Found<Func<'ix>> {
+fn body_builder<'ix>(ix: &'ix CodeMap<'ix>, render_row: usize) -> Found<Func<'ix>> {
    let loaders = ix.literal(EDITED);
    let from_row = |func: &Func<'_>| func.callers().starts_with(render_row);
    let builders = if loaders.iter().any(from_row) {
@@ -225,13 +225,13 @@ fn ids_read(isa: Isa, steps: &[Step], message: Reg) -> Vec<isize> {
    let held = RegSet::along(isa, &steps, message);
    let loads = steps.iter().zip(held).filter_map(|(step, held)| {
       let (_, from) = step.op.load()?;
-      let is_id = from.size == 8 && held.has(from.base) && ID.contains(&from.offset);
-      is_id.then_some(from.offset)
+      let is_id = from.size == 8 && held.has(from.base) && ID.contains(&from.disp);
+      is_id.then_some(from.disp)
    });
    loads.collect()
 }
 
-pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
+pub fn message_body(ix: &CodeMap<'_>, render_row: usize) -> Found<MessageBody> {
    const HEAD: usize = 0x60;
    const BLOCK: usize = 0x100;
    let (isa, message, config) = (ix.isa, ix.isa.takes(0)?, ix.isa.takes(1)?);
@@ -283,14 +283,14 @@ fn colors_in(isa: Isa, steps: &[Step], config: Reg) -> Option<usize> {
    let mut advanced = HashMap::<Reg, isize>::new();
    steps.iter().zip(held).find_map(|(step, held)| {
       let found = match step.op {
-         Op::Offset { base, offset, .. } if held.has(base) => {
+         Op::Offset { base, disp, .. } if held.has(base) => {
             let by = advanced.get(&base).copied().unwrap_or(0);
-            usize::try_from(offset + by).ok()
+            usize::try_from(disp + by).ok()
          },
          _ => None,
       };
       advanced.retain(|&reg, _| !step.sets(reg));
-      if let Some((base, by)) = step.writeback.filter(|&(base, _)| held.has(base)) {
+      if let Some((base, by)) = step.moved_base.filter(|&(base, _)| held.has(base)) {
          *advanced.entry(base).or_default() += by;
       }
       found.filter(|colors| COLORS.contains(colors))
@@ -302,7 +302,7 @@ struct Captured {
    args:  [(usize, Reg); 2],
 }
 
-fn captured_args(ix: &Index<'_>, inner: &Func<'_>, steps: &[Step]) -> Option<Captured> {
+fn captured_args(ix: &CodeMap<'_>, inner: &Func<'_>, steps: &[Step]) -> Option<Captured> {
    const OUTER_MAX: usize = 0x80;
    let callers = inner.flat_callers();
    let &[outer] = &callers.iter().copied().collect::<Vec<_>>()[..] else {
@@ -337,13 +337,13 @@ fn captured_args(ix: &Index<'_>, inner: &Func<'_>, steps: &[Step]) -> Option<Cap
       if let Op::Load {
          reg,
          base,
-         offset,
+         disp,
          size: 8,
       } = step.op
          && holds(base)
       {
          for (field, found) in [message, config].into_iter().zip(&mut found) {
-            if found.is_none() && offset == field - slot {
+            if found.is_none() && disp == field - slot {
                *found = Some((index, reg));
             }
          }
@@ -368,7 +368,7 @@ fn without_restores(isa: Isa, steps: &[Step]) -> Vec<Step> {
    let saves = stores.filter(|(_, into)| into.base == sp && into.size == 8);
    let spilled = saves.collect::<Vec<(Value, Place)>>();
    let restores = |step: &Step| {
-      let pops = step.op == Op::Other && step.writeback == Some((sp, 8));
+      let pops = step.op == Op::Other && step.moved_base == Some((sp, 8));
       let mut loads = step.op.loads().map(|(reg, from)| (Value::Reg(reg), from));
       let loads_some = loads.clone().next().is_some();
       pops || loads_some && loads.all(|load| spilled.contains(&load))
@@ -384,7 +384,7 @@ pub struct MessageJson {
    pub free: usize,
 }
 
-pub fn message_json(ix: &Index<'_>) -> Found<MessageJson> {
+pub fn message_json(ix: &CodeMap<'_>) -> Found<MessageJson> {
    let keys = [ix.isa.arg(1), ix.isa.arg(2)];
    let shaped = ix
       .literal(b"mention_everyone")
@@ -435,7 +435,7 @@ fn without_kind_first<T: Copy>(shaped: Vec<(T, bool)>) -> Vec<T> {
    }
 }
 
-fn entry(ix: &Index<'_>, serialize: &Func<'_>) -> Found<usize> {
+fn entry(ix: &CodeMap<'_>, serialize: &Func<'_>) -> Found<usize> {
    const WRAPPER: usize = 0x20;
    let args = [ix.isa.takes(0)?, ix.isa.takes(1)?, ix.isa.takes(2)?];
    let wraps = |func: &Func<'_>| {
@@ -464,13 +464,13 @@ pub struct MessageWriter {
    pub id:    usize,
 }
 
-fn mentioning<'ix>(ix: &'ix Index<'ix>) -> Funcs<'ix> {
+fn mentioning<'ix>(ix: &'ix CodeMap<'ix>) -> FuncList<'ix> {
    let texts = ix.text(b"mention_everyone").into_iter();
    let loaders = texts.flat_map(|text| ix.flat_loaders(text..text + 1));
    ix.funcs(loaders.map(|func| func.start))
 }
 
-pub fn message_writer(ix: &Index<'_>) -> Found<MessageWriter> {
+pub fn message_writer(ix: &CodeMap<'_>) -> Found<MessageWriter> {
    let mentioning = mentioning(ix);
    let is_x86 = matches!(ix.isa, Isa::X86_64 { .. });
    let writers = mentioning.iter().filter_map(|func| {
@@ -500,7 +500,7 @@ pub fn message_writer(ix: &Index<'_>) -> Found<MessageWriter> {
    })
 }
 
-fn x86_writer(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+fn x86_writer(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<usize> {
    let (this, key, value) = (ix.isa.arg(0)?, ix.isa.arg(1)?, ix.isa.arg(3)?);
    let body = Body::given(ix, func.steps(), &[(this, 0)]);
    let mut named = None;
@@ -530,7 +530,7 @@ fn writer_shape(keys: &[(&[u8], Option<isize>)]) -> Option<usize> {
    .flatten()
 }
 
-fn serializer(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+fn serializer(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<usize> {
    const FIELD_ARG: Reg = 3;
    let steps = func.flat_steps();
    let named = steps.iter().enumerate().filter_map(|(at, step)| {
@@ -560,7 +560,7 @@ fn serializer(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
    })?;
    let id = steps[id_at..].iter().take(6).find_map(|step| {
       match step.op {
-         Op::Offset { reg, base, offset } if (reg, base) == (FIELD_ARG, this) => Some(offset),
+         Op::Offset { reg, base, disp } if (reg, base) == (FIELD_ARG, this) => Some(disp),
          _ => None,
       }
    })?;
@@ -568,7 +568,7 @@ fn serializer(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
    skipped?.checked_add(id?)
 }
 
-fn dealloc(ix: &Index<'_>) -> Found<usize> {
+fn dealloc(ix: &CodeMap<'_>) -> Found<usize> {
    const CLEAR_LEAD: usize = 4;
    let insn = |at: usize| Some(arm64::decode(ix.image.read_u32(at)?, at));
    let tail = |at: usize| {
@@ -599,7 +599,7 @@ fn dealloc(ix: &Index<'_>) -> Found<usize> {
    ))
 }
 
-fn value_drop(ix: &Index<'_>, to_value: &Func<'_>) -> Found<usize> {
+fn value_drop(ix: &CodeMap<'_>, to_value: &Func<'_>) -> Found<usize> {
    const LONGEST: usize = 0x200;
    let calls_of = |callee: &usize| {
       let func = ix.function(*callee);
@@ -628,7 +628,7 @@ fn value_drop(ix: &Index<'_>, to_value: &Func<'_>) -> Found<usize> {
    }
 }
 
-fn drops_value(ix: &Index<'_>, func: &Func<'_>) -> bool {
+fn drops_value(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
    const NICHE: u64 = 1 << 63;
    const OBJECT: u64 = 5;
    const TAGS: [u64; 2] = [3, 4];
@@ -661,7 +661,7 @@ fn shape(func: &Func<'_>) -> Vec<(u8, Op)> {
    let steps = func.steps().into_iter();
    let shapes = steps.map(|step| {
       let op = match step.op {
-         Op::Branch(to) | Op::Jump(to) if func.holds(to) => Op::Branch(to - func.start),
+         Op::Fork(to) | Op::Jump(to) if func.holds(to) => Op::Fork(to - func.start),
          Op::Call(_) | Op::Jump(_) => Op::Call(0),
          other => other,
       };

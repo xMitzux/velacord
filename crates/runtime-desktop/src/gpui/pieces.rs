@@ -22,8 +22,8 @@ use super::{
       svg_ready,
    },
    raw::{
-      RawAnyElement,
       RawDiv,
+      RawElement,
       W_FULL,
       argb_to_hsla,
       gpui_px,
@@ -42,7 +42,7 @@ use crate::{
       color_to_hsla,
       velacord_palette,
    },
-   markup::Prepared,
+   markup::ReadyText,
 };
 
 pub const NAME_PIECE_PX: f32 = 13.0;
@@ -56,31 +56,31 @@ pub const fn icon_px(font: f32) -> f32 {
 pub struct Line {
    pub text:   String,
    pub color:  Option<u32>,
-   pub markup: Option<Arc<Prepared>>,
+   pub markup: Option<Arc<ReadyText>>,
    pub pieces: Vec<Piece>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Piece {
-   pub text:  String,
-   pub color: Option<u32>,
    pub icons: Vec<Icon>,
+   pub color: Option<u32>,
+   pub text:  String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Icon {
-   pub frames:   Arc<[&'static str]>,
-   pub frame_ms: u32,
-   pub color:    Option<u32>,
-   pub uri:      Option<Arc<str>>,
-   pub radius:   u8,
-   pub tip:      Option<Arc<str>>,
+   pub color:      Option<u32>,
+   pub uri:        Option<Arc<str>>,
+   pub frame_time: u32,
+   pub frames:     Arc<[&'static str]>,
+   pub radius:     u8,
+   pub tip:        Option<Arc<str>>,
 }
 
 impl Icon {
    fn frame_at(&self, milliseconds: u64) -> &'static str {
       let count = self.frames.len().max(1) as u64;
-      let at = milliseconds / u64::from(self.frame_ms.max(1)) % count;
+      let at = milliseconds / u64::from(self.frame_time.max(1)) % count;
       self.frames[usize::try_from(at).unwrap_or(0)]
    }
 
@@ -88,7 +88,7 @@ impl Icon {
       self.frame_at(now_ms())
    }
 
-   fn drawn(&self, size: f32, color: Hsla) -> Option<RawAnyElement> {
+   fn drawn(&self, size: f32, color: Hsla) -> Option<RawElement> {
       let square = [zoomed(size); 2];
       let round = zoomed(f32::from(self.radius).min(size / 2.0));
       let picture = self
@@ -123,7 +123,7 @@ pub fn now_ms() -> u64 {
 }
 
 fn quiet() -> Hsla {
-   color_to_hsla(velacord_palette().text_muted, Some(0.85))
+   color_to_hsla(velacord_palette().quiet_text, Some(0.85))
 }
 
 impl Ui {
@@ -168,8 +168,8 @@ impl Ui {
 
    unsafe fn wrapped(
       &self,
-      place: *mut RawAnyElement,
-      wrap: impl FnOnce(RawAnyElement) -> Option<RawDiv>,
+      place: *mut RawElement,
+      wrap: impl FnOnce(RawElement) -> Option<RawDiv>,
    ) -> bool {
       let wrapped = wrap(unsafe { ptr::read(place) });
       let is_wrapped = wrapped.is_some();
@@ -181,10 +181,9 @@ impl Ui {
 }
 
 pub fn wrap_with_accessories(
-   place: *mut RawAnyElement,
-   header: &[Piece],
+   place: *mut RawElement,
    message: u64,
-   lines: &[Line],
+   (header, lines): (&[Piece], &[Line]),
    tint: Option<u32>,
 ) -> bool {
    let Some(ui) = Ui::with_text().map(|ui| ui.following_zoom()) else {
@@ -227,7 +226,7 @@ pub fn wrap_with_accessories(
 }
 
 #[cfg(x86_desktop)]
-pub fn lines_any(lines: &[Line], message: u64) -> Option<RawAnyElement> {
+pub fn lines_any(lines: &[Line], message: u64) -> Option<RawElement> {
    let ui = Ui::with_text()?.following_zoom();
    let notes = ui.notes(ui.stack(2.0), lines, message);
    notes
@@ -253,7 +252,7 @@ pub fn append_pieces(div: *mut c_void, pieces: &[Piece], lead: f32) -> bool {
 }
 
 pub fn wrap_with_rows(
-   place: *mut RawAnyElement,
+   place: *mut RawElement,
    drawn: bool,
    rows: &[Vec<Piece>],
    font: f32,
@@ -276,7 +275,7 @@ fn cut_when_narrow(s: &Style) {
    s.set(s.at.overflow.x, HIDDEN);
 }
 
-pub fn fade(place: *mut RawAnyElement, alpha: f32, shrink: bool) -> bool {
+pub fn fade(place: *mut RawElement, alpha: f32, shrink: bool) -> bool {
    let kit = toolkit().filter(|kit| kit.holds_elements() && !place.is_null());
    let Some(ui) = kit.map(Ui::new) else {
       return false;
@@ -293,7 +292,7 @@ pub fn fade(place: *mut RawAnyElement, alpha: f32, shrink: bool) -> bool {
    unsafe { ui.wrapped(place, wrap) }
 }
 
-pub fn decorate_label(place: *mut RawAnyElement, start: &[Piece], end: &[Piece], gap: f32) -> bool {
+pub fn decorate_label(place: *mut RawElement, start: &[Piece], end: &[Piece], gap: f32) -> bool {
    let Some(ui) = Ui::with_text().filter(|_| !place.is_null()) else {
       return false;
    };
@@ -320,10 +319,10 @@ mod tests {
 
    #[test]
    fn an_icon_walks_through_its_frames() {
-      let icon = |frame_ms| {
+      let icon = |frame_time| {
          Icon {
             frames: Arc::from(["one", "two", "three"]),
-            frame_ms,
+            frame_time,
             color: None,
             uri: None,
             radius: 0,

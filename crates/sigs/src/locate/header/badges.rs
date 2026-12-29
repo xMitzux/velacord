@@ -1,7 +1,7 @@
 use crate::{
    index::{
+      CodeMap,
       Func,
-      Index,
       Op,
       flow,
    },
@@ -20,7 +20,7 @@ pub struct Badges {
    pub size: usize,
 }
 
-pub(super) fn badges(ix: &Index<'_>, builders: &[usize], child_node: usize) -> Option<Badges> {
+pub(super) fn badges(ix: &CodeMap<'_>, builders: &[usize], child_node: usize) -> Option<Badges> {
    let builders = builders.iter().filter_map(|&builder| ix.func(builder).ok());
    let parents = builders.flat_map(|builder| builder.flat_callers().starts());
    let parents = parents.settled();
@@ -63,7 +63,7 @@ fn fields(func: &Func<'_>, child_node: usize) -> Option<Badges> {
    let words = steps.iter().enumerate().filter_map(|(at, step)| {
       let (_, from) = step.op.loads_word()?;
       let of_item = from.base == kept || from.base == item && at <= first_call;
-      (of_item && from.offset > 0).then_some(from.offset)
+      (of_item && from.disp > 0).then_some(from.disp)
    });
    let words = words.collect::<Vec<_>>();
    let tag = *words.first()?;
@@ -76,7 +76,7 @@ fn fields(func: &Func<'_>, child_node: usize) -> Option<Badges> {
    });
    let last = read
       .filter(|place| place.base == kept)
-      .map(|place| place.offset)
+      .map(|place| place.disp)
       .max()?;
    Some(Badges {
       func: func.start,

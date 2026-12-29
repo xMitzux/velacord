@@ -1,41 +1,34 @@
 mod clock;
-mod kit;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   commands::{
-      Command,
-      Outcome,
-      register,
-   },
-   discord::get,
-   host::{
-      defer,
-      now,
-      sleep,
-   },
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
+use velacord_sdk::{
+   Spot,
+   Tree,
+   app::{
+      self,
       Level,
-      write,
    },
-   storage,
-   types::Place,
-   ui::{
-      ButtonStyle,
-      Mounted,
+   build,
+   commands::{
+      self,
+      Call,
+      Command,
+      Form,
+   },
+   data::Kind,
+   rest,
+   screen::{
+      self,
+      Note,
+      Shown,
+   },
+   store,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      copy,
-      notify,
-      open_page,
-      toast,
+      Touch,
    },
 };
 
@@ -50,13 +43,13 @@ const MOST_ROWS: usize = 200;
 const SEEN_KEY: &str = "notified";
 const GOLD: u32 = 0xF0_B232;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "notify",
       title = "Notify me on anniversaries",
-      description = "Sends a notification on the day you and a friend have been friends for another full year",
-      default = true
+      about = "Sends a notification on the day you and a friend have been friends for another full year",
+      usual = true
    )]
    notify: bool,
 }
@@ -75,7 +68,7 @@ struct Friend {
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    _nodes:   Vec<Node>,
    summary:  String,
 }
@@ -104,8 +97,14 @@ fn parse_iso(text: &str) -> Option<u64> {
    let year: i64 = text.get(0..4)?.parse().ok()?;
    let month: i64 = text.get(5..7)?.parse().ok()?;
    let day: i64 = text.get(8..10)?.parse().ok()?;
-   let hour: i64 = text.get(11..13).and_then(|hour| hour.parse().ok()).unwrap_or(0);
-   let minute: i64 = text.get(14..16).and_then(|minute| minute.parse().ok()).unwrap_or(0);
+   let hour: i64 = text
+      .get(11..13)
+      .and_then(|hour| hour.parse().ok())
+      .unwrap_or(0);
+   let minute: i64 = text
+      .get(14..16)
+      .and_then(|minute| minute.parse().ok())
+      .unwrap_or(0);
    let days = days_from_civil(year, month, day);
    u64::try_from(days * 86_400_000 + hour * 3_600_000 + minute * 60_000).ok()
 }
@@ -119,7 +118,11 @@ fn month_day(at: u64) -> (i64, usize, i64) {
 }
 
 fn anniversary_in(year: i64, month: usize, day: i64) -> i64 {
-   let day = if month == 1 && day == 29 && !is_leap(year) { 28 } else { day };
+   let day = if month == 1 && day == 29 && !is_leap(year) {
+      28
+   } else {
+      day
+   };
    days_from_civil(year, i64::try_from(month).unwrap_or(0) + 1, day)
 }
 
@@ -136,72 +139,88 @@ fn next_anniversary(friend: &Friend, today: i64) -> (i64, i64) {
 }
 
 fn years_text(years: i64) -> String {
-   if years == 1 { "1 year".to_owned() } else { format!("{years} years") }
+   if years == 1 {
+      "1 year".to_owned()
+   } else {
+      format!("{years} years")
+   }
 }
 
 fn friendship_length(since: u64) -> String {
-   let days = now().saturating_sub(since) / DAY_MS;
+   let days = app::clock().saturating_sub(since) / DAY_MS;
    if days < 31 {
-      if days == 1 { "1 day".to_owned() } else { format!("{days} days") }
+      if days == 1 {
+         "1 day".to_owned()
+      } else {
+         format!("{days} days")
+      }
    } else if days < 365 {
       let months = days / 30;
-      if months == 1 { "1 month".to_owned() } else { format!("{months} months") }
+      if months == 1 {
+         "1 month".to_owned()
+      } else {
+         format!("{months} months")
+      }
    } else {
       years_text(i64::try_from(days / 365).unwrap_or(0))
    }
 }
 
-fn id_of(value: Option<Value>) -> Option<u64> {
+fn id_of(value: Option<Tree>) -> Option<u64> {
    let value = value?;
-   value.unsigned().or_else(|| value.text().and_then(|text| text.parse().ok()))
+   value
+      .as_id()
+      .or_else(|| value.as_text().and_then(|text| text.parse().ok()))
 }
 
-fn text_of(value: Option<Value>) -> Option<String> {
-   value.and_then(|value| value.text()).filter(|text| !text.trim().is_empty())
+fn text_of(value: Option<Tree>) -> Option<String> {
+   value
+      .and_then(|value| value.as_text())
+      .filter(|text| !text.trim().is_empty())
 }
 
 async fn friends() -> Result<Vec<Friend>, String> {
-   let response = get("/users/@me/relationships".to_owned()).await.map_err(|err| format!("{err:?}"))?;
+   let response = rest::get("/users/@me/relationships".to_owned())
+      .await
+      .map_err(|err| format!("{err:?}"))?;
    if response.status != 200 {
       return Err(format!("status {}", response.status));
    }
-   let list = Value::parse(&response.body).ok_or("unreadable")?;
-   if list.kind() != Kind::Array {
+   let list = response.body.tree().ok_or("unreadable")?;
+   if list.sort() != Kind::List {
       return Err("not a list".to_owned());
    }
    let mut found = Vec::new();
    for item in list.items() {
-      if item.get("type").and_then(|kind| kind.integer()) != Some(1) {
+      if item.whole("type") != Some(1) {
          continue;
       }
-      let Some(id) = id_of(item.get("id")).or_else(|| id_of(item.get("user").and_then(|user| user.get("id")))) else {
+      let Some(id) =
+         id_of(item.at("id")).or_else(|| id_of(item.at("user").and_then(|user| user.at("id"))))
+      else {
          continue;
       };
-      let Some(since) = text_of(item.get("since")).and_then(|since| parse_iso(&since)) else {
+      let Some(since) = text_of(item.at("since")).and_then(|since| parse_iso(&since)) else {
          continue;
       };
-      let user = item.get("user");
-      let name = text_of(item.get("nickname"))
-         .or_else(|| text_of(user.as_ref().and_then(|user| user.get("global_name"))))
-         .or_else(|| text_of(user.as_ref().and_then(|user| user.get("username"))))
+      let user = item.at("user");
+      let name = text_of(item.at("nickname"))
+         .or_else(|| text_of(user.as_ref().and_then(|user| user.at("global_name"))))
+         .or_else(|| text_of(user.as_ref().and_then(|user| user.at("username"))))
          .unwrap_or_else(|| format!("User {id}"));
-      found.push(Friend {
-         id,
-         name,
-         since,
-      });
+      found.push(Friend { id, name, since });
    }
    found.sort_by_key(|friend| friend.since);
    Ok(found)
 }
 
 fn load_notified() -> Option<Notified> {
-   storage::get(SEEN_KEY).and_then(|json| Notified::parse(&json))
+   store::load::<Notified>(SEEN_KEY)
 }
 
 fn save_notified(notified: &Notified) {
-   if let Err(err) = storage::set(SEEN_KEY, &notified.to_json()) {
-      write(Level::Warn, &format!("friend-anniversaries: not saved: {err:?}"));
+   if let Err(err) = store::save(SEEN_KEY, notified) {
+      app::warn(&format!("friend-anniversaries: not saved: {err:?}"));
    }
 }
 
@@ -209,17 +228,22 @@ async fn look_once() {
    let list = match friends().await {
       Ok(list) => list,
       Err(err) => {
-         write(Level::Debug, &format!("friend-anniversaries: friends: {err}"));
+         app::log(
+            Level::Debug,
+            &format!("friend-anniversaries: friends: {err}"),
+         );
          return;
       },
    };
-   let today = clock::day(now());
+   let today = clock::day(app::clock());
    let (year, ..) = clock::civil(today);
    let first_run = load_notified().is_none();
-   let mut notified = load_notified().filter(|notified| notified.year == year).unwrap_or(Notified {
-      year,
-      users: Vec::new(),
-   });
+   let mut notified = load_notified()
+      .filter(|notified| notified.year == year)
+      .unwrap_or(Notified {
+         year,
+         users: Vec::new(),
+      });
    let mut changed = first_run;
    for friend in &list {
       let (in_days, years) = next_anniversary(friend, today);
@@ -229,11 +253,14 @@ async fn look_once() {
       notified.users.push(friend.id);
       changed = true;
       if !first_run && wants_notifications() {
-         notify(
+         screen::notify(&Note::new(
             "Friendship anniversary",
-            Some(&format!("You and {} have been friends for {} today", friend.name, years_text(years))),
-            false,
-         );
+            &format!(
+               "You and {} have been friends for {} today",
+               friend.name,
+               years_text(years)
+            ),
+         ));
       }
    }
    if changed {
@@ -263,77 +290,128 @@ fn when(in_days: i64) -> String {
 }
 
 fn show(list: &[Friend]) -> Option<Page> {
-   let today = clock::day(now());
-   let root = kit::column(ROOT, Space::Md)?;
+   let today = clock::day(app::clock());
+   let root = build::column(ROOT, Gap::Medium)?;
    let mut nodes = Vec::new();
    let soon = coming_up(list, today);
-   let a_year_ago = now().saturating_sub(365 * DAY_MS);
-   if let Some(row) = kit::row(0, Space::Md) {
-      kit::add(&row, kit::stat("Friends", &list.len().to_string(), None, None));
-      kit::add(
+   let a_year_ago = app::clock().saturating_sub(365 * DAY_MS);
+   if let Some(row) = build::row(0, Gap::Medium) {
+      build::add(
          &row,
-         kit::stat(
+         build::stat("Friends", &list.len().to_string(), None, None),
+      );
+      build::add(
+         &row,
+         build::stat(
             "Friends for over a year",
-            &list.iter().filter(|friend| friend.since < a_year_ago).count().to_string(),
+            &list
+               .iter()
+               .filter(|friend| friend.since < a_year_ago)
+               .count()
+               .to_string(),
             None,
             None,
          ),
       );
       if let Some(oldest) = list.first() {
-         kit::add(
+         build::add(
             &row,
-            kit::stat("Longest friendship", &friendship_length(oldest.since), Some(&oldest.name), Some(GOLD)),
+            build::stat(
+               "Longest friendship",
+               &friendship_length(oldest.since),
+               Some(&oldest.name),
+               Some(GOLD),
+            ),
          );
       }
-      kit::add(&row, kit::stat("Anniversaries soon", &soon.len().to_string(), Some("in the next 30 days"), None));
-      root.insert(&row, None);
+      build::add(
+         &row,
+         build::stat(
+            "Anniversaries soon",
+            &soon.len().to_string(),
+            Some("in the next 30 days"),
+            None,
+         ),
+      );
+      root.put(&row, None);
       nodes.push(row);
    }
-   if let Some(buttons) = kit::row(0, Space::Sm) {
-      kit::add(&buttons, kit::button(COPY_LIST, "Copy the list", ButtonStyle::Secondary));
-      root.insert(&buttons, None);
+   if let Some(buttons) = build::row(0, Gap::Small) {
+      build::add(
+         &buttons,
+         build::button(COPY_LIST, "Copy the list", ButtonLook::Second),
+      );
+      root.put(&buttons, None);
       nodes.push(buttons);
    }
-   if let Some(card) = kit::card(Some("Coming up"), Some(GOLD)) {
+   if let Some(card) = build::card(Some("Coming up"), Some(GOLD)) {
       if soon.is_empty() {
-         kit::add(&card, kit::text("No anniversaries in the next 30 days.", TextStyle::Muted));
-      }
-      for (in_days, years, friend) in &soon {
-         kit::add(
+         build::add(
             &card,
-            kit::text(&format!("{}: {} {}", friend.name, years_text(*years), when(*in_days)), TextStyle::Body),
+            build::text("No anniversaries in the next 30 days.", Lettering::Quiet),
          );
       }
-      root.insert(&card, None);
+      for (in_days, years, friend) in &soon {
+         build::add(
+            &card,
+            build::text(
+               &format!("{}: {} {}", friend.name, years_text(*years), when(*in_days)),
+               Lettering::Normal,
+            ),
+         );
+      }
+      root.put(&card, None);
       nodes.push(card);
    }
-   if let Some(card) = kit::card(Some("All friends, longest first"), None) {
+   if let Some(card) = build::card(Some("All friends, longest first"), None) {
       if list.is_empty() {
-         kit::add(&card, kit::text("Discord didn't send any friends with a start date.", TextStyle::Muted));
+         build::add(
+            &card,
+            build::text(
+               "Discord didn't send any friends with a start date.",
+               Lettering::Quiet,
+            ),
+         );
       }
       for friend in list.iter().take(MOST_ROWS) {
-         kit::add(&card, kit::text(&friend.name, TextStyle::Label));
-         kit::add(
+         build::add(&card, build::text(&friend.name, Lettering::Label));
+         build::add(
             &card,
-            kit::text(
-               &format!("Friends since {} · {}", clock::date(friend.since), friendship_length(friend.since)),
-               TextStyle::Muted,
+            build::text(
+               &format!(
+                  "Friends since {} · {}",
+                  clock::date(friend.since),
+                  friendship_length(friend.since)
+               ),
+               Lettering::Quiet,
             ),
          );
       }
       if list.len() > MOST_ROWS {
-         kit::add(&card, kit::text(&format!("and {} more", list.len() - MOST_ROWS), TextStyle::Muted));
+         build::add(
+            &card,
+            build::text(
+               &format!("and {} more", list.len() - MOST_ROWS),
+               Lettering::Quiet,
+            ),
+         );
       }
-      root.insert(&card, None);
+      root.put(&card, None);
       nodes.push(card);
    }
    let summary = list
       .iter()
-      .map(|friend| format!("{}: friends since {}", friend.name, clock::date(friend.since)))
+      .map(|friend| {
+         format!(
+            "{}: friends since {}",
+            friend.name,
+            clock::date(friend.since)
+         )
+      })
       .collect::<Vec<_>>()
       .join("\n");
-   let mounted = open_page("Friendships", &root)
-      .inspect_err(|err| write(Level::Warn, &format!("friend-anniversaries: page: {}", err.name())))
+   let mounted = screen::open_page("Friendships", &root)
+      .inspect_err(|err| app::warn(&format!("friend-anniversaries: page: {}", err.name())))
       .ok()?;
    nodes.push(root);
    Some(Page {
@@ -347,23 +425,22 @@ async fn open() {
    let list = match friends().await {
       Ok(list) => list,
       Err(err) => {
-         write(Level::Warn, &format!("friend-anniversaries: friends: {err}"));
-         toast("Couldn't load your friends right now. Try again in a moment");
+         app::warn(&format!("friend-anniversaries: friends: {err}"));
+         screen::toast("Couldn't load your friends right now. Try again in a moment");
          return;
       },
    };
    STATE.with_borrow_mut(|state| state.page = None);
    match show(&list) {
       Some(page) => STATE.with_borrow_mut(|state| state.page = Some(page)),
-      None => toast("The friendships page could not be opened"),
+      None => screen::toast("The friendships page could not be opened"),
    }
 }
 
 struct FriendAnniversaries;
 
 #[velacord_sdk::plugin(
-   grants: [discord_read],
-   settings: Options,
+   options: Options,
    description: "Reminds you when a friendship has another birthday and shows how long you have been friends with everyone with /friendships",
    version: "1.0.3",
    warning: "Saves the IDs of friends you were already reminded about on this PC",
@@ -371,47 +448,54 @@ struct FriendAnniversaries;
    enabled: false,
 )]
 impl Plugin for FriendAnniversaries {
-   async fn init() -> Result<(), String> {
-      let command = register(0, "friendships", "Shows how long you have been friends and which anniversaries are coming", None)
-         .inspect_err(|err| write(Level::Info, &format!("friend-anniversaries: no /friendships: {err:?}")))
-         .ok();
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
+         0u32,
+         "friendships",
+         "Shows how long you have been friends and which anniversaries are coming",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("friend-anniversaries: no /friendships: {err:?}")))
+      .ok();
       STATE.with_borrow_mut(|state| state.command = command);
-      defer(LOOP, 0);
+      app::later(LOOP, 0);
       Ok(())
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag != LOOP {
          return;
       }
-      sleep(FIRST_LOOK_MS).await;
+      app::sleep(FIRST_LOOK_MS).await;
       loop {
          look_once().await;
-         sleep(LOOK_EVERY_MS).await;
+         app::sleep(LOOK_EVERY_MS).await;
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open().await;
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (COPY_LIST, Event::Press) => {
-            let summary = STATE.with_borrow(|state| state.page.as_ref().map(|page| page.summary.clone()));
+         (COPY_LIST, Touch::Pressed) => {
+            let summary =
+               STATE.with_borrow(|state| state.page.as_ref().map(|page| page.summary.clone()));
             if let Some(summary) = summary {
-               copy(&summary);
-               toast("List copied");
+               screen::copy(&summary);
+               screen::toast("List copied");
             }
          },
-         (ROOT, Event::Dismissed) => STATE.with_borrow_mut(|state| state.page = None),
+         (ROOT, Touch::Closed) => STATE.with_borrow_mut(|state| state.page = None),
          _ => {},
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| state.notify = Some(options.notify));
-      toast("Saved");
+      screen::toast("Saved");
    }
 }

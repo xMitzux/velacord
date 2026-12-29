@@ -16,11 +16,11 @@ use std::{
 };
 
 use phoenix_runtime::{
-   ChoiceSpec,
-   IconSpec,
+   IconChoice,
    MenuTarget,
+   PluginTab,
+   RowLook,
    WasmAction,
-   WasmTab,
 };
 
 use super::{
@@ -97,10 +97,10 @@ pub(super) struct Look {
 }
 
 impl Look {
-   fn new(label: &str, icon: Option<&IconSpec>, danger: bool) -> Self {
+   fn new(label: &str, icon: Option<&IconChoice>, danger: bool) -> Self {
       let icon = match icon {
-         Some(IconSpec::Mana(name)) => Some(name.clone()),
-         Some(IconSpec::Svg(_) | IconSpec::Url(_)) | None => None,
+         Some(IconChoice::Mana(name)) => Some(name.clone()),
+         Some(IconChoice::Svg(_) | IconChoice::Url(_)) | None => None,
       };
       Self {
          label: label.to_owned(),
@@ -109,7 +109,7 @@ impl Look {
       }
    }
 
-   pub(super) fn of(row: &ChoiceSpec) -> Self {
+   pub(super) fn of(row: &RowLook) -> Self {
       Self::new(&row.label, row.icon.as_ref(), row.danger)
    }
 }
@@ -154,7 +154,7 @@ fn change(edit: impl FnOnce(&mut Vec<Entry>)) {
 
 pub fn wasm_added(action: &WasmAction) {
    static NEXT: AtomicU64 = AtomicU64::new(PLUGIN_IDS);
-   let entry = |row: &ChoiceSpec, parent: Option<u64>, child| {
+   let entry = |row: &RowLook, parent: Option<u64>, child| {
       Entry {
          id: NEXT.fetch_add(1, Ordering::Relaxed),
          look: Look::of(row),
@@ -184,7 +184,7 @@ pub fn wasm_removed(action: u64) {
    });
 }
 
-pub fn tab_added(tab: &WasmTab) {
+pub fn tab_added(tab: &PluginTab) {
    static NEXT: AtomicU64 = AtomicU64::new(TAB_IDS);
    let entry = Entry {
       id:       NEXT.fetch_add(1, Ordering::Relaxed),
@@ -247,7 +247,7 @@ pub(super) fn shown_on(target: Target) -> Vec<Shown> {
       .collect()
 }
 
-fn asked_rows(children: &[Entry], parent: u64, target: Target) -> Option<Vec<ChoiceSpec>> {
+fn asked_rows(children: &[Entry], parent: u64, target: Target) -> Option<Vec<RowLook>> {
    if target.menu == MenuTarget::Message {
       return None;
    }
@@ -262,7 +262,7 @@ fn asked_rows(children: &[Entry], parent: u64, target: Target) -> Option<Vec<Cho
    })
 }
 
-fn relabel(children: &mut [Entry], rows: &[ChoiceSpec]) {
+fn relabel(children: &mut [Entry], rows: &[RowLook]) {
    if rows.len() == children.len() {
       for (child, row) in children.iter_mut().zip(rows) {
          child.look = Look::of(row);
@@ -277,12 +277,12 @@ pub(super) fn inline_rows(mut shown: Shown, target: Target) -> Vec<Entry> {
    shown.children
 }
 
-fn grows(children: &[Entry], rows: &[ChoiceSpec]) -> bool {
+fn grows(children: &[Entry], rows: &[RowLook]) -> bool {
    let is_from_plugin = |entry: &Entry| matches!(entry.owner, Owner::Plugin { .. });
    !rows.is_empty() && rows.len() != children.len() && children.first().is_some_and(is_from_plugin)
 }
 
-fn grown(children: &[Entry], rows: &[ChoiceSpec]) -> Option<Vec<Entry>> {
+fn grown(children: &[Entry], rows: &[RowLook]) -> Option<Vec<Entry>> {
    let first = children.first()?;
    let parent = first.parent?;
    let Owner::Plugin { action, .. } = first.owner else {
@@ -305,7 +305,7 @@ fn grown(children: &[Entry], rows: &[ChoiceSpec]) -> Option<Vec<Entry>> {
    Some(entries.collect())
 }
 
-fn filled(mut children: Vec<Entry>, rows: Option<&[ChoiceSpec]>) -> Vec<Entry> {
+fn filled(mut children: Vec<Entry>, rows: Option<&[RowLook]>) -> Vec<Entry> {
    let Some(rows) = rows else {
       return children;
    };
@@ -466,10 +466,10 @@ mod tests {
       }
    }
 
-   fn row(label: &str, icon: Option<&str>) -> ChoiceSpec {
-      ChoiceSpec {
+   fn row(label: &str, icon: Option<&str>) -> RowLook {
+      RowLook {
          label:  label.to_owned(),
-         icon:   icon.map(|name| IconSpec::Mana(name.to_owned())),
+         icon:   icon.map(|name| IconChoice::Mana(name.to_owned())),
          danger: false,
       }
    }
@@ -555,7 +555,7 @@ mod tests {
 
    #[test]
    fn a_submenu_grows_only_so_far() {
-      let rows: Vec<ChoiceSpec> = (0..MOST_GROWN + 20)
+      let rows: Vec<RowLook> = (0..MOST_GROWN + 20)
          .map(|at| row(&format!("Row {at}"), None))
          .collect();
       let filled = filled(vec![child(0, "Pick")], Some(&rows));

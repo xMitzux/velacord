@@ -4,7 +4,7 @@ use std::{
    sync::OnceLock,
 };
 
-use phoenix_sigs::locate::dismiss_stack::DismissStack;
+use phoenix_sigs::locate::dismiss_stack::DismissOrder;
 
 use super::{
    list,
@@ -17,9 +17,9 @@ use crate::{
       sret_wrap,
    },
    gpui::{
-      RcFnVtbl,
+      ClosureTable,
       Scratch,
-      noop_drop,
+      keep_data,
    },
    host::{
       WORD,
@@ -27,7 +27,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -35,8 +35,8 @@ type Build = unsafe extern "C" fn(*mut u8, *const u8, usize, u8, *const u8);
 type Register = unsafe extern "C" fn(*mut u8, *mut c_void, *mut c_void);
 
 struct Stack {
-   found: DismissStack,
-   ours:  RcFnVtbl,
+   found: DismissOrder,
+   ours:  ClosureTable,
 }
 
 static STACK: OnceLock<Stack> = OnceLock::new();
@@ -88,18 +88,18 @@ pub fn register_escape(name: &'static str, window: *mut c_void, app: *mut c_void
    }
 }
 
-fn stack(mut found: DismissStack) -> Result<Stack, &'static str> {
+fn stack(mut found: DismissOrder) -> Result<Stack, &'static str> {
    found.build = sret_wrap(found.build)?;
    let theirs = ptr::with_exposed_provenance(found.on_dismiss);
    let [size, align] = [1, 2].map(|word| unsafe { word_at(theirs, word * WORD) });
-   let ours = RcFnVtbl {
-      drop_in_place: noop_drop as *const c_void,
-      ..RcFnVtbl::sized(escaped as *const c_void, size, align)
+   let ours = ClosureTable {
+      drop_in_place: keep_data as *const c_void,
+      ..ClosureTable::sized(escaped as *const c_void, size, align)
    };
    Ok(Stack { found, ours })
 }
 
-pub fn install_dismiss(ix: &LazyIndex<'_>) {
+pub fn install_dismiss(ix: &LazyMap<'_>) {
    let found = located::DISMISS_STACK.get(ix);
    match found.and_then(|found| Ok(stack(found)?)) {
       Ok(stack) => {

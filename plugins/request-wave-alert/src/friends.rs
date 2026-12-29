@@ -6,12 +6,15 @@ use std::{
    collections::HashSet,
 };
 
-use crate::{
-   cache,
-   velacord::plugin::json::Value,
-};
+use velacord_sdk::Tree;
 
-pub const EVENTS: [&str; 3] = ["RELATIONSHIP_ADD", "RELATIONSHIP_UPDATE", "RELATIONSHIP_REMOVE"];
+use crate::cache;
+
+pub const EVENTS: [&str; 3] = [
+   "RELATIONSHIP_ADD",
+   "RELATIONSHIP_UPDATE",
+   "RELATIONSHIP_REMOVE",
+];
 
 thread_local! {
    static FRIENDS: RefCell<HashSet<u64>> = RefCell::default();
@@ -33,11 +36,11 @@ pub fn is_friend(user: u64) -> bool {
    FRIENDS.with_borrow(|friends| friends.contains(&user))
 }
 
-pub fn handle(event: &str, json: &Value) {
-   let Some(user) = json.get("id").and_then(|id| id.unsigned()).or_else(|| json.get("user_id").and_then(|id| id.unsigned())) else {
+pub fn handle(event: &str, json: &Tree) {
+   let Some(user) = json.id("id").or_else(|| json.id("user_id")) else {
       return;
    };
-   let kind = json.get("type").and_then(|kind| kind.integer());
+   let kind = json.whole("type");
    FRIENDS.with_borrow_mut(|friends| {
       if event == "RELATIONSHIP_REMOVE" || kind.is_some_and(|kind| kind != cache::FRIEND) {
          friends.remove(&user);

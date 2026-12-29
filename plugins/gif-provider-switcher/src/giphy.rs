@@ -1,5 +1,6 @@
+use velacord_sdk::FromJson;
+
 use crate::{
-   FromJson,
    gif::{
       Ask,
       Category,
@@ -72,7 +73,9 @@ fn language(locale: &str) -> &str {
 }
 
 fn pixels(text: Option<&String>) -> u32 {
-   text.and_then(|digits| digits.parse().ok()).unwrap_or_default()
+   text
+      .and_then(|digits| digits.parse().ok())
+      .unwrap_or_default()
 }
 
 fn gif_from(entry: Entry, format: &str) -> Gif {
@@ -94,7 +97,10 @@ fn gif_from(entry: Entry, format: &str) -> Gif {
       title: entry.title.unwrap_or_default(),
       url: entry.url,
       src,
-      gif_src: entry.images.original.map_or(shown.url, |original| original.url),
+      gif_src: entry
+         .images
+         .original
+         .map_or(shown.url, |original| original.url),
       width,
       height,
       preview: entry
@@ -131,7 +137,12 @@ async fn load(list: &str, ask: &Ask) -> Result<Vec<Gif>, String> {
       };
       let is_last = page.is_empty();
       skipped += page.len();
-      found.add(page.into_iter().map(|entry| gif_from(entry, &ask.format)).collect());
+      found.add(
+         page
+            .into_iter()
+            .map(|entry| gif_from(entry, &ask.format))
+            .collect(),
+      );
       if is_last || found.is_full() {
          break;
       }
@@ -154,7 +165,8 @@ pub async fn suggest(ask: &Ask) -> Result<Vec<String>, String> {
       ("limit", SUGGESTIONS),
       ("q", &ask.words),
    ];
-   let answer = read::<Answer<Suggestion>>(&format!("{SERVICE}/gifs/search/tags"), &parameters).await?;
+   let answer =
+      read::<Answer<Suggestion>>(&format!("{SERVICE}/gifs/search/tags"), &parameters).await?;
    Ok(answer
       .data
       .into_iter()

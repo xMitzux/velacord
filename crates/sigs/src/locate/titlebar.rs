@@ -2,10 +2,10 @@ use phoenix_hook::image::Format;
 
 use crate::{
    Found,
-   index::Index,
+   index::CodeMap,
 };
 
-pub const LINUX_ONLY: &str = "Linux only";
+pub const ONLY_LINUX: &str = "Linux only";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Decorations {
@@ -13,9 +13,9 @@ pub struct Decorations {
    pub x11:     usize,
 }
 
-pub fn decorations(ix: &Index<'_>) -> Found<Decorations> {
+pub fn decorations(ix: &CodeMap<'_>) -> Found<Decorations> {
    if ix.image.format != Format::Elf {
-      return Err(LINUX_ONLY.to_owned());
+      return Err(ONLY_LINUX.to_owned());
    }
    let warns = |line: &str| ix.literal(line.as_bytes()).one(line).map(|func| func.start);
    let wayland = warns("Server-side decorations requested, but the Wayland server")?;

@@ -1,5 +1,5 @@
 use phoenix_runtime::{
-   MountSlot,
+   ButtonSpot,
    Tweak,
 };
 use plugin_harness::with_plugin;
@@ -17,10 +17,10 @@ fn holds_super_reactions_until_switched_off() {
 #[test]
 fn switches_off_from_the_chat_bar() {
    with_plugin(|app| {
-      let label = || app.button(MountSlot::ComposerActions).label().to_owned();
+      let label = || app.button(ButtonSpot::ComposerActions).label().to_owned();
       assert_eq!(label(), "Always super (on)");
 
-      app.button(MountSlot::ComposerActions).press();
+      app.button(ButtonSpot::ComposerActions).press();
       assert_eq!(label(), "Always super (off)");
       assert_eq!(app.tweaks(), []);
    });

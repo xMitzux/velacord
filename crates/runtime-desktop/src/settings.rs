@@ -32,18 +32,18 @@ use crate::{
    },
    gpui::{
       self,
-      RawAnyElement,
-      RcFnVtbl,
+      ClosureTable,
+      RawElement,
       Scratch,
-      SharedString,
       Tab,
+      TextRef,
    },
    host::{
       Parts,
       word_at,
    },
    located::{
-      LazyIndex,
+      LazyMap,
       get,
    },
    sret_wrap,
@@ -57,22 +57,21 @@ const PAGES: usize = Tab::ALL.len();
 
 type Any = *mut c_void;
 type SectionFn = unsafe extern "C" fn(
-   out: *mut RawAnyElement,
+   out: *mut RawElement,
    state: Any,
    data: Any,
    table: *const c_void,
    window: Any,
    cx: Any,
-) -> *mut RawAnyElement;
-type BoxedSectionFn =
-   unsafe extern "C" fn(*mut RawAnyElement, u32, *const Section) -> *mut RawAnyElement;
+) -> *mut RawElement;
+type BoxedSectionFn = unsafe extern "C" fn(*mut RawElement, u32, *const Section) -> *mut RawElement;
 type SidebarFn = unsafe extern "C" fn(
-   out: *mut RawAnyElement,
+   out: *mut RawElement,
    state: Any,
    data: Any,
    window: Any,
    cx: Any,
-) -> *mut RawAnyElement;
+) -> *mut RawElement;
 type PageChangedFn = unsafe extern "C" fn(Any, Any) -> usize;
 type SetPageFn = unsafe extern "C" fn(state: Any, page: u8, cx: Any);
 type ClickRowFn = unsafe extern "C" fn(state: Any, page: usize, cx: Any, spare: usize) -> usize;
@@ -83,8 +82,8 @@ type HeadingFn = unsafe extern "C" fn(*mut u8, *const Heading) -> *mut u8;
 type RowFn = unsafe extern "C" fn(
    out: *mut u8,
    id: *const u8,
-   id_len: usize,
-   label: *const SharedString,
+   id_length: usize,
+   label: *const TextRef,
    icon: u16,
    selected: bool,
    danger: bool,
@@ -95,7 +94,7 @@ type HeaderFn = unsafe extern "C" fn(Any, usize, usize, usize, usize) -> Any;
 type TranslateFn = unsafe extern "C" fn(
    out: Any,
    key: *const u8,
-   key_len: usize,
+   key_bytes: usize,
    hash: u64,
    otherwise: *const Untranslated,
 ) -> Any;
@@ -119,12 +118,12 @@ struct Untranslated {
 
 #[repr(C)]
 struct Heading {
-   kind:     usize,
-   key:      *const u8,
-   key_len:  usize,
-   text:     *const u8,
-   text_len: usize,
-   hash:     u64,
+   kind:        usize,
+   key:         *const u8,
+   key_bytes:   usize,
+   text:        *const u8,
+   text_length: usize,
+   hash:        u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -143,7 +142,7 @@ struct Category {
    kind:      usize,
    separator: u32,
    icons:     [u16; PAGES],
-   clicks:    [RcFnVtbl; PAGES],
+   clicks:    [ClosureTable; PAGES],
    list_at:   Option<isize>,
 }
 
@@ -151,7 +150,7 @@ struct Rows {
    row:          RowFn,
    set_page:     SetPageFn,
    icon:         u16,
-   click:        RcFnVtbl,
+   click:        ClosureTable,
    click_offset: usize,
    log_out:      usize,
    growing:      Option<Growing>,
@@ -223,13 +222,13 @@ unsafe fn page_of(state: *const c_void) -> Option<u8> {
    (!state.is_null()).then(|| unsafe { state.cast::<u8>().add(at).read() })
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    if let Err(err) = take_place(image, ix) {
       log::warn!("desktop settings: {err}");
    }
 }
 
-fn take_place(image: &Image<'static>, ix: &LazyIndex<'_>) -> Done {
+fn take_place(image: &Image<'static>, ix: &LazyMap<'_>) -> Done {
    show_phoenix_page(image, ix)?;
    if !gpui::locate(ix) {
       return Ok(());
@@ -258,7 +257,7 @@ fn take_place(image: &Image<'static>, ix: &LazyIndex<'_>) -> Done {
    Ok(())
 }
 
-fn show_phoenix_page(image: &Image<'static>, ix: &LazyIndex<'_>) -> Done {
+fn show_phoenix_page(image: &Image<'static>, ix: &LazyMap<'_>) -> Done {
    let guards = get("locate::settings_visibility", || {
       locate::settings_visibility(ix)
    })?;
@@ -283,7 +282,7 @@ fn show_phoenix_page(image: &Image<'static>, ix: &LazyIndex<'_>) -> Done {
    Ok(())
 }
 
-fn rename_phoenix(image: &Image<'static>, ix: &LazyIndex<'_>) -> Done {
+fn rename_phoenix(image: &Image<'static>, ix: &LazyMap<'_>) -> Done {
    let label = get("locate::settings_label", || locate::settings_label(ix))?;
    let names: [(usize, &[u8; 7]); 2] = [(label.name, b"Vela   "), (label.id.brand, b"VELA   ")];
    for (at, name) in names {
@@ -292,7 +291,7 @@ fn rename_phoenix(image: &Image<'static>, ix: &LazyIndex<'_>) -> Done {
    Ok(())
 }
 
-fn hook_section(image: &Image<'static>, ix: &LazyIndex<'_>) -> Done<usize> {
+fn hook_section(image: &Image<'static>, ix: &LazyMap<'_>) -> Done<usize> {
    const WHAT: &str = "desktop settings, page";
    let section = get("locate::settings_section", || locate::settings_section(ix))?;
    PAGE_AT.get_or_init(|| section.page_at);
@@ -317,12 +316,12 @@ const fn fits(entry: usize, click: usize) -> bool {
    entry <= LARGEST_ENTRY && click <= LARGEST_CLICK
 }
 
-fn add_rows(image: &Image<'static>, ix: &LazyIndex<'_>, page_at: usize) -> Done {
+fn add_rows(image: &Image<'static>, ix: &LazyMap<'_>, page_at: usize) -> Done {
    let rows = get("locate::settings_sidebar_rows", || {
       locate::settings_sidebar_rows(ix, page_at)
    })?;
    let changed = get("locate::settings_page_changed", || {
-      locate::settings_page_changed(ix, page_at)
+      locate::page_switched(ix, page_at)
    })?;
    let click = [8, 16].map(|at| image.read_usize(rows.row.click.vtable + at));
    let [Some(size), Some(align)] = click else {
@@ -340,7 +339,7 @@ fn add_rows(image: &Image<'static>, ix: &LazyIndex<'_>, page_at: usize) -> Done 
    ix.hookable(changed)?;
    let row = sret_wrap(rows.row.build)?;
    let pages = get("locate::settings_page_select", || {
-      locate::settings_page_select(ix, page_at, changed)
+      locate::page_select(ix, page_at, changed)
    })?;
    let growing = match rows.push {
       Push::Inline { grow } => {
@@ -364,7 +363,7 @@ fn add_rows(image: &Image<'static>, ix: &LazyIndex<'_>, page_at: usize) -> Done 
          row: function_at(row),
          set_page: function_at(pages.set_page),
          icon: rows.row.gear,
-         click: RcFnVtbl::sized(row_clicked as *const c_void, size, align),
+         click: ClosureTable::sized(row_clicked as *const c_void, size, align),
          click_offset: rows.row.click.at,
          log_out: rows.row.click.vtable,
          growing,
@@ -401,7 +400,7 @@ fn add_rows(image: &Image<'static>, ix: &LazyIndex<'_>, page_at: usize) -> Done 
 
 fn add_category(
    image: &Image<'static>,
-   ix: &LazyIndex<'_>,
+   ix: &LazyMap<'_>,
    rows: &SidebarRows,
    [size, align]: [usize; 2],
 ) -> Done<Category> {
@@ -430,12 +429,12 @@ fn add_category(
       kind:      category.experience.kind,
       separator: category.separator,
       icons:     category.icons,
-      clicks:    clicks.map(|click| RcFnVtbl::sized(click as *const c_void, size, align)),
+      clicks:    clicks.map(|click| ClosureTable::sized(click as *const c_void, size, align)),
       list_at:   category.list_at,
    })
 }
 
-fn unselect_others(image: &Image<'static>, ix: &LazyIndex<'_>, rows: &SidebarRows) -> Done {
+fn unselect_others(image: &Image<'static>, ix: &LazyMap<'_>, rows: &SidebarRows) -> Done {
    const ARGUMENTS: usize = 5;
    ix.hookable(rows.draw)?;
    if let Some(more) = rows.stack_args.filter(|&count| count > ARGUMENTS) {
@@ -456,7 +455,7 @@ fn unselect_others(image: &Image<'static>, ix: &LazyIndex<'_>, rows: &SidebarRow
    Ok(())
 }
 
-fn hook_selected(image: &Image<'static>, ix: &LazyIndex<'_>, rows: &SidebarRows) -> Done {
+fn hook_selected(image: &Image<'static>, ix: &LazyMap<'_>, rows: &SidebarRows) -> Done {
    const WHAT: &str = "desktop settings, selected page";
    let is_hooked = match (ix.hookable(rows.selected.map), rows.selected.slot) {
       (Ok(_), _) => unsafe { SELECTED.at_entry(image, rows.selected.map, selected, WHAT) },
@@ -502,7 +501,7 @@ impl SelectedCall {
    }
 }
 
-fn own_title(image: &Image<'static>, ix: &LazyIndex<'_>, page_at: usize) -> Done {
+fn own_title(image: &Image<'static>, ix: &LazyMap<'_>, page_at: usize) -> Done {
    let title = get("locate::settings_title", || {
       locate::settings_title(ix, page_at)
    })?;
@@ -523,7 +522,7 @@ fn own_title(image: &Image<'static>, ix: &LazyIndex<'_>, page_at: usize) -> Done
    sure(hooked, "the title is out of reach")
 }
 
-fn hook_header(image: &Image<'static>, ix: &LazyIndex<'_>, title: &SettingsTitle) -> Done<bool> {
+fn hook_header(image: &Image<'static>, ix: &LazyMap<'_>, title: &SettingsTitle) -> Done<bool> {
    ix.hookable(title.name.func)?;
    ix.hookable(title.header.draw)?;
    HEADER_PAGE.get_or_init(|| title.header.page);
@@ -593,12 +592,12 @@ unsafe extern "C" fn draw_header(out: Any, a: usize, b: usize, c: usize, d: usiz
 }
 
 unsafe extern "C" fn draw_sidebar(
-   out: *mut RawAnyElement,
+   out: *mut RawElement,
    state: Any,
    data: Any,
    window: Any,
    cx: Any,
-) -> *mut RawAnyElement {
+) -> *mut RawElement {
    #[cfg(any(x86_desktop, target_os = "macos"))]
    unsafe {
       crate::redraw::capture(crate::redraw::Target::Settings, window);
@@ -741,10 +740,10 @@ impl Rows {
       push(separator.as_mut_ptr());
    }
 
-   fn entry(&self, tab: Tab, icon: u16, click: &RcFnVtbl, selected: bool) -> Entry {
+   fn entry(&self, tab: Tab, icon: u16, click: &ClosureTable, selected: bool) -> Entry {
       let mut entry = Entry::zeroed();
       let captured = Scratch::<LARGEST_CLICK>::zeroed();
-      let label = SharedString::from_static(tab.title());
+      let label = TextRef::from_static(tab.title());
       let id = tab.id();
       unsafe {
          (self.row)(
@@ -768,12 +767,12 @@ impl Category {
       const KEY: &str = "VELACORD_SETTINGS_SECTION\0";
       const TITLE: &str = "Velacord Settings\0";
       let heading = Heading {
-         kind:     self.kind,
-         key:      KEY.as_ptr(),
-         key_len:  KEY.len() - 1,
-         text:     TITLE.as_ptr(),
-         text_len: TITLE.len() - 1,
-         hash:     0x5355_4E42_4752_4F55,
+         kind:        self.kind,
+         key:         KEY.as_ptr(),
+         key_bytes:   KEY.len() - 1,
+         text:        TITLE.as_ptr(),
+         text_length: TITLE.len() - 1,
+         hash:        0x5355_4E42_4752_4F55,
       };
       let mut entry = Entry::zeroed();
       unsafe { HEADING.function()(entry.as_mut_ptr(), &raw const heading) };
@@ -808,7 +807,7 @@ fn open() {
    crate::accessories::invalidate_discord_windows();
 }
 
-unsafe fn velacord_drawn(out: *mut RawAnyElement, state: Any, window: Any, cx: Any) -> bool {
+unsafe fn velacord_drawn(out: *mut RawElement, state: Any, window: Any, cx: Any) -> bool {
    let app = if cx.is_null() {
       ptr::null_mut()
    } else {
@@ -835,13 +834,13 @@ unsafe fn velacord_drawn(out: *mut RawAnyElement, state: Any, window: Any, cx: A
 }
 
 unsafe extern "C" fn draw_section(
-   out: *mut RawAnyElement,
+   out: *mut RawElement,
    state: Any,
    data: Any,
    table: *const c_void,
    window: Any,
    cx: Any,
-) -> *mut RawAnyElement {
+) -> *mut RawElement {
    unsafe {
       if velacord_drawn(out, state, window, cx) {
          out
@@ -852,10 +851,10 @@ unsafe extern "C" fn draw_section(
 }
 
 unsafe extern "C" fn draw_boxed_section(
-   out: *mut RawAnyElement,
+   out: *mut RawElement,
    span: u32,
    section: *const Section,
-) -> *mut RawAnyElement {
+) -> *mut RawElement {
    unsafe {
       let ours = section
          .as_ref()
@@ -893,7 +892,7 @@ mod tests {
       out: *mut u8,
       id: *const u8,
       len: usize,
-      _label: *const SharedString,
+      _label: *const TextRef,
       icon: u16,
       selected: bool,
       danger: bool,
@@ -913,7 +912,7 @@ mod tests {
          row,
          set_page,
          icon: 7,
-         click: RcFnVtbl::sized(row_clicked as *const c_void, 8, 8),
+         click: ClosureTable::sized(row_clicked as *const c_void, 8, 8),
          click_offset: CLICK_AT,
          log_out: 0,
          growing: None,

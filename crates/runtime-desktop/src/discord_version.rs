@@ -11,19 +11,19 @@ use phoenix_runtime::update::Channel;
 #[cfg(any(windows, target_os = "linux"))]
 use crate::discord_update::{
    self,
-   Distro,
+   DiscordRelease,
 };
 use crate::{
    channel_gate,
    discord_pins::{
       self,
-      Pin,
+      PinnedBuild,
       parts,
    },
    notices::{
       self,
       Notice,
-      NoticeAction,
+      NoticeButton,
    },
 };
 
@@ -58,7 +58,7 @@ struct Untested {
    supported:  String,
    order:      Option<Ordering>,
    prerelease: bool,
-   pin:        Option<Pin>,
+   pin:        Option<PinnedBuild>,
 }
 
 impl Untested {
@@ -125,20 +125,20 @@ impl Untested {
       format!("Running {installed}, Velacord is tested with {supported}. {advice}")
    }
 
-   fn buttons(self) -> Vec<NoticeAction> {
+   fn buttons(self) -> Vec<NoticeButton> {
       let mut buttons = Vec::new();
       if self.prerelease {
          let switch = channel_gate::switch_to_prerelease;
-         buttons.push(NoticeAction::new("Switch to Prerelease", true, switch));
+         buttons.push(NoticeButton::new("Switch to Prerelease", true, switch));
       }
       #[cfg(any(windows, target_os = "linux"))]
       if let Some(pin) = self.pin {
          let label = format!("Install {}", pin.version);
          let install = move || install(pin.clone());
-         buttons.push(NoticeAction::new(&label, !self.prerelease, install));
+         buttons.push(NoticeButton::new(&label, !self.prerelease, install));
       }
       let hide = move || hide(&self.supported);
-      buttons.push(NoticeAction::new("Don't show again", false, hide));
+      buttons.push(NoticeButton::new("Don't show again", false, hide));
       buttons
    }
 
@@ -151,7 +151,7 @@ impl Untested {
       let (title, body) = (self.title(), self.body());
       let notice = Notice {
          accent: Some(YELLOW),
-         duration: None,
+         stays_for: None,
          actions: self.buttons(),
          ..Notice::plain("Velacord", title, Some(&body))
       };
@@ -183,13 +183,13 @@ const fn installable(_: Option<Ordering>) -> bool {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn install(pin: Pin) {
+fn install(pin: PinnedBuild) {
    crate::discord_prompt::follow();
    #[cfg(windows)]
-   let distro = Distro::pinned(pin, None);
+   let new_discord = DiscordRelease::pinned(pin, None);
    #[cfg(target_os = "linux")]
-   let distro = Distro::replacing(pin);
-   if !discord_update::download_distro(distro) {
+   let new_discord = DiscordRelease::replacing(pin);
+   if !discord_update::download_release(new_discord) {
       phoenix_ui_desktop::toast("A Discord download is already running.");
    }
 }
@@ -321,7 +321,7 @@ mod tests {
          order: compare(installed, TESTED),
          prerelease,
          pin: installable.then(|| {
-            Pin {
+            PinnedBuild {
                version:  TESTED.to_owned(),
                url:      String::new(),
                sha256:   String::new(),

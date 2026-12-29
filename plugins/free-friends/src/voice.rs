@@ -3,16 +3,13 @@ use std::{
    collections::HashMap,
 };
 
-use crate::{
-   cache,
-   velacord::plugin::{
-      host::now,
-      json::{
-         Kind as JsonKind,
-         Value,
-      },
-   },
+use velacord_sdk::{
+   Tree,
+   app,
+   data,
 };
+
+use crate::cache;
 
 pub const EVENTS: [&str; 9] = [
    "VOICE_STATE_UPDATE",
@@ -51,7 +48,7 @@ thread_local! {
    static LIVE: RefCell<HashMap<u64, Voice>> = RefCell::default();
 }
 
-fn voice_of(state: &Value, guild: Option<u64>, since: u64) -> Option<Voice> {
+fn voice_of(state: &Tree, guild: Option<u64>, since: u64) -> Option<Voice> {
    Some(Voice {
       channel: cache::id(state, "channel_id")?,
       guild: cache::id(state, "guild_id").or(guild),
@@ -63,9 +60,9 @@ fn voice_of(state: &Value, guild: Option<u64>, since: u64) -> Option<Voice> {
    })
 }
 
-fn learn_name(user: u64, state: &Value) {
-   let name = state.get("member").and_then(|member| {
-      cache::text(&member, "nick").or_else(|| member.get("user").as_ref().and_then(cache::name_in))
+fn learn_name(user: u64, state: &Tree) {
+   let name = state.at("member").and_then(|member| {
+      cache::text(&member, "nick").or_else(|| member.at("user").as_ref().and_then(cache::name_in))
    });
    if let Some(name) = name {
       cache::learn_user(user, &name);
@@ -94,15 +91,15 @@ fn set(user: u64, next: Option<Voice>) {
    });
 }
 
-fn apply_state(state: &Value, guild: Option<u64>) {
+fn apply_state(state: &Tree, guild: Option<u64>) {
    let Some(user) = cache::id(state, "user_id") else {
       return;
    };
    learn_name(user, state);
-   set(user, voice_of(state, guild, now()));
+   set(user, voice_of(state, guild, app::clock()));
 }
 
-fn seed_guild(guild: u64, states: &[Value]) {
+fn seed_guild(guild: u64, states: &[Tree]) {
    let mut present = Vec::new();
    for state in states {
       if let Some(user) = cache::id(state, "user_id") {
@@ -111,7 +108,8 @@ fn seed_guild(guild: u64, states: &[Value]) {
       apply_state(state, Some(guild));
    }
    let gone = LIVE.with_borrow(|live| {
-      live.iter()
+      live
+         .iter()
          .filter(|(user, voice)| voice.guild == Some(guild) && !present.contains(user))
          .map(|(user, _)| *user)
          .collect::<Vec<_>>()
@@ -121,25 +119,30 @@ fn seed_guild(guild: u64, states: &[Value]) {
    }
 }
 
-fn seed_guilds(list: &Value) {
+fn seed_guilds(list: &Tree) {
    for guild in list.items() {
-      let Some(id) = cache::id(&guild, "id").or_else(|| guild.get("properties").as_ref().and_then(|props| cache::id(props, "id"))) else {
+      let Some(id) = cache::id(&guild, "id").or_else(|| {
+         guild
+            .at("properties")
+            .as_ref()
+            .and_then(|props| cache::id(props, "id"))
+      }) else {
          continue;
       };
-      if let Some(states) = guild.get("voice_states") {
+      if let Some(states) = guild.at("voice_states") {
          seed_guild(id, &states.items());
       }
    }
 }
 
-pub fn handle(event: &str, json: &Value) {
+pub fn handle(event: &str, json: &Tree) {
    match event {
       "VOICE_STATE_UPDATE" => apply_state(json, None),
       "VOICE_STATE_UPDATE_BATCH" => {
-         let list = if json.kind() == JsonKind::Array {
+         let list = if json.sort() == data::Kind::List {
             json.items()
          } else {
-            json.get("voice_states").map(|list| list.items()).unwrap_or_default()
+            json.list("voice_states")
          };
          for state in list {
             apply_state(&state, None);
@@ -147,17 +150,16 @@ pub fn handle(event: &str, json: &Value) {
       },
       "PASSIVE_UPDATE_V2" => {
          let guild = cache::id(json, "guild_id");
-         for state in json.get("updated_voice_states").map(|list| list.items()).unwrap_or_default() {
+         for state in json.list("updated_voice_states") {
             apply_state(&state, guild);
          }
          for user in json
-            .get("removed_voice_states")
-            .map(|list| list.items())
-            .unwrap_or_default()
+            .list("removed_voice_states")
             .iter()
-            .filter_map(Value::unsigned)
+            .filter_map(Tree::as_id)
          {
-            let here = LIVE.with_borrow(|live| live.get(&user).is_some_and(|voice| voice.guild == guild));
+            let here =
+               LIVE.with_borrow(|live| live.get(&user).is_some_and(|voice| voice.guild == guild));
             if here {
                set(user, None);
             }
@@ -168,18 +170,18 @@ pub fn handle(event: &str, json: &Value) {
          for user in everyone {
             set(user, None);
          }
-         if let Some(guilds) = json.get("guilds") {
+         if let Some(guilds) = json.at("guilds") {
             seed_guilds(&guilds);
          }
       },
       "READY_SUPPLEMENTAL" => {
-         if let Some(guilds) = json.get("guilds") {
+         if let Some(guilds) = json.at("guilds") {
             seed_guilds(&guilds);
          }
       },
       "GUILD_CREATE" => {
          if let Some(guild) = cache::id(json, "id") {
-            let states = json.get("voice_states").map(|list| list.items()).unwrap_or_default();
+            let states = json.list("voice_states");
             seed_guild(guild, &states);
          }
       },
@@ -190,10 +192,10 @@ pub fn handle(event: &str, json: &Value) {
       },
       "CALL_CREATE" => {
          let channel = cache::id(json, "channel_id");
-         for state in json.get("voice_states").map(|list| list.items()).unwrap_or_default() {
+         for state in json.list("voice_states") {
             if let Some(user) = cache::id(&state, "user_id") {
                learn_name(user, &state);
-               let mut voice = voice_of(&state, None, now());
+               let mut voice = voice_of(&state, None, app::clock());
                if let (Some(voice), Some(channel)) = (voice.as_mut(), channel) {
                   voice.channel = channel;
                }
@@ -204,7 +206,8 @@ pub fn handle(event: &str, json: &Value) {
       "CALL_DELETE" => {
          if let Some(channel) = cache::id(json, "channel_id") {
             let gone = LIVE.with_borrow(|live| {
-               live.iter()
+               live
+                  .iter()
                   .filter(|(_, voice)| voice.channel == channel && voice.guild.is_none())
                   .map(|(user, _)| *user)
                   .collect::<Vec<_>>()

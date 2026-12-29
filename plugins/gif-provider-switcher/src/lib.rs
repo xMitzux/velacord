@@ -1,3 +1,7 @@
+use velacord_sdk::{
+   FromJson as _,
+   ToJson as _,
+};
 mod gif;
 mod giphy;
 mod tenor;
@@ -5,54 +9,43 @@ mod web;
 
 use std::cell::RefCell;
 
-use exports::velacord::plugin::{
-   discord_write_handler::RequestVerdict,
-   ui_handler::Event,
-};
 use gif::{
    Ask,
    Category,
    Gif,
 };
-use velacord::plugin::{
-   discord::{
-      Endpoint,
-      Interceptor,
-      Method,
-      Pattern,
-      Request,
-      Response,
-      Route,
-   },
-   discord_write::{
-      intercept_requests,
-      intercept_responses,
-      respond_locally,
-   },
-   entities::Body,
-   log::{
-      Level,
-      write,
-   },
-   settings::{
+use velacord_sdk::{
+   Spot,
+   Tree,
+   Trouble,
+   Verdict,
+   app,
+   options::{
+      self,
       Value,
-      set,
    },
-   storage,
-   types::Place,
-   ui::{
+   rest::{
+      self,
+      Method,
+      Request,
+      Route,
+      Target,
+   },
+   screen::{
+      self,
+      Shown,
+      Slot,
+   },
+   store,
+   view::{
       Button,
-      ButtonStyle,
-      Component,
-      Mounted,
+      ButtonLook,
+      Check,
       Node,
-      Toggle,
-      UiError,
-      mount,
-      toast,
+      Part,
+      Touch,
    },
 };
-use velacord_sdk::Slot;
 
 const SETTING: &str = "provider";
 const OLD_CHOICE: &str = "picked";
@@ -61,23 +54,23 @@ const PICKED_REPORT: &str = "/gifs/select";
 const MOST_RESULTS: usize = 100;
 const USUAL_TRENDING: usize = 50;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Provider {
-   #[choice(value = "tenor", label = "Tenor")]
+   #[offer(value = "tenor", label = "Tenor")]
    Tenor,
-   #[choice(value = "giphy", label = "Giphy")]
+   #[offer(value = "giphy", label = "Giphy")]
    Giphy,
-   #[choice(value = "klipy", label = "Klipy (Discord's own)")]
+   #[offer(value = "klipy", label = "Klipy (Discord's own)")]
    Klipy,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "provider",
       title = "GIF provider",
-      description = "The site the GIF picker shows results from. The menu in the GIF picker switches it too",
-      default = Provider::Tenor
+      about = "The site the GIF picker shows results from. The menu in the GIF picker switches it too",
+      usual = Provider::Tenor
    )]
    provider: Provider,
 }
@@ -110,14 +103,14 @@ const MENU_ROWS: [(Hook, Provider, &str); 3] = [
 ];
 
 struct Menu {
-   _mounted: Mounted,
+   _mounted: Shown,
    _button:  Node,
    rows:     Vec<Node>,
 }
 
 #[derive(Default)]
 struct State {
-   interceptors: Vec<Interceptor>,
+   interceptors: Vec<rest::Watch>,
    menu:         Option<Menu>,
 }
 
@@ -125,28 +118,31 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-fn row(name: &str, ticked: bool) -> Component {
-   Component::Toggle(Toggle {
+fn row(name: &str, ticked: bool) -> Part {
+   Part::Toggle(Check {
       label: name.to_owned(),
       on:    ticked,
    })
 }
 
-fn build_menu(chosen: Provider) -> Result<Menu, UiError> {
-   let button = Node::create(Hook::Menu.into(), &Component::Button(Button {
-      label:    "GIF provider".to_owned(),
-      icon:     None,
-      style:    ButtonStyle::Secondary,
-      active:   false,
-      disabled: false,
-   }))?;
+fn build_menu(chosen: Provider) -> Result<Menu, Trouble> {
+   let button = Node::new(
+      Hook::Menu.into(),
+      &Part::Button(Button {
+         label:    "GIF provider".to_owned(),
+         icon:     None,
+         look:     ButtonLook::Second,
+         active:   false,
+         disabled: false,
+      }),
+   )?;
    let mut rows = Vec::with_capacity(MENU_ROWS.len());
    for (hook, provider, name) in MENU_ROWS {
-      let entry = Node::create(hook.into(), &row(name, provider == chosen))?;
-      button.insert(&entry, None);
+      let entry = Node::new(hook.into(), &row(name, provider == chosen))?;
+      button.put(&entry, None);
       rows.push(entry);
    }
-   let mounted = mount(Slot::GifPicker.name(), &button)?;
+   let mounted = screen::place(Slot::GifPicker, &button)?;
    Ok(Menu {
       _mounted: mounted,
       _button: button,
@@ -160,23 +156,26 @@ fn tick(chosen: Provider) {
          return;
       };
       for (entry, (_, provider, name)) in menu.rows.iter().zip(MENU_ROWS) {
-         if let Err(err) = entry.update(&row(name, provider == chosen)) {
-            write(Level::Warn, &format!("gif-provider-switcher: the menu shows an old choice: {}", err.name()));
+         if let Err(err) = entry.change(&row(name, provider == chosen)) {
+            app::warn(&format!(
+               "gif-provider-switcher: the menu shows an old choice: {}",
+               err.name()
+            ));
          }
       }
    });
 }
 
 fn move_old_choice() -> Result<(), String> {
-   let Some(saved) = storage::get(OLD_CHOICE) else {
+   let Some(saved) = store::read(OLD_CHOICE) else {
       return Ok(());
    };
    if let Some(provider) = String::parse(&saved).and_then(|name| name.parse::<Provider>().ok())
-      && !set(SETTING, &Value::Text(provider.as_str().to_owned()))
+      && !options::change(SETTING, &Value::Text(provider.name().to_owned()))
    {
       return Err("The GIF provider you picked could not be loaded".to_owned());
    }
-   storage::delete(OLD_CHOICE);
+   store::forget(OLD_CHOICE);
    Ok(())
 }
 
@@ -214,11 +213,11 @@ enum Service {
 
 impl Service {
    const fn of(provider: Provider) -> Option<Self> {
-      match provider {
-         Provider::Tenor => Some(Self::Tenor),
-         Provider::Giphy => Some(Self::Giphy),
-         Provider::Klipy => None,
-      }
+      Some(match provider {
+         Provider::Klipy => return None,
+         Provider::Giphy => Self::Giphy,
+         Provider::Tenor => Self::Tenor,
+      })
    }
 
    const fn name(self) -> &'static str {
@@ -279,8 +278,7 @@ impl Service {
 struct GifProviderSwitcher;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [discord_write, http],
+   options: Options,
    description: "Searches Tenor or Giphy from Discord's GIF picker, with a menu to switch between them and Discord's own search",
    warning: "With Tenor or Giphy picked, sends your GIF searches and your language there and asks them for popular GIFs when you open the GIF picker. Tenor is the default. The keys for both are built into the plugin and the same for everyone. Klipy is Discord's own search",
    version: "0.4.3",
@@ -289,25 +287,22 @@ struct GifProviderSwitcher;
    tags: Hook,
 )]
 impl Plugin for GifProviderSwitcher {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       move_old_choice()?;
-      let answers = intercept_responses(Hook::Answers.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Endpoint::Path(Pattern {
-            prefix: GIF_REQUESTS.to_owned(),
-            suffix: None,
-         }),
-      });
-      let reports = intercept_requests(Hook::Reports.into(), &Route {
-         method:   Some(Method::Post),
-         endpoint: Endpoint::Path(Pattern {
-            prefix: PICKED_REPORT.to_owned(),
-            suffix: None,
-         }),
-      });
+      let answers = rest::hold_answers(
+         Hook::Answers,
+         &Route::to(Target::Path(GIF_REQUESTS.to_owned())).only(Method::Get),
+      );
+      let reports = rest::hold_requests(
+         Hook::Reports,
+         &Route::to(Target::Path(PICKED_REPORT.to_owned())).only(Method::Post),
+      );
       let menu = build_menu(Options::load().provider);
       if let Err(err) = &menu {
-         write(Level::Info, &format!("gif-provider-switcher: no menu in the GIF picker here: {}", err.name()));
+         app::note(&format!(
+            "gif-provider-switcher: no menu in the GIF picker here: {}",
+            err.name()
+         ));
       }
       STATE.with_borrow_mut(|state| {
          state.interceptors = vec![answers, reports];
@@ -316,40 +311,45 @@ impl Plugin for GifProviderSwitcher {
       Ok(())
    }
 
-   async fn discord_rewrite_response(_tag: Hook, request: Request, _status: u16, _body: &Body) -> Option<Response> {
+   async fn held(
+      _tag: Hook,
+      request: Request,
+      _status: u16,
+      _body: &Tree,
+   ) -> Option<(u16, String)> {
       let service = Service::of(Options::load().provider)?;
       match service.answer(&request).await? {
-         Ok(body) => Some(Response { status: 200, body }),
+         Ok(body) => Some((200, body)),
          Err(reason) => {
-            write(
-               Level::Warn,
-               &format!("gif-provider-switcher: {} failed, Discord's own results stay: {reason}", service.name()),
-            );
+            app::warn(&format!(
+               "gif-provider-switcher: {} failed, Discord's own results stay: {reason}",
+               service.name()
+            ));
             None
          },
       }
    }
 
-   fn discord_request(_tag: Hook, _request: Request, _body: &Body) -> RequestVerdict {
+   fn asked(_tag: Hook, _request: Request, _body: &Tree) -> Verdict {
       if Service::of(Options::load().provider).is_none() {
-         return RequestVerdict::Keep;
+         return Verdict::Keep;
       }
-      respond_locally(204, "");
-      RequestVerdict::Drop
+      rest::answer_instead(204, "");
+      Verdict::Drop
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: Place) {
-      let (Some(provider), Event::Toggled(_)) = (tag.picks(), event) else {
+   async fn touched(tag: Hook, event: Touch, _place: Spot) {
+      let (Some(provider), Touch::Switched(_)) = (tag.picks(), event) else {
          return;
       };
-      if !set(SETTING, &Value::Text(provider.as_str().to_owned())) {
-         write(Level::Warn, "gif-provider-switcher: the picked provider could not be saved");
-         toast("Couldn't switch the GIF provider");
+      if !options::change(SETTING, &Value::Text(provider.name().to_owned())) {
+         app::warn("gif-provider-switcher: the picked provider could not be saved");
+         screen::toast("Couldn't switch the GIF provider");
       }
       tick(Options::load().provider);
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       tick(options.provider);
    }
 }

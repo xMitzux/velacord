@@ -1,31 +1,29 @@
 mod clock;
-mod kit;
 mod names;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   Tree,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      Outcome,
-      register,
+      Form,
    },
-   host::current_user,
-   json::Value,
-   log::{
-      Level,
-      write,
+   screen::{
+      self,
+      Shown,
    },
-   types::Place,
-   ui::{
-      Mounted,
+   view::{
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      open_page,
-      toast,
+      Touch,
    },
+   wording,
 };
 
 const PLUGIN: &str = "my-server-profiles";
@@ -45,16 +43,24 @@ struct Profile {
 
 thread_local! {
    static SLASH: RefCell<Option<Command>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<(Mounted, Node)>> = const { RefCell::new(None) };
+   static PAGE: RefCell<Option<(Shown, Node)>> = const { RefCell::new(None) };
 }
 
 async fn me_names() -> (String, Option<String>) {
-   let rows = names::rows(PLUGIN, "SELECT CAST(v AS TEXT) FROM meta WHERE k = 'me' LIMIT 1", Vec::new()).await;
-   let me = rows.first().and_then(|row| names::cell_text(row.first())).and_then(|text| Value::parse(&text));
+   let rows = names::rows(
+      PLUGIN,
+      "SELECT CAST(v AS TEXT) FROM meta WHERE k = 'me' LIMIT 1",
+      Vec::new(),
+   )
+   .await;
+   let me = rows
+      .first()
+      .and_then(|row| names::cell_text(row.first()))
+      .and_then(|text| Tree::parse(&text));
    let text = |key: &str| {
       me.as_ref()
-         .and_then(|me| me.get(key))
-         .and_then(|value| value.text())
+         .and_then(|me| me.field(key))
+         .and_then(|value| value.as_text())
          .filter(|value| !value.is_empty())
    };
    (text("username").unwrap_or_default(), text("global_name"))
@@ -73,19 +79,29 @@ async fn profiles(me: u64) -> Vec<Profile> {
       .iter()
       .filter_map(|row| {
          let guild: u64 = names::cell_text(row.first())?.parse().ok()?;
-         let member = Value::parse(&names::cell_text(row.get(1))?)?;
+         let member = Tree::parse(&names::cell_text(row.get(1))?)?;
          let server = names::cell_text(row.get(2)).or_else(|| names::cell_text(row.get(3)))?;
-         let text = |key: &str| member.get(key).and_then(|value| value.text()).filter(|value| !value.is_empty());
+         let text = |key: &str| {
+            member
+               .field(key)
+               .and_then(|value| value.as_text())
+               .filter(|value| !value.is_empty())
+         };
          let avatar = text("avatar").map(|hash| {
             let ext = if hash.starts_with("a_") { "gif" } else { "png" };
-            format!("https://cdn.discordapp.com/guilds/{guild}/users/{me}/avatars/{hash}.{ext}?size=64")
+            format!(
+               "https://cdn.discordapp.com/guilds/{guild}/users/{me}/avatars/{hash}.{ext}?size=64"
+            )
          });
          Some(Profile {
             server,
             nick: text("nick"),
             avatar,
             joined: text("joined_at").and_then(|at| clock::iso_ms(&at)),
-            roles: member.get("roles").map(|roles| roles.items().len()).unwrap_or(0),
+            roles: member
+               .at("roles")
+               .map(|roles| roles.items().len())
+               .unwrap_or(0),
             booster: text("premium_since").is_some(),
          })
       })
@@ -101,88 +117,114 @@ async fn profiles(me: u64) -> Vec<Profile> {
 }
 
 fn build(profiles: &[Profile], username: &str, global: Option<&str>) -> Option<Node> {
-   let root = kit::column(PAGE_ROOT, Space::Md)?;
-   let body = kit::scroll()?;
-   let column = kit::column(0, Space::Md)?;
+   let root = build::column(PAGE_ROOT, Gap::Medium)?;
+   let body = build::scroll()?;
+   let column = build::column(0, Gap::Medium)?;
    let shown_name = global.unwrap_or(username);
-   let nicknames = profiles.iter().filter(|profile| profile.nick.is_some()).count();
-   let avatars = profiles.iter().filter(|profile| profile.avatar.is_some()).count();
-   let mut distinct = profiles.iter().filter_map(|profile| profile.nick.as_deref()).collect::<Vec<_>>();
+   let nicknames = profiles
+      .iter()
+      .filter(|profile| profile.nick.is_some())
+      .count();
+   let avatars = profiles
+      .iter()
+      .filter(|profile| profile.avatar.is_some())
+      .count();
+   let mut distinct = profiles
+      .iter()
+      .filter_map(|profile| profile.nick.as_deref())
+      .collect::<Vec<_>>();
    distinct.sort_unstable();
    distinct.dedup();
-   let stats = kit::row(0, Space::Sm)?;
-   kit::add(&stats, kit::stat("Servers", &profiles.len().to_string(), None, None));
-   kit::add(&stats, kit::stat("With a nickname", &nicknames.to_string(), None, None));
-   kit::add(&stats, kit::stat("Different names", &(distinct.len() + 1).to_string(), Some("Including your display name"), None));
-   kit::add(&stats, kit::stat("Own server avatar", &avatars.to_string(), None, None));
-   column.insert(&stats, None);
-   kit::add(
+   let stats = build::row(0, Gap::Small)?;
+   build::add(
+      &stats,
+      build::stat("Servers", &profiles.len().to_string(), None, None),
+   );
+   build::add(
+      &stats,
+      build::stat("With a nickname", &nicknames.to_string(), None, None),
+   );
+   build::add(
+      &stats,
+      build::stat(
+         "Different names",
+         &(distinct.len() + 1).to_string(),
+         Some("Including your display name"),
+         None,
+      ),
+   );
+   build::add(
+      &stats,
+      build::stat("Own server avatar", &avatars.to_string(), None, None),
+   );
+   column.put(&stats, None);
+   build::add(
       &column,
-      kit::text(
+      build::text(
          &format!(
             "Everywhere else you show up as {shown_name} (@{username}). Check that no nickname gives away more than you want."
          ),
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
-   let card = kit::card(Some("How you appear in each server"), None)?;
+   let card = build::card(Some("How you appear in each server"), None)?;
    for profile in profiles {
-      let row = kit::row(0, Space::Sm)?;
+      let row = build::row(0, Gap::Small)?;
       if let Some(avatar) = &profile.avatar {
-         kit::add(&row, kit::image(avatar, 32, 32));
+         build::add(&row, build::picture(avatar, 32, 32));
       }
-      let words = kit::column(0, Space::Xs)?;
-      kit::add(&words, kit::text(&profile.server, TextStyle::Label));
+      let words = build::column(0, Gap::Tiny)?;
+      build::add(&words, build::text(&profile.server, Lettering::Label));
       let name = match &profile.nick {
          Some(nick) => format!("Shown as {nick}"),
          None => format!("Shown as {shown_name}"),
       };
-      kit::add(&words, kit::text(&name, TextStyle::Body));
+      build::add(&words, build::text(&name, Lettering::Normal));
       let mut details = Vec::new();
       if let Some(joined) = profile.joined {
          details.push(format!("joined {}", clock::date(joined)));
       }
-      details.push(kit::count(profile.roles, "role", "roles"));
-      kit::add(&words, kit::text(&details.join(" · "), TextStyle::Muted));
-      row.insert(&words, None);
+      details.push(wording::count(profile.roles, "role", "roles"));
+      build::add(&words, build::text(&details.join(" · "), Lettering::Quiet));
+      row.put(&words, None);
       if profile.nick.is_some() {
-         kit::add(&row, kit::badge("Nickname", VIOLET));
+         build::add(&row, build::badge("Nickname", VIOLET));
       }
       if profile.avatar.is_some() {
-         kit::add(&row, kit::badge("Own avatar", BLUE));
+         build::add(&row, build::badge("Own avatar", BLUE));
       }
       if profile.booster {
-         kit::add(&row, kit::badge("Booster", VIOLET));
+         build::add(&row, build::badge("Booster", VIOLET));
       }
-      card.insert(&row, None);
+      card.put(&row, None);
    }
-   column.insert(&card, None);
-   body.insert(&column, None);
-   root.insert(&body, None);
+   column.put(&card, None);
+   body.put(&column, None);
+   root.put(&body, None);
    Some(root)
 }
 
 async fn show() {
-   let Some(me) = current_user() else {
-      toast("Discord is still starting. Try again in a moment");
+   let Some(me) = app::me() else {
+      screen::toast("Discord is still starting. Try again in a moment");
       return;
    };
    let found = profiles(me).await;
    if found.is_empty() {
-      toast("Your server profiles aren't loaded yet. Open a server and try again");
+      screen::toast("Your server profiles aren't loaded yet. Open a server and try again");
       return;
    }
    let (username, global) = me_names().await;
    PAGE.set(None);
    let Some(root) = build(&found, &username, global.as_deref()) else {
-      toast("Your server profiles could not be shown");
+      screen::toast("Your server profiles could not be shown");
       return;
    };
-   match open_page("Your server profiles", &root) {
+   match screen::open_page("Your server profiles", &root) {
       Ok(mounted) => PAGE.set(Some((mounted, root))),
       Err(err) => {
-         write(Level::Warn, &format!("{PLUGIN}: page: {}", err.name()));
-         toast("Your server profiles could not be shown");
+         app::warn(&format!("{PLUGIN}: page: {}", err.name()));
+         screen::toast("Your server profiles could not be shown");
       },
    }
 }
@@ -190,26 +232,31 @@ async fn show() {
 struct MyServerProfiles;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Adds a /myprofiles command that shows the nickname, avatar and roles you have in each server, so you see how you appear everywhere",
    version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for MyServerProfiles {
-   async fn init() -> Result<(), String> {
-      let command = register(COMMAND, "myprofiles", "See how you appear in each of your servers", None)
-         .map_err(|err| format!("no /myprofiles command: {}", err.name()))?;
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
+         COMMAND,
+         "myprofiles",
+         "See how you appear in each of your servers",
+         None,
+         &Form::Words,
+      )
+      .map_err(|err| format!("no /myprofiles command: {}", err.name()))?;
       SLASH.set(Some(command));
       Ok(())
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       show().await;
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
-      if tag == PAGE_ROOT && matches!(event, Event::Dismissed) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
+      if tag == PAGE_ROOT && matches!(event, Touch::Closed) {
          PAGE.set(None);
       }
    }

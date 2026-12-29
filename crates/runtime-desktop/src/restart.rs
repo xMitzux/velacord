@@ -46,8 +46,7 @@ fn once_we_are_gone(launcher: &Path) -> Command {
 fn once_we_are_gone(launcher: &Path) -> Command {
    use std::os::unix::process::CommandExt as _;
 
-   const WAIT: &str =
-      r#"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; shift; exec "$@""#;
+   const WAIT: &str = r#"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; shift; exec "$@""#;
 
    let opener: &[&str] = if cfg!(target_os = "macos") {
       &["/usr/bin/open", "-n", "-a"]
@@ -66,14 +65,5 @@ fn once_we_are_gone(launcher: &Path) -> Command {
 
 #[cfg(unix)]
 pub fn shell() -> Command {
-   use std::process::Stdio;
-
-   let mut shell = Command::new("/bin/sh");
-   shell
-      .env_remove("LD_PRELOAD")
-      .env_remove("DYLD_INSERT_LIBRARIES")
-      .stdin(Stdio::null())
-      .stdout(Stdio::null())
-      .stderr(Stdio::null());
-   shell
+   phoenix_ui_desktop::quiet("/bin/sh")
 }

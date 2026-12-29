@@ -4,7 +4,7 @@ pub enum Decoration {
    AuthorRole,
    ChannelEnd,
    ChannelStart,
-   MemberName,
+   NameSpot,
    MentionName,
    MessageContent,
    MessageContentAbove,
@@ -17,7 +17,7 @@ pub enum Decoration {
 }
 
 #[derive(Clone, Debug)]
-pub struct WasmDecorator {
+pub struct WasmMark {
    pub id:         u64,
    pub decoration: Decoration,
    pub plugin:     String,
@@ -41,11 +41,11 @@ pub struct Piece {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Glyph {
-   pub color:    Option<u32>,
-   pub frame_ms: u32,
-   pub frames:   Vec<String>,
-   pub tip:      Option<String>,
-   pub uri:      Option<String>,
+   pub color:      Option<u32>,
+   pub frame_time: u32,
+   pub frames:     Vec<String>,
+   pub tip:        Option<String>,
+   pub uri:        Option<String>,
 }
 
 impl Rendered {

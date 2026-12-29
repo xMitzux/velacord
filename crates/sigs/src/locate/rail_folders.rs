@@ -8,7 +8,7 @@ use iced_x86::{
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Isa,
    },
    locate::rail_entries::{
@@ -77,31 +77,42 @@ struct Folder {
    guilds_len: isize,
 }
 
-fn whole(ix: &Index<'_>, start: usize) -> Found<Vec<Instruction>> {
+fn whole(ix: &CodeMap<'_>, start: usize) -> Found<Vec<Instruction>> {
    let func = ix.func(start)?;
    Ok(decode(ix, func.start, func.end, usize::MAX))
 }
 
-fn callers(ix: &Index<'_>, callee: usize) -> Vec<usize> {
+fn callers(ix: &CodeMap<'_>, callee: usize) -> Vec<usize> {
    let mut starts = ix.func(callee).map_or_else(
       |_| Vec::new(),
-      |func| func.callers().iter().map(|caller| caller.start).collect::<Vec<_>>(),
+      |func| {
+         func
+            .callers()
+            .iter()
+            .map(|caller| caller.start)
+            .collect::<Vec<_>>()
+      },
    );
-   starts.sort_unstable();
-   starts.dedup();
+   crate::distinct(&mut starts);
    starts
 }
 
-fn calls(ix: &Index<'_>, func: usize) -> Vec<usize> {
+fn calls(ix: &CodeMap<'_>, func: usize) -> Vec<usize> {
    ix.func(func).map_or_else(
       |_| Vec::new(),
-      |func| func.calls_at().into_iter().map(|(_, callee)| callee).collect(),
+      |func| {
+         func
+            .calls_at()
+            .into_iter()
+            .map(|(_, callee)| callee)
+            .collect()
+      },
    )
 }
 
 fn field(insn: &Instruction, operand: u32) -> Option<(Register, isize)> {
-   let (base, index, _, offset) = memory_at(insn, operand)?;
-   (base.is_gpr64() && index == Register::None).then_some((base, offset))
+   let (base, index, _, disp) = memory_at(insn, operand)?;
+   (base.is_gpr64() && index == Register::None).then_some((base, disp))
 }
 
 fn frame(register: Register) -> bool {
@@ -116,12 +127,12 @@ fn tests_single(insn: &Instruction) -> Option<Register> {
    if insn.mnemonic() != Mnemonic::Cmp || insn.memory_size().size() != 8 {
       return None;
    }
-   let (base, offset) = field(insn, 0)?;
-   (offset == 0 && insn.op1_kind() == OpKind::Immediate8to64 && insn.immediate(1) == SINGLE)
+   let (base, disp) = field(insn, 0)?;
+   (disp == 0 && insn.op1_kind() == OpKind::Immediate8to64 && insn.immediate(1) == SINGLE)
       .then_some(base)
 }
 
-fn store(ix: &Index<'_>) -> Found<Store> {
+fn store(ix: &CodeMap<'_>) -> Found<Store> {
    let mut users = ix
       .text(STORE_KEY)
       .into_iter()
@@ -134,8 +145,7 @@ fn store(ix: &Index<'_>) -> Found<Store> {
       .flat_map(|slot| ix.loads_of(slot..slot + 1))
       .filter_map(|(site, _)| ix.function(site).map(|func| func.start))
       .collect::<Vec<_>>();
-   users.sort_unstable();
-   users.dedup();
+   crate::distinct(&mut users);
    let mut found = Vec::new();
    for &reader in &users {
       let &[reload] = callers(ix, reader).as_slice() else {
@@ -149,14 +159,26 @@ fn store(ix: &Index<'_>) -> Found<Store> {
             set != reader && asked(true) && asked(false)
          }));
       }
-      found.extend(opens_and_closes.into_iter().map(|set| (set, reader, reload)));
+      found.extend(
+         opens_and_closes
+            .into_iter()
+            .map(|set| (set, reader, reload)),
+      );
    }
    let (set, reader, reload) = one("the open folders' setter and reload", &found)?;
-   Ok(Store { set, reader, reload })
+   Ok(Store {
+      set,
+      reader,
+      reload,
+   })
 }
 
 fn told(isa: Isa, insns: &[Instruction], set: usize, open: bool) -> bool {
-   let flag = if matches!(isa, Isa::X86_64 { win64: true }) { Register::R8 } else { Register::RDX };
+   let flag = if matches!(isa, Isa::X86_64 { win64: true }) {
+      Register::R8
+   } else {
+      Register::RDX
+   };
    insns
       .iter()
       .enumerate()
@@ -165,7 +187,9 @@ fn told(isa: Isa, insns: &[Instruction], set: usize, open: bool) -> bool {
          insns[at.saturating_sub(NEAR_INSNS)..at]
             .iter()
             .rev()
-            .find(|insn| insn.op0_kind() == OpKind::Register && insn.op0_register().full_register() == flag)
+            .find(|insn| {
+               insn.op0_kind() == OpKind::Register && insn.op0_register().full_register() == flag
+            })
             .is_some_and(|insn| {
                if open {
                   insn.mnemonic() == Mnemonic::Mov
@@ -180,11 +204,11 @@ fn told(isa: Isa, insns: &[Instruction], set: usize, open: bool) -> bool {
       })
 }
 
-fn counts_open(ix: &Index<'_>, store: &Store, expanded: isize) -> Found<bool> {
+fn counts_open(ix: &CodeMap<'_>, store: &Store, expanded: isize) -> Found<bool> {
    for user in callers(ix, store.reload) {
       let counted = whole(ix, user)?.iter().any(|insn| {
          insn.mnemonic() == Mnemonic::Cmp
-            && field(insn, 0).is_some_and(|(_, offset)| offset == expanded + SET_ITEMS)
+            && field(insn, 0).is_some_and(|(_, disp)| disp == expanded + SET_ITEMS)
             && insn.op1_kind() == OpKind::Immediate8to64
             && insn.immediate(1) == 0
       });
@@ -195,21 +219,29 @@ fn counts_open(ix: &Index<'_>, store: &Store, expanded: isize) -> Found<bool> {
    Ok(false)
 }
 
-fn reload(ix: &Index<'_>, store: &Store) -> Found<Reload> {
+fn reload(ix: &CodeMap<'_>, store: &Store) -> Found<Reload> {
    let called = calls(ix, store.reload);
    let at = called
       .iter()
       .position(|&callee| callee == store.reader)
       .ok_or("the folder reload never reads the store")?;
    let &[scope, client] = &called[..at] else {
-      return Err(format!("the folder reload makes {at} calls before it reads the store, not two"));
+      return Err(format!(
+         "the folder reload makes {at} calls before it reads the store, not two"
+      ));
    };
    let both = callers(ix, store.reload)
       .iter()
-      .filter(|&&user| calls(ix, user).windows(2).any(|pair| pair == [scope, client]))
+      .filter(|&&user| {
+         calls(ix, user)
+            .windows(2)
+            .any(|pair| pair == [scope, client])
+      })
       .count();
    if both < 2 {
-      return Err(format!("{both} other users of the folder reload fetch the client the same way"));
+      return Err(format!(
+         "{both} other users of the folder reload fetch the client the same way"
+      ));
    }
    let insns = whole(ix, store.reload)?;
    let read = insns
@@ -218,20 +250,24 @@ fn reload(ix: &Index<'_>, store: &Store) -> Found<Reload> {
       .ok_or("the folder reload has no direct call to the reader")?;
    let mut offsets = insns[read..]
       .iter()
-      .filter_map(|insn| match insn.mnemonic() {
-         Mnemonic::Add if insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Immediate32to64 => {
-            (insn.op0_register() != Register::RSP).then(|| insn.immediate(1) as isize)
-         },
-         Mnemonic::Lea => {
-            let (base, offset) = field(insn, 1)?;
-            (!frame(base)).then_some(offset)
-         },
-         _ => None,
+      .filter_map(|insn| {
+         match insn.mnemonic() {
+            Mnemonic::Add
+               if insn.op0_kind() == OpKind::Register
+                  && insn.op1_kind() == OpKind::Immediate32to64 =>
+            {
+               (insn.op0_register() != Register::RSP).then(|| insn.immediate(1) as isize)
+            },
+            Mnemonic::Lea => {
+               let (base, disp) = field(insn, 1)?;
+               (!frame(base)).then_some(disp)
+            },
+            _ => None,
+         }
       })
-      .filter(|&offset| offset >= LEAST_FIELD)
+      .filter(|&disp| disp >= LEAST_FIELD)
       .collect::<Vec<_>>();
-   offsets.sort_unstable();
-   offsets.dedup();
+   crate::distinct(&mut offsets);
    let expanded = one("the open folders in the server list", &offsets)?;
    Ok(Reload {
       scope,
@@ -240,7 +276,7 @@ fn reload(ix: &Index<'_>, store: &Store) -> Found<Reload> {
    })
 }
 
-fn asks_open(ix: &Index<'_>, store: &Store, expanded: isize) -> Found<usize> {
+fn asks_open(ix: &CodeMap<'_>, store: &Store, expanded: isize) -> Found<usize> {
    let mut asked = Vec::new();
    for user in callers(ix, store.reload) {
       let insns = whole(ix, user)?;
@@ -249,7 +285,7 @@ fn asks_open(ix: &Index<'_>, store: &Store, expanded: isize) -> Found<usize> {
          .enumerate()
          .filter(|(_, insn)| {
             insn.mnemonic() == Mnemonic::Lea
-               && field(insn, 1).is_some_and(|(base, offset)| !frame(base) && offset == expanded)
+               && field(insn, 1).is_some_and(|(base, disp)| !frame(base) && disp == expanded)
          })
          .filter_map(|(at, _)| {
             insns[at..]
@@ -259,8 +295,7 @@ fn asks_open(ix: &Index<'_>, store: &Store, expanded: isize) -> Found<usize> {
                .map(|call| call.near_branch_target() as usize)
          })
          .collect::<Vec<_>>();
-      found.sort_unstable();
-      found.dedup();
+      crate::distinct(&mut found);
       asked.extend(found);
    }
    asked.sort_unstable();
@@ -274,7 +309,11 @@ fn asks_open(ix: &Index<'_>, store: &Store, expanded: isize) -> Found<usize> {
 
 fn folder(insns: &[Instruction], open: usize) -> Vec<Folder> {
    let mut out = Vec::new();
-   for (at, _) in insns.iter().enumerate().filter(|(_, insn)| is_call_to(insn, open)) {
+   for (at, _) in insns
+      .iter()
+      .enumerate()
+      .filter(|(_, insn)| is_call_to(insn, open))
+   {
       let before = &insns[at.saturating_sub(FOLDER_INSNS)..at];
       let Some((test, node)) = before
          .iter()
@@ -285,25 +324,25 @@ fn folder(insns: &[Instruction], open: usize) -> Vec<Folder> {
          continue;
       };
       let id = before[test..].iter().find_map(|insn| {
-         let (base, offset) = field(insn, 1)?;
-         (insn.mnemonic() == Mnemonic::Lea && base == node && offset > 0).then_some(offset)
+         let (base, disp) = field(insn, 1)?;
+         (insn.mnemonic() == Mnemonic::Lea && base == node && disp > 0).then_some(disp)
       });
       let len = insns[at + 1..].iter().take(NEAR_INSNS).find_map(|insn| {
-         let (base, offset) = field(insn, 1)?;
-         (insn.mnemonic() == Mnemonic::Mov && base == node && offset > 0).then_some(offset)
+         let (base, disp) = field(insn, 1)?;
+         (insn.mnemonic() == Mnemonic::Mov && base == node && disp > 0).then_some(disp)
       });
       let step = before[..test].iter().rev().find_map(|insn| {
-         let (base, index, scale, offset) = memory_at(insn, 1)?;
-         (insn.mnemonic() == Mnemonic::Lea && base == node && index != Register::None && offset == 0)
+         let (base, index, scale, disp) = memory_at(insn, 1)?;
+         (insn.mnemonic() == Mnemonic::Lea && base == node && index != Register::None && disp == 0)
             .then_some((index, scale as usize))
       });
       let stride = step.and_then(|(index, scale)| {
          before[..test].iter().find_map(|insn| {
-            let (base, by, times, offset) = memory_at(insn, 1)?;
+            let (base, by, times, disp) = memory_at(insn, 1)?;
             (insn.mnemonic() == Mnemonic::Lea
                && insn.op0_register() == index
                && base == by
-               && offset == 0)
+               && disp == 0)
                .then_some((1 + times as usize) * scale)
          })
       });
@@ -320,8 +359,8 @@ fn folder(insns: &[Instruction], open: usize) -> Vec<Folder> {
 
 fn picks(insns: &[Instruction], stride: usize) -> Option<(Register, Register, isize)> {
    let (multiply, shift) = insns.iter().enumerate().find_map(|(at, insn)| {
-      let (base, index, scale, offset) = memory_at(insn, 1)?;
-      if insn.mnemonic() != Mnemonic::Lea || base != index || base == Register::None || offset != 0 {
+      let (base, index, scale, disp) = memory_at(insn, 1)?;
+      if insn.mnemonic() != Mnemonic::Lea || base != index || base == Register::None || disp != 0 {
          return None;
       }
       let shift = insns.get(at + 1)?;
@@ -334,12 +373,14 @@ fn picks(insns: &[Instruction], stride: usize) -> Option<(Register, Register, is
    let picked = multiply.op0_register();
    insns[shift..].iter().find_map(|insn| {
       let (rail, positions) = field(insn, 1)?;
-      (insn.mnemonic() == Mnemonic::Add && insn.op0_register() == picked && positions >= LEAST_FIELD)
+      (insn.mnemonic() == Mnemonic::Add
+         && insn.op0_register() == picked
+         && positions >= LEAST_FIELD)
          .then_some((picked, rail, positions))
    })
 }
 
-fn position_case(ix: &Index<'_>, item: usize, stride: usize) -> Found<(u32, isize)> {
+fn position_case(ix: &CodeMap<'_>, item: usize, stride: usize) -> Found<(u32, isize)> {
    let func = ix.func(item)?;
    let table = head(ix, func.start, func.end)?.table;
    let cases = targets(ix, table, func.start..func.end)
@@ -349,7 +390,9 @@ fn position_case(ix: &Index<'_>, item: usize, stride: usize) -> Found<(u32, isiz
          let (_, rail, positions) = picks(&insns, stride)?;
          insns
             .iter()
-            .any(|insn| insn.mnemonic() == Mnemonic::Cmp && field(insn, 1) == Some((rail, positions + 8)))
+            .any(|insn| {
+               insn.mnemonic() == Mnemonic::Cmp && field(insn, 1) == Some((rail, positions + 8))
+            })
             .then_some((tag, positions))
       })
       .collect::<Vec<_>>();
@@ -369,19 +412,22 @@ fn guild_list(insns: &[Instruction], positions: isize, folder: Folder) -> (bool,
          continue;
       }
       let after = &insns[at + 1..insns.len().min(at + 1 + FOLDER_INSNS)];
-      id_seen |= after
-         .iter()
-         .any(|insn| insn.mnemonic() == Mnemonic::Mov && field(insn, 1) == Some((node, folder.folder_id)));
-      let loaded = |offset: Option<isize>| {
+      id_seen |= after.iter().any(|insn| {
+         insn.mnemonic() == Mnemonic::Mov && field(insn, 1) == Some((node, folder.folder_id))
+      });
+      let loaded = |disp: Option<isize>| {
          after.iter().find_map(move |insn| {
             let (base, found) = field(insn, 1)?;
             (insn.mnemonic() == Mnemonic::Mov
                && base == node
-               && offset.map_or(found > 0 && found != folder.guilds_len, |offset| offset == found))
+               && disp.map_or(found > 0 && found != folder.guilds_len, |disp| {
+                  disp == found
+               }))
             .then_some((insn.op0_register(), found))
          })
       };
-      let (Some((list, guilds)), Some((len, _))) = (loaded(None), loaded(Some(folder.guilds_len))) else {
+      let (Some((list, guilds)), Some((len, _))) = (loaded(None), loaded(Some(folder.guilds_len)))
+      else {
          continue;
       };
       if after.iter().any(|insn| {
@@ -393,10 +439,14 @@ fn guild_list(insns: &[Instruction], positions: isize, folder: Folder) -> (bool,
    (id_seen, lists)
 }
 
-fn tile(ix: &Index<'_>, item: usize, open: usize, expanded: isize) -> Found<(usize, usize, isize)> {
+fn tile(
+   ix: &CodeMap<'_>,
+   item: usize,
+   open: usize,
+   expanded: isize,
+) -> Found<(usize, usize, isize)> {
    let mut small = calls(ix, item);
-   small.sort_unstable();
-   small.dedup();
+   crate::distinct(&mut small);
    let found = small
       .into_iter()
       .filter_map(|callee| {
@@ -409,8 +459,9 @@ fn tile(ix: &Index<'_>, item: usize, open: usize, expanded: isize) -> Found<(usi
             return None;
          };
          let selected = insns.iter().find_map(|insn| {
-            let (base, offset) = field(insn, 1)?;
-            (insn.mnemonic() == Mnemonic::Movups && !frame(base) && offset >= LEAST_FIELD).then_some(offset)
+            let (base, disp) = field(insn, 1)?;
+            (insn.mnemonic() == Mnemonic::Movups && !frame(base) && disp >= LEAST_FIELD)
+               .then_some(disp)
          })?;
          let opaque = insns.iter().any(|insn| {
             insn.mnemonic() == Mnemonic::Mov
@@ -435,10 +486,10 @@ fn tile(ix: &Index<'_>, item: usize, open: usize, expanded: isize) -> Found<(usi
       .filter(|&row| row != single && calls(ix, row).contains(&open))
       .filter(|&row| {
          whole(ix, row).is_ok_and(|insns| {
-            let reads = |offset: isize| {
+            let reads = |disp: isize| {
                insns.iter().any(|insn| {
                   insn.mnemonic() == Mnemonic::Mov
-                     && field(insn, 1).is_some_and(|(base, found)| !frame(base) && found == offset)
+                     && field(insn, 1).is_some_and(|(base, found)| !frame(base) && found == disp)
                })
             };
             let asks = insns.iter().any(|insn| {
@@ -450,12 +501,15 @@ fn tile(ix: &Index<'_>, item: usize, open: usize, expanded: isize) -> Found<(usi
       })
       .collect::<Vec<_>>();
    let row = one("the folder row that draws the same tile", &rows)?;
-   let inside = users.into_iter().filter(|&user| user != single && user != row).collect::<Vec<_>>();
+   let inside = users
+      .into_iter()
+      .filter(|&user| user != single && user != row)
+      .collect::<Vec<_>>();
    let inside = one("the view of a server inside a folder", &inside)?;
    Ok((tile, shown(ix, inside, tile)?, selected))
 }
 
-fn shown(ix: &Index<'_>, inside: usize, tile: usize) -> Found<usize> {
+fn shown(ix: &CodeMap<'_>, inside: usize, tile: usize) -> Found<usize> {
    let insns = whole(ix, inside)?;
    let drawn = insns
       .iter()
@@ -482,10 +536,14 @@ fn shown(ix: &Index<'_>, inside: usize, tile: usize) -> Found<usize> {
    one("how far a folder is open", &found)
 }
 
-pub fn rows(ix: &Index<'_>, item: usize, open: usize) -> Found<RailRows> {
+pub fn rows(ix: &CodeMap<'_>, item: usize, open: usize) -> Found<RailRows> {
    let func = ix.func(item)?;
    let len = head(ix, func.start, func.end)?.len;
-   let given = if matches!(ix.isa, Isa::X86_64 { win64: true }) { Register::RCX } else { Register::RDI };
+   let given = if matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      Register::RCX
+   } else {
+      Register::RDI
+   };
    let found = callers(ix, item)
       .into_iter()
       .filter(|&func| calls(ix, func).contains(&open))
@@ -493,7 +551,8 @@ pub fn rows(ix: &Index<'_>, item: usize, open: usize) -> Found<RailRows> {
          let insns = whole(ix, func).ok()?;
          let head = &insns[..insns.len().min(ROWS_INSNS)];
          let taken = head.iter().find_map(|insn| {
-            (insn.mnemonic() == Mnemonic::Mov && field(insn, 1) == Some((given, 0))).then(|| insn.op0_register())
+            (insn.mnemonic() == Mnemonic::Mov && field(insn, 1) == Some((given, 0)))
+               .then(|| insn.op0_register())
          })?;
          let once = head.iter().any(|insn| {
             insn.mnemonic() == Mnemonic::Cmp
@@ -504,21 +563,28 @@ pub fn rows(ix: &Index<'_>, item: usize, open: usize) -> Found<RailRows> {
          let compared = head.iter().position(|insn| {
             insn.mnemonic() == Mnemonic::Cmp
                && insn.op0_kind() == OpKind::Register
-               && field(insn, 1).is_some_and(|(base, offset)| !frame(base) && offset == len)
+               && field(insn, 1).is_some_and(|(base, disp)| !frame(base) && disp == len)
          })?;
          let asked = head[compared].op0_register();
          let slot = head[..compared].iter().rev().find_map(|insn| {
-            (insn.mnemonic() == Mnemonic::Mov && insn.op0_kind() == OpKind::Register && insn.op0_register() == asked)
+            (insn.mnemonic() == Mnemonic::Mov
+               && insn.op0_kind() == OpKind::Register
+               && insn.op0_register() == asked)
                .then(|| field(insn, 1))
          })??;
          let kept = head[..compared].iter().find_map(|insn| {
-            (insn.mnemonic() == Mnemonic::Mov && insn.op1_kind() == OpKind::Register && field(insn, 0) == Some(slot))
-               .then(|| insn.op1_register())
+            (insn.mnemonic() == Mnemonic::Mov
+               && insn.op1_kind() == OpKind::Register
+               && field(insn, 0) == Some(slot))
+            .then(|| insn.op1_register())
          })?;
          let index = head[..compared].iter().find_map(|insn| {
-            let (base, offset) = field(insn, 1)?;
-            (insn.mnemonic() == Mnemonic::Mov && insn.op0_register() == kept && base == taken && offset > 0)
-               .then_some(offset)
+            let (base, disp) = field(insn, 1)?;
+            (insn.mnemonic() == Mnemonic::Mov
+               && insn.op0_register() == kept
+               && base == taken
+               && disp > 0)
+               .then_some(disp)
          })?;
          once.then_some(RailRows { draw: func, index })
       })
@@ -526,7 +592,7 @@ pub fn rows(ix: &Index<'_>, item: usize, open: usize) -> Found<RailRows> {
    one("the rows of the server list", &found)
 }
 
-pub fn folders(ix: &Index<'_>, item: usize) -> Found<RailFolders> {
+pub fn folders(ix: &CodeMap<'_>, item: usize) -> Found<RailFolders> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("server folders are x86-64 only".to_owned());
    }
@@ -537,7 +603,10 @@ pub fn folders(ix: &Index<'_>, item: usize) -> Found<RailFolders> {
       expanded,
    } = reload(ix, &store)?;
    if !counts_open(ix, &store, expanded)? {
-      return Err(format!("nothing counts the open folders at rail+{:#x}", expanded + SET_ITEMS));
+      return Err(format!(
+         "nothing counts the open folders at rail+{:#x}",
+         expanded + SET_ITEMS
+      ));
    }
    let open = asks_open(ix, &store, expanded)?;
    let askers = callers(ix, open)
@@ -548,8 +617,7 @@ pub fn folders(ix: &Index<'_>, item: usize) -> Found<RailFolders> {
       .iter()
       .flat_map(|insns| folder(insns, open))
       .collect::<Vec<_>>();
-   shapes.sort_unstable();
-   shapes.dedup();
+   crate::distinct(&mut shapes);
    let shape = one("the folder in the server list", &shapes)?;
    let (position_tag, positions) = position_case(ix, item, shape.stride)?;
    let mut id_seen = false;
@@ -565,8 +633,7 @@ pub fn folders(ix: &Index<'_>, item: usize) -> Found<RailFolders> {
          shape.folder_id
       ));
    }
-   lists.sort_unstable();
-   lists.dedup();
+   crate::distinct(&mut lists);
    let guilds = one("the servers in a folder", &lists)?;
    let (tile, shown, selected) = tile(ix, item, open, expanded)?;
    Ok(RailFolders {

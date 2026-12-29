@@ -7,21 +7,16 @@ use wasmtime::component::{
 
 use super::{
    Guest,
-   bindings::velacord::plugin::{
-      http::{
-         self,
-         FetchError,
-         Method,
-         Request,
-         Response,
-      },
-      ui::{
-         self,
-         UiError,
-      },
+   bindings::velacord::api::web::{
+      Answer,
+      Host,
+      HostWithStore,
+      Method,
+      Request,
+      WebTrouble,
    },
    calls::owner,
-   session::off_thread,
+   session::aside,
 };
 use crate::fetch;
 
@@ -48,48 +43,44 @@ fn prepared(request: Request) -> (fetch::Request, bool) {
       url: request.url,
       headers,
       body: request.body,
-      follow_redirects: false,
+      redirects: false,
    };
    (request, stays)
 }
 
-impl From<fetch::FetchError> for FetchError {
+impl From<fetch::FetchError> for WebTrouble {
    fn from(err: fetch::FetchError) -> Self {
       match err {
-         fetch::FetchError::TooLarge { .. } => Self::TooLarge,
+         fetch::FetchError::TooLarge { .. } => Self::TooBig,
          fetch::FetchError::NotHttp { .. } | fetch::FetchError::Redirected { .. } => Self::BadUrl,
-         other => Self::Network(other.to_string()),
+         other => Self::Broken(other.to_string()),
       }
    }
 }
 
-impl http::Host for Guest {
-   fn require_grant(&mut self) {}
-
-   fn open_url(&mut self, url: String) -> Result<(), UiError> {
-      ui::Host::open_url(self, url)
-   }
+impl Host for Guest {
+   fn needed(&mut self) {}
 }
 
-impl<T: Send> http::HostWithStore<T> for HasSelf<Guest> {
-   async fn fetch(accessor: &Accessor<T, Self>, request: Request) -> Result<Response, FetchError> {
+impl<T: Send> HostWithStore<T> for HasSelf<Guest> {
+   async fn fetch(accessor: &Accessor<T, Self>, request: Request) -> Result<Answer, WebTrouble> {
       let plugin = owner(accessor);
       if !plugin.permissions.fetch(&request.url) {
-         return Err(FetchError::BadUrl);
+         return Err(WebTrouble::BadUrl);
       }
       let (request, stays) = prepared(request);
       let permissions = Arc::clone(&plugin.permissions);
-      let answer = off_thread(&plugin, move || {
+      let answer = aside(&plugin, move || {
          if stays {
             fetch::send(&request)
          } else {
-            fetch::send_within(request, |url| permissions.fetch(url))
+            fetch::send_checked(request, |url| permissions.fetch(url))
          }
       });
       let answer = answer
          .await
-         .ok_or_else(|| FetchError::Network("no thread".to_owned()))??;
-      Ok(Response {
+         .ok_or_else(|| WebTrouble::Broken("no thread".to_owned()))??;
+      Ok(Answer {
          status:  answer.status.try_into().unwrap_or_default(),
          headers: answer.headers,
          body:    answer.body,
@@ -115,7 +106,7 @@ mod tests {
          }
       };
       let (sent, stays) = prepared(request(&["Accept", "X-Velacord-No-Redirect"]));
-      assert!(stays && !sent.follow_redirects);
+      assert!(stays && !sent.redirects);
       assert_eq!(sent.headers, [("Accept".to_owned(), "1".to_owned())]);
       assert_eq!(sent.method, "PATCH");
       assert!(!prepared(request(&["Accept"])).1);

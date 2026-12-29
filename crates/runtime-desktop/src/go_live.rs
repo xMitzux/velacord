@@ -13,12 +13,12 @@ use crate::{
       live_clients,
    },
    discord::{
-      RawVec,
+      VecParts,
       host_allocator,
    },
 };
 
-type StartFn = unsafe extern "C" fn(*mut u8, *const usize, *mut RawVec) -> *mut u8;
+type StartFn = unsafe extern "C" fn(*mut u8, *const usize, *mut VecParts) -> *mut u8;
 type StopFn = unsafe extern "C" fn(*const usize, *const u8, usize);
 
 const STARTED: u32 = u32::MAX;
@@ -39,7 +39,7 @@ static CALLS: OnceLock<Calls> = OnceLock::new();
 static TURN: Mutex<()> = Mutex::new(());
 static CLIENT: Mutex<Option<usize>> = Mutex::new(None);
 
-pub fn install(ix: &crate::located::LazyIndex<'_>) {
+pub fn install(ix: &crate::located::LazyMap<'_>) {
    let found = match crate::located::get("go_live::start_and_end", || go_live::go_live(ix)) {
       Ok(found) => found,
       Err(err) => {
@@ -67,7 +67,9 @@ pub fn ready() -> bool {
 }
 
 fn word(answer: &Answer, at: usize) -> usize {
-   answer.0[at..at + 8].try_into().map_or(0, usize::from_le_bytes)
+   answer.0[at..at + 8]
+      .try_into()
+      .map_or(0, usize::from_le_bytes)
 }
 
 fn reason(answer: &Answer) -> String {
@@ -77,7 +79,10 @@ fn reason(answer: &Answer) -> String {
    }
    phoenix_hook::x86::read_memory(ptr, len)
       .filter(|bytes| bytes.len() == len)
-      .map_or_else(|| "no reason given".to_owned(), |bytes| String::from_utf8_lossy(&bytes).into_owned())
+      .map_or_else(
+         || "no reason given".to_owned(),
+         |bytes| String::from_utf8_lossy(&bytes).into_owned(),
+      )
 }
 
 fn variant(tag: u32) -> &'static str {
@@ -107,7 +112,7 @@ pub fn start(source: &str) -> Result<(), StreamRefusal> {
          return Err(StreamRefusal::Unavailable);
       }
       unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
-      let mut owned = RawVec {
+      let mut owned = VecParts {
          cap: bytes.len(),
          ptr,
          len: bytes.len(),
@@ -117,11 +122,15 @@ pub fn start(source: &str) -> Result<(), StreamRefusal> {
       let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
       unsafe { (calls.start)(answer.0.as_mut_ptr(), &raw const handle, &raw mut owned) };
       drop(turn);
-      let user = crate::client_commands::user_in(arc).map_or_else(|| "an unknown account".to_owned(), |user| user.to_string());
+      let user = crate::client_commands::user_in(arc)
+         .map_or_else(|| "an unknown account".to_owned(), |user| user.to_string());
       let tag = answer.0[..4].try_into().map_or(0, u32::from_le_bytes);
       if tag == STARTED {
          log::info!("go live: Discord started the stream on {user}'s client");
-         CLIENT.lock().unwrap_or_else(PoisonError::into_inner).replace(arc);
+         CLIENT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(arc);
          return Ok(());
       }
       log::warn!(

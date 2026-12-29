@@ -55,7 +55,7 @@ static SEEN_KEEP: AtomicBool = AtomicBool::new(false);
 static SEEN_READ: AtomicBool = AtomicBool::new(false);
 static LOUD: Mutex<Option<HashMap<Key, f32>>> = Mutex::new(None);
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home: &Path) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>, home: &Path) {
    let found = match crate::located::get("voice_volume::sites", || sites(ix)) {
       Ok(found) => found,
       Err(err) => {
@@ -69,7 +69,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home:
       (found.drawn_to_slider, to_slider as *const () as usize),
       (found.keys_to_slider, to_slider as *const () as usize),
    ] {
-      match unsafe { crate::detour::hook_call::<CurveFn>(image, site, detour, "volume boost slider") } {
+      match unsafe {
+         crate::detour::hook_call::<CurveFn>(image, site, detour, "volume boost slider")
+      } {
          Some(original) => drop(TO_SLIDER.set(original)),
          None => missed += 1,
       }
@@ -79,52 +81,92 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home:
       (found.dragged_to_volume, to_volume as *const () as usize),
       (found.picked_to_volume, menu_volume as *const () as usize),
    ] {
-      match unsafe { crate::detour::hook_call::<CurveFn>(image, site, detour, "volume boost volume") } {
+      match unsafe {
+         crate::detour::hook_call::<CurveFn>(image, site, detour, "volume boost volume")
+      } {
          Some(original) => drop(TO_VOLUME.set(original)),
          None => missed += 1,
       }
    }
-   match unsafe { crate::detour::hook_call::<TopFn>(image, found.menu_top, menu_top as *const () as usize, "volume boost top") }
-   {
+   match unsafe {
+      crate::detour::hook_call::<TopFn>(
+         image,
+         found.menu_top,
+         menu_top as *const () as usize,
+         "volume boost top",
+      )
+   } {
       Some(original) => drop(TOP.set(original)),
       None => missed += 1,
    }
    let file = home.join(SAVED);
-   *LOUD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(load(&file));
+   *LOUD
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(load(&file));
    keep_in(file);
-   let _ = std::thread::Builder::new().name("volume-boost-save".to_owned()).spawn(|| {
-      loop {
-         std::thread::sleep(std::time::Duration::from_secs(1));
-         if DIRTY.swap(false, Ordering::AcqRel) {
-            let list = LOUD
-               .lock()
-               .unwrap_or_else(std::sync::PoisonError::into_inner)
-               .as_ref()
-               .map(|loud| loud.iter().map(|(&(user, stream), &volume)| (user, stream, volume)).collect::<Vec<_>>())
-               .unwrap_or_default();
-            save(&list);
+   let _ = std::thread::Builder::new()
+      .name("volume-boost-save".to_owned())
+      .spawn(|| {
+         loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if DIRTY.swap(false, Ordering::AcqRel) {
+               let list = LOUD
+                  .lock()
+                  .unwrap_or_else(std::sync::PoisonError::into_inner)
+                  .as_ref()
+                  .map(|loud| {
+                     loud
+                        .iter()
+                        .map(|(&(user, stream), &volume)| (user, stream, volume))
+                        .collect::<Vec<_>>()
+                  })
+                  .unwrap_or_default();
+               save(&list);
+            }
          }
-      }
-   });
+      });
    let _ = VOLUMES_OF.set(unsafe { std::mem::transmute::<usize, VolumesOfFn>(found.volumes_of) });
-   match unsafe { crate::detour::hook_call::<KeepFn>(image, found.keep_user, keep as *const () as usize, "volume boost keep") }
-   {
+   match unsafe {
+      crate::detour::hook_call::<KeepFn>(
+         image,
+         found.keep_user,
+         keep as *const () as usize,
+         "volume boost keep",
+      )
+   } {
       Some(original) => drop(KEEP.set((original, found.kept_user, found.kept_volume))),
       None => missed += 1,
    }
    match unsafe {
-      crate::hook::<ReadFn>(image, found.user_volume, read_user as *const () as usize, "volume boost user")
+      crate::hook::<ReadFn>(
+         image,
+         found.user_volume,
+         read_user as *const () as usize,
+         "volume boost user",
+      )
    } {
       Some(original) => drop(READ_USER.set(original)),
       None => missed += 1,
    }
    match unsafe {
-      crate::hook::<ReadFn>(image, found.stream_volume, read_stream as *const () as usize, "volume boost stream")
+      crate::hook::<ReadFn>(
+         image,
+         found.stream_volume,
+         read_stream as *const () as usize,
+         "volume boost stream",
+      )
    } {
       Some(original) => drop(READ_STREAM.set(original)),
       None => missed += 1,
    }
-   match unsafe { crate::hook::<SetFn>(image, found.set_volume, set as *const () as usize, "volume boost set") } {
+   match unsafe {
+      crate::hook::<SetFn>(
+         image,
+         found.set_volume,
+         set as *const () as usize,
+         "volume boost set",
+      )
+   } {
       Some(original) => drop(SET.set(original)),
       None => missed += 1,
    }
@@ -137,7 +179,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home:
 }
 
 fn keep_in(file: PathBuf) {
-   *FILE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(file);
+   *FILE
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(file);
 }
 
 pub fn moved(home: &Path) {
@@ -157,7 +201,11 @@ fn load(file: &Path) -> HashMap<Key, f32> {
 }
 
 fn save(list: &[(u64, bool, f32)]) {
-   let Some(file) = FILE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() else {
+   let Some(file) = FILE
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone()
+   else {
       return;
    };
    match serde_json::to_string(list).map(|text| std::fs::write(file, text)) {
@@ -168,14 +216,24 @@ fn save(list: &[(u64, bool, f32)]) {
 }
 
 fn remembered(key: Key) -> Option<f32> {
-   LOUD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()?.get(&key).copied()
+   LOUD
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .as_ref()?
+      .get(&key)
+      .copied()
 }
 
 fn remember(key: Key, volume: f32) {
-   let mut guard = LOUD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+   let mut guard = LOUD
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
    let loud = guard.get_or_insert_with(HashMap::new);
-   let changed =
-      if volume > SYNC_TOP { loud.insert(key, volume) != Some(volume) } else { loud.remove(&key).is_some() };
+   let changed = if volume > SYNC_TOP {
+      loud.insert(key, volume) != Some(volume)
+   } else {
+      loud.remove(&key).is_some()
+   };
    if changed {
       DIRTY.store(true, Ordering::Release);
    }
@@ -183,7 +241,9 @@ fn remember(key: Key, volume: f32) {
 
 fn louder(stored: f32, remembered: Option<f32>, factor: f32) -> f32 {
    match remembered {
-      Some(volume) if factor > MIN_FACTOR && stored >= SYNC_TOP - SYNC_STEP => volume.min(SLIDER_TOP * factor),
+      Some(volume) if factor > MIN_FACTOR && stored >= SYNC_TOP - SYNC_STEP => {
+         volume.min(SLIDER_TOP * factor)
+      },
       _ => stored,
    }
 }
@@ -206,7 +266,14 @@ fn boosted(key: Key, stored: f32) -> f32 {
    volume
 }
 
-extern "C" fn keep(out: *mut u8, a2: usize, a3: usize, cx: usize, change: *mut u8, location: usize) -> *mut u8 {
+extern "C" fn keep(
+   out: *mut u8,
+   a2: usize,
+   a3: usize,
+   cx: usize,
+   change: *mut u8,
+   location: usize,
+) -> *mut u8 {
    let Some(&(original, user_at, volume_at)) = KEEP.get() else {
       return out;
    };
@@ -242,7 +309,16 @@ extern "C" fn read_stream(settings: *const u8, user: u64) -> f32 {
 }
 
 #[expect(clippy::too_many_arguments, reason = "mirrors the store setter")]
-extern "C" fn set(owner: usize, slot: usize, user: u64, stream: u8, volume: f32, a6: u8, a7: u8, cx: usize) {
+extern "C" fn set(
+   owner: usize,
+   slot: usize,
+   user: u64,
+   stream: u8,
+   volume: f32,
+   a6: u8,
+   a7: u8,
+   cx: usize,
+) {
    let Some(original) = SET.get() else {
       return;
    };
@@ -288,7 +364,11 @@ pub fn set_factor(factor: f32) -> bool {
    if !READY.load(Ordering::Acquire) {
       return false;
    }
-   let factor = if factor.is_finite() { factor.clamp(MIN_FACTOR, MAX_FACTOR) } else { MIN_FACTOR };
+   let factor = if factor.is_finite() {
+      factor.clamp(MIN_FACTOR, MAX_FACTOR)
+   } else {
+      MIN_FACTOR
+   };
    FACTOR.store(factor.to_bits(), Ordering::Release);
    true
 }
@@ -298,7 +378,11 @@ fn factor() -> f32 {
 }
 
 fn position_of(volume: f32, original: CurveFn) -> f32 {
-   if factor() > MIN_FACTOR && volume > SLIDER_TOP { volume } else { original(volume) }
+   if factor() > MIN_FACTOR && volume > SLIDER_TOP {
+      volume
+   } else {
+      original(volume)
+   }
 }
 
 fn volume_of(position: f32, original: CurveFn) -> f32 {
@@ -310,11 +394,15 @@ fn volume_of(position: f32, original: CurveFn) -> f32 {
 }
 
 extern "C" fn menu_position(volume: f32) -> f32 {
-   TO_SLIDER.get().map_or(volume, |&original| position_of(volume, original))
+   TO_SLIDER
+      .get()
+      .map_or(volume, |&original| position_of(volume, original))
 }
 
 extern "C" fn menu_volume(position: f32) -> f32 {
-   TO_VOLUME.get().map_or(position, |&original| volume_of(position, original))
+   TO_VOLUME
+      .get()
+      .map_or(position, |&original| volume_of(position, original))
 }
 
 extern "C" fn menu_top(out: *mut u8, least: f32, most: f32, value: f32) -> *mut u8 {
@@ -332,7 +420,9 @@ extern "C" fn to_slider(volume: f32) -> f32 {
 }
 
 extern "C" fn to_volume(position: f32) -> f32 {
-   TO_VOLUME.get().map_or(position, |&original| volume_of(position * factor(), original))
+   TO_VOLUME.get().map_or(position, |&original| {
+      volume_of(position * factor(), original)
+   })
 }
 
 #[cfg(test)]

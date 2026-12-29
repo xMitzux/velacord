@@ -4,8 +4,8 @@ use phoenix_hook::arm64::Insn;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Native,
       Op,
       Step,
@@ -21,7 +21,7 @@ use crate::{
    pick::Pick,
 };
 
-pub fn http_source_check(ix: &Index<'_>) -> Found<CodePatch> {
+pub fn http_source_check(ix: &CodeMap<'_>) -> Found<CodePatch> {
    const SINK: u8 = 2;
    const MOV_EDI: u8 = 0xBF;
    let kind = ix.isa.takes(0)?;
@@ -82,7 +82,7 @@ impl Lookup {
    }
 }
 
-pub fn video_fallbacks(ix: &Index<'_>) -> Found<VideoFallbacks> {
+pub fn video_fallbacks(ix: &CodeMap<'_>) -> Found<VideoFallbacks> {
    let (table, len) = fallback_table(ix)?;
    let users = ix.funcs(ix.uses(table));
    let checks = users.iter().flat_map(Lookup::all_in);
@@ -106,10 +106,8 @@ pub fn video_fallbacks(ix: &Index<'_>) -> Found<VideoFallbacks> {
    }
    let sites = ix.func(contains)?.flat_call_sites();
    let users = ix.funcs(sites.iter().copied());
-   let calls = users.iter().flat_map(Lookup::all_in);
-   let calls = calls
-      .filter(|call| call.callee == contains)
-      .collect::<Vec<_>>();
+   let mut calls = users.iter().flat_map(Lookup::all_in).collect::<Vec<_>>();
+   calls.retain(|call| call.callee == contains);
    if calls.len() != sites.len() {
       return Err(format!(
          "{contains:#x} is called {} times, {} are read",
@@ -127,7 +125,7 @@ pub fn video_fallbacks(ix: &Index<'_>) -> Found<VideoFallbacks> {
    Ok(VideoFallbacks { table, contains })
 }
 
-fn fallback_table(ix: &Index<'_>) -> Found<(usize, u64)> {
+fn fallback_table(ix: &CodeMap<'_>) -> Found<(usize, u64)> {
    const ENTRY: usize = 32;
    const ELEMENT: usize = 16;
    const WITH_VP9: [[&str; 2]; 3] = [["vpx", "vp8dec"], ["vpx", "vp9dec"], ["dav1d", "dav1ddec"]];
@@ -159,7 +157,7 @@ fn fallback_table(ix: &Index<'_>) -> Found<(usize, u64)> {
    tables.agreed("video fallback table")
 }
 
-pub fn va_scaler(ix: &Index<'_>) -> Found<CodePatch> {
+pub fn va_scaler(ix: &CodeMap<'_>) -> Found<CodePatch> {
    const STUB: usize = 16;
    let mut sites = Vec::new();
    for text in ix.text(b"\0vapostproc\0") {
@@ -176,7 +174,7 @@ pub fn va_scaler(ix: &Index<'_>) -> Found<CodePatch> {
    CodePatch::always(ix, &skips.into_iter().single("VA scaler lookup")?)
 }
 
-fn skips_scaler(ix: &Index<'_>, site: usize) -> Option<Step> {
+fn skips_scaler(ix: &CodeMap<'_>, site: usize) -> Option<Step> {
    const BEFORE: usize = 4;
    const AFTER: usize = 6;
    let is_skip = |step: &&Step| {

@@ -4,8 +4,8 @@ use super::stream::has_imms;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Op,
    },
    one,
@@ -48,19 +48,20 @@ fn starts(funcs: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
    funcs.into_iter().collect()
 }
 
-fn callers(ix: &Index<'_>, at: usize) -> BTreeSet<usize> {
-   ix.func(at).map_or_default(|func| starts(func.callers().iter().map(|caller| caller.start)))
+fn callers(ix: &CodeMap<'_>, at: usize) -> BTreeSet<usize> {
+   ix.func(at)
+      .map_or_default(|func| starts(func.callers().iter().map(|caller| caller.start)))
 }
 
-fn calls(ix: &Index<'_>, at: usize) -> BTreeSet<usize> {
+fn calls(ix: &CodeMap<'_>, at: usize) -> BTreeSet<usize> {
    ix.func(at).map_or_default(|func| starts(func.calls()))
 }
 
-fn size(ix: &Index<'_>, at: usize) -> usize {
+fn size(ix: &CodeMap<'_>, at: usize) -> usize {
    ix.func(at).map_or(usize::MAX, |func| func.end - func.start)
 }
 
-pub fn shape(ix: &Index<'_>) -> Found<StreamShape> {
+pub fn shape(ix: &CodeMap<'_>) -> Found<StreamShape> {
    let bitrates = [LOW_BITRATE, HIGH_BITRATE];
    let builders = ix
       .image
@@ -71,9 +72,8 @@ pub fn shape(ix: &Index<'_>) -> Found<StreamShape> {
       .collect::<BTreeSet<_>>()
       .into_iter()
       .filter(|&at| {
-         ix.func(at).is_ok_and(|func| {
-            has_imms(func, &bitrates) && has_imms(func, &[FLOOR_AND_START])
-         })
+         ix.func(at)
+            .is_ok_and(|func| has_imms(func, &bitrates) && has_imms(func, &[FLOOR_AND_START]))
       })
       .collect::<Vec<_>>();
    let builder = one("stream quality builder", &builders)?;
@@ -88,12 +88,13 @@ pub fn shape(ix: &Index<'_>) -> Found<StreamShape> {
          .map(|&user| calls(ix, user))
          .reduce(|kept, next| kept.intersection(&next).copied().collect())
          .unwrap_or_default();
-      settles.extend(shared.into_iter().filter(|&at| {
-         at != builder && ix.func(at).is_ok_and(|func| has_imms(func, &bitrates))
-      }));
+      settles.extend(
+         shared
+            .into_iter()
+            .filter(|&at| at != builder && ix.func(at).is_ok_and(|func| has_imms(func, &bitrates))),
+      );
    }
-   settles.sort_unstable();
-   settles.dedup();
+   crate::distinct(&mut settles);
    let settle = one("stream quality for the encoder", &settles)?;
    Ok(StreamShape {
       settle,
@@ -101,7 +102,7 @@ pub fn shape(ix: &Index<'_>) -> Found<StreamShape> {
    })
 }
 
-fn stream_flag(ix: &Index<'_>, func: Func<'_>) -> Found<isize> {
+fn stream_flag(ix: &CodeMap<'_>, func: Func<'_>) -> Found<isize> {
    let connection = ix.isa.arg(1).ok_or("no second argument register")?;
    let mut kept = vec![connection];
    for step in func.head(HEAD_STEPS) {
@@ -109,29 +110,29 @@ fn stream_flag(ix: &Index<'_>, func: Func<'_>) -> Found<isize> {
          Op::Move { dst, src } if kept.contains(&src) => kept.push(dst),
          Op::CmpMem {
             base,
-            offset,
+            disp,
             size: 1,
             ..
          }
          | Op::TestMem {
             base,
-            offset,
+            disp,
             size: 1,
             ..
          }
          | Op::Load {
             base,
-            offset,
+            disp,
             size: 1,
             ..
-         } if kept.contains(&base) => return Ok(offset),
+         } if kept.contains(&base) => return Ok(disp),
          _ => {},
       }
    }
    Err("nothing tells a stream from a camera".into())
 }
 
-pub fn upscale(ix: &Index<'_>) -> Found<StreamUpscale> {
+pub fn upscale(ix: &CodeMap<'_>) -> Found<StreamUpscale> {
    let modes = ix
       .literal(UPSCALER)
       .iter()

@@ -9,16 +9,13 @@ use std::{
    },
 };
 
-use crate::{
-   cache,
-   velacord::plugin::{
-      host::current_user,
-      json::{
-         Kind as JsonKind,
-         Value,
-      },
-   },
+use velacord_sdk::{
+   Tree,
+   app,
+   data,
 };
+
+use crate::cache;
 
 pub const PLAYING: i64 = 0;
 pub const CUSTOM: i64 = 4;
@@ -67,20 +64,22 @@ fn followed(user: u64) -> bool {
       || EXTRA.with_borrow(|extra| extra.contains(&user))
 }
 
-fn stamp(activity: &Value, key: &str) -> Option<u64> {
-   let stamps = activity.get("timestamps")?;
-   let value = stamps.get(key)?;
-   value.unsigned().or_else(|| value.number().map(|number| number as u64))
+fn stamp(activity: &Tree, key: &str) -> Option<u64> {
+   let stamps = activity.at("timestamps")?;
+   let value = stamps.field(key)?;
+   value
+      .as_id()
+      .or_else(|| value.as_number().map(|number| number as u64))
 }
 
-fn read_acts(list: Option<Value>) -> (Vec<Act>, Option<String>) {
+fn read_acts(list: Option<Tree>) -> (Vec<Act>, Option<String>) {
    let mut acts = Vec::new();
    let mut custom = None;
    for activity in list.map(|list| list.items()).unwrap_or_default() {
-      let kind = activity.get("type").and_then(|kind| kind.integer()).unwrap_or(PLAYING);
+      let kind = activity.whole("type").unwrap_or(PLAYING);
       if kind == CUSTOM {
          let emoji = activity
-            .get("emoji")
+            .at("emoji")
             .and_then(|emoji| cache::text(&emoji, "name"))
             .filter(|name| name.chars().count() <= 2);
          let words = cache::text(&activity, "state");
@@ -107,7 +106,7 @@ fn read_acts(list: Option<Value>) -> (Vec<Act>, Option<String>) {
    (acts, custom)
 }
 
-fn presence_of(json: &Value) -> Presence {
+fn presence_of(json: &Tree) -> Presence {
    let status = cache::text(json, "status").unwrap_or_default();
    if status == "offline" || status == "invisible" {
       return Presence {
@@ -116,22 +115,31 @@ fn presence_of(json: &Value) -> Presence {
          custom: None,
       };
    }
-   let (acts, custom) = read_acts(json.get("activities"));
-   Presence { status, acts, custom }
+   let (acts, custom) = read_acts(json.at("activities"));
+   Presence {
+      status,
+      acts,
+      custom,
+   }
 }
 
-fn user_of(json: &Value) -> Option<u64> {
-   cache::id(json, "user_id").or_else(|| json.get("user").as_ref().and_then(|user| cache::id(user, "id")))
+fn user_of(json: &Tree) -> Option<u64> {
+   cache::id(json, "user_id").or_else(|| {
+      json
+         .at("user")
+         .as_ref()
+         .and_then(|user| cache::id(user, "id"))
+   })
 }
 
-fn read_one(json: &Value) {
+fn read_one(json: &Tree) {
    let Some(user) = user_of(json) else {
       return;
    };
-   if Some(user) == current_user() || !followed(user) {
+   if Some(user) == app::me() || !followed(user) {
       return;
    }
-   if let Some(name) = json.get("user").as_ref().and_then(cache::name_in) {
+   if let Some(name) = json.at("user").as_ref().and_then(cache::name_in) {
       cache::learn_user(user, &name);
    }
    let after = presence_of(json);
@@ -150,13 +158,13 @@ fn read_one(json: &Value) {
    });
 }
 
-fn read_friends(list: &Value) {
+fn read_friends(list: &Tree) {
    let mut friends = HashSet::new();
    for relation in list.items() {
-      if relation.get("type").and_then(|kind| kind.integer()) != Some(cache::FRIEND) {
+      if relation.whole("type") != Some(cache::FRIEND) {
          continue;
       }
-      let user = relation.get("user");
+      let user = relation.at("user");
       let Some(id) = cache::id(&relation, "id")
          .or_else(|| cache::id(&relation, "user_id"))
          .or_else(|| user.as_ref().and_then(|user| cache::id(user, "id")))
@@ -173,7 +181,7 @@ fn read_friends(list: &Value) {
    PRESENCES.with_borrow_mut(|known| known.retain(|user, _| followed(*user)));
 }
 
-fn read_sessions(list: &Value) {
+fn read_sessions(list: &Tree) {
    let sessions = list.items();
    let chosen = sessions
       .iter()
@@ -183,7 +191,7 @@ fn read_sessions(list: &Value) {
    MINE.set(mine);
 }
 
-pub fn handle(event: &str, json: &Value) {
+pub fn handle(event: &str, json: &Tree) {
    match event {
       "PRESENCE_UPDATE" => read_one(json),
       "PRESENCES_REPLACE" => {
@@ -193,18 +201,21 @@ pub fn handle(event: &str, json: &Value) {
          SEEDED.set(true);
       },
       "READY" => {
-         if let Some(list) = json.get("relationships") {
+         if let Some(list) = json.at("relationships") {
             read_friends(&list);
          }
-         if let Some(sessions) = json.get("sessions") {
+         if let Some(sessions) = json.at("sessions") {
             read_sessions(&sessions);
          }
-         for presence in json.get("presences").map(|list| list.items()).unwrap_or_default() {
+         for presence in json.list("presences") {
             read_one(&presence);
          }
       },
       "READY_SUPPLEMENTAL" => {
-         if let Some(friends) = json.get("merged_presences").and_then(|merged| merged.get("friends")) {
+         if let Some(friends) = json
+            .at("merged_presences")
+            .and_then(|merged| merged.at("friends"))
+         {
             for presence in friends.items() {
                read_one(&presence);
             }
@@ -212,15 +223,15 @@ pub fn handle(event: &str, json: &Value) {
          SEEDED.set(true);
       },
       "SESSIONS_REPLACE" => {
-         if json.kind() == JsonKind::Array {
+         if json.sort() == data::Kind::List {
             read_sessions(json);
          }
       },
       "RELATIONSHIP_ADD" => {
-         if json.get("type").and_then(|kind| kind.integer()) == Some(cache::FRIEND)
+         if json.whole("type") == Some(cache::FRIEND)
             && let Some(id) = cache::id(json, "id")
          {
-            if let Some(name) = json.get("user").as_ref().and_then(cache::name_in) {
+            if let Some(name) = json.at("user").as_ref().and_then(cache::name_in) {
                cache::learn_user(id, &name);
             }
             FRIENDS.with_borrow_mut(|friends| friends.insert(id));

@@ -28,13 +28,13 @@ pub unsafe fn free(block: *mut u8, bytes: usize, align: usize) {
 }
 
 #[repr(C)]
-pub struct RawVec {
+pub struct VecParts {
    pub cap: usize,
    pub ptr: *mut u8,
    pub len: usize,
 }
 
-impl RawVec {
+impl VecParts {
    pub const fn empty() -> Self {
       Self {
          cap: 0,
@@ -179,7 +179,7 @@ mod tests {
    #[test]
    fn a_text_is_changed_where_it_lies_if_it_fits() {
       let mut held = b"https://discord.com".to_vec();
-      let mut raw = RawVec {
+      let mut raw = VecParts {
          cap: held.len(),
          ptr: held.as_mut_ptr(),
          len: held.len(),
@@ -201,6 +201,6 @@ mod tests {
    #[test]
    fn nothing_is_read_from_nowhere() {
       assert_eq!(unsafe { read(ptr::null(), 5) }, b"");
-      assert_eq!(unsafe { RawVec::empty().read() }, b"");
+      assert_eq!(unsafe { VecParts::empty().read() }, b"");
    }
 }

@@ -266,8 +266,8 @@ mod tests {
          pair("X-Super-Properties", "props"),
       ];
       let url = "https://discord.com/api/v9/channels/1/messages?limit=50";
-      let _ = discord::observe_request("GET", url, &sent, b"");
-      let watched = discord::watch_logged("GET", url, &sent, b"{\"q\":1}", None).unwrap();
+      let _ = discord::watch_request("GET", url, &sent, b"");
+      let watched = discord::watch_call("GET", url, &sent, b"{\"q\":1}", None).unwrap();
       let received = [
          pair("Set-Cookie", TOKEN),
          pair("X-RateLimit-Remaining", "4"),

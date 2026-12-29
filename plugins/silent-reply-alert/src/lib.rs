@@ -10,22 +10,21 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   app,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::current_user,
-   settings::{
+   options::{
+      self,
       IdKind,
-      Value as SettingValue,
-      define,
    },
-   ui::{
-      current_place,
-      notify,
+   screen::{
+      self,
+      Note,
    },
 };
 
@@ -42,7 +41,7 @@ struct Options {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
+   hooks:   Vec<Listener>,
    options: Options,
    seen:    VecDeque<u64>,
 }
@@ -59,16 +58,19 @@ fn load_options() -> Options {
    }
 }
 
-async fn on_message(payload: &Payload) {
-   let (Some(me), Some(author), Some(channel), Some(id)) =
-      (current_user(), payload.author(), payload.channel(), payload.id())
-   else {
+async fn on_message(payload: &Heard) {
+   let (Some(me), Some(author), Some(channel), Some(id)) = (
+      app::me(),
+      payload.author(),
+      payload.channel(),
+      payload.id("id"),
+   ) else {
       return;
    };
    if author == me {
       return;
    }
-   let json = payload.json();
+   let json = payload;
    if !notice::replies_to_me(&json, me) || notice::mentions_me(&json, me) {
       return;
    }
@@ -80,7 +82,7 @@ async fn on_message(payload: &Payload) {
    if options.ignored.contains(&guild) || (notice::from_bot(&json) && !options.bots) {
       return;
    }
-   if !options.open && current_place().channel == Some(channel) {
+   if !options.open && screen::here().channel == Some(channel) {
       return;
    }
    let fresh = STATE.with_borrow_mut(|state| {
@@ -98,41 +100,45 @@ async fn on_message(payload: &Payload) {
    }
    let name = notice::author_name(&json);
    let place = cache::place_label(channel, Some(guild)).await;
-   notify(
+   screen::notify(&Note::new(
       &format!("{name} replied to you without a ping"),
-      Some(&format!("In {place}: {}", notice::preview(&json, PREVIEW))),
-      false,
-   );
+      &format!("In {place}: {}", notice::preview(&json, PREVIEW)),
+   ));
 }
 
 struct SilentReplyAlert;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Tells you when someone replies to your message in a server but turned the ping off, so quiet replies don't slip by",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for SilentReplyAlert {
-   async fn init() -> Result<(), String> {
-      define(&[
-         opts::switch("bots", "Also replies from bots", "Tell me when a bot replies to me without a ping", false),
+   async fn start() -> Result<(), String> {
+      options::show(&[
+         opts::switch(
+            "bots",
+            "Also replies from bots",
+            "Tell me when a bot replies to me without a ping",
+            false,
+         ),
          opts::switch(
             "open",
             "Also in the chat I have open",
             "Tell me even when I am looking at that channel already",
             false,
          ),
-         opts::text("ignoredServers", "Ignored servers", "No alerts for replies in these servers", ""),
+         opts::text(
+            "ignoredServers",
+            "Ignored servers",
+            "No alerts for replies in these servers",
+            "",
+         ),
       ]);
       opts::id_lists(&[("ignoredServers", IdKind::Servers)]);
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let hook = subscribe(MESSAGES, "MESSAGE_CREATE", all)
+      let all = Only::ALL;
+      let hook = events::listen(MESSAGES, "MESSAGE_CREATE", all)
          .map_err(|_| "This Discord version doesn't share new messages with plugins".to_owned())?;
       STATE.with_borrow_mut(|state| {
          state.hooks = vec![hook];
@@ -141,11 +147,11 @@ impl Plugin for SilentReplyAlert {
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
+   async fn heard(_tag: u32, payload: &Heard) {
       on_message(payload).await;
    }
 
-   async fn setting_changed(_key: String, _value: SettingValue) {
+   async fn changed(_key: String, _value: options::Value) {
       STATE.with_borrow_mut(|state| state.options = load_options());
    }
 }

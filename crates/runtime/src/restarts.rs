@@ -6,8 +6,8 @@ use std::{
 };
 
 use crate::{
-   ChoiceSpec,
    Platform,
+   RowLook,
    display::display_name,
    platform,
    plugin,
@@ -50,7 +50,7 @@ pub fn offer_pending_restart() {
 
 fn offer(platform: &dyn Platform, names: &str) {
    let message = format!("Your changes to {names} apply after Discord restarts.");
-   let answers = ["Restart Now", "Later"].map(|answer| ChoiceSpec::new(answer, false));
+   let answers = ["Restart Now", "Later"].map(|answer| RowLook::new(answer, false));
    let answer = platform.choose(Some("Restart Discord?"), Some(&message), &answers);
    if let Ok(Some(0)) = answer
       && let Err(error) = platform.restart()

@@ -96,7 +96,7 @@ pub fn check_blocking() -> Result<Option<Update>, String> {
 
    let mut update = Update {
       loader: offers_loader.then(|| site.loader.clone()),
-      loader_crcs: site.loader_crcs.clone(),
+      core_sums: site.core_sums.clone(),
       ..Update::default()
    };
    if !plugins_wait {
@@ -117,8 +117,8 @@ pub fn check_blocking() -> Result<Option<Update>, String> {
 fn find_plugins(update: &mut Update, site: &Site, holds_back: bool) {
    let mut sources = repos::sources();
    let mut added = Vec::new();
-   for plugin in crate::plugins() {
-      let name = plugin.name;
+   let running = crate::plugins().into_iter().map(|plugin| plugin.name);
+   for name in running.chain(crate::outdated().into_keys()) {
       if let Some(repo) = sources.remove(&name) {
          added.push((name, repo));
          continue;
@@ -354,7 +354,7 @@ mod tests {
       done_with(&["a".to_owned(), "c".to_owned()]);
       let left = found().unwrap();
       assert_eq!(left.plugins, ["b"]);
-      assert!(!left.plugin_crcs.contains_key("a"));
+      assert!(!left.plugin_sums.contains_key("a"));
       done_with(&["b".to_owned()]);
       assert!(found().is_none());
    }

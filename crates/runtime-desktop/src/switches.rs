@@ -14,7 +14,7 @@ use phoenix_sigs::{
    Found,
    locate::{
       CodePatch,
-      apply_all,
+      apply_patches,
       composer::composer_gift,
       forward,
       profile_roles,
@@ -25,7 +25,7 @@ use phoenix_sigs::{
 
 use crate::located::{
    self,
-   LazyIndex,
+   LazyMap,
 };
 
 pub fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -125,7 +125,7 @@ impl CodeSwitch {
       let (Some(places), Some(state)) = (self.places.get(), phoenix_runtime::state()) else {
          return false;
       };
-      match unsafe { apply_all(&state.image, places, on) } {
+      match unsafe { apply_patches(&state.image, places, on) } {
          Ok(()) => true,
          Err(err) => {
             log::error!("{}: {err}", self.what);
@@ -161,33 +161,33 @@ fn one(place: CodePatch) -> Vec<CodePatch> {
    vec![place]
 }
 
-pub fn find_forward(ix: &LazyIndex<'_>) {
+pub fn find_forward(ix: &LazyMap<'_>) {
    let place = located::get("forward::stay_after_forward", || {
       forward::stay_after_forward(ix)
    });
    STAY_AFTER_FORWARD.found(place.map(one), "a forward still opens its channel");
 }
 
-pub fn find_unloaded_users(ix: &LazyIndex<'_>) {
+pub fn find_unloaded_users(ix: &LazyMap<'_>) {
    let place = located::get("user_link::open_unloaded_users", || {
       user_link::open_unloaded_users(ix)
    });
    UNLOADED_USERS.found(place.map(one), "mentions of unknown people stay plain text");
 }
 
-pub fn find_gift(ix: &LazyIndex<'_>) {
+pub fn find_gift(ix: &LazyMap<'_>) {
    let place = located::get("composer::composer_gift", || composer_gift(ix));
    NO_GIFT_BUTTON.found(place.map(one), "the gift button stays");
 }
 
-pub fn find_roles(ix: &LazyIndex<'_>) {
+pub fn find_roles(ix: &LazyMap<'_>) {
    let places = located::get("profile_roles::expand_roles", || {
       profile_roles::expand_roles(ix)
    });
    ALL_ROLES.found(places, "profiles keep their short role list");
 }
 
-pub fn find_spotify(ix: &LazyIndex<'_>) {
+pub fn find_spotify(ix: &LazyMap<'_>) {
    let pause = located::get("spotify::auto_pause", || spotify::auto_pause(ix));
    MUSIC_IN_CALLS.found(pause.map(one), "Discord keeps pausing the music");
    let idle = located::get("spotify::idle_activity", || spotify::idle_activity(ix));

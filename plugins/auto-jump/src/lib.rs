@@ -3,59 +3,47 @@ use std::cell::{
    RefCell,
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Trouble,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      now,
-   },
-   log::{
-      Level,
-      write,
-   },
-   navigation::{
-      NavigationError,
-      open_channel,
-   },
-   ui::{
-      current_place,
-      toast,
-   },
+   screen,
+   travel,
 };
-use velacord_sdk::Event;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
    Message,
 }
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(key = "dms", title = "Open new direct messages", default = true)]
+   #[option(key = "dms", title = "Open new direct messages", usual = true)]
    dms:      bool,
-   #[setting(
+   #[option(
       key = "mentions",
       title = "Open server messages that mention you",
-      default = false
+      usual = false
    )]
    mentions: bool,
-   #[setting(
+   #[option(
       key = "wait",
       title = "Wait between jumps (seconds)",
-      description = "Stops a busy chat from pulling you back and forth, from 2 to 120",
-      default = 10.0
+      about = "Stops a busy chat from pulling you back and forth, from 2 to 120",
+      usual = 10.0
    )]
    wait:     f64,
 }
 
 thread_local! {
    static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    static LAST: Flag<u64> = const { Flag::new(0) };
    static WARNED: Flag<bool> = const { Flag::new(false) };
 }
@@ -78,25 +66,21 @@ fn wait_ms(options: &Options) -> u64 {
    (seconds * 1000.0) as u64
 }
 
-fn mentions_me(payload: &Payload, me: u64) -> bool {
+fn mentions_me(payload: &Heard, me: u64) -> bool {
    let content = payload.content().unwrap_or_default();
    if content.contains(&format!("<@{me}>")) || content.contains(&format!("<@!{me}>")) {
       return true;
    }
-   payload.json().get("mentions").is_some_and(|list| {
-      list
-         .items()
-         .iter()
-         .any(|user| user.get("id").and_then(|id| id.unsigned()) == Some(me))
-   })
+   payload
+      .at("mentions")
+      .is_some_and(|list| list.items().iter().any(|user| user.id("id") == Some(me)))
 }
 
 struct AutoJump;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, navigation],
-   settings: Options,
+   options: Options,
    description: "Opens the chat of a new direct message or mention for you as soon as it arrives",
    version: "1.0.0",
    author: "Velacord",
@@ -104,24 +88,24 @@ struct AutoJump;
    enabled: false,
 )]
 impl Plugin for AutoJump {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      HOOKS.set(vec![subscribe(Hook::Message.into(), Event::MessageCreate.name(), all)?]);
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
+      HOOKS.set(vec![events::listen(
+         Hook::Message,
+         Event::MessageCreate,
+         all,
+      )?]);
       Ok(())
    }
 
-   async fn gateway_event(_tag: Hook, payload: &Payload) {
-      let Some(me) = current_user() else {
+   async fn heard(_tag: Hook, payload: &Heard) {
+      let Some(me) = app::me() else {
          return;
       };
       let Some(channel) = payload.channel() else {
          return;
       };
-      if payload.author() == Some(me) || current_place().channel == Some(channel) {
+      if payload.author() == Some(me) || screen::here().channel == Some(channel) {
          return;
       }
       let options = options();
@@ -133,23 +117,23 @@ impl Plugin for AutoJump {
       if !wanted {
          return;
       }
-      let at = now();
+      let at = app::clock();
       if at.saturating_sub(LAST.get()) < wait_ms(&options) {
          return;
       }
       LAST.set(at);
-      match open_channel(guild, channel) {
-         Ok(()) | Err(NavigationError::TooFast) => {},
+      match travel::to_channel(guild, channel) {
+         Ok(()) | Err(Trouble::TooSoon) => {},
          Err(err) => {
-            write(Level::Warn, &format!("auto-jump: open: {}", err.name()));
+            app::warn(&format!("auto-jump: open: {}", err.name()));
             if !WARNED.replace(true) {
-               toast("Auto Jump couldn't open the chat");
+               screen::toast("Auto Jump couldn't open the chat");
             }
          },
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       OPTIONS.set(Some(options));
    }
 }

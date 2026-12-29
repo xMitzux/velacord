@@ -24,7 +24,7 @@ use phoenix_sigs::locate::voice_request::{
    VoiceRequest,
 };
 
-use crate::gpui::RcFnVtbl;
+use crate::gpui::ClosureTable;
 
 const NAME: &str = "Workspace";
 const ANSWER_WAIT: Duration = Duration::from_secs(5);
@@ -53,8 +53,14 @@ struct Env {
 
 type RequestFn = unsafe extern "C" fn(*mut c_void, u64, u64, bool, *mut Context);
 type SessionFn = unsafe extern "C" fn(*const Context) -> usize;
-type UpdateFn =
-   unsafe extern "C" fn(*mut c_void, *const Workspace, *const u8, usize, *mut c_void, *const RcFnVtbl);
+type UpdateFn = unsafe extern "C" fn(
+   *mut c_void,
+   *const Workspace,
+   *const u8,
+   usize,
+   *mut c_void,
+   *const ClosureTable,
+);
 
 struct Calls {
    request: RequestFn,
@@ -73,10 +79,16 @@ static SEEN: AtomicU64 = AtomicU64::new(0);
 static WORKSPACE: Mutex<Option<Workspace>> = Mutex::new(None);
 static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
-static JOIN_VTBL: RcFnVtbl = RcFnVtbl::sized(join_in as *const c_void, size_of::<Env>(), align_of::<Env>());
+static JOIN_VTBL: ClosureTable = ClosureTable::sized(
+   join_in as *const c_void,
+   size_of::<Env>(),
+   align_of::<Env>(),
+);
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = crate::located::get("voice_request::voice_request", || voice_request::voice_request(ix));
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
+   let found = crate::located::get("voice_request::voice_request", || {
+      voice_request::voice_request(ix)
+   });
    let VoiceRequest { request, session } = match found {
       Ok(found) => found,
       Err(err) => {
@@ -91,9 +103,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
-   let Some(original) =
-      (unsafe { crate::hook::<SessionFn>(image, session, seen_session as *const () as usize, "voice request") })
-   else {
+   let Some(original) = (unsafe {
+      crate::hook::<SessionFn>(
+         image,
+         session,
+         seen_session as *const () as usize,
+         "voice request",
+      )
+   }) else {
       return;
    };
    let _ = SESSION.set(original);
@@ -129,7 +146,10 @@ pub fn waiting() -> bool {
 }
 
 pub fn give_up() {
-   for Asked { channel, answer, .. } in std::mem::take(&mut *asked()) {
+   for Asked {
+      channel, answer, ..
+   } in std::mem::take(&mut *asked())
+   {
       log::info!("voice request: Discord is closing, channel {channel} was not joined");
       if answer.send(Err(VoiceRefusal::Failed)).is_err() {
          log::info!("voice request: nobody waits for channel {channel} any more");
@@ -166,7 +186,10 @@ pub fn join(channel: u64) -> Result<(), VoiceRefusal> {
 }
 
 pub unsafe fn run(app: *mut c_void) {
-   for Asked { channel, answer, .. } in std::mem::take(&mut *asked()) {
+   for Asked {
+      channel, answer, ..
+   } in std::mem::take(&mut *asked())
+   {
       if answer.send(unsafe { ask(app, channel) }).is_err() {
          log::info!("voice request: nobody waits for channel {channel} any more");
       }
@@ -199,7 +222,12 @@ unsafe fn ask(app: *mut c_void, channel: u64) -> Result<(), VoiceRefusal> {
    Ok(())
 }
 
-unsafe extern "C" fn join_in(env: *const Env, workspace: *mut c_void, _vtbl: *const c_void, app: *mut c_void) {
+unsafe extern "C" fn join_in(
+   env: *const Env,
+   workspace: *mut c_void,
+   _vtbl: *const c_void,
+   app: *mut c_void,
+) {
    if env.is_null() || workspace.is_null() || app.is_null() {
       return;
    }
@@ -208,7 +236,15 @@ unsafe extern "C" fn join_in(env: *const Env, workspace: *mut c_void, _vtbl: *co
       app,
       workspace: env.workspace,
    };
-   unsafe { (env.request)(workspace, env.channel, env.channel, ASK_FIRST, &raw mut context) };
+   unsafe {
+      (env.request)(
+         workspace,
+         env.channel,
+         env.channel,
+         ASK_FIRST,
+         &raw mut context,
+      )
+   };
 }
 
 #[cfg(test)]

@@ -15,14 +15,14 @@ use serde::{
 
 use crate::{
    Picked,
-   ThemeMeta,
+   ThemeAbout,
    ThemeSpec,
    files,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct ThemeConfig {
+pub struct ThemeChoice {
    #[serde(skip_serializing_if = "Option::is_none")]
    pub active:    Option<String>,
    #[serde(skip_serializing_if = "String::is_empty")]
@@ -31,7 +31,7 @@ pub struct ThemeConfig {
    pub settings:  BTreeMap<String, Picked>,
 }
 
-impl ThemeConfig {
+impl ThemeChoice {
    #[must_use]
    pub fn picked(&self, file: &str) -> Picked {
       self.settings.get(file).cloned().unwrap_or_default()
@@ -39,9 +39,9 @@ impl ThemeConfig {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct InstalledTheme {
+pub struct ThemeEntry {
    pub file: String,
-   pub meta: ThemeMeta,
+   pub meta: ThemeAbout,
 }
 
 fn stem(file: &str) -> Option<&str> {
@@ -54,7 +54,7 @@ fn stem(file: &str) -> Option<&str> {
 }
 
 #[must_use]
-pub fn valid_theme_file(file: &str) -> bool {
+pub fn is_theme_file(file: &str) -> bool {
    let stays_in_its_folder = !file.contains(['/', '\\', ':', '\0']) && !file.contains("..");
    stays_in_its_folder && !file.starts_with('.') && stem(file).is_some()
 }
@@ -65,8 +65,8 @@ fn find_in(home: &Path, file: &str) -> Option<PathBuf> {
       .filter(|path| path.starts_with(home) && path.is_file())
 }
 
-pub fn read_contained_theme(folder: &Path, file: &str) -> Result<String, String> {
-   if !valid_theme_file(file) {
+pub fn read_theme(folder: &Path, file: &str) -> Result<String, String> {
+   if !is_theme_file(file) {
       return Err(format!("invalid theme file {file}"));
    }
    let home = fs::canonicalize(folder).map_err(|err| format!("reading themes dir: {err}"))?;
@@ -75,7 +75,7 @@ pub fn read_contained_theme(folder: &Path, file: &str) -> Result<String, String>
 }
 
 #[must_use]
-pub fn list_themes(folder: &Path) -> Vec<InstalledTheme> {
+pub fn installed_themes(folder: &Path) -> Vec<ThemeEntry> {
    let Ok((home, entries)) =
       fs::canonicalize(folder).and_then(|home| Ok((home.clone(), fs::read_dir(home)?)))
    else {
@@ -84,15 +84,15 @@ pub fn list_themes(folder: &Path) -> Vec<InstalledTheme> {
    let names = entries
       .flatten()
       .filter_map(|entry| entry.file_name().into_string().ok());
-   let mut themes: Vec<InstalledTheme> = names
-      .filter(|file| valid_theme_file(file))
+   let mut themes: Vec<ThemeEntry> = names
+      .filter(|file| is_theme_file(file))
       .filter_map(|file| {
          let text = fs::read_to_string(find_in(&home, &file)?).unwrap_or_default();
          let mut meta = ThemeSpec::parse_file(&file, &text).unwrap_or_default().meta;
          if meta.name.is_empty() {
             stem(&file)?.clone_into(&mut meta.name);
          }
-         Some(InstalledTheme { file, meta })
+         Some(ThemeEntry { file, meta })
       })
       .collect();
    themes.sort_by(|a, b| a.file.cmp(&b.file));
@@ -100,21 +100,21 @@ pub fn list_themes(folder: &Path) -> Vec<InstalledTheme> {
 }
 
 #[must_use]
-pub fn load_config(path: &Path) -> ThemeConfig {
+pub fn load_choice(path: &Path) -> ThemeChoice {
    let saved = fs::read(path)
       .ok()
       .and_then(|json| serde_json::from_slice(&json).ok());
    saved.unwrap_or_default()
 }
 
-pub fn save_config(path: &Path, config: &ThemeConfig) -> io::Result<()> {
+pub fn save_choice(path: &Path, config: &ThemeChoice) -> io::Result<()> {
    files::replace(path, &serde_json::to_string_pretty(config)?)
 }
 
 #[must_use]
-pub fn load_active_spec(folder: &Path, config: &ThemeConfig) -> Option<ThemeSpec> {
+pub fn active_spec(folder: &Path, config: &ThemeChoice) -> Option<ThemeSpec> {
    let chosen = config.active.as_ref().and_then(|file| {
-      let theme = ThemeSpec::parse_file(file, &read_contained_theme(folder, file).ok()?).ok()?;
+      let theme = ThemeSpec::parse_file(file, &read_theme(folder, file).ok()?).ok()?;
       Some(theme.with_picked(config.picked(file)))
    });
    let quick = Some(config.quick_css.as_str())
@@ -158,7 +158,7 @@ mod tests {
          "UPPER.THEME.CSS",
          "日本.theme.css",
       ] {
-         assert!(valid_theme_file(file), "{file}");
+         assert!(is_theme_file(file), "{file}");
       }
       for file in [
          "",
@@ -170,7 +170,7 @@ mod tests {
          "a..theme.css",
          "日.css",
       ] {
-         assert!(!valid_theme_file(file), "{file}");
+         assert!(!is_theme_file(file), "{file}");
       }
    }
 
@@ -186,14 +186,14 @@ mod tests {
             fs::write(themes.join(file), text).unwrap();
          }
          fs::create_dir(themes.join("folder.theme.css")).unwrap();
-         let listed = list_themes(&themes);
+         let listed = installed_themes(&themes);
          let names: Vec<_> = listed
             .iter()
             .map(|theme| (theme.file.as_str(), theme.meta.name.as_str()))
             .collect();
          assert_eq!(names, [("a.theme.json", "a"), ("b.theme.css", "Bee")]);
-         assert_eq!(list_themes(&folder.join("nowhere")), []);
-         let read = |file| read_contained_theme(&themes, file);
+         assert_eq!(installed_themes(&folder.join("nowhere")), []);
+         let read = |file| read_theme(&themes, file);
          assert_eq!(read("b.theme.css").unwrap(), "/* @name Bee */");
          assert_eq!(read("c.theme.css").unwrap_err(), "no theme c.theme.css");
          assert_eq!(
@@ -211,8 +211,8 @@ mod tests {
          let css =
             "/* @param bg color #282a36 */ :root { --bg-primary: var(--param-bg); --a: red }";
          fs::write(themes.join("ink.theme.css"), css).unwrap();
-         assert_eq!(load_config(&file), ThemeConfig::default());
-         let mut config = ThemeConfig {
+         assert_eq!(load_choice(&file), ThemeChoice::default());
+         let mut config = ThemeChoice {
             active:    Some("ink.theme.css".to_owned()),
             quick_css: "--a: blue;".to_owned(),
             settings:  BTreeMap::from([(
@@ -220,9 +220,9 @@ mod tests {
                Picked::from([("bg".to_owned(), json!("#101010"))]),
             )]),
          };
-         save_config(&file, &config).unwrap();
-         assert_eq!(load_config(&file), config);
-         let tokens = load_active_spec(&themes, &config)
+         save_choice(&file, &config).unwrap();
+         assert_eq!(load_choice(&file), config);
+         let tokens = active_spec(&themes, &config)
             .unwrap()
             .resolve(ThemeMode::Dark)
             .tokens;
@@ -232,7 +232,7 @@ mod tests {
          );
          config.active = Some("gone.theme.css".to_owned());
          assert_eq!(
-            load_active_spec(&themes, &config)
+            active_spec(&themes, &config)
                .unwrap()
                .resolve(ThemeMode::Dark)
                .tokens
@@ -240,12 +240,12 @@ mod tests {
             1
          );
          config.quick_css.clear();
-         assert_eq!(load_active_spec(&themes, &config), None);
-         save_config(&file, &ThemeConfig::default()).unwrap();
+         assert_eq!(active_spec(&themes, &config), None);
+         save_choice(&file, &ThemeChoice::default()).unwrap();
          assert_eq!(fs::read_to_string(&file).unwrap(), "{}");
          assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
          fs::write(&file, "{ broken").unwrap();
-         assert_eq!(load_config(&file), ThemeConfig::default());
+         assert_eq!(load_choice(&file), ThemeChoice::default());
       });
    }
 
@@ -257,14 +257,11 @@ mod tests {
          assert_eq!(theme.file, "dracula.theme.css");
          assert!(!import::save(&themes, &theme).unwrap());
          assert!(import::save(&themes, &theme).unwrap());
-         assert_eq!(
-            read_contained_theme(&themes, &theme.file).unwrap(),
-            "--a: red"
-         );
+         assert_eq!(read_theme(&themes, &theme.file).unwrap(), "--a: red");
          let bad = import::delete(&themes, "../themes.json").unwrap_err();
          assert_eq!(bad.to_string(), "../themes.json is not a theme file name");
          import::delete(&themes, &theme.file).unwrap();
-         assert_eq!(list_themes(&themes), []);
+         assert_eq!(installed_themes(&themes), []);
          let gone = import::delete(&themes, &theme.file)
             .unwrap_err()
             .to_string();

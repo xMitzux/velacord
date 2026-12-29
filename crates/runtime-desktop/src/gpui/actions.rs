@@ -8,8 +8,8 @@ use std::{
 };
 
 use super::raw::{
-   RcFnVtbl,
-   SharedString,
+   ClosureTable,
+   TextRef,
 };
 use crate::{
    detour::guarded,
@@ -74,10 +74,10 @@ impl<T: Clone> Kept<T> {
 
 pub(super) static ACTIONS: Kept<Action> = Kept::nothing();
 
-pub(super) static CLICKED: RcFnVtbl = RcFnVtbl::for_u64(clicked as *const c_void);
-pub(super) static TURNED: RcFnVtbl = RcFnVtbl::for_u64(turned as *const c_void);
-pub(super) static CHOSEN: RcFnVtbl = RcFnVtbl::for_u64(chosen as *const c_void);
-static PRESSED: RcFnVtbl = RcFnVtbl::zst(pressed as *const c_void);
+pub(super) static CLICKED: ClosureTable = ClosureTable::for_u64(clicked as *const c_void);
+pub(super) static TURNED: ClosureTable = ClosureTable::for_u64(turned as *const c_void);
+pub(super) static CHOSEN: ClosureTable = ClosureTable::for_u64(chosen as *const c_void);
+static PRESSED: ClosureTable = ClosureTable::zst(pressed as *const c_void);
 
 unsafe extern "C" fn clicked(
    held: *const u64,
@@ -100,12 +100,7 @@ unsafe fn turned(held: *const u64, on: u8, _window: *mut c_void, _app: *mut c_vo
    });
 }
 
-unsafe fn chosen(
-   held: *const u64,
-   value: *const SharedString,
-   window: *mut c_void,
-   app: *mut c_void,
-) {
+unsafe fn chosen(held: *const u64, value: *const TextRef, window: *mut c_void, app: *mut c_void) {
    guarded(|| {
       let value = unsafe { value.as_ref().and_then(|value| value.text()) };
       let at = value.and_then(|value| value.parse::<usize>().ok());
@@ -121,13 +116,13 @@ unsafe fn pressed(
    number: *const u8,
    _event: *mut u8,
    phase: u8,
-   hitbox: *const c_void,
+   hit_area: *const c_void,
    window: *const c_void,
    app: *mut u8,
 ) {
    guarded(|| {
       if phase == modal::PHASE_BUBBLE
-         && modal::hovered(hitbox, window)
+         && modal::hovered(hit_area, window)
          && let Some(Action::Click(run)) = ACTIONS.numbered(number.addr() as u64)
       {
          run(Click {

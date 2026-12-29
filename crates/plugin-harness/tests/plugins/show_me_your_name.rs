@@ -13,7 +13,7 @@ fn shown_as(app: &App, name: &str) -> u64 {
 }
 
 fn after_name(app: &App, person: u64) -> Vec<String> {
-   app.drawn(Decoration::MemberName, person)
+   app.drawn(Decoration::NameSpot, person)
 }
 
 #[test]

@@ -1,41 +1,36 @@
 mod cache;
 mod clock;
-mod kit;
 mod opts;
 mod page;
 mod presence;
 mod voice;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   ui_handler::Event,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      register,
+      Form,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   log::{
-      Level,
-      write,
-   },
-   navigation::open_channel,
-   settings::define,
-   types::Place,
-   ui::{
-      ButtonStyle,
+   options,
+   screen,
+   travel,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      toast,
+      Touch,
    },
 };
 
@@ -49,7 +44,7 @@ const AMBER: u32 = 0xF0_B232;
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
+   hooks:   Vec<Listener>,
    command: Option<Command>,
    shown:   Vec<u64>,
 }
@@ -65,7 +60,11 @@ fn busy_reason(user: u64, presence: &presence::Presence) -> Option<String> {
    if let Some(game) = presence.game() {
       return Some(format!("playing {}", game.name));
    }
-   if presence.acts.iter().any(|act| act.kind == presence::STREAMING) {
+   if presence
+      .acts
+      .iter()
+      .any(|act| act.kind == presence::STREAMING)
+   {
       return Some("streaming".to_owned());
    }
    if voice::of(user).is_some() {
@@ -78,7 +77,7 @@ fn busy_reason(user: u64, presence: &presence::Presence) -> Option<String> {
 }
 
 async fn build() -> Option<Node> {
-   let column = kit::column(0, Space::Md)?;
+   let column = build::column(0, Gap::Medium)?;
    let mut free = Vec::new();
    let mut busy = Vec::new();
    for (user, presence) in presence::everyone() {
@@ -93,28 +92,39 @@ async fn build() -> Option<Node> {
    }
    free.sort_by_key(|(name, _, _)| name.to_lowercase());
    busy.sort_by_key(|(name, _)| name.to_lowercase());
-   let tiles = kit::row(0, Space::Sm)?;
-   kit::add(&tiles, kit::stat("Probably free", &free.len().to_string(), None, Some(GREEN)));
-   kit::add(&tiles, kit::stat("Online but busy", &busy.len().to_string(), None, Some(AMBER)));
-   column.insert(&tiles, None);
-   kit::add(&column, kit::button(RELOAD, "Refresh", ButtonStyle::Ghost));
-   let card = kit::card(Some("Probably free to talk"), Some(GREEN))?;
+   let tiles = build::row(0, Gap::Small)?;
+   build::add(
+      &tiles,
+      build::stat("Probably free", &free.len().to_string(), None, Some(GREEN)),
+   );
+   build::add(
+      &tiles,
+      build::stat(
+         "Online but busy",
+         &busy.len().to_string(),
+         None,
+         Some(AMBER),
+      ),
+   );
+   column.put(&tiles, None);
+   build::add(&column, build::button(RELOAD, "Refresh", ButtonLook::Bare));
+   let card = build::card(Some("Probably free to talk"), Some(GREEN))?;
    if free.is_empty() {
-      kit::add(
+      build::add(
          &card,
-         kit::text(
+         build::text(
             if presence::seeded() {
                "Nobody looks free right now."
             } else {
                "Still learning who is online. This fills in a few seconds after Discord connects."
             },
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
    }
    let mut shown = Vec::new();
    for (index, (name, user, presence)) in (0u32..).zip(&free) {
-      let line = kit::row(0, Space::Sm)?;
+      let line = build::row(0, Gap::Small)?;
       let mut words = name.clone();
       if let Some(custom) = &presence.custom {
          words.push_str(&format!(" \u{b7} {custom}"));
@@ -122,24 +132,30 @@ async fn build() -> Option<Node> {
       if let Some(music) = presence.listening() {
          words.push_str(&format!(" \u{b7} listening to {}", music.name));
       }
-      kit::add(&line, kit::text(&words, TextStyle::Body));
-      kit::add(&line, kit::button(ROWS + index, &format!("Message {name}"), ButtonStyle::Secondary));
-      card.insert(&line, None);
+      build::add(&line, build::text(&words, Lettering::Normal));
+      build::add(
+         &line,
+         build::button(ROWS + index, &format!("Message {name}"), ButtonLook::Second),
+      );
+      card.put(&line, None);
       shown.push(*user);
    }
-   column.insert(&card, None);
+   column.put(&card, None);
    if !busy.is_empty() {
-      let card = kit::card(Some("Online but busy"), Some(AMBER))?;
+      let card = build::card(Some("Online but busy"), Some(AMBER))?;
       for (name, reason) in &busy {
-         kit::add(&card, kit::text(&format!("{name} \u{b7} {reason}"), TextStyle::Muted));
+         build::add(
+            &card,
+            build::text(&format!("{name} \u{b7} {reason}"), Lettering::Quiet),
+         );
       }
-      column.insert(&card, None);
+      column.put(&card, None);
    }
-   kit::add(
+   build::add(
       &column,
-      kit::text(
+      build::text(
          "Free means online, not on do not disturb or away, not playing and not in a voice channel you can see.",
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
    STATE.with_borrow_mut(|state| state.shown = shown);
@@ -169,31 +185,30 @@ async fn message(user: u64) {
    )
    .await;
    let Some(channel) = cache::cell_text(row.first()).and_then(|id| id.parse::<u64>().ok()) else {
-      toast("You have no chat with them yet. Open their profile to write to them");
+      screen::toast("You have no chat with them yet. Open their profile to write to them");
       return;
    };
-   if open_channel(None, channel).is_err() {
-      toast("Couldn't open your chat");
+   if travel::to_channel(None, channel).is_err() {
+      screen::toast("Couldn't open your chat");
    }
 }
 
 struct FreeFriends;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, navigation],
    description: "Shows which friends are online and probably free to talk, not playing, not in voice and not on do not disturb, with /free",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for FreeFriends {
-   async fn init() -> Result<(), String> {
-      define(&[opts::button("open", "See who is free", "Lists friends who are online and probably free to talk")]);
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      options::show(&[opts::button(
+         "open",
+         "See who is free",
+         "Lists friends who are online and probably free to talk",
+      )]);
+      let all = Only::ALL;
       let mut events = presence::EVENTS.to_vec();
       for event in voice::EVENTS {
          if !events.contains(&event) {
@@ -202,17 +217,23 @@ impl Plugin for FreeFriends {
       }
       let mut hooks = Vec::new();
       for event in events {
-         match subscribe(HOOK_EVENTS, event, all) {
+         match events::listen(HOOK_EVENTS, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("{event} is not followed: {err:?}")),
+            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
          }
       }
       if hooks.is_empty() {
          return Err("This Discord version doesn't share who is online with plugins".to_owned());
       }
-      let command = register(COMMAND, "free", "See which friends are free to talk", None)
-         .inspect_err(|err| write(Level::Info, &format!("no /free: {err:?}")))
-         .ok();
+      let command = commands::add(
+         COMMAND,
+         "free",
+         "See which friends are free to talk",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("no /free: {err:?}")))
+      .ok();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.command = command;
@@ -221,9 +242,9 @@ impl Plugin for FreeFriends {
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let event = payload.event();
-      let json = payload.json();
+   async fn heard(_tag: u32, payload: &Heard) {
+      let event = payload.name.clone();
+      let json = payload;
       if presence::EVENTS.contains(&event.as_str()) {
          presence::handle(&event, &json);
       }
@@ -232,25 +253,25 @@ impl Plugin for FreeFriends {
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open().await;
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == "open" {
          open().await;
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => page::close(),
-         (RELOAD, Event::Press) => {
+         (PAGE_ROOT, Touch::Closed) => page::close(),
+         (RELOAD, Touch::Pressed) => {
             refresh().await;
-            toast("Updated");
+            screen::toast("Updated");
          },
-         (tag, Event::Press) if tag >= ROWS => {
+         (tag, Touch::Pressed) if tag >= ROWS => {
             let user = STATE.with_borrow(|state| state.shown.get((tag - ROWS) as usize).copied());
             if let Some(user) = user {
                message(user).await;

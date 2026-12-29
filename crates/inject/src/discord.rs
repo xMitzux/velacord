@@ -13,21 +13,20 @@ use crate::{
    version_info,
 };
 
-const PROGRAMS: [&str; 4] = [
-   "Discord.exe",
-   "DiscordDevelopment.exe",
-   "DiscordCanary.exe",
-   "DiscordPTB.exe",
-];
+const KINDS: [&str; 4] = ["", "Development", "Canary", "PTB"];
 const PACKAGING: &str = "discord-packaging.json";
 
 pub fn default_app(local: &Path) -> PathBuf {
    local.join("DiscordPhoenix").join("app")
 }
 
+fn programs() -> impl Iterator<Item = String> {
+   KINDS.iter().map(|kind| format!("Discord{kind}.exe"))
+}
+
 pub fn client(app: &Path) -> Option<PathBuf> {
    let mut best = None;
-   for name in PROGRAMS {
+   for name in programs() {
       let program = app.join(name);
       if !program.is_file() {
          continue;
@@ -61,9 +60,7 @@ pub fn is_client(app: &Path, program: &Path) -> bool {
       return false;
    };
    same_path(folder, app)
-      && (PROGRAMS
-         .iter()
-         .any(|known| name.eq_ignore_ascii_case(known))
+      && (programs().any(|known| name.eq_ignore_ascii_case(known))
          || client(app).is_some_and(|client| same_path(&client, program)))
 }
 

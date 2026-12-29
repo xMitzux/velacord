@@ -1,7 +1,6 @@
 use std::{
    collections::BTreeMap,
    iter::successors,
-   mem::discriminant,
    sync::{
       Arc,
       Mutex,
@@ -14,113 +13,23 @@ use std::{
    },
 };
 
-use super::icons::picture;
 use crate::{
-   ButtonSpec,
+   ButtonParts,
    MenuEntry,
-   PageControl,
    Person,
    wasm::{
-      bindings::velacord::plugin::ui::{
-         Badge,
-         Card,
-         Checkbox,
-         Component,
-         Lead,
-         ListItem,
-         Progress,
-         Select,
-         Slider,
-         Split,
-         Stat,
-      },
+      bindings::velacord::api::view::Part,
       lock,
+      trouble::Trouble,
    },
 };
 
 pub(super) const DEEPEST: usize = 64;
 
-pub(super) enum Made {
-   Component(Component),
-   Select(Select),
-   Segmented(Select),
-   Radio(Select),
-   Checkbox(Checkbox),
-   Slider(Slider),
-   Progress(Progress),
-   Badge(Badge),
-   Card(Card),
-   Stat(Stat),
-   Split(Split),
-   ListItem(ListItem),
-}
-
-impl Made {
-   pub(super) const fn control(&self) -> Option<PageControl> {
-      Some(match self {
-         Self::Component(_) | Self::Select(_) => return None,
-         Self::Segmented(_) => PageControl::Segmented,
-         Self::Radio(_) => PageControl::Radio,
-         Self::Checkbox(_) => PageControl::Checkbox,
-         Self::Slider(_) => PageControl::Slider,
-         Self::Progress(_) => PageControl::Progress,
-         Self::Badge(_) => PageControl::Badge,
-         Self::Card(_) => PageControl::Card,
-         Self::Stat(_) => PageControl::Stat,
-         Self::Split(_) => PageControl::Split,
-         Self::ListItem(_) => PageControl::ListItem,
-      })
-   }
-
-   pub(super) fn like(&self, other: &Self) -> bool {
-      match (self, other) {
-         (Self::Component(one), Self::Component(other)) => discriminant(one) == discriminant(other),
-         _ => discriminant(self) == discriminant(other),
-      }
-   }
-
-   pub(super) const fn is_a_choice(&self) -> bool {
-      matches!(self, Self::Select(_) | Self::Segmented(_) | Self::Radio(_))
-   }
-
-   pub(super) fn pictures(&self) -> Vec<&str> {
-      match self {
-         Self::Component(Component::Image(image)) => vec![&image.url],
-         Self::Component(Component::Icon(icon)) => picture(icon).into_iter().collect(),
-         Self::Component(Component::Button(button)) => {
-            button.icon.iter().filter_map(picture).collect()
-         },
-         Self::ListItem(item) => {
-            let lead = item.lead.as_ref().and_then(|lead| {
-               match lead {
-                  Lead::Dot(_) => None,
-                  Lead::Picture(url) => Some(url.as_str()),
-                  Lead::Glyph(glyph) => picture(&glyph.icon),
-               }
-            });
-            let menu = item.menu.iter().filter_map(|row| row.icon.as_ref());
-            lead.into_iter().chain(menu.filter_map(picture)).collect()
-         },
-         _ => Vec::new(),
-      }
-   }
-
-   pub(super) fn makes_sense(&self) -> bool {
-      let Self::Slider(slider) = self else {
-         return true;
-      };
-      let mut numbers = vec![slider.min, slider.max, slider.step, slider.value];
-      numbers.extend(slider.marks.iter().map(|mark| mark.value));
-      numbers.iter().all(|number| number.is_finite())
-         && slider.min < slider.max
-         && slider.step > 0.0
-   }
-}
-
 pub(super) struct Data {
    pub(super) key:       u32,
    pub(super) tag:       u32,
-   pub(super) made:      Made,
+   pub(super) part:      Part,
    pub(super) typed:     Option<String>,
    pub(super) highlight: bool,
    pub(super) profile:   Option<Person>,
@@ -128,6 +37,22 @@ pub(super) struct Data {
    pub(super) page:      Option<u64>,
    children:             Vec<Tree>,
    parent:               Weak<Mutex<Self>>,
+}
+
+impl Data {
+   pub(super) fn change(&mut self, part: Part) -> Result<bool, Trouble> {
+      let part = if self.part.like(&part) {
+         part
+      } else {
+         let simpler = part.simpler().filter(|simpler| self.part.like(simpler));
+         simpler.ok_or(Trouble::Invalid)?
+      };
+      if !matches!(part, Part::Input(_)) {
+         self.typed = None;
+      }
+      self.part = part;
+      Ok(matches!(self.part, Part::Button(_) | Part::Toggle(_)))
+   }
 }
 
 #[derive(Clone)]
@@ -151,12 +76,12 @@ pub(super) enum Misfit {
 }
 
 impl Tree {
-   pub(super) fn new(tag: u32, made: Made) -> Self {
+   pub(super) fn new(tag: u32, part: Part) -> Self {
       static KEYS: AtomicU32 = AtomicU32::new(0);
       Self(Arc::new(Mutex::new(Data {
          key: KEYS.fetch_add(1, Ordering::Relaxed),
          tag,
-         made,
+         part,
          typed: None,
          highlight: false,
          profile: None,
@@ -242,7 +167,7 @@ impl Tree {
 
    fn menu_entry(&self) -> Option<MenuEntry> {
       let data = self.data();
-      let Made::Component(Component::Toggle(toggle)) = &data.made else {
+      let Part::Toggle(toggle) = &data.part else {
          return None;
       };
       Some(MenuEntry {
@@ -252,20 +177,20 @@ impl Tree {
       })
    }
 
-   pub(super) fn button(&self) -> Option<ButtonSpec> {
+   pub(super) fn button(&self) -> Option<ButtonParts> {
       let menu = self
          .children()
          .iter()
          .filter_map(Self::menu_entry)
          .collect();
       let data = self.data();
-      let Made::Component(Component::Button(button)) = &data.made else {
+      let Part::Button(button) = &data.part else {
          return None;
       };
-      Some(ButtonSpec {
+      Some(ButtonParts {
          label: button.label.clone(),
          icon: button.icon.clone().map(Into::into),
-         style: button.style.into(),
+         style: button.look.into(),
          active: button.active,
          disabled: button.disabled,
          menu,
@@ -289,15 +214,17 @@ impl Tree {
 #[cfg(test)]
 mod tests {
    use super::*;
-   use crate::wasm::bindings::velacord::plugin::ui::{
+   use crate::wasm::bindings::velacord::api::view::{
       Button,
-      ButtonStyle,
-      SliderMark,
-      Toggle,
+      ButtonLook,
+      Check,
+      Input,
+      InputLook,
+      Pick,
    };
 
    fn line(tag: u32) -> Tree {
-      Tree::new(tag, Made::Component(Component::Divider))
+      Tree::new(tag, Part::Line)
    }
 
    fn tags(tree: &Tree) -> Vec<u32> {
@@ -370,23 +297,20 @@ mod tests {
    fn a_button_offers_its_switches_as_a_menu() {
       let button = Tree::new(
          1,
-         Made::Component(Component::Button(Button {
+         Part::Button(Button {
             label:    "Go".to_owned(),
             icon:     None,
-            style:    ButtonStyle::Ghost,
+            look:     ButtonLook::Bare,
             active:   true,
             disabled: false,
-         })),
+         }),
       );
-      let toggle = Toggle {
+      let toggle = Check {
          label: "Loud".to_owned(),
          on:    true,
       };
       button
-         .put_in(
-            &Tree::new(7, Made::Component(Component::Toggle(toggle))),
-            None,
-         )
+         .put_in(&Tree::new(7, Part::Toggle(toggle)), None)
          .unwrap();
       button.put_in(&line(8), None).unwrap();
       let spec = button.button().unwrap();
@@ -396,23 +320,36 @@ mod tests {
    }
 
    #[test]
-   fn a_slider_needs_real_numbers_in_order() {
-      let slider = |min: f32, max: f32, step: f32, mark: f32| {
-         let marks = vec![SliderMark {
-            value: mark,
-            label: None,
-         }];
-         Made::Slider(Slider {
-            min,
-            max,
-            step,
-            value: 0.0,
-            marks,
-         })
-         .makes_sense()
+   fn a_part_only_changes_into_one_of_its_kind() {
+      let pick = |chosen: &str| {
+         Pick {
+            chosen: Some(chosen.to_owned()),
+            offers: Vec::new(),
+         }
       };
-      assert!(slider(0.0, 1.0, 0.1, 0.5));
-      assert!(!slider(1.0, 1.0, 0.1, 0.5) && !slider(0.0, 1.0, 0.0, 0.5));
-      assert!(!slider(0.0, f32::INFINITY, 0.1, 0.5) && !slider(0.0, 1.0, 0.1, f32::NAN));
+      let tree = Tree::new(1, Part::Segments(pick("a")));
+      tree.data().typed = Some("b".to_owned());
+      assert_eq!(tree.data().change(Part::Line), Err(Trouble::Invalid));
+      assert_eq!(tree.data().typed.as_deref(), Some("b"));
+      assert_eq!(tree.data().change(Part::Radio(pick("c"))), Ok(false));
+      let data = tree.data();
+      assert!(matches!(&data.part, Part::Segments(pick) if pick.chosen.as_deref() == Some("c")));
+      assert!(data.typed.is_none(), "a new choice wins over an old one");
+   }
+
+   #[test]
+   fn a_changed_input_keeps_what_was_typed() {
+      let input = |hint: &str| {
+         Part::Input(Input {
+            look:       InputLook::Normal,
+            hint:       hint.to_owned(),
+            text:       String::new(),
+            many_lines: false,
+         })
+      };
+      let tree = Tree::new(1, input("old"));
+      tree.data().typed = Some("mine".to_owned());
+      assert_eq!(tree.data().change(input("new")), Ok(false));
+      assert_eq!(tree.data().typed.as_deref(), Some("mine"));
    }
 }

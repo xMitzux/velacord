@@ -82,14 +82,20 @@ fn draw(header: &[String], aligns: &[Align], rows: &[Vec<String>], look: Look) -
    let columns = aligns.len();
    let fit = |row: &[String]| {
       (0..columns)
-         .map(|column| row.get(column).cloned().unwrap_or_default().replace('`', "'"))
+         .map(|column| {
+            row.get(column)
+               .cloned()
+               .unwrap_or_default()
+               .replace('`', "'")
+         })
          .collect::<Vec<_>>()
    };
    let header = fit(header);
    let rows = rows.iter().map(|row| fit(row)).collect::<Vec<_>>();
    let sizes = (0..columns)
       .map(|column| {
-         rows.iter()
+         rows
+            .iter()
             .map(|row| width(&row[column]))
             .chain([width(&header[column])])
             .max()
@@ -147,7 +153,10 @@ pub fn render_tables(content: &str, look: Look) -> Option<Drawn> {
       let header = cells(current);
       let mut rows = Vec::new();
       let mut next = at + 2;
-      while let Some(row) = lines.get(next).filter(|row| row.contains('|') && !row.trim().is_empty()) {
+      while let Some(row) = lines
+         .get(next)
+         .filter(|row| row.contains('|') && !row.trim().is_empty())
+      {
          rows.push(cells(row));
          next += 1;
       }
@@ -155,7 +164,11 @@ pub fn render_tables(content: &str, look: Look) -> Option<Drawn> {
       out.push(FENCE.to_owned());
       out.extend(drawn.iter().cloned());
       out.push(FENCE.to_owned());
-      pairs.extend(drawn.into_iter().zip(lines[at..next].iter().map(|line| (*line).to_owned())));
+      pairs.extend(
+         drawn
+            .into_iter()
+            .zip(lines[at..next].iter().map(|line| (*line).to_owned())),
+      );
       at = next;
    }
    (!pairs.is_empty()).then(|| {
@@ -194,7 +207,11 @@ fn looks_drawn(block: &[&str]) -> bool {
       ('-', '+', '|')
    };
    let parts = divider.split(cross).collect::<Vec<_>>();
-   if parts.len() < 2 || !parts.iter().all(|part| part.chars().all(|letter| letter == rule)) {
+   if parts.len() < 2
+      || !parts
+         .iter()
+         .all(|part| part.chars().all(|letter| letter == rule))
+   {
       return false;
    }
    let last = parts.len() - 1;

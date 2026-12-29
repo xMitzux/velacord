@@ -57,7 +57,7 @@ pub fn set(id: u64, look: &Look) -> Result<(), LookError> {
             return Err(LookError::Failed(why.to_owned()));
          }
       },
-      Look::ThemeFile(file) => looks::apply_file(owner, file).map_err(LookError::Failed)?,
+      Look::ThemeCard(file) => looks::apply_file(owner, file).map_err(LookError::Failed)?,
    }
    Ok(())
 }

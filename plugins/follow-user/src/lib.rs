@@ -11,50 +11,35 @@ use chase::{
    Spot,
    Voices,
 };
-use exports::velacord::plugin::ui_handler::Event as UiEvent;
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Icon,
+   Tree,
+   Trouble,
+   app,
+   calls,
+   data,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
+   menus::{
+      self,
       Choice,
-      MenuAction,
-      MenuTarget,
+      Entry,
+      On,
+      Row,
+   },
+   screen::{
+      self,
       Panel,
       PanelButton,
       UserPanel,
-      add_menu_action,
-      add_user_panel,
-      toast,
    },
-   voice::{
-      VoiceError,
-      join,
-   },
+   view,
 };
-use velacord_sdk::Event;
 
 const SETTLE_MS: u32 = 1_500;
 const ARRIVE_MS: u32 = 8_000;
@@ -75,8 +60,8 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   hooks:  Vec<Subscription>,
-   menus:  Vec<Action>,
+   hooks:  Vec<Listener>,
+   menus:  Vec<Entry>,
    voices: Voices,
    chase:  Option<Chase>,
    panel:  Option<UserPanel>,
@@ -101,18 +86,18 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-fn id(json: &Value, key: &str) -> Option<u64> {
-   json.get(key)?.unsigned()
+fn id(json: &Tree, key: &str) -> Option<u64> {
+   json.field(key)?.as_id()
 }
 
-fn collect(json: &Value, guild: Option<u64>, found: &mut Vec<Placed>) {
-   match json.kind() {
-      JsonKind::Array => {
+fn collect(json: &Tree, guild: Option<u64>, found: &mut Vec<Placed>) {
+   match json.sort() {
+      data::Kind::List => {
          for item in json.items() {
             collect(&item, guild, found);
          }
       },
-      JsonKind::Object => {
+      data::Kind::Object => {
          let guild = id(json, "guild_id").or(guild);
          if let Some(user) = id(json, "user_id") {
             found.push(Placed {
@@ -122,10 +107,10 @@ fn collect(json: &Value, guild: Option<u64>, found: &mut Vec<Placed>) {
             });
             return;
          }
-         if let Some(states) = json.get("voice_states") {
+         if let Some(states) = json.at("voice_states") {
             collect(&states, id(json, "id").or(guild), found);
          }
-         if let Some(guilds) = json.get("guilds") {
+         if let Some(guilds) = json.at("guilds") {
             collect(&guilds, None, found);
          }
       },
@@ -133,17 +118,19 @@ fn collect(json: &Value, guild: Option<u64>, found: &mut Vec<Placed>) {
    }
 }
 
-fn placed_in(json: &Value) -> Vec<Placed> {
+fn placed_in(json: &Tree) -> Vec<Placed> {
    let mut found = Vec::new();
    collect(json, None, &mut found);
    found
 }
 
-fn seed(json: &Value) {
-   let me = current_user();
+fn seed(json: &Tree) {
+   let me = app::me();
    let redraw = STATE.with_borrow_mut(|state| {
       for placed in placed_in(json) {
-         state.voices.place(placed.user, placed.guild, placed.channel);
+         state
+            .voices
+            .place(placed.user, placed.guild, placed.channel);
       }
       let (Some(me), Some(chase)) = (me, &mut state.chase) else {
          return false;
@@ -158,10 +145,12 @@ fn seed(json: &Value) {
 }
 
 fn learn(placed: &Placed) {
-   let me = current_user();
-   let at = now();
+   let me = app::me();
+   let at = app::clock();
    let changed = STATE.with_borrow_mut(|state| {
-      let moved = state.voices.place(placed.user, placed.guild, placed.channel)?;
+      let moved = state
+         .voices
+         .place(placed.user, placed.guild, placed.channel)?;
       let chase = state.chase.as_mut()?;
       let paused = chase.paused();
       let mut look = None;
@@ -182,7 +171,7 @@ fn learn(placed: &Placed) {
       return;
    };
    if let Some(round) = look {
-      defer(Hook::Settle.into(), round);
+      app::later(Hook::Settle, round);
    }
    if redraw {
       draw();
@@ -196,10 +185,10 @@ fn panel(chase: &Chase) -> Panel {
       "You join voice when they do"
    };
    Panel {
-      image:    None,
+      picture:  None,
       title:    format!("Following {}", chase.name),
       subtitle: subtitle.to_owned(),
-      progress: None,
+      bar:      None,
       buttons:  vec![PanelButton {
          tag:    Hook::Stop.into(),
          label:  "Stop following".to_owned(),
@@ -212,7 +201,7 @@ fn panel(chase: &Chase) -> Panel {
 fn draw() {
    STATE.with_borrow(|state| {
       if let (Some(shown), Some(chase)) = (&state.panel, &state.chase) {
-         shown.update(Some(&panel(chase)));
+         shown.show(Some(&panel(chase)));
       }
    });
 }
@@ -226,7 +215,7 @@ fn end() -> Option<String> {
 
 fn stop() {
    if let Some(name) = end() {
-      toast(&format!("You no longer follow {name}"));
+      screen::toast(&format!("You no longer follow {name}"));
    }
 }
 
@@ -234,16 +223,16 @@ async fn follow(user: u64) {
    let name = access::user_name(user)
       .await
       .unwrap_or_else(|| "this person".to_owned());
-   let Some(me) = current_user() else {
-      toast("Discord isn't ready yet. Try again in a moment");
+   let Some(me) = app::me() else {
+      screen::toast("Discord isn't ready yet. Try again in a moment");
       return;
    };
    let mut chase = Chase::new(user, name.clone(), 0);
-   let shown = match add_user_panel(Some(&panel(&chase))) {
+   let shown = match screen::add_panel(Some(&panel(&chase))) {
       Ok(shown) => shown,
       Err(err) => {
-         write(Level::Warn, &format!("no panel for following: {}", err.name()));
-         toast("Follow User doesn't work in this Discord version");
+         app::warn(&format!("no panel for following: {}", err.name()));
+         screen::toast("Follow User doesn't work in this Discord version");
          return;
       },
    };
@@ -257,13 +246,13 @@ async fn follow(user: u64) {
       (!waits).then_some(state.rounds)
    });
    match look {
-      Some(round) => defer(Hook::Now.into(), round),
-      None => toast(&format!("Following {name}. You join voice when they do")),
+      Some(round) => app::later(Hook::Now, round),
+      None => screen::toast(&format!("Following {name}. You join voice when they do")),
    }
 }
 
 fn plan(round: u64, me: u64) -> Option<(String, Step)> {
-   let at = now();
+   let at = app::clock();
    STATE.with_borrow_mut(|state| {
       let chase = state.chase.as_mut().filter(|chase| chase.round == round)?;
       let step = match chase.next(me, &state.voices) {
@@ -282,21 +271,25 @@ fn plan(round: u64, me: u64) -> Option<(String, Step)> {
 }
 
 async fn look(round: u64) {
-   let Some(me) = current_user() else {
+   let Some(me) = app::me() else {
       return;
    };
    while let Some((name, step)) = plan(round, me) {
       match step {
          Step::Nothing => return,
-         Step::Wait(ms) => sleep(ms).await,
+         Step::Wait(ms) => app::sleep(ms).await,
          Step::TooMany => {
             end();
-            toast(&format!("{name} keeps switching channels, so you no longer follow them"));
+            screen::toast(&format!(
+               "{name} keeps switching channels, so you no longer follow them"
+            ));
             return;
          },
          Step::Busy(spot, inside) => {
             let place = place_name(access::room(spot, me, inside).await.name);
-            toast(&format!("{name} is in {place}. You're in another call, so you stay in it"));
+            screen::toast(&format!(
+               "{name} is in {place}. You're in another call, so you stay in it"
+            ));
             return;
          },
          Step::Go(spot, inside) => {
@@ -312,7 +305,7 @@ fn place_name(name: Option<String>) -> String {
 }
 
 fn set_off(round: u64, me: u64, spot: Spot) -> bool {
-   let at = now();
+   let at = app::clock();
    STATE.with_borrow_mut(|state| {
       let Some(chase) = state.chase.as_mut().filter(|chase| chase.round == round) else {
          return false;
@@ -340,50 +333,52 @@ async fn enter(round: u64, me: u64, name: &str, spot: Spot, inside: usize) {
    match room.door {
       Door::Open => {},
       Door::NotVoice => {
-         toast(&format!("{name} is in a stage channel. You only follow into voice channels"));
+         screen::toast(&format!(
+            "{name} is in a stage channel. You only follow into voice channels"
+         ));
          return;
       },
       Door::Locked => {
-         toast(&format!("{name} is in {place}, but you can't join it"));
+         screen::toast(&format!("{name} is in {place}, but you can't join it"));
          return;
       },
       Door::Full => {
-         toast(&format!("{place} is full, so you can't follow {name}"));
+         screen::toast(&format!("{place} is full, so you can't follow {name}"));
          return;
       },
    }
    if !set_off(round, me, spot) {
       return;
    }
-   match join(spot.channel).await {
-      Ok(()) => toast(&format!("Following {name} into {place}")),
+   match calls::join(spot.channel).await {
+      Ok(()) => screen::toast(&format!("Following {name} into {place}")),
       Err(err) => {
-         write(Level::Warn, &format!("joining {}: {}", spot.channel, err.name()));
-         if err == VoiceError::NotOnThisPlatform {
+         app::warn(&format!("joining {}: {}", spot.channel, err.name()));
+         if err == Trouble::OtherSystem {
             end();
-            toast("Follow User doesn't work in this Discord version");
+            screen::toast("Follow User doesn't work in this Discord version");
          } else if never_arrived(spot.channel) {
-            toast(&format!("Couldn't follow {name} into {place}"));
+            screen::toast(&format!("Couldn't follow {name} into {place}"));
          }
          return;
       },
    }
-   sleep(ARRIVE_MS).await;
+   app::sleep(ARRIVE_MS).await;
    if never_arrived(spot.channel) {
-      toast(&format!("Couldn't follow {name} into {place}"));
+      screen::toast(&format!("Couldn't follow {name} into {place}"));
    }
 }
 
-fn menu_row(label: &str, icon: &str) -> MenuAction {
-   MenuAction {
-      row:         Choice {
+fn menu_row(label: &str, icon: &str) -> Row {
+   Row {
+      face:       Choice {
          label:  label.to_owned(),
-         icon:   Some(Icon::Mana(icon.to_owned())),
+         icon:   Some(Icon::Named(icon.to_owned())),
          danger: false,
       },
-      priority:    0,
-      conditional: true,
-      children:    Vec::new(),
+      order:      0,
+      asks_first: true,
+      children:   Vec::new(),
    }
 }
 
@@ -391,8 +386,6 @@ struct FollowUser;
 
 #[velacord_sdk::plugin(
    platform: "windows",
-   min_velacord: "2026.12.23.1200",
-   grants: [gateway, voice],
    tags: Hook,
    description: "Right-click someone to follow them: when they enter a voice channel you can join, you join it too",
    warning: "While you follow someone, it joins voice channels for you, with your microphone on if you aren't muted. It only takes you out of a call if you were in it with that person or alone. It ends when you press Stop following, switch accounts or close Discord. Saves nothing",
@@ -401,15 +394,12 @@ struct FollowUser;
    enabled: false,
 )]
 impl Plugin for FollowUser {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = vec![
-         subscribe(Hook::Voice.into(), Event::VoiceStateUpdate.name(), all)
-            .map_err(|_| "This Discord version doesn't share voice updates with plugins".to_owned())?,
+         events::listen(Hook::Voice, Event::VoiceStateUpdate, all).map_err(|_| {
+            "This Discord version doesn't share voice updates with plugins".to_owned()
+         })?,
       ];
       for (hook, event) in [
          (Hook::Batch, Event::VoiceStateUpdateBatch.name()),
@@ -419,9 +409,9 @@ impl Plugin for FollowUser {
          (Hook::Seed, Event::GuildCreate.name()),
          (Hook::GuildGone, Event::GuildDelete.name()),
       ] {
-         match subscribe(hook.into(), event, all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Info, &format!("{event} is not followed: {}", err.name())),
+            Err(err) => app::note(&format!("{event} is not followed: {}", err.name())),
          }
       }
       let mut menus = Vec::new();
@@ -429,7 +419,7 @@ impl Plugin for FollowUser {
          (Hook::Follow, menu_row("Follow into voice", "UserPlay")),
          (Hook::Stop, menu_row("Stop following", "UserMinus")),
       ] {
-         let action = add_menu_action(hook.into(), MenuTarget::User, &row)
+         let action = menus::add(hook, On::Person, &row)
             .map_err(|err| format!("no menu entry: {}", err.name()))?;
          menus.push(action);
       }
@@ -440,13 +430,13 @@ impl Plugin for FollowUser {
       Ok(())
    }
 
-   async fn account_switched(_user: u64) {
+   async fn account(_user: u64) {
       STATE.with_borrow_mut(|state| state.voices.clear());
       stop();
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       match tag {
          Hook::Voice | Hook::Batch => {
             for placed in placed_in(&json) {
@@ -456,13 +446,13 @@ impl Plugin for FollowUser {
          Hook::Passive => {
             let guild = id(&json, "guild_id");
             let mut found = Vec::new();
-            if let Some(updated) = json.get("updated_voice_states") {
+            if let Some(updated) = json.at("updated_voice_states") {
                collect(&updated, guild, &mut found);
             }
-            if let Some(gone) = json.get("removed_voice_states") {
+            if let Some(gone) = json.at("removed_voice_states") {
                found.extend(gone.items().iter().filter_map(|user| {
                   Some(Placed {
-                     user: user.unsigned()?,
+                     user: user.as_id()?,
                      guild,
                      channel: None,
                   })
@@ -478,7 +468,7 @@ impl Plugin for FollowUser {
          },
          Hook::Seed => seed(&json),
          Hook::GuildGone => {
-            let gone = json.get("unavailable").and_then(|flag| flag.boolean()) != Some(true);
+            let gone = json.truth("unavailable") != Some(true);
             if let Some(guild) = id(&json, "id").filter(|_| gone) {
                STATE.with_borrow_mut(|state| state.voices.forget_guild(guild));
             }
@@ -487,15 +477,15 @@ impl Plugin for FollowUser {
       }
    }
 
-   async fn deferred(tag: Hook, round: u64) {
+   async fn later(tag: Hook, round: u64) {
       if tag == Hook::Settle {
-         sleep(SETTLE_MS).await;
+         app::sleep(SETTLE_MS).await;
       }
       look(round).await;
    }
 
-   fn menu_action_visible(tag: Hook, target: MenuTarget, user: u64) -> bool {
-      if target != MenuTarget::User || current_user() == Some(user) {
+   fn row_fits(tag: Hook, target: On, user: u64) -> bool {
+      if target != On::Person || app::me() == Some(user) {
          return false;
       }
       let followed =
@@ -507,7 +497,7 @@ impl Plugin for FollowUser {
       }
    }
 
-   async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, user: u64) {
+   async fn row_chosen(tag: Hook, _child: Option<u32>, _target: On, user: u64) {
       match tag {
          Hook::Follow => follow(user).await,
          Hook::Stop => stop(),
@@ -515,8 +505,8 @@ impl Plugin for FollowUser {
       }
    }
 
-   async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
-      if tag == Hook::Stop && matches!(event, UiEvent::Press) {
+   async fn touched(tag: Hook, event: view::Touch, _place: velacord_sdk::Spot) {
+      if tag == Hook::Stop && matches!(event, view::Touch::Pressed) {
          stop();
       }
    }

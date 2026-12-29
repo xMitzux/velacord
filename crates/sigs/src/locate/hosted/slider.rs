@@ -1,8 +1,8 @@
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Native,
       Op,
       Place,
@@ -52,7 +52,7 @@ pub struct StateLayout {
    pub step:  usize,
 }
 
-pub fn slider(ix: &Index<'_>) -> Found<Option<Slider>> {
+pub fn slider(ix: &CodeMap<'_>) -> Found<Option<Slider>> {
    const ANCHORS: [&str; 3] = ["menu-saturation", "image-crop-zoom", "checkpoint-volume"];
    let (mut misses, mut inlined, mut news) = (Vec::new(), false, Vec::new());
    for anchor in ANCHORS {
@@ -94,7 +94,7 @@ pub fn slider(ix: &Index<'_>) -> Found<Option<Slider>> {
    }))
 }
 
-fn made_on(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<Vec<usize>>> {
+fn made_on(ix: &CodeMap<'_>, anchor: &[u8]) -> Found<Option<Vec<usize>>> {
    let texts = ix.text(anchor);
    let (mut news, mut inlined) = (Vec::new(), false);
    for (text, func) in texts.iter().flat_map(|&text| {
@@ -124,7 +124,7 @@ struct Filled {
 }
 
 impl Filled {
-   fn by(ix: &Index<'_>, new: usize, size: usize) -> Found<Self> {
+   fn by(ix: &CodeMap<'_>, new: usize, size: usize) -> Found<Self> {
       const MARK_ALIGN: u64 = 8;
       const FLAGS: usize = 7;
       let built = Built::by(ix, new)?;
@@ -163,7 +163,7 @@ impl Filled {
    }
 }
 
-fn state_new(ix: &Index<'_>) -> Found<SliderState> {
+fn state_new(ix: &CodeMap<'_>) -> Found<SliderState> {
    const REACH: usize = 48;
    let texts = ix.text(b"::SliderState").into_iter();
    let holders = texts.flat_map(|text| ix.flat_loaders(text.saturating_sub(REACH)..text + 1));
@@ -182,7 +182,7 @@ fn state_new(ix: &Index<'_>) -> Found<SliderState> {
    Err("the SliderState::new calls disagree on its layout".to_owned())
 }
 
-fn creates_state(ix: &Index<'_>, new: &Func<'_>) -> Option<StateLayout> {
+fn creates_state(ix: &CodeMap<'_>, new: &Func<'_>) -> Option<StateLayout> {
    const MOST: usize = 0x400;
    const HEAD: usize = 24;
    let [app, value, unused] = [
@@ -201,7 +201,7 @@ fn creates_state(ix: &Index<'_>, new: &Func<'_>) -> Option<StateLayout> {
    callees.find_map(|callee| state_layout(ix, callee))
 }
 
-fn ignores(ix: &Index<'_>, steps: &[Step], reg: Reg) -> bool {
+fn ignores(ix: &CodeMap<'_>, steps: &[Step], reg: Reg) -> bool {
    let held = RegSet::along(ix.isa, steps, reg);
    steps.iter().zip(held).all(|(step, held)| {
       let named = match step.op {
@@ -222,7 +222,7 @@ fn ignores(ix: &Index<'_>, steps: &[Step], reg: Reg) -> bool {
    })
 }
 
-fn reads_once(ix: &Index<'_>, steps: &[Step], value: Reg) -> bool {
+fn reads_once(ix: &CodeMap<'_>, steps: &[Step], value: Reg) -> bool {
    let mut held = RegSet::of(value);
    let mut reads = Vec::new();
    for step in steps {
@@ -232,14 +232,14 @@ fn reads_once(ix: &Index<'_>, steps: &[Step], value: Reg) -> bool {
       reads.extend(
          used
             .filter(|place| held.has(place.base))
-            .map(|place| place.offset),
+            .map(|place| place.disp),
       );
       held.pass(ix.isa, step);
    }
    reads == [0]
 }
 
-fn floats(ix: &Index<'_>, step: &Step) -> Vec<Place> {
+fn floats(ix: &CodeMap<'_>, step: &Step) -> Vec<Place> {
    use iced_x86::{
       Mnemonic,
       OpKind,
@@ -250,13 +250,13 @@ fn floats(ix: &Index<'_>, step: &Step) -> Vec<Place> {
       (
          Op::VecLoad {
             base,
-            offset,
+            disp,
             size: FLOAT,
             ..
          }
          | Op::VecStore {
             base,
-            offset,
+            disp,
             size: FLOAT,
             ..
          },
@@ -264,20 +264,20 @@ fn floats(ix: &Index<'_>, step: &Step) -> Vec<Place> {
       ) => {
          vec![Place {
             base,
-            offset,
+            disp,
             size: FLOAT,
          }]
       },
       (
-         Op::VecLoadPair {
+         Op::LoadWidePair {
             base,
-            offset,
+            disp,
             size: FLOAT,
             ..
          }
-         | Op::VecStorePair {
+         | Op::StoreWidePair {
             base,
-            offset,
+            disp,
             size: FLOAT,
             ..
          },
@@ -285,7 +285,7 @@ fn floats(ix: &Index<'_>, step: &Step) -> Vec<Place> {
       ) => {
          let first = Place {
             base,
-            offset,
+            disp,
             size: FLOAT,
          };
          vec![first, first.next()]
@@ -297,9 +297,9 @@ fn floats(ix: &Index<'_>, step: &Step) -> Vec<Place> {
             let touches = (0..insn.op_count()).any(|at| insn.op_kind(at) == OpKind::Memory);
             let direct = insn.memory_index() == Register::None && base.is_gpr64();
             (touches && direct && insn.memory_size().size() == 4).then_some(Place {
-               base:   Reg::try_from(base.number()).ok()?,
-               offset: isize::try_from(insn.memory_displacement64().cast_signed()).ok()?,
-               size:   FLOAT,
+               base: Reg::try_from(base.number()).ok()?,
+               disp: isize::try_from(insn.memory_displacement64().cast_signed()).ok()?,
+               size: FLOAT,
             })
          };
          place().into_iter().collect()
@@ -308,7 +308,7 @@ fn floats(ix: &Index<'_>, step: &Step) -> Vec<Place> {
    }
 }
 
-fn state_layout(ix: &Index<'_>, func: usize) -> Option<StateLayout> {
+fn state_layout(ix: &CodeMap<'_>, func: usize) -> Option<StateLayout> {
    const ONE: u64 = 1.0_f32.to_bits() as u64;
    let built = Built::by(ix, func).ok()?;
    let slot = ix.isa.slot()?;

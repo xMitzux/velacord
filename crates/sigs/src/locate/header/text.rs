@@ -8,8 +8,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Isa,
       Native,
       Op,
@@ -36,7 +36,7 @@ pub struct NodeText {
    pub write: usize,
 }
 
-fn may_read(ix: &Index<'_>, step: &Step, reg: Reg) -> bool {
+fn may_read(ix: &CodeMap<'_>, step: &Step, reg: Reg) -> bool {
    if matches!(step.native, Native::X86(_)) {
       let Some(insn) = ix.x86(step) else {
          return true;
@@ -56,14 +56,14 @@ fn may_read(ix: &Index<'_>, step: &Step, reg: Reg) -> bool {
       || step.op.base() == Some(reg)
       || match step.op {
          Op::Move { src: read, .. }
-         | Op::LoadIndexed { index: read, .. }
+         | Op::LoadAt { index: read, .. }
          | Op::Cmp { reg: read, .. } => read == reg,
          Op::Global { .. } | Op::VecGlobal { .. } | Op::Other => true,
          _ => false,
       }
 }
 
-pub fn takes_nothing(ix: &Index<'_>, func: usize) -> bool {
+pub fn takes_nothing(ix: &CodeMap<'_>, func: usize) -> bool {
    const HEAD: usize = 8;
    const ARGS: usize = 4;
    let args = (0..ARGS).filter_map(|index| ix.isa.arg(index));
@@ -80,22 +80,18 @@ pub fn takes_nothing(ix: &Index<'_>, func: usize) -> bool {
    false
 }
 
-fn converts_color(ix: &Index<'_>, func: usize, push_child: usize) -> bool {
+fn converts_color(ix: &CodeMap<'_>, func: usize, push_child: usize) -> bool {
    let isa = ix.isa;
    let (Ok(func), Some(this), Some(color)) = (ix.func(func), isa.arg(0), isa.arg(1)) else {
       return false;
    };
    let steps = func.flat_steps();
-   let mut calls = Vec::new();
-   for (at, step) in steps.iter().enumerate() {
-      let leaves = matches!(step.op, Op::Jump(target) if !func.holds(target));
-      if leaves || matches!(step.op, Op::Call(_)) {
-         calls.push(at);
-      }
-      if leaves || step.op == Op::Ret {
-         break;
-      }
-   }
+   let leaves = |step: &Step| matches!(step.op, Op::Jump(target) if !func.holds(target));
+   let ends = |step: &Step| step.op == Op::Ret || leaves(step);
+   let last = steps.iter().position(ends).unwrap_or(steps.len());
+   let until = steps.iter().take(last.saturating_add(1)).enumerate();
+   let calls = until.filter(|(_, step)| leaves(step) || matches!(step.op, Op::Call(_)));
+   let calls = calls.map(|(at, _)| at).collect::<Vec<_>>();
    let body = Body::new(ix, steps);
    let [Some(convert), Some(set)] = [0, 1].map(|call| body.line(*calls.get(call)?)) else {
       return false;
@@ -124,7 +120,7 @@ fn passed_kind(body: &Body, push_child: usize) -> Option<usize> {
    })
 }
 
-fn text_push(ix: &Index<'_>, child_node: usize) -> Found<(usize, usize)> {
+fn text_push(ix: &CodeMap<'_>, child_node: usize) -> Found<(usize, usize)> {
    const HEAD: usize = 24;
    const TEXT: Option<u64> = Some(1);
    let head = |func: &Func<'_>| {
@@ -140,7 +136,7 @@ fn text_push(ix: &Index<'_>, child_node: usize) -> Found<(usize, usize)> {
    let tags_text = |body: &Body| {
       body.lines().any(|line| {
          line.op().store().is_some_and(|(value, into)| {
-            (into.offset, into.size) == (0, 4)
+            (into.disp, into.size) == (0, 4)
                && line.number(value) == TEXT
                && line.on_stack(into).is_some()
          })
@@ -164,7 +160,7 @@ fn text_push(ix: &Index<'_>, child_node: usize) -> Found<(usize, usize)> {
    Ok((push_child.start, copies[0].1.start))
 }
 
-fn same_kind(ix: &Index<'_>, first: usize, second: usize) -> bool {
+fn same_kind(ix: &CodeMap<'_>, first: usize, second: usize) -> bool {
    if ix.isa != Isa::Aarch64 {
       return same_code(ix, first, second);
    }
@@ -184,7 +180,7 @@ struct LeafPush {
 }
 
 impl LeafPush {
-   fn of(ix: &Index<'_>, func: &Func<'_>) -> Option<Self> {
+   fn of(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<Self> {
       const LONGEST: usize = 0x180;
       let steps = func.until_ret().filter(|_| func.size() <= LONGEST)?;
       let body = Body::new(ix, steps);
@@ -206,7 +202,7 @@ impl LeafPush {
    }
 }
 
-fn inlined_text_push(ix: &Index<'_>, child_node: &Func<'_>) -> Found<(usize, usize)> {
+fn inlined_text_push(ix: &CodeMap<'_>, child_node: &Func<'_>) -> Found<(usize, usize)> {
    const CHILD: u64 = 0;
    const TEXT: u64 = 1;
    let child = LeafPush::of(ix, child_node).filter(|push| push.tag == CHILD);
@@ -233,7 +229,7 @@ fn inlined_text_push(ix: &Index<'_>, child_node: &Func<'_>) -> Found<(usize, usi
    Ok((wanted.children, push))
 }
 
-pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
+pub fn node_text(ix: &CodeMap<'_>, header: &MessageHeader) -> Found<NodeText> {
    const FEWEST: usize = 2;
    let isa = ix.isa;
    let node = isa.takes(0)?;

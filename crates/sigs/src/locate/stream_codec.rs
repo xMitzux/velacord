@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       flow::{
@@ -27,15 +27,15 @@ const MOST_SIZE: usize = 0x100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CodecWriter {
-   pub write:    usize,
-   pub name:     usize,
-   pub kind:     usize,
-   pub priority: usize,
-   pub encode:   usize,
    pub size:     usize,
+   pub encode:   usize,
+   pub priority: usize,
+   pub kind:     usize,
+   pub name:     usize,
+   pub write:    usize,
 }
 
-pub fn codec_writer(ix: &Index<'_>) -> Found<CodecWriter> {
+pub fn codec_writer(ix: &CodeMap<'_>) -> Found<CodecWriter> {
    let writers = ix
       .literal(b"rtx_payload_type")
       .and(&ix.literal(b"payload_type"))
@@ -46,15 +46,23 @@ pub fn codec_writer(ix: &Index<'_>) -> Found<CodecWriter> {
    crate::one("voice codec writer", &writers)
 }
 
-fn layout(ix: &Index<'_>, func: &Func<'_>) -> Option<CodecWriter> {
+fn layout(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<CodecWriter> {
    let fields = fields(ix, func);
    let at = |key: &[u8]| {
-      let mut offsets = fields.iter().filter(|(known, _)| *known == key).map(|&(_, at)| at);
+      let mut offsets = fields
+         .iter()
+         .filter(|(known, _)| *known == key)
+         .map(|&(_, at)| at);
       let first = offsets.next()?;
       offsets.all(|other| other == first).then_some(first)
    };
    let offsets = KEYS.map(at);
-   let last = offsets.iter().copied().collect::<Option<Vec<_>>>()?.into_iter().max()?;
+   let last = offsets
+      .iter()
+      .copied()
+      .collect::<Option<Vec<_>>>()?
+      .into_iter()
+      .max()?;
    let [name, kind, priority, _, _, encode, _] = offsets;
    let size = (last + size_of::<u32>()).next_multiple_of(size_of::<usize>());
    (size <= MOST_SIZE && priority? % align_of::<u32>() == 0).then_some(CodecWriter {
@@ -67,11 +75,14 @@ fn layout(ix: &Index<'_>, func: &Func<'_>) -> Option<CodecWriter> {
    })
 }
 
-fn fields(ix: &Index<'_>, func: &Func<'_>) -> Vec<(&'static [u8], usize)> {
+fn fields(ix: &CodeMap<'_>, func: &Func<'_>) -> Vec<(&'static [u8], usize)> {
    let taken = usize::from(!matches!(ix.isa, Isa::Aarch64));
-   let (Some(codec), Some(text), Some(len), Some(value)) =
-      (ix.isa.arg(taken), ix.isa.arg(1), ix.isa.arg(2), ix.isa.arg(3))
-   else {
+   let (Some(codec), Some(text), Some(len), Some(value)) = (
+      ix.isa.arg(taken),
+      ix.isa.arg(1),
+      ix.isa.arg(2),
+      ix.isa.arg(3),
+   ) else {
       return Vec::new();
    };
    let mut inside = [None::<isize>; 32];
@@ -99,9 +110,9 @@ fn fields(ix: &Index<'_>, func: &Func<'_>) -> Vec<(&'static [u8], usize)> {
             },
             _ => None,
          };
-         let offset = inside[usize::from(value)].and_then(|at| usize::try_from(at).ok());
-         if let (Some(key), Some(offset)) = (key, offset) {
-            found.push((key, offset));
+         let disp = inside[usize::from(value)].and_then(|at| usize::try_from(at).ok());
+         if let (Some(key), Some(disp)) = (key, disp) {
+            found.push((key, disp));
          }
       }
       let before = inside;
@@ -113,10 +124,10 @@ fn fields(ix: &Index<'_>, func: &Func<'_>) -> Vec<(&'static [u8], usize)> {
       }
       match step.op {
          Op::Move { dst, src } => inside[usize::from(dst)] = before[usize::from(src)],
-         Op::Offset { reg, base, offset } => {
-            inside[usize::from(reg)] = before[usize::from(base)].map(|at| at + offset);
+         Op::Offset { reg, base, disp } => {
+            inside[usize::from(reg)] = before[usize::from(base)].map(|at| at + disp);
          },
-         Op::Branch(target) | Op::Jump(target) => {
+         Op::Fork(target) | Op::Jump(target) => {
             joins.insert(target, inside);
          },
          _ => {},

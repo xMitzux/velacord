@@ -3,39 +3,32 @@ use std::{
    collections::HashMap,
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Tree,
+   app,
+   data::Kind,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      now,
-   },
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   ui::{
-      Decorator,
+   marks::{
+      self,
+      Drawing,
+      Marker,
       Piece,
-      Rendered,
-      add_profile_section,
    },
+   store,
 };
-use velacord_sdk::Event;
 
 const MOST_PEOPLE: usize = 20_000;
 const MOST_NAMES: usize = 12;
 const DAY_MS: u64 = 86_400_000;
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const MONTHS: [&str; 12] = [
+   "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NameKind {
@@ -71,8 +64,8 @@ struct Seen {
 struct State {
    known:   HashMap<u64, Vec<Seen>>,
    people:  usize,
-   hooks:   Vec<Subscription>,
-   section: Option<Decorator>,
+   hooks:   Vec<Listener>,
+   section: Option<Marker>,
 }
 
 thread_local! {
@@ -100,16 +93,16 @@ fn quoted(text: &str) -> String {
 }
 
 fn load(user: u64) -> Option<Vec<Seen>> {
-   let list = Value::parse(&storage::get(&storage_key(user))?)?;
+   let list = Tree::parse(&store::read(&storage_key(user))?)?;
    Some(
       list
          .items()
          .iter()
          .filter_map(|item| {
             Some(Seen {
-               kind:  NameKind::from_key(&item.get("k")?.text()?)?,
-               name:  item.get("n")?.text()?,
-               since: item.get("t").and_then(|time| time.unsigned()).unwrap_or(0),
+               kind:  NameKind::from_key(&item.text("k")?)?,
+               name:  item.text("n")?,
+               since: item.id("t").unwrap_or(0),
             })
          })
          .collect(),
@@ -119,16 +112,27 @@ fn load(user: u64) -> Option<Vec<Seen>> {
 fn save(user: u64, names: &[Seen]) {
    let list = names
       .iter()
-      .map(|seen| format!("{{\"k\":\"{}\",\"n\":{},\"t\":{}}}", seen.kind.key(), quoted(&seen.name), seen.since))
+      .map(|seen| {
+         format!(
+            "{{\"k\":\"{}\",\"n\":{},\"t\":{}}}",
+            seen.kind.key(),
+            quoted(&seen.name),
+            seen.since
+         )
+      })
       .collect::<Vec<_>>()
       .join(",");
-   if let Err(err) = storage::set(&storage_key(user), &format!("[{list}]")) {
-      write(Level::Warn, &format!("name-history: saving failed: {err:?}"));
+   if let Err(err) = store::write(&storage_key(user), &format!("[{list}]")) {
+      app::warn(&format!("name-history: saving failed: {err:?}"));
    }
 }
 
 fn latest(names: &[Seen], kind: NameKind) -> Option<&str> {
-   names.iter().rev().find(|seen| seen.kind == kind).map(|seen| seen.name.as_str())
+   names
+      .iter()
+      .rev()
+      .find(|seen| seen.kind == kind)
+      .map(|seen| seen.name.as_str())
 }
 
 fn history_of(user: u64) -> Option<Vec<Seen>> {
@@ -141,7 +145,7 @@ fn history_of(user: u64) -> Option<Vec<Seen>> {
 }
 
 fn note(user: u64, username: Option<String>, display: Option<String>) {
-   if Some(user) == current_user() {
+   if Some(user) == app::me() {
       return;
    }
    let stored = history_of(user);
@@ -151,8 +155,11 @@ fn note(user: u64, username: Option<String>, display: Option<String>) {
    }
    let mut names = stored.unwrap_or_default();
    let mut changed = false;
-   let at = now();
-   for (kind, value) in [(NameKind::Username, username), (NameKind::DisplayName, display)] {
+   let at = app::clock();
+   for (kind, value) in [
+      (NameKind::Username, username),
+      (NameKind::DisplayName, display),
+   ] {
       let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
          continue;
       };
@@ -177,24 +184,28 @@ fn note(user: u64, username: Option<String>, display: Option<String>) {
          state.people += 1;
       }
       state.known.insert(user, names);
-      if !is_new
-         && let Some(section) = state.section.as_ref()
-      {
-         section.invalidate(Some(user));
+      if !is_new && let Some(section) = state.section.as_ref() {
+         section.refresh(Some(user));
       }
    });
 }
 
-fn text_field(object: &Value, key: &str) -> Option<String> {
-   object.get(key).filter(|value| value.kind() == Kind::Text).and_then(|value| value.text())
+fn text_field(object: &Tree, key: &str) -> Option<String> {
+   object
+      .field(key)
+      .filter(|value| value.sort() == Kind::Text)
+      .and_then(|value| value.as_text())
 }
 
-fn read_user(user: &Value) {
-   let Some(id) = user.get("id").and_then(|id| id.text().and_then(|id| id.parse().ok()).or_else(|| id.unsigned()))
-   else {
+fn read_user(user: &Tree) {
+   let Some(id) = user.at("id").and_then(|id| {
+      id.as_text()
+         .and_then(|id| id.parse().ok())
+         .or_else(|| id.as_id())
+   }) else {
       return;
    };
-   if user.get("bot").and_then(|bot| bot.boolean()) == Some(true) {
+   if user.truth("bot") == Some(true) {
       return;
    }
    let username = text_field(user, "username");
@@ -235,7 +246,10 @@ fn date(ms: u64) -> String {
 }
 
 fn past_line(names: &[Seen], kind: NameKind, label: &str) -> Option<String> {
-   let of_kind = names.iter().filter(|seen| seen.kind == kind).collect::<Vec<_>>();
+   let of_kind = names
+      .iter()
+      .filter(|seen| seen.kind == kind)
+      .collect::<Vec<_>>();
    if of_kind.len() < 2 {
       return None;
    }
@@ -251,19 +265,14 @@ fn past_line(names: &[Seen], kind: NameKind, label: &str) -> Option<String> {
 struct NameHistory;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Remembers the names people used before and shows them on their profile",
    version: "1.0.2",
    author: "Velacord",
    warning: "Saves the names of people you come across on this PC",
 )]
 impl Plugin for NameHistory {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let hooks = [
          Event::MessageCreate.name(),
          Event::GuildMemberUpdate.name(),
@@ -273,16 +282,20 @@ impl Plugin for NameHistory {
       ]
       .into_iter()
       .filter_map(|event| {
-         subscribe(0, event, all)
-            .inspect_err(|err| write(Level::Info, &format!("name-history: no {event}: {err:?}")))
+         events::listen(0u32, event, all)
+            .inspect_err(|err| app::note(&format!("name-history: no {event}: {err:?}")))
             .ok()
       })
       .collect::<Vec<_>>();
       if hooks.is_empty() {
          return Err("no events to learn names from".to_owned());
       }
-      let section = add_profile_section(0, "Past names", 50).map_err(|err| err.name().to_owned())?;
-      let people = storage::keys().iter().filter(|key| key.starts_with('u')).count();
+      let section =
+         marks::add_section(0u32, "Past names", 50).map_err(|err| err.name().to_owned())?;
+      let people = store::keys()
+         .iter()
+         .filter(|key| key.starts_with('u'))
+         .count();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.section = Some(section);
@@ -291,16 +304,16 @@ impl Plugin for NameHistory {
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(_tag: u32, payload: &Heard) {
+      let json = payload;
       for key in ["author", "user"] {
-         if let Some(user) = json.get(key).filter(|user| user.kind() == Kind::Object) {
+         if let Some(user) = json.field(key).filter(|user| user.sort() == Kind::Object) {
             read_user(&user);
          }
       }
    }
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
+   fn draw(_tag: u32, id: u64) -> Option<Drawing> {
       let names = history_of(id)?;
       let lines = [
          past_line(&names, NameKind::DisplayName, "Display names"),
@@ -312,13 +325,13 @@ impl Plugin for NameHistory {
       if lines.is_empty() {
          return None;
       }
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
-            text:  lines.join("\n"),
-            color: None,
-            icons: Vec::new(),
+            text:    lines.join("\n"),
+            color:   None,
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 }

@@ -1,13 +1,9 @@
 use std::ops::Range;
 
-use super::velacord::plugin::{
-   entities::Body,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   storage,
+use velacord_sdk::{
+   Tree,
+   app,
+   store,
 };
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -21,7 +17,9 @@ const LONGEST_NUMBER: usize = 10;
 pub fn to_base64(bytes: &[u8]) -> String {
    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
    for chunk in bytes.chunks(3) {
-      let group = (0..3).fold(0, |group, at| (group << 8) | u32::from(chunk.get(at).copied().unwrap_or(0)));
+      let group = (0..3).fold(0, |group, at| {
+         (group << 8) | u32::from(chunk.get(at).copied().unwrap_or(0))
+      });
       for at in 0..4 {
          if at <= chunk.len() {
             let sextet = (group >> (18 - 6 * at)) & 63;
@@ -71,7 +69,10 @@ impl Reader<'_> {
    fn number(&mut self) -> Result<u64, &'static str> {
       let mut value = 0;
       for place in 0..LONGEST_NUMBER {
-         let byte = *self.proto.get(self.at).ok_or("the settings end in the middle of a number")?;
+         let byte = *self
+            .proto
+            .get(self.at)
+            .ok_or("the settings end in the middle of a number")?;
          self.at += 1;
          value |= u64::from(byte & 0x7F) << (7 * place);
          if byte & 0x80 == 0 {
@@ -93,15 +94,13 @@ impl Reader<'_> {
 }
 
 pub fn parse_proto(proto: &[u8]) -> Result<Vec<Field>, &'static str> {
-   let mut reader = Reader {
-      proto,
-      at: 0,
-   };
+   let mut reader = Reader { proto, at: 0 };
    let mut fields = Vec::new();
    while reader.at < proto.len() {
       let start = reader.at;
       let tag = reader.number()?;
-      let number = u32::try_from(tag >> 3).map_err(|_| "a field number in the settings is too big")?;
+      let number =
+         u32::try_from(tag >> 3).map_err(|_| "a field number in the settings is too big")?;
       let data = match tag & 7 {
          0 => {
             reader.number()?;
@@ -233,7 +232,10 @@ fn with_theme(settings: &str, theme: &[u8]) -> Result<Option<String>, &'static s
    let mut out = Vec::with_capacity(proto.len() + theme.len() + 8);
    let mut placed = false;
    for field in parse_proto(&proto)? {
-      let appearance = field.data.clone().filter(|_| field.number == APPEARANCE_FIELD);
+      let appearance = field
+         .data
+         .clone()
+         .filter(|_| field.number == APPEARANCE_FIELD);
       let Some(range) = appearance else {
          out.extend_from_slice(&proto[field.start..field.end]);
          continue;
@@ -256,27 +258,31 @@ fn with_theme(settings: &str, theme: &[u8]) -> Result<Option<String>, &'static s
 }
 
 pub fn theme_key(user: Option<u64>) -> String {
-   user.map_or_else(|| SAVED_THEME.to_owned(), |user| format!("{SAVED_THEME}{user}"))
+   user.map_or_else(
+      || SAVED_THEME.to_owned(),
+      |user| format!("{SAVED_THEME}{user}"),
+   )
 }
 
 pub fn remember_theme(settings: &str, key: &str) -> Result<(), String> {
    match choice_in(settings)? {
       Choice::Theme(theme) => {
-         storage::set(key, &format!("\"{}\"", to_base64(&theme))).map_err(|err| format!("saving it: {}", err.name()))
+         store::write(key, &format!("\"{}\"", to_base64(&theme)))
+            .map_err(|err| format!("saving it: {}", err.name()))
       },
       Choice::Plain => {
-         storage::delete(key);
+         store::forget(key);
          Ok(())
       },
       Choice::Untouched => Ok(()),
    }
 }
 
-fn restore(place: &Value, key: &str, user: Option<u64>) {
-   let Some(settings) = place.get(key).and_then(|settings| settings.text()) else {
+fn restore(place: &Tree, key: &str, user: Option<u64>) {
+   let Some(settings) = place.field(key).and_then(|settings| settings.as_text()) else {
       return;
    };
-   let Some(saved) = storage::get(&theme_key(user)) else {
+   let Some(saved) = store::read(&theme_key(user)) else {
       return;
    };
    let theme = from_base64(saved.trim_matches('"')).filter(|theme| !theme.is_empty());
@@ -285,30 +291,30 @@ fn restore(place: &Value, key: &str, user: Option<u64>) {
       .and_then(|theme| with_theme(&settings, &theme));
    match themed {
       Ok(Some(themed)) => {
-         if !place.set(key, &format!("\"{themed}\"")) {
-            write(Level::Warn, "putting your theme back: Discord's settings could not be changed");
+         if !place.change(key, &format!("\"{themed}\"")) {
+            app::warn("putting your theme back: Discord's settings could not be changed");
          }
       },
       Ok(None) => {},
-      Err(err) => write(Level::Warn, &format!("putting your theme back: {err}")),
+      Err(err) => app::warn(&format!("putting your theme back: {err}")),
    }
 }
 
-pub fn restore_at_start(ready: &Value, user: Option<u64>) {
+pub fn restore_at_start(ready: &Tree, user: Option<u64>) {
    restore(ready, "user_settings_proto", user);
 }
 
-pub fn restore_received(body: &Body, user: Option<u64>) {
-   if let Some(answer) = body.json() {
+pub fn restore_received(body: &Tree, user: Option<u64>) {
+   if let Some(answer) = body.at("") {
       restore(&answer, "settings", user);
    }
 }
 
-pub fn restore_pushed(update: &Value, user: Option<u64>) {
-   let Some(settings) = update.get("settings") else {
+pub fn restore_pushed(update: &Tree, user: Option<u64>) {
+   let Some(settings) = update.at("settings") else {
       return;
    };
-   if settings.get("type").and_then(|kind| kind.unsigned()) == Some(FRONTEND_SETTINGS) {
+   if settings.id("type") == Some(FRONTEND_SETTINGS) {
       restore(&settings, "proto", user);
    }
 }
@@ -333,21 +339,33 @@ mod tests {
    #[test]
    fn a_saved_theme_goes_back_to_its_place() {
       let themed = with_theme(&settings(Some(&[8, 1, 32, 1])), &THEME);
-      assert_eq!(themed, Ok(Some(settings(Some(&[8, 1, 32, 1, 26, 4, 10, 2, 8, 5])))));
+      assert_eq!(
+         themed,
+         Ok(Some(settings(Some(&[8, 1, 32, 1, 26, 4, 10, 2, 8, 5]))))
+      );
       let emptied = with_theme(&settings(Some(&[8, 1, 26, 0, 32, 1])), &THEME);
-      assert_eq!(emptied, Ok(Some(settings(Some(&[8, 1, 26, 4, 10, 2, 8, 5, 32, 1])))));
+      assert_eq!(
+         emptied,
+         Ok(Some(settings(Some(&[8, 1, 26, 4, 10, 2, 8, 5, 32, 1]))))
+      );
    }
 
    #[test]
    fn settings_without_an_appearance_get_one_at_the_end() {
       let mut expected = [BEFORE, AFTER].concat();
       expected.extend([106, 6, 26, 4, 10, 2, 8, 5]);
-      assert_eq!(with_theme(&settings(None), &THEME), Ok(Some(to_base64(&expected))));
+      assert_eq!(
+         with_theme(&settings(None), &THEME),
+         Ok(Some(to_base64(&expected)))
+      );
    }
 
    #[test]
    fn a_theme_from_discord_is_never_replaced() {
-      assert_eq!(with_theme(&settings(Some(&[26, 2, 8, 9])), &THEME), Ok(None));
+      assert_eq!(
+         with_theme(&settings(Some(&[26, 2, 8, 9])), &THEME),
+         Ok(None)
+      );
    }
 
    #[test]
@@ -363,11 +381,17 @@ mod tests {
    #[test]
    fn picking_a_plain_theme_is_noticed() {
       assert_eq!(choice_in(&settings(Some(&[8, 1]))), Ok(Choice::Plain));
-      assert_eq!(choice_in(&settings(Some(&[8, 1, 26, 0]))), Ok(Choice::Plain));
+      assert_eq!(
+         choice_in(&settings(Some(&[8, 1, 26, 0]))),
+         Ok(Choice::Plain)
+      );
       assert_eq!(choice_in(&settings(Some(&[26, 0]))), Ok(Choice::Plain));
       assert_eq!(choice_in(&settings(Some(&[32, 1]))), Ok(Choice::Untouched));
       assert_eq!(choice_in(&settings(None)), Ok(Choice::Untouched));
-      assert_eq!(choice_in(&settings(Some(&[26, 4, 10, 2, 8, 5, 8, 1]))), Ok(Choice::Theme(THEME.to_vec())));
+      assert_eq!(
+         choice_in(&settings(Some(&[26, 4, 10, 2, 8, 5, 8, 1]))),
+         Ok(Choice::Theme(THEME.to_vec()))
+      );
    }
 
    #[test]
@@ -400,7 +424,10 @@ mod tests {
       let mut out = Vec::new();
       length_delimited(&mut out, 1000, &[7; 300]);
       let fields = parse_proto(&out).unwrap();
-      assert_eq!((fields.len(), fields[0].number, fields[0].data.clone()), (1, 1000, Some(4..304)));
+      assert_eq!(
+         (fields.len(), fields[0].number, fields[0].data.clone()),
+         (1, 1000, Some(4..304))
+      );
       assert_eq!(theme_key(None), "clientThemeSettings:");
       assert_eq!(theme_key(Some(5)), "clientThemeSettings:5");
    }

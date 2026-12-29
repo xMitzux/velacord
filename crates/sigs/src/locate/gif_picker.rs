@@ -5,8 +5,8 @@ use phoenix_hook::arm64::Insn;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       LITERAL_REACH,
       Line,
@@ -31,7 +31,7 @@ pub struct GifPicker {
 const SEARCH: &[u8] = b"gif-search";
 const SHARED: usize = 1000;
 
-pub fn gif_picker(ix: &Index<'_>) -> Found<GifPicker> {
+pub fn gif_picker(ix: &CodeMap<'_>) -> Found<GifPicker> {
    let searches = ix.literal(SEARCH);
    let with_bar = searches.filter(|func| SearchBar::locate(ix, func).is_ok());
    let render = with_bar.one("GIF picker render").or_else(|_| {
@@ -46,7 +46,7 @@ pub fn gif_picker(ix: &Index<'_>) -> Found<GifPicker> {
    })
 }
 
-pub fn gif_send(ix: &Index<'_>) -> Found<usize> {
+pub fn gif_send(ix: &CodeMap<'_>) -> Found<usize> {
    const SPANS: [&[u8]; 2] = [
       b"<discord_desktop_chat::chat::pane::ChatPaneView as \
         discord_desktop_chat::chat::pane_pickers::PanePickers>::chat_send_gif_link::{{closure}}",
@@ -63,7 +63,7 @@ struct SearchBar {
 }
 
 impl SearchBar {
-   fn locate(ix: &Index<'_>, render: &Func<'_>) -> Found<Self> {
+   fn locate(ix: &CodeMap<'_>, render: &Func<'_>) -> Found<Self> {
       const WRAPPER: usize = 3;
       let calls = render.calls_at();
       let last = |callee: usize| {
@@ -107,7 +107,7 @@ impl SearchBar {
 }
 
 fn is_shared_with_child(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    render: &Func<'_>,
    calls: &[(usize, usize)],
    callee: usize,
@@ -152,7 +152,7 @@ struct Held {
    bar:    bool,
 }
 
-fn header_row(ix: &Index<'_>, render: &Func<'_>, bar: usize) -> Found<usize> {
+fn header_row(ix: &CodeMap<'_>, render: &Func<'_>, bar: usize) -> Found<usize> {
    let calls = render.calls_at();
    let last = calls.iter().rposition(|&(_, callee)| callee == bar);
    let (before, after) = calls.split_at(last.map_or(0, |at| at + 1));
@@ -224,7 +224,7 @@ fn header_row(ix: &Index<'_>, render: &Func<'_>, bar: usize) -> Found<usize> {
    row.ok_or_else(|| "no GIF header row after the search bar".to_owned())
 }
 
-fn input_load(ix: &Index<'_>, render: &Func<'_>) -> Option<usize> {
+fn input_load(ix: &CodeMap<'_>, render: &Func<'_>) -> Option<usize> {
    let loads = ix.text(SEARCH).into_iter().flat_map(|text| {
       let loads = ix.loads_of(text.saturating_sub(LITERAL_REACH)..text + 1);
       let closest = loads.iter().map(|&(_, target)| target).max();
@@ -238,7 +238,7 @@ fn input_load(ix: &Index<'_>, render: &Func<'_>) -> Option<usize> {
       .min()
 }
 
-fn copied(ix: &Index<'_>, line: &Line<'_>) -> Option<(Option<isize>, Option<isize>)> {
+fn copied(ix: &CodeMap<'_>, line: &Line<'_>) -> Option<(Option<isize>, Option<isize>)> {
    const RDI_RSI: [Reg; 2] = [7, 6];
    if matches!(line.step.native, Native::X86(iced_x86::Mnemonic::Movsb)) {
       return Some(RDI_RSI.map(|reg| stack(line.reg(reg))).into());
@@ -256,20 +256,24 @@ fn copied(ix: &Index<'_>, line: &Line<'_>) -> Option<(Option<isize>, Option<isiz
    (ix.is_block_copy(callee) || sized && is_memcpy()).then_some((to, from))
 }
 
-fn is_imported(ix: &Index<'_>, mut target: usize) -> bool {
-   const HEAD: usize = 3;
-   if ix.isa != Isa::Aarch64 {
-      return false;
-   }
-   for _ in 0..3 {
-      let head = op::decode_head(ix.image, ix.isa, target, target + HEAD * 4, HEAD);
-      match head.first().map(|step| step.op) {
-         Some(Op::Jump(next)) if next != target => target = next,
-         _ => {
-            let leaves = |step: &op::Step| matches!(step.native, Native::Arm64(Insn::Br { .. }));
-            return head.iter().any(leaves);
-         },
+fn is_imported(ix: &CodeMap<'_>, mut target: usize) -> bool {
+   const STUB_STEPS: usize = 3;
+   const MOST_HOPS: usize = 3;
+   let leaves = |step: &op::Step| matches!(step.native, Native::Arm64(Insn::Br { .. }));
+   (0..MOST_HOPS).any(|_| {
+      let stub = op::decode_head(
+         ix.image,
+         ix.isa,
+         target,
+         target + STUB_STEPS * 4,
+         STUB_STEPS,
+      );
+      if let Some(Op::Jump(next)) = stub.first().map(|step| step.op)
+         && next != target
+      {
+         target = next;
+         return false;
       }
-   }
-   false
+      stub.iter().any(leaves)
+   })
 }

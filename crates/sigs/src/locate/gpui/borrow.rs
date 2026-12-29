@@ -7,8 +7,8 @@ use phoenix_hook::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Native,
       Op,
@@ -71,11 +71,11 @@ pub struct FreeSlot {
    pub mask: u8,
 }
 
-fn field(offset: isize) -> Option<usize> {
-   usize::try_from(offset).ok()
+fn field(disp: isize) -> Option<usize> {
+   usize::try_from(disp).ok()
 }
 
-pub fn app_borrow(ix: &Index<'_>) -> Found<AppBorrow> {
+pub fn app_borrow(ix: &CodeMap<'_>) -> Found<AppBorrow> {
    const LOG: &[u8] = b"running next-frame callbacks for window";
    let runner = ix.literal(LOG).one("next-frame runner")?.calls();
    let entities = entity_slots(ix)?;
@@ -93,7 +93,7 @@ struct Session {
    drops:    Vec<usize>,
 }
 
-fn session(ix: &Index<'_>, steps: &[Step], cell: &Term, first: Reg) -> Option<Session> {
+fn session(ix: &CodeMap<'_>, steps: &[Step], cell: &Term, first: Reg) -> Option<Session> {
    let mut free = None;
    let mut session = None::<Session>;
    let mut released = false;
@@ -101,19 +101,19 @@ fn session(ix: &Index<'_>, steps: &[Step], cell: &Term, first: Reg) -> Option<Se
       let guard = now.guard();
       if let Some(guard) = &guard
          && guard.equals == 0
-         && let Some(offset) = guard.value.field_of(cell, 8)
+         && let Some(disp) = guard.value.field_of(cell, 8)
          && let Some(target) = guard.target.filter(|&target| target > now.step.at)
       {
-         free = Some((offset, target));
+         free = Some((disp, target));
       }
       if let Some((value, place)) = now.step.op.store()
          && place.size == 8
-         && place.offset > 8
+         && place.disp > 8
          && now.reg(place.base) == *cell
          && now.value(value).number() == Some(EMPTY)
-         && free.is_some_and(|(flag, at)| flag == place.offset && at <= now.step.at)
+         && free.is_some_and(|(flag, at)| flag == place.disp && at <= now.step.at)
       {
-         session.get_or_insert_default().flag = place.offset;
+         session.get_or_insert_default().flag = place.disp;
       }
       let Some(session) = &mut session else {
          return;
@@ -139,7 +139,7 @@ fn session(ix: &Index<'_>, steps: &[Step], cell: &Term, first: Reg) -> Option<Se
    session
 }
 
-fn borrow_in(ix: &Index<'_>, helper: &Func<'_>, entities: EntitySlots) -> Option<AppBorrow> {
+fn borrow_in(ix: &CodeMap<'_>, helper: &Func<'_>, entities: EntitySlots) -> Option<AppBorrow> {
    let first = ix.isa.arg(0)?;
    let cell = Term::Arg(ix.isa.arg(1)?).word(0);
    let steps = helper.flat_steps();
@@ -199,7 +199,7 @@ fn borrow_in(ix: &Index<'_>, helper: &Func<'_>, entities: EntitySlots) -> Option
    })
 }
 
-fn upgraded_field(ix: &Index<'_>, steps: &[Step], owner: &Term) -> Option<isize> {
+fn upgraded_field(ix: &CodeMap<'_>, steps: &[Step], owner: &Term) -> Option<isize> {
    let mut weak = Vec::new();
    evaluate(ix, steps, |now| {
       let guard = now.guard().filter(|guard| guard.equals == EMPTY);
@@ -212,7 +212,7 @@ fn upgraded_field(ix: &Index<'_>, steps: &[Step], owner: &Term) -> Option<isize>
       .ok()
 }
 
-fn upgrades(ix: &Index<'_>, steps: &[Step], cell: &Term) -> bool {
+fn upgrades(ix: &CodeMap<'_>, steps: &[Step], cell: &Term) -> bool {
    let counted = Change::word(cell.clone(), 0, 1);
    let strong = cell.word(0);
    let mut dangling = None;
@@ -230,7 +230,7 @@ fn upgrades(ix: &Index<'_>, steps: &[Step], cell: &Term) -> bool {
    counts
 }
 
-fn drops_weak(ix: &Index<'_>, callee: usize, this_in_cell: isize) -> bool {
+fn drops_weak(ix: &CodeMap<'_>, callee: usize, this_in_cell: isize) -> bool {
    const HEAD: usize = 45;
    let (Ok(func), Some(first)) = (ix.func(callee), ix.isa.arg(0)) else {
       return false;
@@ -246,7 +246,7 @@ fn drops_weak(ix: &Index<'_>, callee: usize, this_in_cell: isize) -> bool {
    dropped
 }
 
-fn update_pair(ix: &Index<'_>, entry: usize, first: Reg) -> Option<(usize, usize)> {
+fn update_pair(ix: &CodeMap<'_>, entry: usize, first: Reg) -> Option<(usize, usize)> {
    const HEAD: usize = 40;
    let app = Term::Arg(first);
    let inner = app_calls(ix, &ix.func(entry).ok()?, first);
@@ -258,8 +258,8 @@ fn update_pair(ix: &Index<'_>, entry: usize, first: Reg) -> Option<(usize, usize
          let raised = now
             .change()
             .filter(|change| (change.size, change.by) == (8, 1));
-         let raised = raised.filter(|change| change.owner == app && change.offset > 0);
-         depth = raised.map(|change| change.offset).or(depth);
+         let raised = raised.filter(|change| change.owner == app && change.disp > 0);
+         depth = raised.map(|change| change.disp).or(depth);
       });
       let Some(depth) = depth else {
          continue;
@@ -271,7 +271,7 @@ fn update_pair(ix: &Index<'_>, entry: usize, first: Reg) -> Option<(usize, usize
    pairs.into_iter().alike("App::finish_update").ok()
 }
 
-fn app_calls(ix: &Index<'_>, func: &Func<'_>, first: Reg) -> Vec<usize> {
+fn app_calls(ix: &CodeMap<'_>, func: &Func<'_>, first: Reg) -> Vec<usize> {
    let mut calls = Vec::new();
    evaluate_flat(ix, func, |now| {
       let outside = |target: &usize| !(func.start..func.end).contains(target);
@@ -281,7 +281,7 @@ fn app_calls(ix: &Index<'_>, func: &Func<'_>, first: Reg) -> Vec<usize> {
    calls
 }
 
-fn finishes_update(ix: &Index<'_>, finish: usize, app: &Term, depth: isize) -> bool {
+fn finishes_update(ix: &CodeMap<'_>, finish: usize, app: &Term, depth: isize) -> bool {
    let Ok(func) = ix.func(finish) else {
       return false;
    };
@@ -296,7 +296,7 @@ fn finishes_update(ix: &Index<'_>, finish: usize, app: &Term, depth: isize) -> b
 
 fn vacancy(now: &Moment<'_>) -> Option<(Term, isize, u8)> {
    if let Some((place, 0)) = now.step.op.compares() {
-      return (place.size == 1).then(|| (now.reg(place.base), place.offset, u8::MAX));
+      return (place.size == 1).then(|| (now.reg(place.base), place.disp, u8::MAX));
    }
    let (tested, mask) = match now.step.native {
       Native::X86(Mnemonic::Cmp) => {
@@ -319,7 +319,7 @@ fn vacancy(now: &Moment<'_>) -> Option<(Term, isize, u8)> {
    }
 }
 
-fn entity_slots(ix: &Index<'_>) -> Found<EntitySlots> {
+fn entity_slots(ix: &CodeMap<'_>) -> Found<EntitySlots> {
    let (app_entities, get) = entity_map(ix)?;
    let [map, generation, index] = [0, 1, 2].map(|at| ix.isa.takes(at).map(Term::Arg));
    let (map, generation, index) = (map?, generation?, index?);
@@ -367,7 +367,7 @@ pub struct LinuxEventLoop {
 const RDI: Reg = 7;
 const RSI: Reg = 6;
 
-pub fn linux_event_loop(ix: &Index<'_>) -> Found<LinuxEventLoop> {
+pub fn linux_event_loop(ix: &CodeMap<'_>) -> Found<LinuxEventLoop> {
    let is_linux = ix.image.format == Format::Elf && ix.isa == Isa::X86_64 { win64: false };
    if !is_linux {
       return Err("requires Linux x86-64".to_owned());
@@ -384,7 +384,7 @@ pub fn linux_event_loop(ix: &Index<'_>) -> Found<LinuxEventLoop> {
             .filter_map(|callee| ix.func(callee).ok());
          for fd in waits.flat_map(|wait| waited_descriptors(ix, &wait)) {
             let offsets = [Some(inner), poller.checked_add(rc), backend.checked_add(fd)];
-            paths.push(offsets.map(|offset| offset.and_then(field)));
+            paths.push(offsets.map(|disp| disp.and_then(field)));
          }
       }
    }
@@ -399,7 +399,7 @@ pub fn linux_event_loop(ix: &Index<'_>) -> Found<LinuxEventLoop> {
 }
 
 fn pointed_calls<'ix>(
-   ix: &'ix Index<'ix>,
+   ix: &'ix CodeMap<'ix>,
    func: &Func<'_>,
    receives: Reg,
 ) -> Vec<(Func<'ix>, isize, isize)> {
@@ -415,7 +415,7 @@ fn pointed_calls<'ix>(
    found
 }
 
-fn waited_descriptors(ix: &Index<'_>, wait: &Func<'_>) -> Vec<isize> {
+fn waited_descriptors(ix: &CodeMap<'_>, wait: &Func<'_>) -> Vec<isize> {
    const EPOLL_PWAIT: u64 = 281;
    const EPOLL_PWAIT2: u64 = 441;
    let mut found = Vec::new();
@@ -428,7 +428,7 @@ fn waited_descriptors(ix: &Index<'_>, wait: &Func<'_>) -> Vec<isize> {
    found
 }
 
-fn passes_first(ix: &Index<'_>, func: &Func<'_>, callee: usize) -> bool {
+fn passes_first(ix: &CodeMap<'_>, func: &Func<'_>, callee: usize) -> bool {
    let mut passed = false;
    flow::follow(ix.isa, &func.steps(), RDI, |step, holds| {
       passed |= step.op == Op::Call(callee) && holds(RDI);

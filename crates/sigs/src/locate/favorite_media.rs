@@ -24,8 +24,8 @@ use self::flow::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Native,
       Op,
@@ -155,7 +155,7 @@ impl Fields {
    }
 }
 
-fn serde_fields(ix: &Index<'_>) -> Found<Fields> {
+fn serde_fields(ix: &CodeMap<'_>) -> Found<Fields> {
    let item = serde_layout::serializer(ix, b"MediaItem", &[
       b"url",
       b"kind",
@@ -194,7 +194,7 @@ fn serde_fields(ix: &Index<'_>) -> Found<Fields> {
    Ok(found)
 }
 
-pub fn gif_debug_layout(ix: &Index<'_>) -> Found<debug_layout::Layout> {
+pub fn gif_debug_layout(ix: &CodeMap<'_>) -> Found<debug_layout::Layout> {
    let gif = debug_layout::layout(ix, b"GifFavorite")?;
    let fmt = |name: &[u8]| -> Found<usize> {
       let vtable = gif.field(name)?.vtable;
@@ -214,7 +214,7 @@ pub fn gif_debug_layout(ix: &Index<'_>) -> Found<debug_layout::Layout> {
    Ok(gif)
 }
 
-fn debug_fields(ix: &Index<'_>) -> Found<Fields> {
+fn debug_fields(ix: &CodeMap<'_>) -> Found<Fields> {
    let media = debug_layout::layout(ix, b"MediaItem")?;
    let gif = gif_debug_layout(ix)?;
    let fmt = |field: debug_layout::Field| {
@@ -233,7 +233,7 @@ fn debug_fields(ix: &Index<'_>) -> Found<Fields> {
    )
 }
 
-pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
+pub fn favorite_media(ix: &CodeMap<'_>) -> Found<FavoriteMedia> {
    let abi = Abi::of(ix.isa)?;
    let fields = serde_fields(ix)
       .or_else(|serde| debug_fields(ix).map_err(|debug| format!("{serde}; {debug}")))
@@ -287,10 +287,10 @@ pub struct VideoStar {
    pub add:       usize,
    pub div_bytes: usize,
    pub place:     StarPlace,
-   pub favorite:  usize,
-   pub id:        usize,
-   pub src:       usize,
    pub size:      usize,
+   pub src:       usize,
+   pub id:        usize,
+   pub favorite:  usize,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -326,7 +326,7 @@ fn at_offset(value: i64) -> Found<usize> {
    usize::try_from(value).map_err(|_| format!("no field lies at {value:#x}"))
 }
 
-fn video_star(ix: &Index<'_>, abi: Abi, accessory: usize, animated: usize) -> Found<VideoStar> {
+fn video_star(ix: &CodeMap<'_>, abi: Abi, accessory: usize, animated: usize) -> Found<VideoStar> {
    let sites = ix.call_sites(accessory).into_iter();
    let callers = sites.filter_map(|site| Some((ix.function(site)?.start, site)));
    let (render, select) = callers
@@ -346,7 +346,7 @@ fn video_star(ix: &Index<'_>, abi: Abi, accessory: usize, animated: usize) -> Fo
    ) else {
       return Err(format!(
          "the video accessory is selected from {:x?}",
-         &call.ints()[..4]
+         &call.wholes()[..4]
       ));
    };
    let mut tests = flow.compares.iter();
@@ -384,7 +384,7 @@ fn media_args(flow: &Flow, id: i64) -> Found<(usize, usize)> {
    };
    let size = flow.calls.iter().flat_map(sizes).agreed("video size")?;
    let fitting = flow.calls.iter().filter(|call| sizes(call).contains(&size));
-   let pairs = fitting.flat_map(|call| call.ints().windows(2));
+   let pairs = fitting.flat_map(|call| call.wholes().windows(2));
    let sources = pairs.filter_map(|pair| {
       let (text, len) = (own_field(pair[0])?, own_field(pair[1])?);
       let is_string = len == text + 8 && len != id;
@@ -414,7 +414,7 @@ fn player_finish(body: &Body, flow: &Flow, out: i64) -> Found<(usize, usize)> {
    Ok((body.site(&player[2])?, children))
 }
 
-fn div_size(ix: &Index<'_>, children: usize) -> Found<usize> {
+fn div_size(ix: &CodeMap<'_>, children: usize) -> Found<usize> {
    const SMALL: usize = 256;
    let len = ix.isa.takes(2)?;
    let func = ix.function(children).filter(|func| func.size() <= SMALL);
@@ -434,7 +434,7 @@ fn div_size(ix: &Index<'_>, children: usize) -> Found<usize> {
       .ok_or_else(|| format!("the video root is over {VIDEO_DIV_CAP:#x} bytes"))
 }
 
-fn named_media_kind(ix: &Index<'_>, name: &[u8]) -> Found<u8> {
+fn named_media_kind(ix: &CodeMap<'_>, name: &[u8]) -> Found<u8> {
    const ANCHOR: &[u8] = b"EmbedThumbnail";
    const REACH: usize = 0x40;
    let mut found = Vec::new();
@@ -512,20 +512,19 @@ fn named_media_kind(ix: &Index<'_>, name: &[u8]) -> Found<u8> {
          continue;
       };
       let mut seen = offsets.to_vec();
-      seen.sort_unstable();
-      seen.dedup();
+      crate::distinct(&mut seen);
       let bijective = seen.len() == starts.len()
          && seen
             .iter()
             .zip(&starts)
-            .all(|(&offset, &(start, _))| usize::from(offset) == start);
+            .all(|(&disp, &(start, _))| usize::from(disp) == start);
       if !bijective {
          continue;
       }
-      found.extend(offsets.iter().enumerate().filter_map(|(value, &offset)| {
+      found.extend(offsets.iter().enumerate().filter_map(|(value, &disp)| {
          let word = starts
             .iter()
-            .find(|&&(start, _)| start == usize::from(offset))?
+            .find(|&&(start, _)| start == usize::from(disp))?
             .1;
          (word == name).then(|| u8::try_from(value).ok()).flatten()
       }));
@@ -533,12 +532,12 @@ fn named_media_kind(ix: &Index<'_>, name: &[u8]) -> Found<u8> {
    found.into_iter().agreed("MediaKind name")
 }
 
-fn media_kind(ix: &Index<'_>, name: &[u8], shown: &[u8]) -> Found<u8> {
+fn media_kind(ix: &CodeMap<'_>, name: &[u8], shown: &[u8]) -> Found<u8> {
    serde_media_kind(ix, name)
       .or_else(|serde| named_media_kind(ix, shown).map_err(|named| format!("{serde}; {named}")))
 }
 
-fn serde_media_kind(ix: &Index<'_>, name: &[u8]) -> Found<u8> {
+fn serde_media_kind(ix: &CodeMap<'_>, name: &[u8]) -> Found<u8> {
    let kinds = serde_layout::serializers(ix, b"MediaKind", &[])?.into_iter();
    let of_embeds = |op: Op| {
       op.address()
@@ -571,11 +570,11 @@ fn lie_apart(size: usize, fields: &[(usize, usize)]) -> Found<()> {
    Ok(())
 }
 
-fn reads_as(ix: &Index<'_>, at: usize, text: &[u8]) -> bool {
+fn reads_as(ix: &CodeMap<'_>, at: usize, text: &[u8]) -> bool {
    ix.image.read(at, text.len()) == Some(text)
 }
 
-fn is_text(ix: &Index<'_>, at: Option<Val>, len: Option<Val>, text: &[u8]) -> bool {
+fn is_text(ix: &CodeMap<'_>, at: Option<Val>, len: Option<Val>, text: &[u8]) -> bool {
    let Some(Val::Addr(at)) = at else {
       return false;
    };
@@ -583,7 +582,7 @@ fn is_text(ix: &Index<'_>, at: Option<Val>, len: Option<Val>, text: &[u8]) -> bo
       && usize::try_from(at).is_ok_and(|at| reads_as(ix, at, text))
 }
 
-fn star_maker(ix: &Index<'_>, abi: Abi) -> Found<(StarMaker, usize)> {
+fn star_maker(ix: &CodeMap<'_>, abi: Abi) -> Found<(StarMaker, usize)> {
    const ANIMATED: &[u8] = b"media-anim-";
    let render = ix.literal(ANIMATED).one("renderer of animated media")?;
    let mut selectors = render
@@ -601,7 +600,7 @@ fn star_maker(ix: &Index<'_>, abi: Abi) -> Found<(StarMaker, usize)> {
 const MAX_SLOT: usize = 0x1000;
 const MAX_WRAPPER: usize = 0x100;
 
-fn dyn_slots(ix: &Index<'_>, render: Func<'_>) -> Vec<usize> {
+fn dyn_slots(ix: &CodeMap<'_>, render: Func<'_>) -> Vec<usize> {
    let Some(code) = decode(ix, render) else {
       return Vec::new();
    };
@@ -646,12 +645,11 @@ fn dyn_slots(ix: &Index<'_>, render: Func<'_>) -> Vec<usize> {
          break;
       }
    }
-   slots.sort_unstable();
-   slots.dedup();
+   crate::distinct(&mut slots);
    slots
 }
 
-fn vtable_slots(ix: &Index<'_>, slots: &[usize]) -> Vec<usize> {
+fn vtable_slots(ix: &CodeMap<'_>, slots: &[usize]) -> Vec<usize> {
    let Some(&last) = slots.last() else {
       return Vec::new();
    };
@@ -659,7 +657,7 @@ fn vtable_slots(ix: &Index<'_>, slots: &[usize]) -> Vec<usize> {
       .image
       .segments
       .iter()
-      .filter(|segment| segment.executable)
+      .filter(|segment| segment.holds_code)
       .map(|segment| segment.addr..segment.addr + segment.bytes.len())
       .collect::<Vec<_>>();
    let is_code = |at: usize| code.iter().any(|range| range.contains(&at));
@@ -668,7 +666,7 @@ fn vtable_slots(ix: &Index<'_>, slots: &[usize]) -> Vec<usize> {
       .image
       .segments
       .iter()
-      .filter(|segment| !segment.executable)
+      .filter(|segment| !segment.holds_code)
    {
       let bytes = &segment.bytes;
       let word = |at: usize| {
@@ -697,12 +695,11 @@ fn vtable_slots(ix: &Index<'_>, slots: &[usize]) -> Vec<usize> {
          at += 8;
       }
    }
-   found.sort_unstable();
-   found.dedup();
+   crate::distinct(&mut found);
    found
 }
 
-fn dyn_selectors(ix: &Index<'_>, abi: Abi, render: Func<'_>) -> Vec<(usize, u8)> {
+fn dyn_selectors(ix: &CodeMap<'_>, abi: Abi, render: Func<'_>) -> Vec<(usize, u8)> {
    let mut checked = std::collections::HashMap::new();
    let mut selectors = Vec::new();
    for method in vtable_slots(ix, &dyn_slots(ix, render)) {
@@ -726,7 +723,7 @@ fn dyn_selectors(ix: &Index<'_>, abi: Abi, render: Func<'_>) -> Vec<(usize, u8)>
    selectors
 }
 
-fn attachment_renderer(ix: &Index<'_>, animation: usize) -> Found<Renderer> {
+fn attachment_renderer(ix: &CodeMap<'_>, animation: usize) -> Found<Renderer> {
    let render = ix
       .literal(b"media-{}")
       .filter(|func| renderer_abi(ix, *func, animation).is_some())
@@ -739,7 +736,7 @@ fn attachment_renderer(ix: &Index<'_>, animation: usize) -> Found<Renderer> {
 }
 
 fn called_by_renderer<'ix>(
-   ix: &'ix Index<'ix>,
+   ix: &'ix CodeMap<'ix>,
    render: usize,
 ) -> Found<impl Iterator<Item = Func<'ix>>> {
    const LARGEST: usize = 1024;
@@ -751,7 +748,7 @@ fn called_by_renderer<'ix>(
    Ok(callees.filter(|func| func.size() <= LARGEST))
 }
 
-fn clickable_wrapper(ix: &Index<'_>, abi: Abi, render: usize) -> Found<ClickMaker> {
+fn clickable_wrapper(ix: &CodeMap<'_>, abi: Abi, render: usize) -> Found<ClickMaker> {
    let flag = abi.reg(1);
    let sets = |insn: &Instruction| insn.op0_register().full_register() == flag;
    let loads = |insn: &Instruction| {
@@ -776,7 +773,7 @@ fn clickable_wrapper(ix: &Index<'_>, abi: Abi, render: usize) -> Found<ClickMake
 }
 
 fn captured_click(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    abi: Abi,
    render: usize,
    tail: std::ops::Range<usize>,
@@ -877,7 +874,7 @@ fn captured_items(
       .collect()
 }
 
-fn tests_captured_flag(ix: &Index<'_>, abi: Abi, func: usize) -> bool {
+fn tests_captured_flag(ix: &CodeMap<'_>, abi: Abi, func: usize) -> bool {
    let Some(code) = ix
       .function(func)
       .filter(|found| found.start == func)
@@ -908,7 +905,7 @@ fn tests_captured_flag(ix: &Index<'_>, abi: Abi, func: usize) -> bool {
    })
 }
 
-fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> Option<bool> {
+fn renderer_abi(ix: &CodeMap<'_>, func: Func<'_>, animation: usize) -> Option<bool> {
    let (args, play) = match ix.isa {
       Isa::X86_64 { win64: true } => (17, 0x68),
       _ => (14, 0x20),
@@ -935,7 +932,7 @@ fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> Option<bool
    }
 }
 
-fn accessory_format(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Option<u8> {
+fn accessory_format(ix: &CodeMap<'_>, abi: Abi, func: Func<'_>) -> Option<u8> {
    const SMALL: usize = 256;
    const OUT: Option<Val> = Some(Val::Arg(0));
    const METADATA: Option<Val> = Some(Val::Arg(2));
@@ -962,7 +959,7 @@ fn accessory_format(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Option<u8> {
    });
    let empties = flow.stores.iter().any(|store| {
       let empties = store.base == OUT && store.value == 0;
-      empties && (store.offset, store.size) == (0, 8) && body.code[store.index].ip() == skipped
+      empties && (store.disp, store.size) == (0, 8) && body.code[store.index].ip() == skipped
    });
    let format = format.filter(|_| needs_metadata && forwards && empties)?;
    u8::try_from(format).ok()
@@ -973,7 +970,7 @@ fn loads_text(func: &Func<'_>, text: &[u8]) -> bool {
    loads.iter().any(|&at| reads_as(func.index(), at, text))
 }
 
-fn format_checks(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Vec<(usize, usize)> {
+fn format_checks(ix: &CodeMap<'_>, abi: Abi, func: Func<'_>) -> Vec<(usize, usize)> {
    let Some(body) = Body::new(ix, abi, func) else {
       return Vec::new();
    };
@@ -990,7 +987,7 @@ fn format_checks(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Vec<(usize, usize)
 const GIF: &[u8] = b"gif";
 
 fn media_builder<'a>(
-   ix: &'a Index<'a>,
+   ix: &'a CodeMap<'a>,
    abi: Abi,
    gif: &GifLayout,
 ) -> Found<(Func<'a>, Func<'a>, usize)> {
@@ -1045,7 +1042,7 @@ fn fills_favorite(func: &Func<'_>, gif: &GifLayout) -> bool {
    })
 }
 
-fn check_sites(ix: &Index<'_>, abi: Abi, func: Func<'_>, test: usize) -> Vec<usize> {
+fn check_sites(ix: &CodeMap<'_>, abi: Abi, func: Func<'_>, test: usize) -> Vec<usize> {
    let checks = format_checks(ix, abi, func).into_iter();
    let named = checks
       .filter(|&(_, target)| target == test)
@@ -1061,13 +1058,13 @@ fn check_sites(ix: &Index<'_>, abi: Abi, func: Func<'_>, test: usize) -> Vec<usi
       .collect()
 }
 
-fn animated_check(ix: &Index<'_>, abi: Abi, build: Func<'_>, test: usize) -> Found<usize> {
+fn animated_check(ix: &CodeMap<'_>, abi: Abi, build: Func<'_>, test: usize) -> Found<usize> {
    check_sites(ix, abi, build, test)
       .into_iter()
       .single("builder call to the animated format check")
 }
 
-fn embed_animated_check(ix: &Index<'_>, abi: Abi, build: Func<'_>, test: usize) -> Found<usize> {
+fn embed_animated_check(ix: &CodeMap<'_>, abi: Abi, build: Func<'_>, test: usize) -> Found<usize> {
    let sites = |private: bool| {
       build
          .calls()
@@ -1105,7 +1102,7 @@ pub struct PlaceCalls {
    pub free: usize,
 }
 
-pub fn poster(ix: &Index<'_>, found: &FavoriteMedia) -> Found<PosterStar> {
+pub fn poster(ix: &CodeMap<'_>, found: &FavoriteMedia) -> Found<PosterStar> {
    let video = found
       .video
       .as_ref()
@@ -1113,7 +1110,7 @@ pub fn poster(ix: &Index<'_>, found: &FavoriteMedia) -> Found<PosterStar> {
    poster_star(ix, Abi::of(ix.isa)?, found.draw.func, video)
 }
 
-fn poster_star(ix: &Index<'_>, abi: Abi, render: usize, video: &VideoStar) -> Found<PosterStar> {
+fn poster_star(ix: &CodeMap<'_>, abi: Abi, render: usize, video: &VideoStar) -> Found<PosterStar> {
    let body = Body::at(ix, abi, render).ok_or("the attachment renderer is unreadable")?;
    let flow = body.flow(ix);
    let builds = video_builder_call(ix, &body, &flow)?;
@@ -1184,7 +1181,7 @@ fn picks_video(test: &[Instruction]) -> bool {
       && ![AL, other].contains(&compared)
 }
 
-fn video_builder_call(ix: &Index<'_>, body: &Body, flow: &Flow) -> Found<usize> {
+fn video_builder_call(ix: &CodeMap<'_>, body: &Body, flow: &Flow) -> Found<usize> {
    const TEST: usize = 4;
    const REACH: usize = 80;
    let creators = ix.literal(b"media-{}-{}");
@@ -1206,7 +1203,7 @@ fn video_builder_call(ix: &Index<'_>, body: &Body, flow: &Flow) -> Found<usize> 
 }
 
 fn play_cover(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    abi: Abi,
    (body, flow): (&Body, &Flow),
    shared: usize,
@@ -1232,7 +1229,7 @@ fn play_cover(
 
 const PLAY_COVER: &[u8] = b"attachment-play-cover";
 
-fn cover_id(ix: &Index<'_>, abi: Abi, flow: &Flow, shared: usize) -> Found<usize> {
+fn cover_id(ix: &CodeMap<'_>, abi: Abi, flow: &Flow, shared: usize) -> Found<usize> {
    let fourth = abi.reg(3);
    let mentions = |insn: &Instruction| {
       let mut operands = 0..insn.op_count();
@@ -1280,7 +1277,7 @@ fn cover(body: &Body, flow: &Flow, id: usize) -> Found<usize> {
    body.site(last.unwrap_or(named))
 }
 
-fn node_new(ix: &Index<'_>, render: usize) -> Found<usize> {
+fn node_new(ix: &CodeMap<'_>, render: usize) -> Found<usize> {
    const NEAR: usize = 3;
    let this = ix.isa.takes(0)?;
    let render = ix
@@ -1304,7 +1301,7 @@ fn node_new(ix: &Index<'_>, render: usize) -> Found<usize> {
       .single("node constructor")
 }
 
-fn pooled(ix: &Index<'_>, func: usize) -> bool {
+fn pooled(ix: &CodeMap<'_>, func: usize) -> bool {
    const THUNKS: usize = 4;
    let frames = |step: &Step| {
       matches!(step.native, Native::X86(Mnemonic::Push | Mnemonic::Pop))
@@ -1351,7 +1348,7 @@ fn context_clone(flow: &Flow) -> Found<(usize, usize)> {
       .ok_or_else(|| "the video builder clones no accessory context".to_owned())
 }
 
-fn keyed_component(ix: &Index<'_>, abi: Abi, wrapper: usize) -> Found<(usize, usize)> {
+fn keyed_component(ix: &CodeMap<'_>, abi: Abi, wrapper: usize) -> Found<(usize, usize)> {
    const VTABLE: usize = 4;
    let body = Body::at(ix, abi, wrapper).ok_or("the component wrapper is unreadable")?;
    let calls = body.flow(ix).calls;
@@ -1375,7 +1372,7 @@ fn returning_calls(func: Func<'_>) -> Vec<usize> {
    returning.map(|(_, callee)| callee).collect()
 }
 
-fn node_component(ix: &Index<'_>, abi: Abi, keyed: usize) -> Found<usize> {
+fn node_component(ix: &CodeMap<'_>, abi: Abi, keyed: usize) -> Found<usize> {
    const NODE_ALIGN: Option<Val> = Some(Val::Imm(8));
    let calls = ix.function(keyed).map_or_else(Vec::new, returning_calls);
    let [key, .., element] = calls[..] else {
@@ -1401,23 +1398,23 @@ fn node_component(ix: &Index<'_>, abi: Abi, keyed: usize) -> Found<usize> {
       .ok_or_else(|| "no constructor boxes a node like the keyed component".to_owned())
 }
 
-fn context_drop(ix: &Index<'_>, vtable: usize, context: usize) -> Found<usize> {
+fn context_drop(ix: &CodeMap<'_>, vtable: usize, context: usize) -> Found<usize> {
    const RBP: Reg = 5;
    let this = ix.isa.takes(0)?;
    let drop = ix.vtable(vtable).and_then(|table| ix.function(table.drop));
    let steps = drop.ok_or("nothing drops the video closure")?.steps();
    let drops = steps.windows(2).filter_map(|pair| {
-      let Op::Offset { reg, base, offset } = pair[0].op else {
+      let Op::Offset { reg, base, disp } = pair[0].op else {
          return None;
       };
       let on_closure = reg == this && ![ix.isa.sp(), RBP].contains(&base);
-      let is_context = on_closure && usize::try_from(offset) == Ok(context);
+      let is_context = on_closure && usize::try_from(disp) == Ok(context);
       pair[1].op.callee().filter(|_| is_context)
    });
    drops.agreed("drop of the accessory context")
 }
 
-fn component_fits(ix: &Index<'_>, push: usize) -> Found<()> {
+fn component_fits(ix: &CodeMap<'_>, push: usize) -> Found<()> {
    const SIZES: std::ops::RangeInclusive<usize> = 0x20..=POSTER_ELEMENT_CAP;
    let push = ix.function(push).ok_or("no function pushes components")?;
    let callee = push.calls().first().and_then(|&callee| ix.function(callee));
@@ -1430,7 +1427,7 @@ fn component_fits(ix: &Index<'_>, push: usize) -> Found<()> {
    }
 }
 
-fn string_constructor(ix: &Index<'_>, abi: Abi, attachment: Func<'_>) -> Found<usize> {
+fn string_constructor(ix: &CodeMap<'_>, abi: Abi, attachment: Func<'_>) -> Found<usize> {
    let body = Body::new(ix, abi, attachment).ok_or("the favorite builder is unreadable")?;
    let calls = body.flow(ix).calls;
    let copies = |target: usize| {
@@ -1451,7 +1448,7 @@ fn string_constructor(ix: &Index<'_>, abi: Abi, attachment: Func<'_>) -> Found<u
    twice.agreed("String constructor called twice")
 }
 
-fn item_stride(ix: &Index<'_>, abi: Abi, build: Func<'_>) -> Found<usize> {
+fn item_stride(ix: &CodeMap<'_>, abi: Abi, build: Func<'_>) -> Found<usize> {
    const SMALLEST: u32 = 128;
    const VEC_HELPER: usize = 160;
    let is_arg = |reg: Reg| {

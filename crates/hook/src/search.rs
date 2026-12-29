@@ -17,7 +17,8 @@ use crate::{
    image::{
       Format,
       Image,
-      Segment,
+      MappedPart,
+      WORD,
    },
    parallel,
    pattern::Pattern,
@@ -62,11 +63,11 @@ impl<'n> Needle<'n> {
 }
 
 struct Piece<'s> {
-   segment: &'s Segment<'s>,
+   segment: &'s MappedPart<'s>,
    starts:  Range<usize>,
 }
 
-fn search(segments: &[&Segment<'_>], bytes: &[u8], piece: usize) -> Vec<usize> {
+fn search(segments: &[&MappedPart<'_>], bytes: &[u8], piece: usize) -> Vec<usize> {
    let Some(needle) = &Needle::new(bytes) else {
       return Vec::new();
    };
@@ -105,7 +106,7 @@ impl Image<'_> {
          return hits.clone();
       }
       let code_too = self.format != Format::MachO;
-      let segments: Vec<_> = self.segments.iter().filter(|segment| code_too || !segment.executable).collect();
+      let segments: Vec<_> = self.segments.iter().filter(|segment| code_too || !segment.holds_code).collect();
       let hits = search(&segments, bytes, PIECE);
       remembered().insert(bytes.to_vec(), hits.clone());
       hits
@@ -113,9 +114,9 @@ impl Image<'_> {
 
    #[must_use]
    pub fn pointers_to(&self, target: usize) -> Vec<usize> {
-      let data: Vec<_> = self.segments.iter().filter(|segment| !segment.executable).collect();
-      let mut slots = search(&data, &target.to_le_bytes()[..self.pointer_width], PIECE);
-      slots.retain(|slot| slot.is_multiple_of(self.pointer_width));
+      let data: Vec<_> = self.segments.iter().filter(|segment| !segment.holds_code).collect();
+      let mut slots = search(&data, &target.to_le_bytes(), PIECE);
+      slots.retain(|slot| slot.is_multiple_of(WORD));
       slots
    }
 
@@ -152,11 +153,11 @@ mod tests {
 
    use super::*;
 
-   fn segment(addr: usize, bytes: Vec<u8>) -> Segment<'static> {
-      Segment { addr, bytes: Cow::Owned(bytes), executable: false, writable: false }
+   fn segment(addr: usize, bytes: Vec<u8>) -> MappedPart<'static> {
+      MappedPart { addr, bytes: Cow::Owned(bytes), holds_code: false, writable: false }
    }
 
-   fn one_by_one(segments: &[Segment<'_>], needle: &[u8]) -> Vec<usize> {
+   fn one_by_one(segments: &[MappedPart<'_>], needle: &[u8]) -> Vec<usize> {
       let mut found = Vec::new();
       for segment in segments {
          let mut at = 0;
@@ -183,7 +184,7 @@ mod tests {
          (0..len).map(|_| roll()).collect()
       };
       let segments = [segment(0x400, text(700)), segment(0x900, text(0)), segment(0x900, text(1300)), segment(0x2000, text(2))];
-      let all: Vec<&Segment<'_>> = segments.iter().collect();
+      let all: Vec<&MappedPart<'_>> = segments.iter().collect();
       for needle in [&b"a"[..], b"b", b"aa", b"aaa", b"abab", b"abaab", b"baaaaaab", &[b'a'; 12]] {
          let expected = one_by_one(&segments, needle);
          for piece in [1, 2, 3, 11, 64, 699, 700, 701, usize::MAX] {
@@ -212,7 +213,7 @@ mod tests {
       for (format, expected) in [(Format::Elf, &[0x101, 0x201][..]), (Format::Pe, &[0x101, 0x201]), (Format::MachO, &[0x201])] {
          let mut image = Image::new("", format);
          image.segments.extend([segment(0x100, b".name".to_vec()), segment(0x200, b".name".to_vec())]);
-         image.segments[0].executable = true;
+         image.segments[0].holds_code = true;
          assert_eq!(image.find_data(b"name"), expected);
          image.segments.clear();
          assert_eq!(image.find_data(b"name"), expected);
@@ -228,7 +229,7 @@ mod tests {
       shifted[3..11].copy_from_slice(&word.to_le_bytes());
       let mut image = Image::new("", Format::Pe);
       image.segments.extend([segment(0x100, bytes.clone()), segment(0x200, shifted), segment(0x300, bytes)]);
-      image.segments[2].executable = true;
+      image.segments[2].holds_code = true;
       assert_eq!(image.pointers_to(word), [0x108]);
    }
 
@@ -238,7 +239,7 @@ mod tests {
       let mut bytes = vec![0x90; 16];
       bytes[4..8].copy_from_slice(&(-0x20_i32).to_le_bytes());
       image.segments.push(segment(0x1000, bytes));
-      image.segments[0].executable = true;
+      image.segments[0].holds_code = true;
       assert_eq!(image.rip_refs(0xFE8..0xFE9), [(0x1004, 0xFE8)]);
       assert_eq!(image.scan(Pattern::new("E0 FF FF FF")), [0x1004]);
    }

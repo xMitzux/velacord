@@ -18,7 +18,7 @@ use crate::{
    detour::Original,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -109,7 +109,7 @@ fn frames() -> MutexGuard<'static, Frames> {
    FRAMES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = located::get("ready::ready_source", || {
       let handler = gateway::original_handler(READY).ok_or("no READY handler")?;
       ready::source(ix, handler)
@@ -130,7 +130,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    }
 }
 
-pub fn supplemental(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn supplemental(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = located::get("ready::supplemental_parse", || {
       let handler = gateway::original_handler(REST).ok_or("no READY_SUPPLEMENTAL handler")?;
       ready::supplemental_parse(ix, handler)

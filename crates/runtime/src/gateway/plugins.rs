@@ -6,7 +6,7 @@ use std::{
    },
 };
 
-use phoenix_sigs::registry::EventId;
+use phoenix_sigs::registry::EventNumber;
 
 use super::{
    GATEWAY,
@@ -43,12 +43,12 @@ pub(super) enum Before {
 }
 
 pub(super) struct Heard {
-   event: EventId,
+   event: EventNumber,
    name:  &'static str,
 }
 
 impl Heard {
-   pub(super) fn now(event: EventId) -> Option<Self> {
+   pub(super) fn now(event: EventNumber) -> Option<Self> {
       let gateway = GATEWAY.get()?;
       if !gateway.is_heard(event) || running() || crate::state().is_none() {
          return None;
@@ -60,8 +60,8 @@ impl Heard {
    pub(super) fn before(&self, data: &str) -> (Before, Option<Parsed>) {
       match guarded(|| events::before(self.event, self.name, data)) {
          Some(Rewritten::Dropped) => (Before::Drop, None),
-         Some(Rewritten::Replaced(json, read)) if json != data => (Before::Replace(json), read),
-         Some(Rewritten::Kept(read) | Rewritten::Replaced(_, read)) => (Before::Keep, read),
+         Some(Rewritten::Exchanged(json, read)) if json != data => (Before::Replace(json), read),
+         Some(Rewritten::Kept(read) | Rewritten::Exchanged(_, read)) => (Before::Keep, read),
          None => (Before::Keep, None),
       }
    }
@@ -79,7 +79,7 @@ pub fn check_optimistic_delete(channel_id: u64, message_id: u64) -> bool {
    matches!(heard.before(&deleted), (Before::Drop, _))
 }
 
-pub fn intercept(event: EventId, data: &str) -> Option<String> {
+pub fn intercept(event: EventNumber, data: &str) -> Option<String> {
    let heard = Heard::now(event)?;
    let (before, parsed) = heard.before(data);
    let changed = match before {
@@ -94,7 +94,7 @@ pub fn intercept(event: EventId, data: &str) -> Option<String> {
    changed
 }
 
-pub fn observe(event: EventId, data: &str) {
+pub fn observe(event: EventNumber, data: &str) {
    if calls::active() || running() {
       return;
    }

@@ -6,16 +6,14 @@ use std::{
    },
 };
 
-use crate::Error;
+use crate::{
+   Error,
+   quiet,
+};
 
 pub fn command(program: &str, args: &[&str]) -> Command {
-   let mut command = Command::new(program);
-   command
-      .args(args)
-      .env_remove("DYLD_INSERT_LIBRARIES")
-      .stdin(Stdio::null())
-      .stdout(Stdio::null())
-      .stderr(Stdio::null());
+   let mut command = quiet(program);
+   command.args(args);
    command
 }
 

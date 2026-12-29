@@ -74,7 +74,14 @@ const BY_SITE: [SiteTrackers; 19] = [
    },
    SiteTrackers {
       sites: &[Site::Domain("spotify.com"), Site::Domain("spotify.link")],
-      names: &["si", "pi", "dlsi", "sp_cid", "_branch_match_id", "_branch_referrer"],
+      names: &[
+         "si",
+         "pi",
+         "dlsi",
+         "sp_cid",
+         "_branch_match_id",
+         "_branch_referrer",
+      ],
    },
    SiteTrackers {
       sites: AMAZON,
@@ -116,10 +123,23 @@ const BY_SITE: [SiteTrackers; 19] = [
    },
    SiteTrackers {
       sites: &[Site::Domain("reddit.com"), Site::Domain("redd.it")],
-      names: &["share_id", "rdt", "ref", "ref_source", "ref_campaign", "correlation_id", "post_fullname", "post_index"],
+      names: &[
+         "share_id",
+         "rdt",
+         "ref",
+         "ref_source",
+         "ref_campaign",
+         "correlation_id",
+         "post_fullname",
+         "post_index",
+      ],
    },
    SiteTrackers {
-      sites: &[Site::Domain("instagram.com"), Site::Domain("threads.net"), Site::Domain("threads.com")],
+      sites: &[
+         Site::Domain("instagram.com"),
+         Site::Domain("threads.net"),
+         Site::Domain("threads.com"),
+      ],
       names: &["xmt", "slof"],
    },
    SiteTrackers {
@@ -159,22 +179,8 @@ const BY_SITE: [SiteTrackers; 19] = [
    SiteTrackers {
       sites: &[Site::Brand("ebay")],
       names: &[
-         "_trk*",
-         "mkevt",
-         "mkcid",
-         "mkrid",
-         "campid",
-         "toolid",
-         "customid",
-         "ssspo",
-         "sssrc",
-         "ssuid",
-         "media",
-         "amdata",
-         "itmmeta",
-         "itmprp",
-         "_from",
-         "hash",
+         "_trk*", "mkevt", "mkcid", "mkrid", "campid", "toolid", "customid", "ssspo", "sssrc",
+         "ssuid", "media", "amdata", "itmmeta", "itmprp", "_from", "hash",
       ],
    },
    SiteTrackers {
@@ -204,12 +210,26 @@ const BY_SITE: [SiteTrackers; 19] = [
       ],
    },
    SiteTrackers {
-      sites: &[Site::Domain("docs.google.com"), Site::Domain("drive.google.com")],
+      sites: &[
+         Site::Domain("docs.google.com"),
+         Site::Domain("drive.google.com"),
+      ],
       names: &["usp", "ouid"],
    },
    SiteTrackers {
       sites: &[Site::Domain("facebook.com"), Site::Domain("fb.watch")],
-      names: &["mibextid", "rdid", "share_url", "fref", "hc_ref", "__tn__", "__cft__*", "paipv", "eav", "sfnsn"],
+      names: &[
+         "mibextid",
+         "rdid",
+         "share_url",
+         "fref",
+         "hc_ref",
+         "__tn__",
+         "__cft__*",
+         "paipv",
+         "eav",
+         "sfnsn",
+      ],
    },
    SiteTrackers {
       sites: &[Site::Domain("linkedin.com")],
@@ -253,12 +273,21 @@ const BY_SITE: [SiteTrackers; 19] = [
       ],
    },
    SiteTrackers {
-      sites: &[Site::Domain("steampowered.com"), Site::Domain("steamcommunity.com")],
+      sites: &[
+         Site::Domain("steampowered.com"),
+         Site::Domain("steamcommunity.com"),
+      ],
       names: &["snr"],
    },
    SiteTrackers {
       sites: &[Site::Brand("etsy")],
-      names: &["click_key", "click_sum", "ref", "organic_search_click", "ga_*"],
+      names: &[
+         "click_key",
+         "click_sum",
+         "ref",
+         "organic_search_click",
+         "ga_*",
+      ],
    },
    SiteTrackers {
       sites: &[Site::Domain("imdb.com")],
@@ -291,9 +320,9 @@ impl Site {
 
 fn is_country_or_com(labels: &[&str]) -> bool {
    matches!(labels.len(), 1 | 2)
-      && labels
-         .iter()
-         .all(|label| matches!(label.len(), 2 | 3) && label.bytes().all(|letter| letter.is_ascii_alphabetic()))
+      && labels.iter().all(|label| {
+         matches!(label.len(), 2 | 3) && label.bytes().all(|letter| letter.is_ascii_alphabetic())
+      })
 }
 
 fn is_on(host: &str, sites: &[Site]) -> bool {
@@ -324,7 +353,11 @@ fn fits(name: &str, rule: &str) -> bool {
 
 pub fn is_tracker(host: &str, parameter: &str) -> bool {
    let name = decoded(parameter);
-   if EVERYWHERE.contains(&name.as_str()) || EVERYWHERE_STARTS.iter().any(|start| name.starts_with(start)) {
+   if EVERYWHERE.contains(&name.as_str())
+      || EVERYWHERE_STARTS
+         .iter()
+         .any(|start| name.starts_with(start))
+   {
       return true;
    }
    BY_SITE
@@ -343,7 +376,9 @@ pub fn is_one_post(host: &str, path: &str) -> bool {
    };
    let parts = path.split('/').collect::<Vec<_>>();
    parts.windows(2).any(|pair| {
-      words.contains(&pair[0]) && !pair[1].is_empty() && pair[1].bytes().all(|digit| digit.is_ascii_digit())
+      words.contains(&pair[0])
+         && !pair[1].is_empty()
+         && pair[1].bytes().all(|digit| digit.is_ascii_digit())
    })
 }
 
@@ -353,10 +388,21 @@ mod tests {
 
    #[test]
    fn a_brand_counts_with_any_country_and_any_part_before_it() {
-      for host in ["amazon.de", "www.amazon.co.uk", "smile.amazon.de", "amazon.com.au"] {
+      for host in [
+         "amazon.de",
+         "www.amazon.co.uk",
+         "smile.amazon.de",
+         "amazon.com.au",
+      ] {
          assert!(is_on(host, AMAZON), "{host}");
       }
-      for host in ["amazon", "amazon.evil.com", "myamazon.de", "amazon.de.evil.com", "amazon.c0m"] {
+      for host in [
+         "amazon",
+         "amazon.evil.com",
+         "myamazon.de",
+         "amazon.de.evil.com",
+         "amazon.c0m",
+      ] {
          assert!(!is_on(host, AMAZON), "{host}");
       }
       assert!(is_tracker("de.aliexpress.com", "spm") && is_tracker("aliexpress.us", "spm"));
@@ -396,7 +442,9 @@ mod tests {
          ("google.com", &["sxsrf", "ie", "client"]),
          ("linkedin.com", &["eid", "originalSubdomain"]),
          ("ebay.de", &["_from", "hash"]),
-         ("aliexpress.com", &["pdp_npi", "utparam", "gps-id", "btsid", "sk"]),
+         ("aliexpress.com", &[
+            "pdp_npi", "utparam", "gps-id", "btsid", "sk",
+         ]),
       ];
       for (host, names) in by_site {
          for name in names {

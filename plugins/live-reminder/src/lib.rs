@@ -8,36 +8,24 @@ use std::cell::{
    RefCell,
 };
 
-use velacord::plugin::{
-   audio::{
-      Sound,
-      play,
+use velacord_sdk::{
+   app,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   options,
+   screen,
+   sound::{
+      self,
+      Clip,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
+   tone::{
+      Note,
+      melody,
    },
-   log::{
-      Level,
-      write,
-   },
-   settings::{
-      Value as SettingValue,
-      define,
-   },
-   ui::notify,
-};
-use velacord_sdk::tone::{
-   Note,
-   melody,
 };
 
 const HOOK_VOICE: u32 = 1;
@@ -63,7 +51,7 @@ struct Sharing {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
+   hooks:   Vec<Listener>,
    options: Option<Options>,
    sharing: Option<Sharing>,
 }
@@ -87,23 +75,27 @@ fn options() -> Options {
 
 fn update(mine: Option<voice::Voice>) {
    let options = options();
-   let at = now();
+   let at = app::clock();
    STATE.with_borrow_mut(|state| {
       let next = mine.filter(|voice| voice.stream || (options.camera && voice.video));
       state.sharing = match (state.sharing, next) {
-         (Some(before), Some(voice)) if before.channel == voice.channel => Some(Sharing {
-            screen: voice.stream,
-            camera: voice.video && options.camera,
-            ..before
-         }),
-         (_, Some(voice)) => Some(Sharing {
-            channel:  voice.channel,
-            guild:    voice.guild,
-            screen:   voice.stream,
-            camera:   voice.video && options.camera,
-            since:    at,
-            reminded: at,
-         }),
+         (Some(before), Some(voice)) if before.channel == voice.channel => {
+            Some(Sharing {
+               screen: voice.stream,
+               camera: voice.video && options.camera,
+               ..before
+            })
+         },
+         (_, Some(voice)) => {
+            Some(Sharing {
+               channel:  voice.channel,
+               guild:    voice.guild,
+               screen:   voice.stream,
+               camera:   voice.video && options.camera,
+               since:    at,
+               reminded: at,
+            })
+         },
          (_, None) => None,
       };
    });
@@ -111,7 +103,7 @@ fn update(mine: Option<voice::Voice>) {
 
 async fn remind() {
    let options = options();
-   let at = now();
+   let at = app::clock();
    let due = STATE.with_borrow_mut(|state| {
       let sharing = state.sharing.as_mut()?;
       if at.saturating_sub(sharing.reminded) < options.every_ms {
@@ -133,20 +125,29 @@ async fn remind() {
    let audience = if others == 0 {
       "Nobody else is in the channel right now.".to_owned()
    } else {
-      format!("{} in the channel can see it.", cache::plural(others as u64, "person", "people"))
+      format!(
+         "{} in the channel can see it.",
+         cache::plural(others as u64, "person", "people")
+      )
    };
-   notify(
+   screen::notify(&screen::Note::new(
       &format!("You are still {what}"),
-      Some(&format!(
+      &format!(
          "For {} in {place}. {audience}",
          clock::span(at.saturating_sub(sharing.since))
-      )),
-      false,
-   );
+      ),
+   ));
    if options.sound {
-      let tone = melody(&[Note::new(659.25, 120), Note::rest(80), Note::new(523.25, 160)], 0.4);
-      if let Err(err) = play(Sound::Bytes(tone), 60).await {
-         write(Level::Info, &format!("reminder tone: {}", err.name()));
+      let tone = melody(
+         &[
+            Note::new(659.25, 120),
+            Note::rest(80),
+            Note::new(523.25, 160),
+         ],
+         0.4,
+      );
+      if let Err(err) = sound::play(Clip::Bytes(tone), 60).await {
+         app::note(&format!("reminder tone: {}", err.name()));
       }
    }
 }
@@ -154,35 +155,45 @@ async fn remind() {
 struct LiveReminder;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, audio],
    description: "Reminds you every so often that you are still sharing your screen or camera, with how long and how many people can see it",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for LiveReminder {
-   async fn init() -> Result<(), String> {
-      define(&[
+   async fn start() -> Result<(), String> {
+      options::show(&[
          opts::picker(
             "every",
             "Remind me every",
             "How often to remind you while you are live",
-            &[("10", "10 minutes"), ("15", "15 minutes"), ("30", "30 minutes"), ("60", "1 hour")],
+            &[
+               ("10", "10 minutes"),
+               ("15", "15 minutes"),
+               ("30", "30 minutes"),
+               ("60", "1 hour"),
+            ],
             "30",
          ),
-         opts::switch("camera", "Also my camera", "Remind me while my camera is on, not only my screen", true),
-         opts::switch("sound", "Play a soft tone", "Play a short tone with each reminder", false),
+         opts::switch(
+            "camera",
+            "Also my camera",
+            "Remind me while my camera is on, not only my screen",
+            true,
+         ),
+         opts::switch(
+            "sound",
+            "Play a soft tone",
+            "Play a short tone with each reminder",
+            false,
+         ),
       ]);
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for event in voice::EVENTS {
-         match subscribe(HOOK_VOICE, event, all) {
+         match events::listen(HOOK_VOICE, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("{event} is not followed: {err:?}")),
+            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
          }
       }
       if hooks.is_empty() {
@@ -193,33 +204,33 @@ impl Plugin for LiveReminder {
          state.options = Some(load_options());
       });
       if !TICKING.replace(true) {
-         defer(HOOK_TICK, 0);
+         app::later(HOOK_TICK, 0);
       }
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let Some(me) = current_user() else {
+   async fn heard(_tag: u32, payload: &Heard) {
+      let Some(me) = app::me() else {
          return;
       };
-      let changes = voice::net(voice::handle(&payload.event(), &payload.json()));
+      let changes = voice::net(voice::handle(&payload.name.clone(), payload));
       if changes.iter().any(|change| change.user == me) {
          update(voice::of(me));
       }
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag == HOOK_TICK {
          loop {
-            sleep(TICK_MS).await;
+            app::sleep(TICK_MS).await;
             remind().await;
          }
       }
    }
 
-   async fn setting_changed(_key: String, _value: SettingValue) {
+   async fn changed(_key: String, _value: options::Value) {
       STATE.with_borrow_mut(|state| state.options = Some(load_options()));
-      if let Some(me) = current_user() {
+      if let Some(me) = app::me() {
          update(voice::of(me));
       }
    }

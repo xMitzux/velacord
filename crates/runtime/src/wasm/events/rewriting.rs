@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
-use phoenix_sigs::registry::EventId;
+use phoenix_sigs::registry::EventNumber;
 
 use super::{
-   Payload,
    keepers::{
       self,
       KEEPERS,
@@ -14,9 +13,8 @@ use crate::{
    permissions::Links,
    wasm::{
       Shared,
-      bindings::exports::velacord::plugin::rewrite_handler::Verdict,
-      calls::lend,
-      entities::{
+      calls::hand_over,
+      data::{
          Document,
          Lease,
       },
@@ -32,7 +30,7 @@ pub struct Parsed(pub(super) Arc<Document>);
 pub enum Rewritten {
    Dropped,
    Kept(Option<Parsed>),
-   Replaced(String, Option<Parsed>),
+   Exchanged(String, Option<Parsed>),
 }
 
 struct Rewrite<'event> {
@@ -76,14 +74,14 @@ impl Rewrite<'_> {
    fn finish(self, readable: bool) -> Rewritten {
       let parsed = readable.then_some(Parsed(self.doc));
       match self.accepted {
-         Some(text) => Rewritten::Replaced(text, parsed),
+         Some(text) => Rewritten::Exchanged(text, parsed),
          None => Rewritten::Kept(parsed),
       }
    }
 }
 
 #[must_use]
-pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
+pub fn before(event: EventNumber, name: &str, json: &str) -> Rewritten {
    if !super::hooked(event, true) {
       return Rewritten::Kept(None);
    }
@@ -109,18 +107,17 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
    for (session, tag) in targets.iter().filter_map(super::Target::reach) {
       let doc = Document::for_a_writer(&mut rewrite.doc);
       let lease = Lease::writing(&doc);
-      let verdict = session.blocking(async |accessor, exports| {
-         let Some(handler) = &exports.rewrite else {
-            return Ok(Verdict::Keep);
+      let passes = session.blocking(async |accessor, exports| {
+         let Some(handler) = &exports.event_first else {
+            return Ok(true);
          };
-         let payload = Payload::new(name, &lease);
-         lend(accessor, payload, |payload| {
-            handler.call_on_event(accessor, tag, payload)
-         })
-         .await
+         let tree = hand_over(accessor, lease.root())?;
+         handler
+            .call_passes(accessor, tag, name.to_owned(), tree)
+            .await
       });
       lease.end();
-      if matches!(verdict, Some(Verdict::Drop)) {
+      if passes == Some(false) {
          if !everyone_sees_it {
             return Rewritten::Dropped;
          }
@@ -131,7 +128,7 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
       if !doc.edited() {
          continue;
       }
-      let accepted = !dropped && verdict.is_some() && rewrite.accept(&session.shared);
+      let accepted = !dropped && passes.is_some() && rewrite.accept(&session.shared);
       if !accepted && rewrite.undo().is_err() && !dropped {
          return rewrite.finish(false);
       }

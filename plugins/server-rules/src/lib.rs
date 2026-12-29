@@ -1,40 +1,36 @@
 mod cache;
-mod kit;
 mod rest;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   discord::get,
-   entities::Message,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   navigation::open_channel,
-   types::Place,
-   ui::{
-      Icon,
-      Action,
-      ButtonStyle,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Trouble,
+   app,
+   build,
+   menus::{
+      self,
       Choice,
+      Entry,
+      Menu,
+      On,
+      Row,
+   },
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      MenuAction,
-      MenuTarget,
-      Mounted,
-      Node,
-      Space,
-      TextStyle,
-      UiError,
-      add_menu_action,
-      add_message_action,
-      copy,
-      open_dialog,
-      toast,
    },
+   travel,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
+      Node,
+      Touch,
+   },
+   wording,
 };
 
 use crate::{
@@ -62,7 +58,7 @@ struct Rules {
 }
 
 struct Shown {
-   _mounted: Mounted,
+   _mounted: screen::Shown,
    _root:    Node,
    _footer:  Option<Node>,
    text:     String,
@@ -71,35 +67,33 @@ struct Shown {
 }
 
 thread_local! {
-   static ROW: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ROW: RefCell<Option<Entry>> = const { RefCell::new(None) };
    static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
 }
 
 async fn screening(guild: u64) -> Result<(Option<String>, Vec<String>), String> {
    let path = format!("/guilds/{guild}/member-verification?with_guild=false");
-   let response = get(path).await.map_err(|err| {
-      write(Level::Warn, &format!("server-rules: {err:?}"));
+   let response = velacord_sdk::rest::get(path).await.map_err(|err| {
+      app::warn(&format!("server-rules: {err:?}"));
       explain(&err, "the rules")
    })?;
    if response.status == 404 || response.status == 403 {
       return Ok((None, Vec::new()));
    }
    if response.status != 200 {
-      write(Level::Warn, &format!("server-rules: answered {}", response.status));
+      app::warn(&format!("server-rules: answered {}", response.status));
       return Err("Couldn't load the rules right now".to_owned());
    }
-   let Some(json) = Value::parse(&response.body) else {
+   let Some(json) = response.body.tree() else {
       return Err("Couldn't read the rules".to_owned());
    };
    let description = word(&json, "description");
    let rules = json
-      .get("form_fields")
-      .map(|fields| fields.items())
-      .unwrap_or_default()
+      .list("form_fields")
       .iter()
       .filter(|field| word(field, "field_type").as_deref() == Some("TERMS"))
-      .flat_map(|field| field.get("values").map(|values| values.items()).unwrap_or_default())
-      .filter_map(|value| value.text())
+      .flat_map(|field| field.list("values"))
+      .filter_map(|value| value.as_text())
       .map(|rule| rule.trim().to_owned())
       .filter(|rule| !rule.is_empty())
       .collect();
@@ -139,47 +133,60 @@ async fn show(guild: u64) {
    let rules = match gather(guild).await {
       Ok(rules) => rules,
       Err(reason) => {
-         toast(&reason);
+         screen::toast(&reason);
          return;
       },
    };
    if rules.rules.is_empty() && rules.channel.is_none() {
-      toast("This server has no rules set up");
+      screen::toast("This server has no rules set up");
       return;
    }
    SHOWN.set(None);
    let shown = (|| {
-      let root = kit::column(DIALOG_ROOT, Space::Md)?;
+      let root = build::column(DIALOG_ROOT, Gap::Medium)?;
       if let Some(description) = &rules.description {
-         kit::add(&root, kit::text(description, TextStyle::Muted));
+         build::add(&root, build::text(description, Lettering::Quiet));
       }
-      let holder = kit::scroll()?;
-      let list = kit::column(0, Space::Sm)?;
+      let holder = build::scroll()?;
+      let list = build::column(0, Gap::Small)?;
       if rules.rules.is_empty() {
-         kit::add(
+         build::add(
             &list,
-            kit::text("This server keeps its rules in a channel instead of the join screen.", TextStyle::Body),
+            build::text(
+               "This server keeps its rules in a channel instead of the join screen.",
+               Lettering::Normal,
+            ),
          );
       }
       for (index, rule) in rules.rules.iter().enumerate() {
-         let line = kit::row(0, Space::Sm)?;
-         kit::add(&line, kit::text(&format!("{}.", index + 1), TextStyle::Label));
-         kit::add(&line, kit::text(rule, TextStyle::Body));
-         list.insert(&line, None);
+         let line = build::row(0, Gap::Small)?;
+         build::add(
+            &line,
+            build::text(&format!("{}.", index + 1), Lettering::Label),
+         );
+         build::add(&line, build::text(rule, Lettering::Normal));
+         list.put(&line, None);
       }
-      holder.insert(&list, None);
-      root.insert(&holder, None);
-      let footer = kit::row(0, Space::Sm)?;
+      holder.put(&list, None);
+      root.put(&holder, None);
+      let footer = build::row(0, Gap::Small)?;
       if rules.channel.is_some() {
-         kit::add(&footer, kit::button(OPEN_CHANNEL, "Open the rules channel", ButtonStyle::Secondary));
+         build::add(
+            &footer,
+            build::button(OPEN_CHANNEL, "Open the rules channel", ButtonLook::Second),
+         );
       }
       if !rules.rules.is_empty() {
-         kit::add(&footer, kit::button(COPY, "Copy the rules", ButtonStyle::Primary));
+         build::add(
+            &footer,
+            build::button(COPY, "Copy the rules", ButtonLook::Main),
+         );
       }
-      let mounted = open_dialog(
+      let mounted = screen::open_dialog(
          &Dialog {
             title:    format!("Rules of {}", rules.server),
-            subtitle: (!rules.rules.is_empty()).then(|| kit::count(rules.rules.len(), "rule", "rules")),
+            subtitle: (!rules.rules.is_empty())
+               .then(|| wording::count(rules.rules.len(), "rule", "rules")),
             size:     DialogSize::Medium,
          },
          &root,
@@ -197,35 +204,34 @@ async fn show(guild: u64) {
    })();
    match shown {
       Some(shown) => SHOWN.set(Some(shown)),
-      None => toast("Couldn't open the rules"),
+      None => screen::toast("Couldn't open the rules"),
    }
 }
 
 struct ServerRules;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read, navigation],
    description: "Adds a Server rules row to the server menu that shows the rules you agreed to when joining, any time you need them",
    version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for ServerRules {
-   async fn init() -> Result<(), String> {
-      let entry = MenuAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let entry = Row {
+         face:       Choice {
             label:  "Server rules".to_owned(),
-            icon:   Some(Icon::Mana("BookCheck".to_owned())),
+            icon:   Some(Icon::Named("BookCheck".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: false,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: false,
+         children:   Vec::new(),
       };
-      let action = match add_menu_action(MENU, MenuTarget::Guild, &entry) {
-         Err(UiError::NotOnThisPlatform) => {
-            add_message_action(MENU, &MenuAction {
-               conditional: true,
+      let action = match menus::add(MENU, On::Guild, &entry) {
+         Err(Trouble::OtherSystem) => {
+            menus::add(MENU, Menu::Message, &Row {
+               asks_first: true,
                ..entry
             })
          },
@@ -236,36 +242,42 @@ impl Plugin for ServerRules {
       Ok(())
    }
 
-   async fn menu_action(_tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: u32, _child: Option<u32>, _target: On, id: u64) {
       show(id).await;
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       message.guild().is_some()
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       match message.guild() {
          Some(guild) => show(guild).await,
-         None => toast("This message is not in a server"),
+         None => screen::toast("This message is not in a server"),
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (DIALOG_ROOT, Event::Dismissed) => SHOWN.set(None),
-         (COPY, Event::Press) => {
-            if let Some(text) = SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.text.clone())) {
-               copy(&text);
-               toast("Rules copied");
+         (DIALOG_ROOT, Touch::Closed) => SHOWN.set(None),
+         (COPY, Touch::Pressed) => {
+            if let Some(text) =
+               SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.text.clone()))
+            {
+               screen::copy(&text);
+               screen::toast("Rules copied");
             }
          },
-         (OPEN_CHANNEL, Event::Press) => {
-            let target = SHOWN.with_borrow(|shown| shown.as_ref().and_then(|shown| Some((shown.guild, shown.channel?))));
+         (OPEN_CHANNEL, Touch::Pressed) => {
+            let target = SHOWN.with_borrow(|shown| {
+               shown
+                  .as_ref()
+                  .and_then(|shown| Some((shown.guild, shown.channel?)))
+            });
             if let Some((guild, channel)) = target {
                SHOWN.set(None);
-               if open_channel(Some(guild), channel).is_err() {
-                  toast("Couldn't open the rules channel");
+               if travel::to_channel(Some(guild), channel).is_err() {
+                  screen::toast("Couldn't open the rules channel");
                }
             }
          },

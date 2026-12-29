@@ -8,20 +8,44 @@ const KNOWN: &[(&str, &str)] = &[
    ("noendpoint", NOT_IN_THIS_VERSION),
    ("notonthisplatform", "Not available on this platform"),
    ("unsupported", "Not available on this platform"),
-   ("refused", "Discord said no to something this plugin tried to do"),
-   ("wrongkind", "This plugin asked Discord for something in the wrong way"),
-   ("permission", "This plugin tried to do something it did not ask permission for"),
-   ("notallowed", "This plugin tried to do something it did not ask permission for"),
-   ("outoffuel", "This plugin worked too hard and was stopped to keep Discord fast"),
-   ("fuel", "This plugin worked too hard and was stopped to keep Discord fast"),
+   (
+      "refused",
+      "Discord said no to something this plugin tried to do",
+   ),
+   (
+      "wrongkind",
+      "This plugin asked Discord for something in the wrong way",
+   ),
+   (
+      "permission",
+      "This plugin tried to do something it did not ask permission for",
+   ),
+   (
+      "notallowed",
+      "This plugin tried to do something it did not ask permission for",
+   ),
+   (
+      "outoffuel",
+      "This plugin worked too hard and was stopped to keep Discord fast",
+   ),
+   (
+      "fuel",
+      "This plugin worked too hard and was stopped to keep Discord fast",
+   ),
    ("timedout", "This plugin took too long and was stopped"),
    ("timeout", "This plugin took too long and was stopped"),
-   ("toomanytraps", "This plugin crashed too often and was turned off"),
+   (
+      "toomanytraps",
+      "This plugin crashed too often and was turned off",
+   ),
    ("trap", "This plugin crashed"),
    ("unreachable", "This plugin crashed"),
    ("panicked", "This plugin crashed"),
    ("panic", "This plugin crashed"),
-   ("nothread", "Velacord could not start a helper for this plugin"),
+   (
+      "nothread",
+      "Velacord could not start a helper for this plugin",
+   ),
    ("syntaxerror", "This plugin has a mistake in its code"),
    ("referenceerror", "This plugin has a mistake in its code"),
    ("typeerror", "This plugin has a mistake in its code"),
@@ -37,7 +61,10 @@ const KNOWN: &[(&str, &str)] = &[
    ("denied", "Windows did not allow access to the file"),
    ("badjson", "Its saved data is damaged"),
    ("disk", "Could not save to disk"),
-   ("invalid", "Something about this plugin's request was not valid"),
+   (
+      "invalid",
+      "Something about this plugin's request was not valid",
+   ),
 ];
 
 fn squash(text: &str) -> String {
@@ -57,7 +84,10 @@ pub(crate) fn error_sentence(raw: &str) -> String {
    KNOWN
       .iter()
       .find(|(needle, _)| squashed.contains(needle))
-      .map_or_else(|| "Something went wrong".to_owned(), |(_, words)| (*words).to_owned())
+      .map_or_else(
+         || "Something went wrong".to_owned(),
+         |(_, words)| (*words).to_owned(),
+      )
 }
 
 #[must_use]
@@ -92,13 +122,12 @@ pub(crate) const fn permission(permission: Permission) -> &'static str {
    match permission {
       Permission::Gateway => "Reads new messages and events",
       Permission::Rewrite => "Can change messages and events as they arrive",
-      Permission::GatewaySend => "Can change what Discord sends, like your status or voice state",
+      Permission::Outgoing => "Can change what Discord sends, like your status or voice state",
       Permission::DiscordRead => "Reads from your Discord account",
       Permission::DiscordWrite => "Can act on your Discord account (send, edit, delete)",
       Permission::Http => "Talks to the internet",
       Permission::Messages => "Reads and changes messages",
       Permission::Hooks => "Hooks deep into Discord",
-      Permission::Native => "Runs its own code on your computer",
       Permission::Audio => "Plays sounds and reads text aloud",
       Permission::Navigation => "Opens channels and messages for you",
       Permission::Presence => "Shows an activity on your profile",
@@ -114,7 +143,6 @@ pub(crate) const fn permission_is_risky(permission: Permission) -> bool {
       permission,
       Permission::DiscordWrite
          | Permission::Hooks
-         | Permission::Native
          | Permission::Voice
          | Permission::Recording
          | Permission::Sharing

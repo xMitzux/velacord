@@ -1,33 +1,31 @@
 use std::cell::RefCell;
 
+use velacord_sdk::{
+   Icon,
+   app,
+   menus::{
+      self,
+      Choice,
+      Entry,
+      Menu,
+      Row,
+   },
+   options::{
+      self,
+      Value,
+   },
+};
+
 use crate::{
    Hook,
    Options,
    ShowIcon,
-   velacord::plugin::{
-      log::{
-         Level,
-         write,
-      },
-      settings::{
-         Value,
-         set,
-      },
-      types::Icon,
-      ui::{
-         Action,
-         Choice,
-         MenuAction,
-         MenuPlace,
-         add_place_action,
-      },
-   },
 };
 
 const ICON_KEY: &str = "folderIcon";
 
 thread_local! {
-   static ROWS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+   static ROWS: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
 }
 
 struct Switch {
@@ -56,7 +54,11 @@ const BAR: [Switch; 3] = [
 
 const ICONS: [(ShowIcon, &str, &str); 3] = [
    (ShowIcon::Always, "always", "Folder icon: always"),
-   (ShowIcon::Several, "several", "Folder icon: with several open folders"),
+   (
+      ShowIcon::Several,
+      "several",
+      "Folder icon: with several open folders",
+   ),
    (ShowIcon::Never, "never", "Folder icon: never"),
 ];
 
@@ -91,30 +93,41 @@ const CLOSING: [Switch; 5] = [
 fn row(label: &str, icon: Option<&str>) -> Choice {
    Choice {
       label:  label.to_owned(),
-      icon:   icon.map(|name| Icon::Mana(name.to_owned())),
+      icon:   icon.map(|name| Icon::Named(name.to_owned())),
       danger: false,
    }
 }
 
 fn switch_row(switch: &Switch, options: &Options) -> Choice {
-   let mark = if (switch.on)(options) { "velacord:check-on" } else { "velacord:check-off" };
+   let mark = if (switch.on)(options) {
+      "velacord:check-on"
+   } else {
+      "velacord:check-off"
+   };
    row(switch.label, Some(mark))
 }
 
 pub fn children(tag: Hook, options: &Options) -> Vec<Choice> {
    match tag {
       Hook::Bar => {
-         BAR
-            .iter()
+         BAR.iter()
             .map(|switch| switch_row(switch, options))
             .chain(ICONS.iter().map(|&(icon, _, label)| {
-               let mark =
-                  if icon == options.icon { "velacord:radio-on" } else { "velacord:radio-off" };
+               let mark = if icon == options.icon {
+                  "velacord:radio-on"
+               } else {
+                  "velacord:radio-off"
+               };
                row(label, Some(mark))
             }))
             .collect()
       },
-      Hook::Closing => CLOSING.iter().map(|switch| switch_row(switch, options)).collect(),
+      Hook::Closing => {
+         CLOSING
+            .iter()
+            .map(|switch| switch_row(switch, options))
+            .collect()
+      },
    }
 }
 
@@ -134,25 +147,31 @@ fn picked(tag: Hook, at: usize, options: &Options) -> Option<(&'static str, Valu
 pub fn pressed(tag: Hook, child: Option<u32>) {
    let at = child.and_then(|child| usize::try_from(child).ok());
    if let Some((key, value)) = at.and_then(|at| picked(tag, at, &Options::load()))
-      && !set(key, &value)
+      && !options::change(key, &value)
    {
-      write(Level::Warn, &format!("better-folders: {key} can't be saved"));
+      app::warn(&format!("better-folders: {key} can't be saved"));
    }
 }
 
 pub fn show(options: &Options) {
    let rows = (0..)
-      .zip([(Hook::Bar, "Second server bar"), (Hook::Closing, "Open and close folders")])
+      .zip([
+         (Hook::Bar, "Second server bar"),
+         (Hook::Closing, "Open and close folders"),
+      ])
       .filter_map(|(priority, (tag, label))| {
-         let action = MenuAction {
-            row: row(label, None),
-            priority,
-            conditional: false,
-            children: children(tag, options),
+         let action = Row {
+            face:       row(label, None),
+            order:      priority,
+            asks_first: false,
+            children:   children(tag, options),
          };
-         add_place_action(tag.into(), MenuPlace::Folder, &action)
+         menus::add(tag, Menu::Folder, &action)
             .inspect_err(|err| {
-               write(Level::Info, &format!("better-folders: no rows on folders: {}", err.name()));
+               app::note(&format!(
+                  "better-folders: no rows on folders: {}",
+                  err.name()
+               ));
             })
             .ok()
       })
@@ -168,7 +187,7 @@ mod tests {
    fn marked(rows: &[Choice], name: &str) -> Vec<String> {
       rows
          .iter()
-         .filter(|row| matches!(&row.icon, Some(Icon::Mana(icon)) if icon == name))
+         .filter(|row| matches!(&row.icon, Some(Icon::Named(icon)) if icon == name))
          .map(|row| row.label.clone())
          .collect()
    }
@@ -177,10 +196,18 @@ mod tests {
    fn the_marks_follow_the_settings() {
       let rows = children(Hook::Bar, &usual());
       assert_eq!(rows.len(), BAR.len() + ICONS.len());
-      assert_eq!(marked(&rows, "velacord:check-on"), ["Show the second bar", "Slide it in and out"]);
-      assert_eq!(marked(&rows, "velacord:check-off"), ["Keep the small server icons"]);
+      assert_eq!(marked(&rows, "velacord:check-on"), [
+         "Show the second bar",
+         "Slide it in and out"
+      ]);
+      assert_eq!(marked(&rows, "velacord:check-off"), [
+         "Keep the small server icons"
+      ]);
       assert_eq!(marked(&rows, "velacord:radio-on"), ["Folder icon: always"]);
-      assert_eq!(marked(&children(Hook::Closing, &usual()), "velacord:check-off").len(), 5);
+      assert_eq!(
+         marked(&children(Hook::Closing, &usual()), "velacord:check-off").len(),
+         5
+      );
    }
 
    #[test]
@@ -202,7 +229,8 @@ mod tests {
    #[test]
    fn an_icon_row_picks_its_own_value() {
       for (at, &(_, value, _)) in ICONS.iter().enumerate() {
-         let Some((ICON_KEY, Value::Text(text))) = picked(Hook::Bar, BAR.len() + at, &usual()) else {
+         let Some((ICON_KEY, Value::Text(text))) = picked(Hook::Bar, BAR.len() + at, &usual())
+         else {
             panic!("{value} is no icon choice");
          };
          assert_eq!(text, value);

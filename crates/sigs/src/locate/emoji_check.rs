@@ -2,8 +2,8 @@ use super::stack_arity;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Op,
       Reg,
       RegSet,
@@ -16,19 +16,19 @@ const EXTERNAL: u64 = 14;
 const ALLOWED: u64 = 3;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct EmojiCheck {
-   pub func:      usize,
-   pub intention: usize,
-   pub context:   usize,
-   pub args:      usize,
+pub struct EmojiRule {
+   pub func:    usize,
+   pub wants:   usize,
+   pub context: usize,
+   pub args:    usize,
 }
 
-impl EmojiCheck {
-   fn of(func: &Func<'_>, intention: isize, context: usize, args: usize) -> Found<Self> {
-      let intention = usize::try_from(intention);
+impl EmojiRule {
+   fn of(func: &Func<'_>, wants: isize, context: usize, args: usize) -> Found<Self> {
+      let wants = usize::try_from(wants);
       Ok(Self {
          func: func.start,
-         intention: intention.map_err(|_| format!("{func:?} reads before the emoji context"))?,
+         wants: wants.map_err(|_| format!("{func:?} reads before the emoji context"))?,
          context,
          args,
       })
@@ -46,13 +46,13 @@ const fn answers(step: &Step) -> bool {
    matches!(step.op, Op::Imm { value: ALLOWED, .. })
 }
 
-pub fn emoji_check(ix: &Index<'_>) -> Found<EmojiCheck> {
+pub fn emoji_check(ix: &CodeMap<'_>) -> Found<EmojiRule> {
    const FRAME: usize = 2;
    const HEAD: usize = 8;
    let context = ix.isa.takes(1)?;
    let first_read = |head: &[Step]| {
       let (_, from) = ix.behind_frame(head).first()?.op.load()?;
-      ((from.base, from.size) == (context, 1)).then_some(from.offset)
+      ((from.base, from.size) == (context, 1)).then_some(from.disp)
    };
    let checks = ix.heads(FRAME + 1, |head| first_read(head).is_some());
    let checks = checks.filter(|func| {
@@ -67,20 +67,17 @@ pub fn emoji_check(ix: &Index<'_>) -> Found<EmojiCheck> {
    match checks.one("emoji check") {
       Ok(func) => {
          let read = first_read(&func.head(FRAME + 1));
-         let intention = read.ok_or_else(|| format!("{func:?} reads no emoji context"))?;
-         EmojiCheck::of(&func, intention, 1, 2)
+         let wants = read.ok_or_else(|| format!("{func:?} reads no emoji context"))?;
+         EmojiRule::of(&func, wants, 1, 2)
       },
-      Err(err) if cfg!(desktop_locators) => {
-         inlined(ix).map_err(|inlined| format!("{err}, {inlined}"))
-      },
-      Err(err) => Err(err),
+      Err(err) => inlined(ix).map_err(|inlined| format!("{err}, {inlined}")),
    }
 }
 
 struct Read {
-   at:     usize,
-   base:   Reg,
-   offset: isize,
+   at:   usize,
+   base: Reg,
+   disp: isize,
 }
 
 fn read_before_test(steps: &[Step]) -> Option<Read> {
@@ -92,14 +89,14 @@ fn read_before_test(steps: &[Step]) -> Option<Read> {
       Some(Read {
          at,
          base: from.base,
-         offset: from.offset,
+         disp: from.disp,
       })
    })?;
    let near = &steps[read.at..steps.len().min(test + NEAR)];
    near.iter().any(answers).then_some(read)
 }
 
-fn inlined(ix: &Index<'_>) -> Found<EmojiCheck> {
+fn inlined(ix: &CodeMap<'_>) -> Found<EmojiRule> {
    const MOST_ARGS: usize = 8;
    let users = ix.source("expressions/src/autocomplete.rs");
    let callees = users.iter().flat_map(Func::calls).settled().into_iter();
@@ -122,5 +119,5 @@ fn inlined(ix: &Index<'_>) -> Found<EmojiCheck> {
    if args > MOST_ARGS {
       return Err(format!("{func:?} takes {args} arguments"));
    }
-   EmojiCheck::of(&func, read.offset, context, args)
+   EmojiRule::of(&func, read.disp, context, args)
 }

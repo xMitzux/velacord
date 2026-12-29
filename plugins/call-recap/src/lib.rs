@@ -1,10 +1,8 @@
 mod cache;
 mod clock;
-mod kit;
 mod opts;
 mod page;
 mod voice;
-
 use std::{
    cell::RefCell,
    collections::{
@@ -13,42 +11,34 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   ui_handler::Event,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      register,
+      Form,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      now,
+   options,
+   screen::{
+      self,
+      Note,
    },
-   log::{
-      Level,
-      write,
-   },
-   settings::{
-      Value as SettingValue,
-      define,
-   },
-   storage,
-   types::Place,
-   ui::{
-      ButtonStyle,
+   store,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      notify,
-      toast,
+      Touch,
    },
 };
 
@@ -68,16 +58,16 @@ struct Recap {
 }
 
 struct Session {
-   channel:    u64,
-   guild:      Option<u64>,
-   started:    u64,
-   muted_at:   Option<u64>,
-   muted_ms:   u64,
-   present:    HashMap<u64, u64>,
-   together:   HashMap<u64, u64>,
-   streamers:  HashSet<u64>,
-   peak:       usize,
-   suspended:  bool,
+   channel:   u64,
+   guild:     Option<u64>,
+   started:   u64,
+   muted_at:  Option<u64>,
+   muted_ms:  u64,
+   present:   HashMap<u64, u64>,
+   together:  HashMap<u64, u64>,
+   streamers: HashSet<u64>,
+   peak:      usize,
+   suspended: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -88,7 +78,7 @@ struct Options {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
+   hooks:   Vec<Listener>,
    command: Option<Command>,
    session: Option<Session>,
    options: Option<Options>,
@@ -110,7 +100,7 @@ fn options() -> Options {
 }
 
 fn start(voice: voice::Voice, me: u64) -> Session {
-   let at = now();
+   let at = app::clock();
    let present = voice::in_channel(voice.channel)
       .into_iter()
       .filter(|(user, _)| *user != me)
@@ -142,7 +132,7 @@ fn close_person(session: &mut Session, user: u64, at: u64) {
 }
 
 async fn finish(mut session: Session) {
-   let at = now();
+   let at = app::clock();
    let people = session.present.keys().copied().collect::<Vec<_>>();
    for user in people {
       close_person(&mut session, user, at);
@@ -156,11 +146,19 @@ async fn finish(mut session: Session) {
       return;
    }
    let place = cache::place_label(session.channel, session.guild).await;
-   let mut ranked = session.together.into_iter().filter(|(_, ms)| *ms >= 60_000).collect::<Vec<_>>();
+   let mut ranked = session
+      .together
+      .into_iter()
+      .filter(|(_, ms)| *ms >= 60_000)
+      .collect::<Vec<_>>();
    ranked.sort_by_key(|(_, ms)| std::cmp::Reverse(*ms));
    let mut with = Vec::new();
    for (user, ms) in ranked.iter().take(3) {
-      with.push(format!("{} ({})", cache::user_name(*user).await, clock::span(*ms)));
+      with.push(format!(
+         "{} ({})",
+         cache::user_name(*user).await,
+         clock::span(*ms)
+      ));
    }
    let mut lines = Vec::new();
    if with.is_empty() {
@@ -169,7 +167,10 @@ async fn finish(mut session: Session) {
       let others = ranked.len().saturating_sub(3);
       let mut line = format!("With {}", with.join(", "));
       if others > 0 {
-         line.push_str(&format!(" and {}", cache::plural(others as u64, "other", "others")));
+         line.push_str(&format!(
+            " and {}",
+            cache::plural(others as u64, "other", "others")
+         ));
       }
       line.push('.');
       lines.push(line);
@@ -193,15 +194,18 @@ async fn finish(mut session: Session) {
       body: lines.join(" "),
    };
    if options.system {
-      notify(&format!("Call recap: {}", recap.title), Some(&recap.body), false);
+      screen::notify(&Note::new(
+         &format!("Call recap: {}", recap.title),
+         &recap.body,
+      ));
    } else {
-      toast(&format!("Call recap: {}. {}", recap.title, recap.body));
+      screen::toast(&format!("Call recap: {}. {}", recap.title, recap.body));
    }
    let mut saved = load_recaps();
    saved.insert(0, recap);
    saved.truncate(KEEP);
-   if let Err(err) = storage::set(KEY, &saved.to_json()) {
-      write(Level::Warn, &format!("saving call recaps: {}", err.name()));
+   if let Err(err) = store::save(KEY, &saved) {
+      app::warn(&format!("saving call recaps: {}", err.name()));
    }
    if page::is_open() {
       page::fill(build());
@@ -209,13 +213,11 @@ async fn finish(mut session: Session) {
 }
 
 fn load_recaps() -> Vec<Recap> {
-   storage::get(KEY)
-      .and_then(|text| Vec::<Recap>::parse(&text))
-      .unwrap_or_default()
+   store::load::<Vec<Recap>>(KEY).unwrap_or_default()
 }
 
 async fn on_change(change: voice::Change, me: u64) {
-   let at = now();
+   let at = app::clock();
    if change.user == me {
       let ended = STATE.with_borrow_mut(|state| {
          let session = state.session.as_mut()?;
@@ -262,7 +264,10 @@ async fn on_change(change: voice::Change, me: u64) {
       if change.joined() == Some(session.channel) {
          session.present.insert(change.user, at);
       }
-      if change.after.is_some_and(|after| after.stream && after.channel == session.channel) {
+      if change
+         .after
+         .is_some_and(|after| after.stream && after.channel == session.channel)
+      {
          session.streamers.insert(change.user);
       }
       session.peak = session.peak.max(voice::count_in(session.channel));
@@ -270,22 +275,31 @@ async fn on_change(change: voice::Change, me: u64) {
 }
 
 fn build() -> Option<Node> {
-   let column = kit::column(0, Space::Md)?;
+   let column = build::column(0, Gap::Medium)?;
    let recaps = load_recaps();
    if recaps.is_empty() {
-      kit::add(
+      build::add(
          &column,
-         kit::text("No recaps yet. Leave a call that lasted a few minutes and it shows up here.", TextStyle::Muted),
+         build::text(
+            "No recaps yet. Leave a call that lasted a few minutes and it shows up here.",
+            Lettering::Quiet,
+         ),
       );
       return Some(column);
    }
    for recap in &recaps {
-      let card = kit::card(Some(&recap.title), Some(VIOLET))?;
-      kit::add(&card, kit::text(&recap.body, TextStyle::Body));
-      kit::add(&card, kit::text(&clock::stamp(recap.at), TextStyle::Muted));
-      column.insert(&card, None);
+      let card = build::card(Some(&recap.title), Some(VIOLET))?;
+      build::add(&card, build::text(&recap.body, Lettering::Normal));
+      build::add(
+         &card,
+         build::text(&clock::stamp(recap.at), Lettering::Quiet),
+      );
+      column.put(&card, None);
    }
-   kit::add(&column, kit::button(CLEAR, "Delete all recaps", ButtonStyle::Danger));
+   build::add(
+      &column,
+      build::button(CLEAR, "Delete all recaps", ButtonLook::Danger),
+   );
    Some(column)
 }
 
@@ -298,7 +312,6 @@ fn open() {
 struct CallRecap;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "After you leave a voice channel or call, tells you how long it lasted, who you spent the most time with and how long you were muted, with past recaps on /callrecaps",
    warning: "Saves your last 30 call recaps on this PC, with the names of the people you were with and the times",
    version: "1.0.2",
@@ -306,13 +319,18 @@ struct CallRecap;
    enabled: false,
 )]
 impl Plugin for CallRecap {
-   async fn init() -> Result<(), String> {
-      define(&[
+   async fn start() -> Result<(), String> {
+      options::show(&[
          opts::picker(
             "minimum",
             "Only for calls longer than",
             "Short visits don't get a recap",
-            &[("1", "1 minute"), ("5", "5 minutes"), ("15", "15 minutes"), ("30", "30 minutes")],
+            &[
+               ("1", "1 minute"),
+               ("5", "5 minutes"),
+               ("15", "15 minutes"),
+               ("30", "30 minutes"),
+            ],
             "5",
          ),
          opts::switch(
@@ -323,24 +341,26 @@ impl Plugin for CallRecap {
          ),
          opts::button("open", "Show past recaps", "Lists your last 30 call recaps"),
       ]);
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for event in voice::EVENTS {
-         match subscribe(HOOK_VOICE, event, all) {
+         match events::listen(HOOK_VOICE, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("{event} is not followed: {err:?}")),
+            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
          }
       }
       if hooks.is_empty() {
          return Err("This Discord version doesn't share voice updates with plugins".to_owned());
       }
-      let command = register(COMMAND, "callrecaps", "See recaps of your last calls", None)
-         .inspect_err(|err| write(Level::Info, &format!("no /callrecaps: {err:?}")))
-         .ok();
+      let command = commands::add(
+         COMMAND,
+         "callrecaps",
+         "See recaps of your last calls",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("no /callrecaps: {err:?}")))
+      .ok();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.command = command;
@@ -349,36 +369,36 @@ impl Plugin for CallRecap {
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let Some(me) = current_user() else {
+   async fn heard(_tag: u32, payload: &Heard) {
+      let Some(me) = app::me() else {
          return;
       };
-      for change in voice::handle(&payload.event(), &payload.json()) {
+      for change in voice::handle(&payload.name.clone(), payload) {
          on_change(change, me).await;
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open();
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn setting_changed(_key: String, _value: SettingValue) {
+   async fn changed(_key: String, _value: options::Value) {
       STATE.with_borrow_mut(|state| state.options = Some(load_options()));
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == "open" {
          open();
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => page::close(),
-         (CLEAR, Event::Press) => {
-            storage::delete(KEY);
-            toast("All call recaps deleted");
+         (PAGE_ROOT, Touch::Closed) => page::close(),
+         (CLEAR, Touch::Pressed) => {
+            store::forget(KEY);
+            screen::toast("All call recaps deleted");
             page::fill(build());
          },
          _ => {},

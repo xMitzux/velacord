@@ -7,6 +7,7 @@ use std::{
       },
       mpsc::{
          self,
+         Receiver,
          Sender,
       },
    },
@@ -52,14 +53,52 @@ impl Soon {
    }
 }
 
+#[cfg(x86_desktop)]
+pub struct Queue {
+   thread: &'static str,
+   work:   fn(u64, &Receiver<u64>),
+   asks:   OnceLock<Option<Sender<u64>>>,
+}
+
+#[cfg(x86_desktop)]
+impl Queue {
+   pub const fn new(thread: &'static str, work: fn(u64, &Receiver<u64>)) -> Self {
+      Self {
+         thread,
+         work,
+         asks: OnceLock::new(),
+      }
+   }
+
+   fn asks(&self) -> Option<&Sender<u64>> {
+      let start = || draining(self.thread, self.work);
+      self.asks.get_or_init(start).as_ref()
+   }
+
+   pub fn is_running(&self) -> bool {
+      self.asks().is_some()
+   }
+
+   pub fn send(&self, id: u64) -> bool {
+      self.asks().is_some_and(|asks| asks.send(id).is_ok())
+   }
+}
+
 pub fn worker<T: Send + 'static>(
    thread: &str,
    mut work: impl FnMut(T) + Send + 'static,
 ) -> Option<Sender<T>> {
+   draining(thread, move |asked, _| work(asked))
+}
+
+fn draining<T: Send + 'static>(
+   thread: &str,
+   mut work: impl FnMut(T, &Receiver<T>) + Send + 'static,
+) -> Option<Sender<T>> {
    let (asks, waiting) = mpsc::channel();
    let work = move || {
-      for asked in waiting {
-         guarded(|| work(asked));
+      while let Ok(asked) = waiting.recv() {
+         guarded(|| work(asked, &waiting));
       }
    };
    let started = thread::Builder::new().name(thread.to_owned()).spawn(work);

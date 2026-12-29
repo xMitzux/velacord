@@ -17,8 +17,8 @@ use phoenix_runtime::{
    markup::{
       self,
       Clock,
+      KnownNames,
       Markup,
-      Names,
       Server,
    },
    store,
@@ -37,17 +37,17 @@ use crate::{
 type Hsla = [f32; 4];
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct Prepared {
+pub struct ReadyText {
    pub markup: Markup,
-   pub names:  Names,
+   pub names:  KnownNames,
 }
 
-pub fn prepare(text: &str, message_id: u64) -> Option<Arc<Prepared>> {
+pub fn prepare(text: &str, message_id: u64) -> Option<Arc<ReadyText>> {
    (!text.trim().is_empty()).then(|| {
       let markup = markup::parse(text);
       let server = server_of(message_id).unwrap_or(Server::Unknown);
       let names = markup::names_for(&markup, message_id, server);
-      Arc::new(Prepared { markup, names })
+      Arc::new(ReadyText { markup, names })
    })
 }
 
@@ -83,7 +83,7 @@ fn server_of(message: u64) -> Option<Server> {
 
 pub fn clock() -> Clock {
    static HOUR12: OnceLock<bool> = OnceLock::new();
-   Clock::local(*HOUR12.get_or_init(markup::hour12))
+   Clock::local(*HOUR12.get_or_init(markup::half_day))
 }
 
 pub fn now() -> i64 {
@@ -144,9 +144,9 @@ impl Palette {
       let own = velacord_palette();
       let [text, muted, accent, code, border] = [
          own.text,
-         own.text_muted,
+         own.quiet_text,
          own.accent,
-         own.bg_code,
+         own.code_back,
          own.border,
       ]
       .map(|color| color_to_hsla(color, None));

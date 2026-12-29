@@ -53,7 +53,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -78,7 +78,7 @@ pub fn nodes() -> Option<&'static Nodes> {
    HEADER.get().map(|header| &header.nodes)
 }
 
-pub fn locate(image: &Image<'_>, ix: &LazyIndex<'_>) -> Result<Located, String> {
+pub fn locate(image: &Image<'_>, ix: &LazyMap<'_>) -> Result<Located, String> {
    let found = located::HEADER.get(ix)?;
    if found.sites.len() > SITES {
       return Err(format!("{} header name calls", found.sites.len()));

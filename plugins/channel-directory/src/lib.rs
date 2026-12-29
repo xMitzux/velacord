@@ -1,39 +1,34 @@
 mod access;
-mod kit;
 mod rest;
 mod shared;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   entities::Message,
-   host::current_user,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   navigation::open_channel,
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      ButtonStyle,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Tree,
+   Trouble,
+   app,
+   build,
+   menus::{
+      self,
       Choice,
-      MenuAction,
-      MenuTarget,
-      Mounted,
+      Menu,
+      On,
+      Row,
+   },
+   screen::{
+      self,
+      Shown,
+   },
+   travel,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      UiError,
-      add_menu_action,
-      add_message_action,
-      open_page,
-      toast,
+      Touch,
    },
 };
 
@@ -137,7 +132,7 @@ struct Group {
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    holder:   Node,
    list:     Option<Node>,
    guild:    u64,
@@ -147,12 +142,12 @@ struct Page {
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<menus::Entry>> = const { RefCell::new(None) };
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
 }
 
-fn entry_of(channel: &Value, sight: Option<&(Server, Option<u64>, Vec<u64>)>) -> Option<Entry> {
-   let id = snowflake(channel.get("id"))?;
+fn entry_of(channel: &Tree, sight: Option<&(Server, Option<u64>, Vec<u64>)>) -> Option<Entry> {
+   let id = snowflake(channel.at("id"))?;
    let hidden = sight.is_some_and(|(server, me, roles)| {
       server.allowed(*me, roles, &overwrites_of(channel)) & VIEW_CHANNEL == 0
    });
@@ -162,16 +157,17 @@ fn entry_of(channel: &Value, sight: Option<&(Server, Option<u64>, Vec<u64>)>) ->
       kind: number(channel, "type").unwrap_or(TEXT),
       topic: word(channel, "topic"),
       slow: number(channel, "rate_limit_per_user").unwrap_or(0),
-      nsfw: channel.get("nsfw").and_then(|nsfw| nsfw.boolean()).unwrap_or(false),
+      nsfw: channel.truth("nsfw").unwrap_or(false),
       hidden,
-      parent: snowflake(channel.get("parent_id")),
-      position: channel.get("position").and_then(|position| position.integer()).unwrap_or(0),
+      parent: snowflake(channel.at("parent_id")),
+      position: channel.whole("position").unwrap_or(0),
    })
 }
 
 fn grouped(entries: Vec<Entry>) -> Vec<Group> {
-   let (mut categories, channels): (Vec<Entry>, Vec<Entry>) =
-      entries.into_iter().partition(|entry| entry.kind == CATEGORY);
+   let (mut categories, channels): (Vec<Entry>, Vec<Entry>) = entries
+      .into_iter()
+      .partition(|entry| entry.kind == CATEGORY);
    categories.sort_by_key(|category| (category.position, category.id));
    let mut loose = Vec::new();
    let mut groups = categories
@@ -212,46 +208,67 @@ fn grouped(entries: Vec<Entry>) -> Vec<Group> {
 
 fn slow_words(seconds: u64) -> String {
    if seconds < 60 {
-      format!("Slow mode: {}", plural(usize::try_from(seconds).unwrap_or(0), "second", "seconds"))
+      format!(
+         "Slow mode: {}",
+         plural(usize::try_from(seconds).unwrap_or(0), "second", "seconds")
+      )
    } else if seconds < 3600 {
-      format!("Slow mode: {}", plural(usize::try_from(seconds / 60).unwrap_or(0), "minute", "minutes"))
+      format!(
+         "Slow mode: {}",
+         plural(
+            usize::try_from(seconds / 60).unwrap_or(0),
+            "minute",
+            "minutes"
+         )
+      )
    } else {
-      format!("Slow mode: {}", plural(usize::try_from(seconds / 3600).unwrap_or(0), "hour", "hours"))
+      format!(
+         "Slow mode: {}",
+         plural(
+            usize::try_from(seconds / 3600).unwrap_or(0),
+            "hour",
+            "hours"
+         )
+      )
    }
 }
 
 fn entry_node(entry: &Entry, index: u32) -> Option<Node> {
-   let card = kit::column(0, Space::Xs)?;
-   let head = kit::row(0, Space::Sm)?;
-   kit::add(&head, kit::text(&entry.shown_name(), TextStyle::Label));
-   kit::add(&head, kit::badge(entry.kind_label(), BLUE));
+   let card = build::column(0, Gap::Tiny)?;
+   let head = build::row(0, Gap::Small)?;
+   build::add(&head, build::text(&entry.shown_name(), Lettering::Label));
+   build::add(&head, build::badge(entry.kind_label(), BLUE));
    if entry.nsfw {
-      kit::add(&head, kit::badge("Age-restricted", RED));
+      build::add(&head, build::badge("Age-restricted", RED));
    }
    if entry.hidden {
-      kit::add(&head, kit::badge("You can't see this one", GREY));
+      build::add(&head, build::badge("You can't see this one", GREY));
    }
-   card.insert(&head, None);
+   card.put(&head, None);
    if let Some(topic) = &entry.topic {
-      kit::add(&card, kit::text(&shorten(topic, 140), TextStyle::Body));
+      build::add(&card, build::text(&shorten(topic, 140), Lettering::Normal));
    }
    let mut facts = Vec::new();
    if entry.slow > 0 {
       facts.push(slow_words(entry.slow));
    }
    facts.push(format!("Created {}", created_on(entry.id)));
-   kit::add(&card, kit::text(&facts.join(" · "), TextStyle::Muted));
+   build::add(&card, build::text(&facts.join(" · "), Lettering::Quiet));
    if entry.openable() {
-      kit::add(
+      build::add(
          &card,
-         kit::button(ROWS + index, &format!("Open {}", entry.shown_name()), ButtonStyle::Secondary),
+         build::button(
+            ROWS + index,
+            &format!("Open {}", entry.shown_name()),
+            ButtonLook::Second,
+         ),
       );
    }
    Some(card)
 }
 
 fn build_list(page: &mut Page) -> Option<Node> {
-   let list = kit::column(0, Space::Md)?;
+   let list = build::column(0, Gap::Medium)?;
    let query = page.query.trim().to_lowercase();
    page.shown.clear();
    let mut placed = 0;
@@ -275,9 +292,9 @@ fn build_list(page: &mut Page) -> Option<Node> {
       } else {
          group.title.clone()
       };
-      kit::add(&list, kit::text(&heading, TextStyle::Heading));
+      build::add(&list, build::text(&heading, Lettering::Title));
       if matching.is_empty() {
-         kit::add(&list, kit::text("No channels in here", TextStyle::Muted));
+         build::add(&list, build::text("No channels in here", Lettering::Quiet));
       }
       for entry in matching {
          if placed >= LIST_CAP {
@@ -286,10 +303,10 @@ fn build_list(page: &mut Page) -> Option<Node> {
          }
          let index = u32::try_from(page.shown.len()).unwrap_or(u32::MAX - ROWS);
          page.shown.push((entry.id, entry.shown_name()));
-         kit::add(&list, entry_node(entry, index));
+         build::add(&list, entry_node(entry, index));
          placed += 1;
       }
-      kit::add(&list, kit::divider());
+      build::add(&list, build::line());
    }
    if placed == 0 {
       let empty = if query.is_empty() {
@@ -297,10 +314,10 @@ fn build_list(page: &mut Page) -> Option<Node> {
       } else {
          "No channel matches your search."
       };
-      kit::add(&list, kit::text(empty, TextStyle::Muted));
+      build::add(&list, build::text(empty, Lettering::Quiet));
    }
    if skipped > 0 {
-      kit::add(&list, kit::text(&more_line(skipped), TextStyle::Muted));
+      build::add(&list, build::text(&more_line(skipped), Lettering::Quiet));
    }
    Some(list)
 }
@@ -314,27 +331,51 @@ fn redraw() {
          return;
       };
       if let Some(old) = page.list.take() {
-         page.holder.remove(&old);
+         page.holder.take(&old);
       }
-      page.holder.insert(&list, None);
+      page.holder.put(&list, None);
       page.list = Some(list);
    });
 }
 
 fn stats_node(groups: &[Group]) -> Option<Node> {
-   let all = groups.iter().flat_map(|group| group.items.iter()).collect::<Vec<_>>();
-   let count = |kinds: &[u64]| all.iter().filter(|entry| kinds.contains(&entry.kind)).count();
+   let all = groups
+      .iter()
+      .flat_map(|group| group.items.iter())
+      .collect::<Vec<_>>();
+   let count = |kinds: &[u64]| {
+      all.iter()
+         .filter(|entry| kinds.contains(&entry.kind))
+         .count()
+   };
    let categories = groups.iter().filter(|group| group.category).count();
    let hidden = all.iter().filter(|entry| entry.hidden).count();
-   let grid = kit::row(0, Space::Sm)?;
-   kit::add(&grid, kit::stat("Text", &count(&[TEXT, ANNOUNCEMENT]).to_string(), None, None));
-   kit::add(&grid, kit::stat("Voice", &count(&[VOICE, STAGE]).to_string(), None, None));
-   kit::add(&grid, kit::stat("Forum", &count(&[FORUM, MEDIA]).to_string(), None, None));
-   kit::add(&grid, kit::stat("Categories", &categories.to_string(), None, None));
+   let grid = build::row(0, Gap::Small)?;
+   build::add(
+      &grid,
+      build::stat(
+         "Text",
+         &count(&[TEXT, ANNOUNCEMENT]).to_string(),
+         None,
+         None,
+      ),
+   );
+   build::add(
+      &grid,
+      build::stat("Voice", &count(&[VOICE, STAGE]).to_string(), None, None),
+   );
+   build::add(
+      &grid,
+      build::stat("Forum", &count(&[FORUM, MEDIA]).to_string(), None, None),
+   );
+   build::add(
+      &grid,
+      build::stat("Categories", &categories.to_string(), None, None),
+   );
    if hidden > 0 {
-      kit::add(
+      build::add(
          &grid,
-         kit::stat("Hidden from you", &hidden.to_string(), None, Some(GREY)),
+         build::stat("Hidden from you", &hidden.to_string(), None, Some(GREY)),
       );
    }
    Some(grid)
@@ -345,7 +386,7 @@ async fn sight_for(guild: u64) -> Option<(Server, Option<u64>, Vec<u64>)> {
       Ok(info) => info,
       Err(_) => return None,
    };
-   let me = current_user();
+   let me = app::me();
    let my_roles = match me {
       Some(me) => {
          let row = first_row(
@@ -359,18 +400,23 @@ async fn sight_for(guild: u64) -> Option<(Server, Option<u64>, Vec<u64>)> {
    };
    let roles = roles_of(&info);
    Some((
-      Server::new(guild, snowflake(info.get("owner_id")), &roles),
+      Server::new(guild, snowflake(info.at("owner_id")), &roles),
       me,
       id_list(&my_roles),
    ))
 }
 
 async fn open_directory(guild: u64) {
-   toast("Loading channels");
-   let channels = match fetch(&format!("/guilds/{guild}/channels"), "this server's channels").await {
+   screen::toast("Loading channels");
+   let channels = match fetch(
+      &format!("/guilds/{guild}/channels"),
+      "this server's channels",
+   )
+   .await
+   {
       Ok(channels) => channels,
       Err(reason) => {
-         toast(&reason);
+         screen::toast(&reason);
          return;
       },
    };
@@ -381,24 +427,29 @@ async fn open_directory(guild: u64) {
       .filter_map(|channel| entry_of(channel, sight.as_ref()))
       .collect::<Vec<_>>();
    let groups = grouped(entries);
-   let name = server_name(guild).await.unwrap_or_else(|| "this server".to_owned());
+   let name = server_name(guild)
+      .await
+      .unwrap_or_else(|| "this server".to_owned());
    PAGE.set(None);
    let opened = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      kit::add(&root, stats_node(&groups));
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      build::add(&root, stats_node(&groups));
       if sight.is_none() {
-         kit::add(
+         build::add(
             &root,
-            kit::text(
+            build::text(
                "Couldn't check which channels you can see, so none are marked as hidden.",
-               TextStyle::Muted,
+               Lettering::Quiet,
             ),
          );
       }
-      kit::add(&root, kit::search(SEARCH, "", "Search channel names and topics"));
-      let holder = kit::scroll()?;
-      root.insert(&holder, None);
-      let mounted = open_page(&format!("Channels in {name}"), &root).ok()?;
+      build::add(
+         &root,
+         build::search(SEARCH, "", "Search channel names and topics"),
+      );
+      let holder = build::scroll()?;
+      root.put(&holder, None);
+      let mounted = screen::open_page(&format!("Channels in {name}"), &root).ok()?;
       let mut page = Page {
          _mounted: mounted,
          holder,
@@ -409,13 +460,13 @@ async fn open_directory(guild: u64) {
          shown: Vec::new(),
       };
       let list = build_list(&mut page)?;
-      page.holder.insert(&list, None);
+      page.holder.put(&list, None);
       page.list = Some(list);
       Some(page)
    })();
    match opened {
       Some(page) => PAGE.set(Some(page)),
-      None => toast("Couldn't open the channel directory"),
+      None => screen::toast("Couldn't open the channel directory"),
    }
 }
 
@@ -428,44 +479,43 @@ fn open_row(tag: u32) {
    let Some((guild, id, name)) = picked else {
       return;
    };
-   match open_channel(Some(guild), id) {
-      Ok(()) => toast(&format!("Opening {name}")),
+   match travel::to_channel(Some(guild), id) {
+      Ok(()) => screen::toast(&format!("Opening {name}")),
       Err(err) => {
-         write(Level::Warn, &format!("channel-directory: open {id}: {err:?}"));
-         toast("Couldn't open that channel");
+         app::warn(&format!("channel-directory: open {id}: {err:?}"));
+         screen::toast("Couldn't open that channel");
       },
    }
 }
 
-fn menu_row() -> MenuAction {
-   MenuAction {
-      row:         Choice {
+fn menu_row() -> Row {
+   Row {
+      face:       Choice {
          label:  "Channel directory".to_owned(),
-         icon:   Some(Icon::Mana("ChannelList".to_owned())),
+         icon:   Some(Icon::Named("ChannelList".to_owned())),
          danger: false,
       },
-      priority:    0,
-      conditional: false,
-      children:    Vec::new(),
+      order:      0,
+      asks_first: false,
+      children:   Vec::new(),
    }
 }
 
 struct ChannelDirectory;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read, navigation],
    description: "Adds a Channel directory row that lists every channel of a server with its type, topic and age",
    version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for ChannelDirectory {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let entry = menu_row();
-      let action = match add_menu_action(MENU, MenuTarget::Guild, &entry) {
-         Err(UiError::NotOnThisPlatform) => {
-            add_message_action(MENU, &MenuAction {
-               conditional: true,
+      let action = match menus::add(MENU, On::Guild, &entry) {
+         Err(Trouble::OtherSystem) => {
+            menus::add(MENU, Menu::Message, &Row {
+               asks_first: true,
                ..entry
             })
          },
@@ -476,25 +526,25 @@ impl Plugin for ChannelDirectory {
       Ok(())
    }
 
-   async fn menu_action(_tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: u32, _child: Option<u32>, _target: On, id: u64) {
       open_directory(id).await;
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       message.guild().is_some()
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       match message.guild() {
          Some(guild) => open_directory(guild).await,
-         None => toast("This message is not in a server"),
+         None => screen::toast("This message is not in a server"),
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (SEARCH, Event::Input(text) | Event::Submit(text)) => {
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (SEARCH, Touch::Typed(text) | Touch::Entered(text)) => {
             PAGE.with_borrow_mut(|page| {
                if let Some(page) = page.as_mut() {
                   page.query = text;
@@ -502,7 +552,7 @@ impl Plugin for ChannelDirectory {
             });
             redraw();
          },
-         (tag, Event::Press) if tag >= ROWS => open_row(tag),
+         (tag, Touch::Pressed) if tag >= ROWS => open_row(tag),
          _ => {},
       }
    }

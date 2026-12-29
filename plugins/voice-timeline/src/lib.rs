@@ -1,3 +1,7 @@
+use velacord_sdk::{
+   ToJson as _,
+   build,
+};
 mod clock;
 mod kit;
 
@@ -12,71 +16,52 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   log::{
+use velacord_sdk::{
+   Icon,
+   Spot,
+   Tree,
+   app::{
+      self,
       Level,
-      write,
    },
-   settings::{
-      Choice as SettingChoice,
-      Kind,
-      Select as SettingSelect,
-      Spec,
-      SwitchSpec,
-      Value as SettingValue,
-      define,
-      get,
+   data,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   storage,
-   stores::{
+   options::{
+      self,
+      Control,
+      OptionRow,
+      Switch,
+   },
+   past::{
+      self,
       Cell,
-      sql,
    },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Align,
-      ButtonStyle,
-      Choice,
-      Component,
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      Image,
-      Mounted,
-      Node,
-      Select,
-      SelectEntry,
-      Space,
-      Stack,
-      TextStyle,
-      choose,
-      mount,
-      open_dialog,
-      toast,
+      Shown,
+      Slot,
    },
-};
-use velacord_sdk::{
-   Event as GatewayEvent,
-   Slot,
+   store,
+   view::{
+      Align,
+      ButtonLook,
+      Gap,
+      Lettering,
+      Node,
+      Offer,
+      Part,
+      Pick,
+      Picture,
+      Stack,
+      Touch,
+   },
 };
 
 const GREEN: u32 = 0x23A55A;
@@ -118,11 +103,11 @@ const CAMERA_OFF: u8 = 9;
 
 #[derive(Clone, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Moment {
-   #[json(rename = "u")]
+   #[json(name = "u")]
    user: u64,
-   #[json(rename = "k")]
+   #[json(name = "k")]
    kind: u8,
-   #[json(rename = "t")]
+   #[json(name = "t")]
    at:   u64,
 }
 
@@ -174,7 +159,7 @@ struct Totals {
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    root:     Node,
    tabs:     Option<Node>,
    tabs_on:  bool,
@@ -186,7 +171,7 @@ struct Page {
 
 struct HeaderButton {
    _node:    Node,
-   _mounted: Mounted,
+   _mounted: Shown,
 }
 
 thread_local! {
@@ -199,12 +184,12 @@ thread_local! {
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
    static BUTTON: RefCell<Option<HeaderButton>> = const { RefCell::new(None) };
    static CALL_BUTTON_SHOWN: RefCell<Option<HeaderButton>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
 
 fn switch(key: &str, default: bool) -> bool {
-   match get(key) {
-      SettingValue::Switch(on) => on,
+   match options::read(key) {
+      options::Value::Switch(on) => on,
       _ => default,
    }
 }
@@ -215,8 +200,8 @@ fn load_options() -> Options {
       streams:     switch("trackStreams", true),
       cameras:     switch("trackCameras", true),
       side_handle: switch("showSideHandle", true),
-      date_style:  match get("dateFormat") {
-         SettingValue::Text(style) => style,
+      date_style:  match options::read("dateFormat") {
+         options::Value::Text(style) => style,
          _ => "auto".to_owned(),
       },
    }
@@ -229,17 +214,17 @@ fn options() -> Options {
 fn define_settings() {
    let (sessions, events) = counts();
    let switch_spec = |key: &str, title: &str, description: &str| {
-      Spec {
-         key:         key.to_owned(),
-         title:       title.to_owned(),
-         description: Some(description.to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
+      OptionRow {
+         key:     key.to_owned(),
+         title:   title.to_owned(),
+         about:   Some(description.to_owned()),
+         control: Control::Switch(Switch {
+            on:    true,
+            holds: None,
          }),
       }
    };
-   define(&[
+   options::show(&[
       switch_spec(
          "trackCameras",
          "Track Camera Events",
@@ -262,15 +247,15 @@ fn define_settings() {
          "Show the small toggle handle on the right edge of the screen while you are in a voice \
           call.",
       ),
-      Spec {
-         key:         "dateFormat".to_owned(),
-         title:       "Date Format".to_owned(),
-         description: Some(
+      OptionRow {
+         key:     "dateFormat".to_owned(),
+         title:   "Date Format".to_owned(),
+         about:   Some(
             "How dates are displayed in dividers, history groupings and session details."
                .to_owned(),
          ),
-         kind:        Kind::Select(SettingSelect {
-            options: [
+         control: Control::Choice(options::Choice {
+            offers: [
                ("auto", "Auto (your system locale)"),
                ("de", "24.05.2026 (German short)"),
                ("us", "05/24/2026 (US short)"),
@@ -280,28 +265,28 @@ fn define_settings() {
             ]
             .into_iter()
             .map(|(value, label)| {
-               SettingChoice {
+               options::Offer {
                   value: value.to_owned(),
                   label: label.to_owned(),
                }
             })
             .collect(),
-            default: "auto".to_owned(),
+            usual:  "auto".to_owned(),
          }),
       },
-      Spec {
-         key:         "open".to_owned(),
-         title:       "Open Voice Timeline".to_owned(),
-         description: None,
-         kind:        Kind::Button(Some(Icon::Svg(TIMELINE_ICON.to_owned()))),
+      OptionRow {
+         key:     "open".to_owned(),
+         title:   "Open Voice Timeline".to_owned(),
+         about:   None,
+         control: Control::Button(Some(Icon::Drawn(TIMELINE_ICON.to_owned()))),
       },
-      Spec {
-         key:         "wipe".to_owned(),
-         title:       "Delete history".to_owned(),
-         description: Some(format!(
+      OptionRow {
+         key:     "wipe".to_owned(),
+         title:   "Delete history".to_owned(),
+         about:   Some(format!(
             "Voice history storage: {sessions} sessions \u{b7} {events} events recorded"
          )),
-         kind:        Kind::Button(None),
+         control: Control::Button(None),
       },
    ]);
 }
@@ -315,18 +300,42 @@ fn counts() -> (usize, usize) {
    with_past(|past| {
       (
          past.len() + current.0,
-         past.iter().map(|session| session.moments.len()).sum::<usize>() + current.1,
+         past
+            .iter()
+            .map(|session| session.moments.len())
+            .sum::<usize>()
+            + current.1,
       )
    })
 }
 
 const MONTHS_EN: [&str; 12] = [
-   "January", "February", "March", "April", "May", "June", "July", "August", "September",
-   "October", "November", "December",
+   "January",
+   "February",
+   "March",
+   "April",
+   "May",
+   "June",
+   "July",
+   "August",
+   "September",
+   "October",
+   "November",
+   "December",
 ];
 const MONTHS_DE: [&str; 12] = [
-   "Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober",
-   "November", "Dezember",
+   "Januar",
+   "Februar",
+   "März",
+   "April",
+   "Mai",
+   "Juni",
+   "Juli",
+   "August",
+   "September",
+   "Oktober",
+   "November",
+   "Dezember",
 ];
 
 fn full_date(at: u64) -> String {
@@ -343,7 +352,7 @@ fn full_date(at: u64) -> String {
 
 fn day_text(at: u64) -> String {
    let german = matches!(options().date_style.as_str(), "de" | "long-de");
-   let today = clock::day(now());
+   let today = clock::day(app::clock());
    match clock::day(at) {
       day if day == today => (if german { "Heute" } else { "Today" }).to_owned(),
       day if day == today - 1 => (if german { "Gestern" } else { "Yesterday" }).to_owned(),
@@ -376,11 +385,8 @@ fn duration(ms: u64) -> String {
 
 fn with_past<R>(work: impl FnOnce(&mut Vec<Session>) -> R) -> R {
    PAST.with_borrow_mut(|past| {
-      let list = past.get_or_insert_with(|| {
-         storage::get(SESSIONS_KEY)
-            .and_then(|text| Vec::<Session>::parse(&text))
-            .unwrap_or_default()
-      });
+      let list =
+         past.get_or_insert_with(|| store::load::<Vec<Session>>(SESSIONS_KEY).unwrap_or_default());
       work(list)
    })
 }
@@ -394,15 +400,15 @@ fn save_now() {
       all.extend(past.iter().cloned());
       all.to_json()
    });
-   if let Err(err) = storage::set(SESSIONS_KEY, &json) {
-      write(Level::Warn, &format!("saving the timeline: {}", err.name()));
-      toast("Couldn't save the voice timeline");
+   if let Err(err) = store::write(SESSIONS_KEY, &json) {
+      app::warn(&format!("saving the timeline: {}", err.name()));
+      screen::toast("Couldn't save the voice timeline");
    }
 }
 
 fn save_soon() {
    if !SAVING.replace(true) {
-      defer(HOOK_SAVE, 0);
+      app::later(HOOK_SAVE, 0);
    }
 }
 
@@ -529,7 +535,7 @@ fn start_session(channel: u64, guild: Option<u64>, me: u64, at: u64) {
       push(user, JOIN, at);
       push_flags(user, &state, at);
    }
-   defer(HOOK_TITLE, channel);
+   app::later(HOOK_TITLE, channel);
    sync_call_button();
 }
 
@@ -538,7 +544,7 @@ fn diff(user: u64, next: Option<VoiceState>, at: u64) {
    if previous == next {
       return;
    }
-   let me = current_user();
+   let me = app::me();
    if me == Some(user) {
       match next {
          Some(state) if current_channel() != Some(state.channel) => {
@@ -600,20 +606,17 @@ fn store_state(user: u64, next: Option<VoiceState>) {
    });
 }
 
-fn flag(json: &Value, key: &str) -> bool {
+fn flag(json: &Tree, key: &str) -> bool {
    json
-      .get(key)
-      .and_then(|value| value.boolean())
+      .field(key)
+      .and_then(|value| value.as_truth())
       .unwrap_or(false)
 }
 
-fn state_from(json: &Value, guild: Option<u64>) -> Option<VoiceState> {
+fn state_from(json: &Tree, guild: Option<u64>) -> Option<VoiceState> {
    Some(VoiceState {
-      channel: json.get("channel_id")?.unsigned()?,
-      guild:   json
-         .get("guild_id")
-         .and_then(|guild| guild.unsigned())
-         .or(guild),
+      channel: json.id("channel_id")?,
+      guild:   json.id("guild_id").or(guild),
       mute:    flag(json, "self_mute"),
       deaf:    flag(json, "self_deaf"),
       stream:  flag(json, "self_stream"),
@@ -621,27 +624,24 @@ fn state_from(json: &Value, guild: Option<u64>) -> Option<VoiceState> {
    })
 }
 
-fn read(json: &Value, guild: Option<u64>, at: u64) {
-   match json.kind() {
-      JsonKind::Array => {
+fn read(json: &Tree, guild: Option<u64>, at: u64) {
+   match json.sort() {
+      data::Kind::List => {
          for item in json.items() {
             read(&item, guild, at);
          }
       },
-      JsonKind::Object => {
-         let guild = json
-            .get("guild_id")
-            .and_then(|id| id.unsigned())
-            .or(guild);
-         if let Some(user) = json.get("user_id").and_then(|id| id.unsigned()) {
+      data::Kind::Object => {
+         let guild = json.id("guild_id").or(guild);
+         if let Some(user) = json.id("user_id") {
             diff(user, state_from(json, guild), at);
             return;
          }
-         if let Some(states) = json.get("voice_states") {
-            let guild = json.get("id").and_then(|id| id.unsigned()).or(guild);
+         if let Some(states) = json.at("voice_states") {
+            let guild = json.id("id").or(guild);
             read(&states, guild, at);
          }
-         if let Some(guilds) = json.get("guilds") {
+         if let Some(guilds) = json.at("guilds") {
             read(&guilds, None, at);
          }
       },
@@ -649,19 +649,17 @@ fn read(json: &Value, guild: Option<u64>, at: u64) {
    }
 }
 
-fn read_passive(json: &Value, at: u64) {
-   let Some(guild) = json.get("guild_id").and_then(|id| id.unsigned()) else {
+fn read_passive(json: &Tree, at: u64) {
+   let Some(guild) = json.id("guild_id") else {
       return;
    };
-   if let Some(updated) = json.get("updated_voice_states") {
+   if let Some(updated) = json.at("updated_voice_states") {
       read(&updated, Some(guild), at);
    }
    for user in json
-      .get("removed_voice_states")
-      .map(|list| list.items())
-      .unwrap_or_default()
+      .list("removed_voice_states")
       .iter()
-      .filter_map(|user| user.unsigned())
+      .filter_map(|user| user.as_id())
    {
       let here = STATES.with_borrow(|states| {
          states
@@ -677,18 +675,18 @@ fn read_passive(json: &Value, at: u64) {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
    .filter(|text| !text.is_empty())
 }
 
 async fn query_row(query: &str, args: Vec<String>) -> Vec<Cell> {
-   match sql(query.to_owned(), args).await {
+   match past::ask(query.to_owned(), args).await {
       Ok(found) => found.rows.into_iter().next().unwrap_or_default(),
       Err(err) => {
-         write(Level::Debug, &format!("reading the cache: {err}"));
+         app::log(Level::Debug, &format!("reading the cache: {err}"));
          Vec::new()
       },
    }
@@ -759,7 +757,10 @@ async fn resolve_title(channel: u64) {
       return;
    };
    CURRENT.with_borrow_mut(|current| {
-      if let Some(session) = current.as_mut().filter(|session| session.channel == channel) {
+      if let Some(session) = current
+         .as_mut()
+         .filter(|session| session.channel == channel)
+      {
          session.title = title;
          session.server = server;
       }
@@ -823,10 +824,19 @@ fn name(user: u64) -> String {
 fn avatar(user: u64) -> String {
    match NAMES.with_borrow(|names| names.get(&user).and_then(|(_, hash)| hash.clone())) {
       Some(hash) => {
-         let ext = if hash.starts_with("a_") { "gif" } else { "webp" };
+         let ext = if hash.starts_with("a_") {
+            "gif"
+         } else {
+            "webp"
+         };
          format!("https://cdn.discordapp.com/avatars/{user}/{hash}.{ext}?size=48")
       },
-      None => format!("https://cdn.discordapp.com/embed/avatars/{}.png", (user >> 22) % 6),
+      None => {
+         format!(
+            "https://cdn.discordapp.com/embed/avatars/{}.png",
+            (user >> 22) % 6
+         )
+      },
    }
 }
 
@@ -857,7 +867,7 @@ fn kind_color(kind: u8) -> u32 {
 }
 
 fn totals(session: &Session, moments: &[Moment]) -> Vec<(u64, Totals, bool)> {
-   let end = session.end.unwrap_or_else(now);
+   let end = session.end.unwrap_or_else(app::clock);
    let mut open: HashMap<(u64, u8), u64> = HashMap::new();
    let mut found: Vec<(u64, Totals, bool)> = Vec::new();
    let slot = |found: &mut Vec<(u64, Totals, bool)>, user: u64| -> usize {
@@ -951,9 +961,9 @@ fn segments(moments: &[Moment], until: u64) -> HashMap<u64, Vec<Segment>> {
 }
 
 fn image(url: &str, side: u32) -> Option<Node> {
-   Node::create(
+   Node::new(
       0,
-      &Component::Image(Image {
+      &Part::Picture(Picture {
          url:    url.to_owned(),
          width:  side,
          height: side,
@@ -963,11 +973,11 @@ fn image(url: &str, side: u32) -> Option<Node> {
 }
 
 fn section_title(column: &Node, title: &str) {
-   kit::add(column, kit::text(title, TextStyle::Label));
+   build::add(column, build::text(title, Lettering::Label));
 }
 
 fn day_divider(column: &Node, at: u64) {
-   kit::add(column, kit::text(&day_text(at), TextStyle::Label));
+   build::add(column, build::text(&day_text(at), Lettering::Label));
 }
 
 fn segment_list(column: &Node, list: &[Segment]) {
@@ -978,50 +988,65 @@ fn segment_list(column: &Node, list: &[Segment]) {
          day_divider(column, segment.joined);
          last_day = Some(day);
       }
-      let Some(line) = kit::strip(0, Space::Sm) else {
+      let Some(line) = kit::strip(0, Gap::Small) else {
          continue;
       };
-      kit::add(&line, kit::text(&clock::seconds(segment.joined), TextStyle::Label));
-      kit::add(&line, kit::text("\u{2192}", TextStyle::Label));
+      build::add(
+         &line,
+         build::text(&clock::seconds(segment.joined), Lettering::Label),
+      );
+      build::add(&line, build::text("\u{2192}", Lettering::Label));
       match segment.left {
-         Some(left) => kit::add(&line, kit::text(&clock::seconds(left), TextStyle::Label)),
-         None => kit::add(&line, kit::tinted("still in", TextStyle::Label, GREEN)),
+         Some(left) => build::add(&line, build::text(&clock::seconds(left), Lettering::Label)),
+         None => build::add(&line, build::colored("still in", Lettering::Label, GREEN)),
       }
-      kit::add(&line, kit::text(&duration(segment.duration), TextStyle::Body));
-      column.insert(&line, None);
+      build::add(
+         &line,
+         build::text(&duration(segment.duration), Lettering::Normal),
+      );
+      column.put(&line, None);
    }
 }
 
 fn person_node(user: u64, still_in: bool, parts: &str, list: &[Segment]) -> Option<Node> {
-   let row = Node::create(0, &Component::Row(Stack {
-      gap:   Space::Md,
-      align: Align::Start,
-      wrap:  false,
-   }))
+   let row = Node::new(
+      0,
+      &Part::Row(Stack {
+         gap:   Gap::Medium,
+         align: Align::Start,
+         wraps: false,
+      }),
+   )
    .ok()?;
-   kit::add(&row, image(&avatar(user), 24));
-   let info = kit::column(0, Space::Xs)?;
-   let head = kit::row(0, Space::Sm)?;
-   kit::add(&head, kit::text(&name(user), TextStyle::Body));
+   build::add(&row, image(&avatar(user), 24));
+   let info = build::column(0, Gap::Tiny)?;
+   let head = build::row(0, Gap::Small)?;
+   build::add(&head, build::text(&name(user), Lettering::Normal));
    if still_in {
-      kit::add(&head, kit::tinted("\u{25cf}", TextStyle::Label, GREEN));
+      build::add(&head, build::colored("\u{25cf}", Lettering::Label, GREEN));
    }
-   info.insert(&head, None);
-   kit::add(&info, kit::text(parts, TextStyle::Label));
+   info.put(&head, None);
+   build::add(&info, build::text(parts, Lettering::Label));
    segment_list(&info, list);
-   row.insert(&info, None);
+   row.put(&info, None);
    Some(row)
 }
 
 fn event_node(moment: &Moment) -> Option<Node> {
-   let entry = kit::strip(0, Space::Md)?;
-   kit::add(&entry, kit::text(&clock::seconds(moment.at), TextStyle::Label));
-   kit::add(&entry, kit::tinted("\u{25cf}", TextStyle::Label, kind_color(moment.kind)));
-   kit::add(&entry, image(&avatar(moment.user), 24));
-   if let Some(words) = kit::strip(0, Space::Xs) {
-      kit::add(&words, kit::text(&name(moment.user), TextStyle::Body));
-      kit::add(&words, kit::text(verb(moment.kind), TextStyle::Body));
-      entry.insert(&words, None);
+   let entry = kit::strip(0, Gap::Medium)?;
+   build::add(
+      &entry,
+      build::text(&clock::seconds(moment.at), Lettering::Label),
+   );
+   build::add(
+      &entry,
+      build::colored("\u{25cf}", Lettering::Label, kind_color(moment.kind)),
+   );
+   build::add(&entry, image(&avatar(moment.user), 24));
+   if let Some(words) = kit::strip(0, Gap::Tiny) {
+      build::add(&words, build::text(&name(moment.user), Lettering::Normal));
+      build::add(&words, build::text(verb(moment.kind), Lettering::Normal));
+      entry.put(&words, None);
    }
    Some(entry)
 }
@@ -1039,43 +1064,46 @@ fn event_list(column: &Node, moments: &[Moment], newest_first: bool) {
          day_divider(column, moment.at);
          last_day = Some(day);
       }
-      kit::add(column, event_node(moment));
+      build::add(column, event_node(moment));
    }
 }
 
 fn empty_node(title: &str, hint: Option<&str>) -> Option<Node> {
-   let column = Node::create(0, &Component::Column(Stack {
-      gap:   Space::Xs,
-      align: Align::Center,
-      wrap:  false,
-   }))
+   let column = Node::new(
+      0,
+      &Part::Column(Stack {
+         gap:   Gap::Tiny,
+         align: Align::Middle,
+         wraps: false,
+      }),
+   )
    .ok()?;
-   kit::add(&column, kit::text(title, TextStyle::Body));
+   build::add(&column, build::text(title, Lettering::Normal));
    if let Some(hint) = hint {
-      kit::add(&column, kit::text(hint, TextStyle::Muted));
+      build::add(&column, build::text(hint, Lettering::Quiet));
    }
    Some(column)
 }
 
 fn channel_head(column: &Node, session: &Session, right: &str) {
-   let Some(head) = kit::row(0, Space::Md) else {
+   let Some(head) = build::row(0, Gap::Medium) else {
       return;
    };
-   if let Some(words) = kit::column(0, Space::Xs) {
-      kit::add(&words, kit::text(&session.title, TextStyle::Heading));
+   if let Some(words) = build::column(0, Gap::Tiny) {
+      build::add(&words, build::text(&session.title, Lettering::Title));
       if let Some(server) = &session.server {
-         kit::add(&words, kit::text(server, TextStyle::Muted));
+         build::add(&words, build::text(server, Lettering::Quiet));
       }
-      head.insert(&words, None);
+      head.put(&words, None);
    }
-   kit::add(&head, kit::text(right, TextStyle::Muted));
-   column.insert(&head, None);
+   build::add(&head, build::text(right, Lettering::Quiet));
+   column.put(&head, None);
 }
 
 fn live_node() -> Option<Node> {
-   let column = kit::column(0, Space::Lg)?;
+   let column = build::column(0, Gap::Large)?;
    let Some(session) = CURRENT.with_borrow(Clone::clone) else {
-      kit::add(
+      build::add(
          &column,
          empty_node(
             "Not in a voice call",
@@ -1084,7 +1112,7 @@ fn live_node() -> Option<Node> {
       );
       return Some(column);
    };
-   let at = now();
+   let at = app::clock();
    channel_head(
       &column,
       &session,
@@ -1113,8 +1141,8 @@ fn live_node() -> Option<Node> {
          .then(right.1.in_call.cmp(&left.1.in_call))
    });
    if !people.is_empty() {
-      kit::add(&column, kit::divider());
-      let section = kit::column(0, Space::Sm)?;
+      build::add(&column, build::line());
+      let section = build::column(0, Gap::Small)?;
       section_title(&section, &format!("PARTICIPANTS ({})", people.len()));
       for (user, totals, _) in &people {
          let list = visits.get(user).map_or(&[][..], Vec::as_slice);
@@ -1142,37 +1170,42 @@ fn live_node() -> Option<Node> {
          if parts.is_empty() {
             parts.push("not in call right now".to_owned());
          }
-         kit::add(
+         build::add(
             &section,
             person_node(*user, still_in, &parts.join(" \u{b7} "), list),
          );
       }
-      column.insert(&section, None);
+      column.put(&section, None);
    }
-   kit::add(&column, kit::divider());
-   let section = kit::column(0, Space::Xs)?;
+   build::add(&column, build::line());
+   let section = build::column(0, Gap::Tiny)?;
    section_title(&section, "ACTIVITY");
    if events.is_empty() {
-      kit::add(&section, kit::text("Waiting for activity\u{2026}", TextStyle::Muted));
+      build::add(
+         &section,
+         build::text("Waiting for activity\u{2026}", Lettering::Quiet),
+      );
    } else {
       event_list(&section, &events, true);
    }
-   column.insert(&section, None);
+   column.put(&section, None);
    Some(column)
 }
 
 fn history_node(page: &mut Page) -> Option<Node> {
-   let column = kit::column(0, Space::Lg)?;
+   let column = build::column(0, Gap::Large)?;
    let mut sessions = with_past(|past| past.clone());
    if let Some(current) = CURRENT.with_borrow(Clone::clone) {
       sessions.insert(0, current);
    }
    if sessions.is_empty() {
-      kit::add(
+      build::add(
          &column,
          empty_node(
             "No voice sessions recorded yet",
-            Some("Join a voice channel \u{2014} the plugin will start recording from that point on."),
+            Some(
+               "Join a voice channel \u{2014} the plugin will start recording from that point on.",
+            ),
          ),
       );
       return Some(column);
@@ -1184,92 +1217,109 @@ fn history_node(page: &mut Page) -> Option<Node> {
       let day = clock::day(session.start);
       if last_day != Some(day) {
          if let Some(done) = day_list.take() {
-            column.insert(&done, None);
+            column.put(&done, None);
          }
-         let list = kit::column(0, Space::Sm)?;
+         let list = build::column(0, Gap::Small)?;
          day_divider(&list, session.start);
-         let card = kit::card(None, None)?;
-         list.insert(&card, None);
+         let card = build::card(None, None)?;
+         list.put(&card, None);
          day_list = Some(list);
          day_card = Some(card);
          last_day = Some(day);
       } else if let Some(card) = &day_card {
-         kit::add(card, kit::divider());
+         build::add(card, build::line());
       }
       let Ok(index) = u32::try_from(page.rows.len()) else {
          break;
       };
       page.rows.push(session.start);
-      let line = kit::strip(0, Space::Md)?;
-      kit::add(&line, kit::text(&session.title, TextStyle::Body));
+      let line = kit::strip(0, Gap::Medium)?;
+      build::add(&line, build::text(&session.title, Lettering::Normal));
       if let Some(server) = &session.server {
-         kit::add(&line, kit::text(server, TextStyle::Muted));
+         build::add(&line, build::text(server, Lettering::Quiet));
       }
-      let end = session.end.unwrap_or_else(now);
-      kit::add(
+      let end = session.end.unwrap_or_else(app::clock);
+      build::add(
          &line,
-         kit::text(
+         build::text(
             &format!(
                "{} \u{b7} {}",
                clock::time(session.start),
                duration(end.saturating_sub(session.start))
             ),
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
       if session.end.is_none() {
-         kit::add(&line, kit::badge("live", GREEN));
+         build::add(&line, build::badge("live", GREEN));
       }
-      kit::add(&line, kit::button(OPEN_ROWS + index, "Open \u{2192}", ButtonStyle::Ghost));
+      build::add(
+         &line,
+         build::button(OPEN_ROWS + index, "Open \u{2192}", ButtonLook::Bare),
+      );
       if let Some(card) = &day_card {
-         card.insert(&line, None);
+         card.put(&line, None);
       }
    }
    if let Some(done) = day_list {
-      column.insert(&done, None);
+      column.put(&done, None);
    }
    Some(column)
 }
 
 fn find_session(start: u64) -> Option<Session> {
    CURRENT
-      .with_borrow(|current| current.as_ref().filter(|session| session.start == start).cloned())
+      .with_borrow(|current| {
+         current
+            .as_ref()
+            .filter(|session| session.start == start)
+            .cloned()
+      })
       .or_else(|| with_past(|past| past.iter().find(|session| session.start == start).cloned()))
 }
 
 fn detail_node(start: u64) -> Option<Node> {
    let session = find_session(start)?;
-   let column = kit::column(0, Space::Lg)?;
-   let bar = kit::row(0, Space::Sm)?;
-   kit::add(&bar, kit::button(BACK, "\u{2190} Back", ButtonStyle::Secondary));
+   let column = build::column(0, Gap::Large)?;
+   let bar = build::row(0, Gap::Small)?;
+   build::add(
+      &bar,
+      build::button(BACK, "\u{2190} Back", ButtonLook::Second),
+   );
    if session.end.is_some() {
-      kit::add(&bar, kit::button(DELETE_SHOWN, "Delete session", ButtonStyle::Danger));
+      build::add(
+         &bar,
+         build::button(DELETE_SHOWN, "Delete session", ButtonLook::Danger),
+      );
    }
-   column.insert(&bar, None);
-   let end = session.end.unwrap_or_else(now);
-   let words = kit::column(0, Space::Xs)?;
-   kit::add(&words, kit::text(&session.title, TextStyle::Heading));
+   column.put(&bar, None);
+   let end = session.end.unwrap_or_else(app::clock);
+   let words = build::column(0, Gap::Tiny)?;
+   build::add(&words, build::text(&session.title, Lettering::Title));
    if let Some(server) = &session.server {
-      kit::add(&words, kit::text(server, TextStyle::Muted));
+      build::add(&words, build::text(server, Lettering::Quiet));
    }
-   kit::add(
+   build::add(
       &words,
-      kit::text(
+      build::text(
          &format!(
             "{} \u{2192} {} \u{b7} {} total",
             date_time(session.start),
             session.end.map_or_else(|| "ongoing".to_owned(), date_time),
             duration(end.saturating_sub(session.start))
          ),
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
-   column.insert(&words, None);
-   let section = kit::column(0, Space::Md)?;
+   column.put(&words, None);
+   let section = build::column(0, Gap::Medium)?;
    section_title(&section, "Participants");
    let people = totals(&session, &session.moments);
    if people.is_empty() {
-      kit::add(&section, kit::text("No participants tracked", TextStyle::Muted));
+      build::add(
+         &section,
+         build::text("No participants tracked", Lettering::Quiet),
+      );
    }
    let visits = segments(&session.moments, end);
    for (user, totals, _) in &people {
@@ -1288,17 +1338,23 @@ fn detail_node(start: u64) -> Option<Node> {
             parts.push(format!("{} {what}", duration(ms)));
          }
       }
-      kit::add(&section, person_node(*user, false, &parts.join(" \u{b7} "), list));
+      build::add(
+         &section,
+         person_node(*user, false, &parts.join(" \u{b7} "), list),
+      );
    }
-   column.insert(&section, None);
-   let section = kit::column(0, Space::Sm)?;
+   column.put(&section, None);
+   let section = build::column(0, Gap::Small)?;
    section_title(&section, "Timeline");
    if session.moments.is_empty() {
-      kit::add(&section, kit::text("No events recorded", TextStyle::Muted));
+      build::add(
+         &section,
+         build::text("No events recorded", Lettering::Quiet),
+      );
    } else {
       event_list(&section, &session.moments, false);
    }
-   column.insert(&section, None);
+   column.put(&section, None);
    Some(column)
 }
 
@@ -1326,17 +1382,17 @@ fn refresh_page() {
          && wants_tabs != page.tabs_on
       {
          if wants_tabs {
-            page.root.insert(tabs, Some(&page.body));
-            let _ = tabs.update_segmented(&tab_select(page.view));
+            page.root.put(tabs, Some(&page.body));
+            let _ = tabs.change(&Part::Segments(tab_select(page.view)));
          } else {
-            page.root.remove(tabs);
+            page.root.take(tabs);
          }
          page.tabs_on = wants_tabs;
       }
       if let Some(old) = page.content.take() {
-         page.body.remove(&old);
+         page.body.take(&old);
       }
-      page.body.insert(&fresh, None);
+      page.body.put(&fresh, None);
       page.content = Some(fresh);
    });
 }
@@ -1348,21 +1404,28 @@ fn show(view: View) {
       }
    });
    refresh_page();
-   defer(HOOK_NAMES, 0);
+   app::later(HOOK_NAMES, 0);
 }
 
-fn tab_select(view: View) -> Select {
-   Select {
-      entries:  [("live", "Live"), ("history", "History")]
+fn tab_select(view: View) -> Pick {
+   Pick {
+      offers: [("live", "Live"), ("history", "History")]
          .into_iter()
          .map(|(value, label)| {
-            SelectEntry {
+            Offer {
                value: value.to_owned(),
                label: label.to_owned(),
             }
          })
          .collect(),
-      selected: Some(if view == View::History { "history" } else { "live" }.to_owned()),
+      chosen: Some(
+         if view == View::History {
+            "history"
+         } else {
+            "live"
+         }
+         .to_owned(),
+      ),
    }
 }
 
@@ -1374,20 +1437,20 @@ fn open_page(side: bool) {
       View::History
    };
    let opened = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
       let tabs = if side {
          None
       } else {
          let select = tab_select(view);
-         let tabs = Node::create_segmented(TABS, &select)
-            .or_else(|_| Node::create_select(TABS, &select))
+         let tabs = Node::new(TABS, &Part::Segments(select.clone()))
+            .or_else(|_| Node::new(TABS, &Part::Dropdown(select)))
             .ok()?;
-         root.insert(&tabs, None);
+         root.put(&tabs, None);
          Some(tabs)
       };
-      let body = kit::scroll()?;
-      root.insert(&body, None);
-      let mounted = open_dialog(
+      let body = build::scroll()?;
+      root.put(&body, None);
+      let mounted = screen::open_dialog(
          &Dialog {
             title:    if side {
                "Live Voice Timeline"
@@ -1396,7 +1459,11 @@ fn open_page(side: bool) {
             }
             .to_owned(),
             subtitle: None,
-            size:     if side { DialogSize::Side } else { DialogSize::Large },
+            size:     if side {
+               DialogSize::Side
+            } else {
+               DialogSize::Large
+            },
          },
          &root,
          None,
@@ -1417,9 +1484,9 @@ fn open_page(side: bool) {
       Some(page) => {
          PAGE.set(Some(page));
          refresh_page();
-         defer(HOOK_NAMES, 0);
+         app::later(HOOK_NAMES, 0);
       },
-      None => toast("Couldn't open the voice timeline"),
+      None => screen::toast("Couldn't open the voice timeline"),
    }
 }
 
@@ -1432,28 +1499,17 @@ fn delete_session(start: u64) {
    if removed {
       save_now();
       define_settings();
-      toast("Session deleted");
+      screen::toast("Session deleted");
    } else {
-      toast("That session is already gone");
+      screen::toast("That session is already gone");
    }
 }
 
 async fn ask(text: &str) -> bool {
-   let picked = choose(
+   let picked = screen::ask(
       None,
       Some(text.to_owned()),
-      vec![
-         Choice {
-            label:  "Delete".to_owned(),
-            icon:   None,
-            danger: true,
-         },
-         Choice {
-            label:  "Cancel".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-      ],
+      screen::risky_or_cancel("Delete"),
    )
    .await;
    picked == Some(0)
@@ -1467,7 +1523,7 @@ async fn wipe_all() {
    save_now();
    define_settings();
    refresh_page();
-   toast("Voice history deleted");
+   screen::toast("Voice history deleted");
 }
 
 fn row_start(tag: u32, base: u32) -> Option<u64> {
@@ -1489,11 +1545,15 @@ fn sync_call_button() {
    if CALL_BUTTON_SHOWN.with_borrow(Option::is_some) {
       return;
    }
-   let made = Node::create(
+   let made = Node::new(
       CALL_BUTTON,
-      &kit::look("Timeline", ButtonStyle::Pill, Some(Icon::Svg(TIMELINE_ICON.to_owned()))),
+      &build::face(
+         "Timeline",
+         ButtonLook::Pill,
+         Some(Icon::Drawn(TIMELINE_ICON.to_owned())),
+      ),
    )
-   .and_then(|node| Ok((mount(Slot::AccountActions.name(), &node)?, node)));
+   .and_then(|node| Ok((screen::place(Slot::AccountActions, &node)?, node)));
    match made {
       Ok((mounted, node)) => {
          CALL_BUTTON_SHOWN.set(Some(HeaderButton {
@@ -1501,7 +1561,7 @@ fn sync_call_button() {
             _mounted: mounted,
          }));
       },
-      Err(err) => write(Level::Info, &format!("no call button: {}", err.name())),
+      Err(err) => app::note(&format!("no call button: {}", err.name())),
    }
 }
 
@@ -1509,15 +1569,15 @@ fn sync_button() {
    if BUTTON.with_borrow(Option::is_some) {
       return;
    }
-   let made = Node::create(
+   let made = Node::new(
       CHAT_BUTTON,
-      &kit::look(
+      &build::face(
          "Voice Activity Timeline",
-         ButtonStyle::Icon,
-         Some(Icon::Svg(TIMELINE_ICON.to_owned())),
+         ButtonLook::Symbol,
+         Some(Icon::Drawn(TIMELINE_ICON.to_owned())),
       ),
    )
-   .and_then(|node| Ok((mount(Slot::ComposerActions.name(), &node)?, node)));
+   .and_then(|node| Ok((screen::place(Slot::ComposerActions, &node)?, node)));
    match made {
       Ok((mounted, node)) => {
          BUTTON.set(Some(HeaderButton {
@@ -1525,44 +1585,39 @@ fn sync_button() {
             _mounted: mounted,
          }));
       },
-      Err(err) => write(Level::Info, &format!("no chat button: {}", err.name())),
+      Err(err) => app::note(&format!("no chat button: {}", err.name())),
    }
 }
 
 struct VoiceTimeline;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Records every voice call you join with detailed timeline events: who joined, left, muted, deafened, streamed, or turned their camera on. Click the chat icon for a full session history, or use the Timeline button in the call panel while in a call to peek at the live timeline.",
    warning: "Saves your last 40 voice calls on this PC: who was there and when they muted, streamed, used their camera or left",
    version: "1.2.5",
    author: "Velacord",
 )]
 impl Plugin for VoiceTimeline {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       define_settings();
       OPTIONS.set(Some(load_options()));
       repair_saved();
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let mut hooks = vec![subscribe(
+      let all = Only::ALL;
+      let mut hooks = vec![events::listen(
          HOOK_VOICE,
-         GatewayEvent::VoiceStateUpdate.name(),
+         events::Event::VoiceStateUpdate,
          all,
       )?];
       for (hook, event) in [
-         (HOOK_CALL, GatewayEvent::CallCreate.name()),
-         (HOOK_CALL_DELETE, GatewayEvent::CallDelete.name()),
-         (HOOK_GUILD, GatewayEvent::GuildCreate.name()),
-         (HOOK_SUPPLEMENTAL, GatewayEvent::ReadySupplemental.name()),
-         (HOOK_PASSIVE, GatewayEvent::PassiveUpdateV2.name()),
+         (HOOK_CALL, events::Event::CallCreate.name()),
+         (HOOK_CALL_DELETE, events::Event::CallDelete.name()),
+         (HOOK_GUILD, events::Event::GuildCreate.name()),
+         (HOOK_SUPPLEMENTAL, events::Event::ReadySupplemental.name()),
+         (HOOK_PASSIVE, events::Event::PassiveUpdateV2.name()),
       ] {
-         match subscribe(hook, event, all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Info, &format!("{event} is not followed: {err:?}")),
+            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
          }
       }
       HOOKS.set(hooks);
@@ -1570,16 +1625,16 @@ impl Plugin for VoiceTimeline {
       Ok(())
    }
 
-   async fn gateway_event(tag: u32, payload: &Payload) {
-      let json = payload.json();
-      let at = now();
+   async fn heard(tag: u32, payload: &Heard) {
+      let json = payload;
+      let at = app::clock();
       match tag {
          HOOK_PASSIVE => read_passive(&json, at),
          HOOK_CALL_DELETE => {
-            let Some(channel) = json.get("channel_id").and_then(|id| id.unsigned()) else {
+            let Some(channel) = json.id("channel_id") else {
                return;
             };
-            if json.get("unavailable").and_then(|flag| flag.boolean()) == Some(true) {
+            if json.truth("unavailable") == Some(true) {
                return;
             }
             let inside = STATES.with_borrow(|states| {
@@ -1596,14 +1651,14 @@ impl Plugin for VoiceTimeline {
          _ => read(&json, None, at),
       }
       if CURRENT.with_borrow(Option::is_some) {
-         defer(HOOK_NAMES, 0);
+         app::later(HOOK_NAMES, 0);
       }
    }
 
-   async fn deferred(tag: u32, id: u64) {
+   async fn later(tag: u32, id: u64) {
       match tag {
          HOOK_SAVE => {
-            sleep(SAVE_DELAY_MS).await;
+            app::sleep(SAVE_DELAY_MS).await;
             SAVING.set(false);
             save_now();
          },
@@ -1613,7 +1668,7 @@ impl Plugin for VoiceTimeline {
       }
    }
 
-   async fn setting_changed(key: String, _value: SettingValue) {
+   async fn changed(key: String, _value: options::Value) {
       OPTIONS.set(Some(load_options()));
       if key == "showSideHandle" {
          sync_call_button();
@@ -1621,7 +1676,7 @@ impl Plugin for VoiceTimeline {
       refresh_page();
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       match key.as_str() {
          "open" => open_page(false),
          "wipe" => wipe_all().await,
@@ -1629,20 +1684,20 @@ impl Plugin for VoiceTimeline {
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (CHAT_BUTTON, Event::Press) => open_page(false),
-         (CALL_BUTTON, Event::Press) => open_page(true),
-         (TABS, Event::Input(value)) => {
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (CHAT_BUTTON, Touch::Pressed) => open_page(false),
+         (CALL_BUTTON, Touch::Pressed) => open_page(true),
+         (TABS, Touch::Typed(value)) => {
             show(if value == "history" {
                View::History
             } else {
                View::Live
             });
          },
-         (BACK, Event::Press) => show(View::History),
-         (DELETE_SHOWN, Event::Press) => {
+         (BACK, Touch::Pressed) => show(View::History),
+         (DELETE_SHOWN, Touch::Pressed) => {
             let shown = PAGE.with_borrow(|page| page.as_ref().map(|page| page.view));
             if let Some(View::Detail(start)) = shown
                && ask("Delete this session and its events?").await
@@ -1651,7 +1706,7 @@ impl Plugin for VoiceTimeline {
                show(View::History);
             }
          },
-         (tag, Event::Press) if tag >= OPEN_ROWS => {
+         (tag, Touch::Pressed) if tag >= OPEN_ROWS => {
             if let Some(start) = row_start(tag, OPEN_ROWS) {
                show(View::Detail(start));
             }

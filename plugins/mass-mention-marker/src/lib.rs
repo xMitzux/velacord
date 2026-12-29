@@ -7,63 +7,54 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::find_message,
-   ui::{
-      Decorator,
-      Piece,
-      Rendered,
-      decorate,
-      toast,
-   },
-};
 use velacord_sdk::{
-   Decoration,
-   Event,
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+   },
+   past,
+   screen,
 };
 
 const KEPT: usize = 4096;
 const ORANGE: u32 = 0xFFF0_B232;
 const RED: u32 = 0xFFF2_3F43;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "threshold",
       title = "Mark from how many mentions",
-      description = "A message is marked once it pings at least this many people and roles together",
-      default = 5.0
+      about = "A message is marked once it pings at least this many people and roles together",
+      usual = 5.0
    )]
    threshold: f64,
-   #[setting(
+   #[option(
       key = "everyone",
       title = "Also mark @everyone and @here",
-      description = "Mark messages that really pinged everyone, even with few other mentions",
-      default = true
+      about = "Mark messages that really pinged everyone, even with few other mentions",
+      usual = true
    )]
-   everyone: bool,
-   #[setting(
+   everyone:  bool,
+   #[option(
       key = "own",
       title = "Mark my own messages",
-      description = "Also mark messages you sent",
-      default = false
+      about = "Also mark messages you sent",
+      usual = false
    )]
-   own: bool,
+   own:       bool,
 }
 
 #[derive(Clone, Copy)]
@@ -99,8 +90,8 @@ struct State {
    marks:     HashMap<u64, Option<Mark>>,
    order:     VecDeque<u64>,
    pending:   HashSet<u64>,
-   decorator: Option<Decorator>,
-   updates:   Option<Subscription>,
+   decorator: Option<Marker>,
+   updates:   Option<Listener>,
    rules:     Option<Rules>,
 }
 
@@ -109,7 +100,11 @@ thread_local! {
 }
 
 fn rules() -> Rules {
-   STATE.with_borrow_mut(|state| *state.rules.get_or_insert_with(|| Rules::from(&Options::load())))
+   STATE.with_borrow_mut(|state| {
+      *state
+         .rules
+         .get_or_insert_with(|| Rules::from(&Options::load()))
+   })
 }
 
 enum Ping {
@@ -143,8 +138,8 @@ fn mentions(content: &str) -> (usize, usize) {
    (people.len(), roles.len())
 }
 
-fn everyone_ping(json: &Value, content: &str) -> Option<Ping> {
-   if json.get("mention_everyone").and_then(|flag| flag.boolean()) != Some(true) {
+fn everyone_ping(json: &Tree, content: &str) -> Option<Ping> {
+   if json.truth("mention_everyone") != Some(true) {
       return None;
    }
    if content.contains("@here") && !content.contains("@everyone") {
@@ -162,13 +157,16 @@ fn counted(count: usize, one: &str, many: &str) -> String {
    }
 }
 
-fn judge(content: &str, json: &Value, author: Option<u64>, rules: Rules) -> Option<Mark> {
-   if !rules.own && author.is_some() && author == current_user() {
+fn judge(content: &str, json: &Tree, author: Option<u64>, rules: Rules) -> Option<Mark> {
+   if !rules.own && author.is_some() && author == app::me() {
       return None;
    }
    let (people, roles) = mentions(content);
    let mass = people + roles >= rules.threshold;
-   let ping = rules.everyone.then(|| everyone_ping(json, content)).flatten();
+   let ping = rules
+      .everyone
+      .then(|| everyone_ping(json, content))
+      .flatten();
    let mut parts = Vec::new();
    if people > 0 {
       parts.push(counted(people, "person", "people"));
@@ -189,10 +187,12 @@ fn judge(content: &str, json: &Value, author: Option<u64>, rules: Rules) -> Opti
          };
          Some(Mark { text, color: RED })
       },
-      (None, true) => Some(Mark {
-         text:  format!("Mass mention: {}", parts.join(", ")),
-         color: ORANGE,
-      }),
+      (None, true) => {
+         Some(Mark {
+            text:  format!("Mass mention: {}", parts.join(", ")),
+            color: ORANGE,
+         })
+      },
       (None, false) => None,
    }
 }
@@ -209,7 +209,7 @@ fn remember(id: u64, mark: Option<Mark>) {
          }
       }
       if let Some(decorator) = state.decorator.as_ref() {
-         decorator.invalidate(Some(id));
+         decorator.refresh(Some(id));
       }
    });
 }
@@ -217,25 +217,20 @@ fn remember(id: u64, mark: Option<Mark>) {
 struct MassMentionMarker;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    description: "Marks messages that ping a lot of people, roles or everyone at once, so mass pings stand out",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for MassMentionMarker {
-   async fn init() -> Result<(), String> {
-      let decorator = decorate(0, Decoration::MessageHeader.name(), 0)
-         .or_else(|_| decorate(0, Decoration::MessageContent.name(), 0))
+   async fn start() -> Result<(), String> {
+      let decorator = marks::add(0u32, Place::MessageHeader, 0)
+         .or_else(|_| marks::add(0u32, Place::MessageContent, 0))
          .map_err(|_| "This Discord version has no room on messages for plugins".to_owned())?;
-      let updates = subscribe(0, Event::MessageUpdate.name(), Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      })
-      .inspect_err(|err| write(Level::Info, &format!("mass-mention-marker: no edit updates: {err:?}")))
-      .ok();
+      let updates = events::listen(0u32, Event::MessageUpdate, Only::ALL)
+         .inspect_err(|err| app::note(&format!("mass-mention-marker: no edit updates: {err:?}")))
+         .ok();
       STATE.with_borrow_mut(|state| {
          state.decorator = Some(decorator);
          state.updates = updates;
@@ -244,54 +239,54 @@ impl Plugin for MassMentionMarker {
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let (Some(id), Some(content)) = (payload.id(), payload.content()) else {
+   async fn heard(_tag: u32, payload: &Heard) {
+      let (Some(id), Some(content)) = (payload.id("id"), payload.content()) else {
          return;
       };
-      let json = payload.json();
+      let json = payload;
       remember(id, judge(&content, &json, payload.author(), rules()));
    }
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
+   fn draw(_tag: u32, id: u64) -> Option<Drawing> {
       let known = STATE.with_borrow(|state| state.marks.get(&id).cloned());
       let Some(mark) = known else {
          if STATE.with_borrow_mut(|state| state.pending.insert(id)) {
-            defer(0, id);
+            app::later(0u32, id);
          }
          return None;
       };
       let mark = mark?;
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
-            text:  mark.text,
-            color: Some(mark.color),
-            icons: Vec::new(),
+            text:    mark.text,
+            color:   Some(mark.color),
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn deferred(_tag: u32, id: u64) {
-      let Some(message) = find_message(id).await else {
+   async fn later(_tag: u32, id: u64) {
+      let Some(message) = past::message(id).await else {
          remember(id, None);
          return;
       };
-      let author = message.author().and_then(|author| author.id());
+      let author = message.author();
       let content = message.content().unwrap_or_default();
-      let json = message.json();
+      let json = message;
       remember(id, judge(&content, &json, author, rules()));
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| {
          state.rules = Some(Rules::from(&options));
          state.marks.clear();
          state.order.clear();
          state.pending.clear();
          if let Some(decorator) = state.decorator.as_ref() {
-            decorator.invalidate(None);
+            decorator.refresh(None);
          }
       });
-      toast("Saved");
+      screen::toast("Saved");
    }
 }

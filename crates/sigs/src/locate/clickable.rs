@@ -6,8 +6,8 @@ use std::collections::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       Place,
@@ -55,7 +55,7 @@ pub struct Clickable {
 
 const TYPE_NAME: &[u8] = b"mana_gpui::components::clickable::Clickable";
 
-pub fn clickable(ix: &Index<'_>) -> Found<Clickable> {
+pub fn clickable(ix: &CodeMap<'_>) -> Found<Clickable> {
    let named = ix.literal(TYPE_NAME);
    let into_any = named.iter().max_by_key(|func| func.callers().len());
    let into_any = into_any.ok_or("no code names the type Clickable")?;
@@ -101,7 +101,7 @@ impl Placed {
    }
 }
 
-fn toolbar_placement(ix: &Index<'_>) -> Found<Placed> {
+fn toolbar_placement(ix: &CodeMap<'_>) -> Found<Placed> {
    let toolbar = channel::channel_toolbar(ix)?;
    let button = ix.func(toolbar.button.make)?;
    let callees = button.calls().into_iter();
@@ -118,7 +118,7 @@ fn toolbar_placement(ix: &Index<'_>) -> Found<Placed> {
    placed.inside()
 }
 
-fn element_placement(ix: &Index<'_>, into_any: &Func<'_>, copy: Copy) -> Found<Placed> {
+fn element_placement(ix: &CodeMap<'_>, into_any: &Func<'_>, copy: Copy) -> Found<Placed> {
    let div = gpui_layout::gpui_layouts(ix, &gpui::gpui(ix)?)?.div.bytes;
    let simd = copy == Copy::Simd;
    let builds_clickable = |func: &Func<'_>| {
@@ -178,7 +178,7 @@ fn copied_len(isa: Isa, steps: &[Step]) -> Option<usize> {
    })
 }
 
-fn names_by_text(ix: &Index<'_>, new: &Func<'_>) -> bool {
+fn names_by_text(ix: &CodeMap<'_>, new: &Func<'_>) -> bool {
    let isa = ix.isa;
    let skipped = usize::from(isa.slot() == isa.arg(0));
    let (Some(name), Some(length)) = (isa.arg(skipped), isa.arg(skipped + 1)) else {
@@ -195,7 +195,7 @@ fn names_by_text(ix: &Index<'_>, new: &Func<'_>) -> bool {
             Op::Load { base, .. }
             | Op::LoadPair { base, .. }
             | Op::VecLoad { base, .. }
-            | Op::VecLoadPair { base, .. } => holds(base),
+            | Op::LoadWidePair { base, .. } => holds(base),
             _ => false,
          };
       });
@@ -203,7 +203,7 @@ fn names_by_text(ix: &Index<'_>, new: &Func<'_>) -> bool {
    })
 }
 
-fn named_by_literal(ix: &Index<'_>, new: &Func<'_>, name: Reg, length: Reg) -> bool {
+fn named_by_literal(ix: &CodeMap<'_>, new: &Func<'_>, name: Reg, length: Reg) -> bool {
    const LONGEST: usize = 0x80;
    new.callers().iter().any(|caller| {
       let steps = caller.steps();
@@ -235,7 +235,7 @@ fn named_by_literal(ix: &Index<'_>, new: &Func<'_>, name: Reg, length: Reg) -> b
    })
 }
 
-fn tooltip_of(ix: &Index<'_>, new: &Func<'_>, copy: Copy) -> Found<usize> {
+fn tooltip_of(ix: &CodeMap<'_>, new: &Func<'_>, copy: Copy) -> Found<usize> {
    const STUB: usize = 12;
    let unset = unset_bytes(ix, new, copy == Copy::Simd);
    let stubs = new.callers().filter(|caller| {
@@ -283,8 +283,8 @@ fn stored_after(isa: Isa, func: &Func<'_>, enters: impl Fn(usize) -> bool) -> Ve
       let mut held = Vec::new();
       for step in steps[..at].iter().rev().take(12) {
          match step.op {
-            Op::Offset { reg, base, offset } if reg == out => {
-               frame = Some((base, offset));
+            Op::Offset { reg, base, disp } if reg == out => {
+               frame = Some((base, disp));
                break;
             },
             Op::Move { dst, src } if dst == out && kept(src) => {
@@ -298,14 +298,14 @@ fn stored_after(isa: Isa, func: &Func<'_>, enters: impl Fn(usize) -> bool) -> Ve
       for step in steps[at + 1..].iter().take(4) {
          match step.op {
             Op::Call(_) => break,
-            Op::Offset { reg, base, offset } if Some((base, offset)) == frame => held.push(reg),
+            Op::Offset { reg, base, disp } if Some((base, disp)) == frame => held.push(reg),
             Op::Store {
                value,
                base,
-               offset,
+               disp,
                size: 1,
             } if held.contains(&base) && (isa.is_zero(value) || matches!(value, Value::Imm(_))) => {
-               if let Ok(field) = usize::try_from(offset)
+               if let Ok(field) = usize::try_from(disp)
                   && field > 0x100
                {
                   found.push(field);
@@ -337,8 +337,8 @@ fn placement(isa: Isa, func: &Func<'_>, copy: Copy) -> Option<Placement> {
    let pointed = |at: usize, wanted: Reg, by: isize| {
       before(at, POINTED).find_map(|op| {
          match op {
-            Op::Offset { reg, base, offset } if reg == wanted => {
-               Some(Place::byte(base, offset.checked_add(by)?))
+            Op::Offset { reg, base, disp } if reg == wanted => {
+               Some(Place::byte(base, disp.checked_add(by)?))
             },
             _ => None,
          }
@@ -359,7 +359,7 @@ fn placement(isa: Isa, func: &Func<'_>, copy: Copy) -> Option<Placement> {
       };
       let is_behind = |place: Place| {
          behind.contains(&Some(place))
-            || isa != Isa::Aarch64 && (place.offset, place.size) == (size, 1)
+            || isa != Isa::Aarch64 && (place.disp, place.size) == (size, 1)
       };
       let after = steps.iter().enumerate().skip(at + 1);
       let reach = if vectors { 32 } else { 8 };
@@ -383,7 +383,7 @@ fn placement(isa: Isa, func: &Func<'_>, copy: Copy) -> Option<Placement> {
    })
 }
 
-fn unset_bytes(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Vec<usize> {
+fn unset_bytes(ix: &CodeMap<'_>, new: &Func<'_>, simd: bool) -> Vec<usize> {
    const UNSET: u8 = 0xFF;
    let mut numbers = HashMap::<Reg, u64>::new();
    let mut vectors = HashMap::<Reg, u64>::new();
@@ -404,7 +404,7 @@ fn unset_bytes(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Vec<usize> {
       };
       if let Some((number, place)) = number.zip(place) {
          let shift = shifts.get(&place.base).copied().unwrap_or(0);
-         let start = place.offset.checked_add(shift);
+         let start = place.disp.checked_add(shift);
          let start = start.and_then(|start| usize::try_from(start).ok());
          let bytes = number
             .to_le_bytes()
@@ -417,8 +417,8 @@ fn unset_bytes(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Vec<usize> {
          Op::Imm { reg, value } => {
             numbers.insert(reg, value);
          },
-         Op::Offset { reg, base, offset } if base != ix.isa.sp() => {
-            shifts.insert(reg, offset);
+         Op::Offset { reg, base, disp } if base != ix.isa.sp() => {
+            shifts.insert(reg, disp);
          },
          Op::VecGlobal { reg, target, size } => {
             vectors.remove(&reg);
@@ -428,7 +428,7 @@ fn unset_bytes(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Vec<usize> {
          Op::VecLoad { reg, .. } => {
             vectors.remove(&reg);
          },
-         Op::VecLoadPair { regs, .. } => vectors.retain(|reg, _| !regs.contains(reg)),
+         Op::LoadWidePair { regs, .. } => vectors.retain(|reg, _| !regs.contains(reg)),
          Op::Call(_) | Op::Other => vectors.clear(),
          _ => {},
       }
@@ -436,13 +436,13 @@ fn unset_bytes(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Vec<usize> {
    unset
 }
 
-fn inner_copy(ix: &Index<'_>, new: &Func<'_>, copy: Copy) -> Option<(usize, usize)> {
+fn inner_copy(ix: &CodeMap<'_>, new: &Func<'_>, copy: Copy) -> Option<(usize, usize)> {
    const NEAR: usize = 4;
    let (to, len) = copy.regs(ix.isa)?;
    let steps = new.flat_steps();
    let targets = steps.iter().enumerate().filter_map(|(at, step)| {
       match step.op {
-         Op::Offset { reg, offset, .. } if reg == to => Some((at, usize::try_from(offset).ok()?)),
+         Op::Offset { reg, disp, .. } if reg == to => Some((at, usize::try_from(disp).ok()?)),
          _ => None,
       }
    });
@@ -455,7 +455,7 @@ fn inner_copy(ix: &Index<'_>, new: &Func<'_>, copy: Copy) -> Option<(usize, usiz
    copies.max_by_key(|&(_, size)| size)
 }
 
-fn inner_block(ix: &Index<'_>, new: &Func<'_>) -> Option<(usize, usize)> {
+fn inner_block(ix: &CodeMap<'_>, new: &Func<'_>) -> Option<(usize, usize)> {
    inner_copy(ix, new, Copy::Inline)
       .or_else(|| inner_copy(ix, new, Copy::Called))
       .or_else(|| moved_block(ix.isa, &new.flat_steps()))
@@ -510,7 +510,7 @@ impl Moves {
       let (base, by) = pointer.unwrap_or((place.base, 0));
       Place {
          base,
-         offset: place.offset.wrapping_add(by),
+         disp: place.disp.wrapping_add(by),
          ..place
       }
    }
@@ -522,8 +522,8 @@ impl Moves {
          Piece {
             to:       into.base,
             from:     held.base,
-            distance: into.offset.wrapping_sub(held.offset),
-            at:       into.offset,
+            distance: into.disp.wrapping_sub(held.disp),
+            at:       into.disp,
             size:     into.size,
          }
       }));
@@ -534,7 +534,7 @@ impl Moves {
       self.pointers.retain(|&reg, _| !step.sets(reg));
       match step.op {
          Op::Move { dst, src } => self.point(dst, src, 0),
-         Op::Offset { reg, base, offset } => self.point(reg, base, offset),
+         Op::Offset { reg, base, disp } => self.point(reg, base, disp),
          Op::Load { reg, size: 8, .. } => {
             let from = step.op.load().map(|(_, place)| (reg, self.origin(place)));
             self.words.extend(from);
@@ -559,8 +559,8 @@ impl Moves {
    }
 
    fn point(&mut self, reg: Reg, base: Reg, by: isize) {
-      let Place { base, offset, .. } = self.origin(Place::word(base, by));
-      self.pointers.insert(reg, (base, offset));
+      let Place { base, disp, .. } = self.origin(Place::word(base, by));
+      self.pointers.insert(reg, (base, disp));
    }
 
    fn vector(&mut self, isa: Isa, op: Op) {
@@ -569,12 +569,12 @@ impl Moves {
             ([Some(reg), None], place)
          },
          (
-            Op::VecLoadPair { regs, .. } | Op::VecStorePair { values: regs, .. },
+            Op::LoadWidePair { regs, .. } | Op::StoreWidePair { values: regs, .. },
             Some((.., place)),
          ) => (regs.map(Some), place),
          _ => return,
       };
-      let stores = matches!(op, Op::VecStore { .. } | Op::VecStorePair { .. });
+      let stores = matches!(op, Op::VecStore { .. } | Op::StoreWidePair { .. });
       for (reg, place) in regs.into_iter().flatten().zip([place, place.next()]) {
          if stores {
             self.put(isa, self.vectors.get(&reg).copied(), place);

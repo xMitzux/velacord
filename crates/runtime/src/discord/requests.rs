@@ -7,10 +7,10 @@ use crate::{
       self,
       Trace,
    },
-   wasm::requests::intercept_request,
+   wasm::rest::intercept_request,
 };
 
-pub enum RequestAction {
+pub enum RequestVerdict {
    Pass,
    Drop,
    Replace(Vec<u8>),
@@ -18,15 +18,15 @@ pub enum RequestAction {
 }
 
 #[must_use]
-pub fn observe_request(
+pub fn watch_request(
    method: &str,
    url: &str,
    headers: &[(String, String)],
    body: &[u8],
-) -> RequestAction {
+) -> RequestVerdict {
    sessions::remember(url, headers);
    let Some(path) = super::api_path(url) else {
-      return RequestAction::Pass;
+      return RequestVerdict::Pass;
    };
    remote::record(&Trace::Http {
       method,
@@ -35,7 +35,7 @@ pub fn observe_request(
    });
    let hooks = REQUESTS.matching(method, path);
    if hooks.is_empty() {
-      return RequestAction::Pass;
+      return RequestVerdict::Pass;
    }
    intercept_request(&hooks, method, path, body)
 }

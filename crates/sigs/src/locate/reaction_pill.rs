@@ -1,7 +1,7 @@
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Op,
       flow,
    },
@@ -25,7 +25,7 @@ pub struct ReactionPill {
    pub count:    usize,
 }
 
-fn count_field(ix: &Index<'_>, calls: &[(usize, usize)]) -> Option<usize> {
+fn count_field(ix: &CodeMap<'_>, calls: &[(usize, usize)]) -> Option<usize> {
    let reaction = ix.isa.arg(1)?;
    let mut found = Vec::new();
    for &(_, callee) in calls {
@@ -36,15 +36,15 @@ fn count_field(ix: &Index<'_>, calls: &[(usize, usize)]) -> Option<usize> {
       flow::follow(ix.isa, &part.steps(), reaction, |step, holds| {
          if let Op::Load {
             base,
-            offset: offset @ 1..,
+            disp: disp @ 1..,
             size,
             ..
          } = step.op
             && holds(base)
          {
             match size {
-               8 => words.push(offset),
-               1 => flags.push(offset),
+               8 => words.push(disp),
+               1 => flags.push(disp),
                _ => {},
             }
          }
@@ -60,15 +60,14 @@ fn count_field(ix: &Index<'_>, calls: &[(usize, usize)]) -> Option<usize> {
       .and_then(|count| usize::try_from(count).ok())
 }
 
-pub fn reaction_pill(ix: &Index<'_>) -> Found<ReactionPill> {
+pub fn reaction_pill(ix: &CodeMap<'_>) -> Found<ReactionPill> {
    let pills = ix.literal(EMOJI).and(&ix.literal(COUNT));
    let builders = ix.literal(POINTER).and(&pills);
    let is_pill = |start: usize| pills.iter().any(|pill| pill.start == start);
    let mut found = Vec::new();
    for builder in builders.iter() {
       let mut callees = builder.calls();
-      callees.sort_unstable();
-      callees.dedup();
+      crate::distinct(&mut callees);
       for callee in callees {
          let Ok(render) = ix.func(callee) else {
             continue;
@@ -78,8 +77,7 @@ pub fn reaction_pill(ix: &Index<'_>) -> Found<ReactionPill> {
             .iter()
             .map(|caller| caller.start)
             .collect::<Vec<_>>();
-         callers.sort_unstable();
-         callers.dedup();
+         crate::distinct(&mut callers);
          let Ok(builders) = <[usize; PILL_KINDS]>::try_from(callers) else {
             continue;
          };
@@ -97,8 +95,7 @@ pub fn reaction_pill(ix: &Index<'_>) -> Found<ReactionPill> {
             .filter(|&(at, _)| at < returned)
             .collect::<Vec<_>>();
          let mut targets = calls.iter().map(|&(_, target)| target).collect::<Vec<_>>();
-         targets.sort_unstable();
-         targets.dedup();
+         crate::distinct(&mut targets);
          let lists = targets
             .into_iter()
             .filter(|&target| {
@@ -124,7 +121,6 @@ pub fn reaction_pill(ix: &Index<'_>) -> Found<ReactionPill> {
          });
       }
    }
-   found.sort_unstable();
-   found.dedup();
+   crate::distinct(&mut found);
    crate::one("reaction pill render", &found)
 }

@@ -19,6 +19,18 @@ pub struct Slot {
    result: Option<String>,
 }
 
+impl Drop for Slot {
+   fn drop(&mut self) {
+      let last = self.result.take().map(|text| {
+         Line {
+            text,
+            is_running: false,
+         }
+      });
+      show(last);
+   }
+}
+
 impl Slot {
    pub fn step(&self, step: impl Into<String>) {
       show(Some(Line {
@@ -29,18 +41,6 @@ impl Slot {
 
    pub fn finish(mut self, result: Option<String>) {
       self.result = result;
-   }
-}
-
-impl Drop for Slot {
-   fn drop(&mut self) {
-      let result = self.result.take();
-      show(result.map(|text| {
-         Line {
-            text,
-            is_running: false,
-         }
-      }));
    }
 }
 

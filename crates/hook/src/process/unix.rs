@@ -2,6 +2,13 @@ use std::ffi::c_void;
 
 use libc::c_int;
 
+use crate::image::Image;
+
+pub fn image_at(addr: usize) -> Option<Image<'static>> {
+   let images = unsafe { Image::loaded() };
+   images.into_iter().find(|image| image.is_code(addr))
+}
+
 pub fn page_size() -> usize {
    const USUAL: usize = 0x4000;
    usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(USUAL)

@@ -62,7 +62,7 @@ use crate::{
          self,
          Boxed,
          Object,
-         RawVec,
+         VecParts,
       },
       replies::{
          Next,
@@ -368,11 +368,11 @@ unsafe fn failure(error: *const u8) -> Failure {
 unsafe fn take_error(error: *const u8) -> Result<String, String> {
    let (text, kind) = unsafe {
       (
-         error.cast::<RawVec>().read_unaligned(),
+         error.cast::<VecParts>().read_unaligned(),
          error.add(ERROR_KIND).read(),
       )
    };
-   let RawVec { cap, ptr, len } = text;
+   let VecParts { cap, ptr, len } = text;
    if cap > LONGEST_ERROR || len > cap || (cap > 0 && ptr.is_null()) || kind >= KINDS {
       return Err(format!(
          "an error of its transport doesn't read as a message (capacity {cap}, length {len}, kind \
@@ -396,7 +396,7 @@ pub mod tests {
       sync::mpsc::Receiver,
    };
 
-   use phoenix_sigs::locate::http::RequestExtras;
+   use phoenix_sigs::locate::http::RequestOptions;
 
    use super::*;
    use crate::discord::{
@@ -451,7 +451,7 @@ pub mod tests {
          status:     STATUS,
          table:      table(),
          layout:     LAYOUT,
-         extras:     RequestExtras::of(LAYOUT).unwrap(),
+         extras:     RequestOptions::of(LAYOUT).unwrap(),
       }
    }
 

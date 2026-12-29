@@ -36,6 +36,10 @@ impl Found {
          file,
       }
    }
+
+   pub(super) const fn is_outdated(&self) -> bool {
+      matches!(self.grants, Err(WasmError::Outdated { .. }))
+   }
 }
 
 fn plugin_file(path: PathBuf) -> Option<(String, PathBuf)> {

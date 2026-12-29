@@ -2,13 +2,13 @@ mod words;
 
 use std::cell::RefCell;
 
-use exports::velacord::plugin::messages_handler::Verdict;
-use velacord::plugin::{
-   messages::{
-      SendHook,
-      hook_send,
+use velacord_sdk::{
+   Spot,
+   Verdict,
+   typing::{
+      self,
+      Moment,
    },
-   types::Place,
 };
 
 use crate::words::{
@@ -16,35 +16,40 @@ use crate::words::{
    protected,
 };
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "sentences",
       title = "Capital letter at the start of sentences",
-      default = true
+      usual = true
    )]
-   sentences:   bool,
-   #[setting(key = "pronoun", title = "Write i as I", description = "Also i'm, i'll, i've and i'd", default = true)]
-   pronoun:     bool,
-   #[setting(
+   sentences:     bool,
+   #[option(
+      key = "pronoun",
+      title = "Write i as I",
+      about = "Also i'm, i'll, i've and i'd",
+      usual = true
+   )]
+   pronoun:       bool,
+   #[option(
       key = "period",
       title = "End with a period",
-      description = "Adds a period when the last sentence ends without punctuation",
-      default = false
+      about = "Adds a period when the last sentence ends without punctuation",
+      usual = false
    )]
-   period:      bool,
-   #[setting(
+   period:        bool,
+   #[option(
       key = "skipOneWord",
       title = "Leave one-word messages alone",
-      description = "So lol stays lol and doesn't turn into Lol",
-      default = true
+      about = "So lol stays lol and doesn't turn into Lol",
+      usual = true
    )]
    skip_one_word: bool,
 }
 
 thread_local! {
    static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<SendHook>> = const { RefCell::new(None) };
+   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
 }
 
 fn options() -> Options {
@@ -52,7 +57,9 @@ fn options() -> Options {
 }
 
 fn pronoun(word: &str) -> Option<String> {
-   let core = word.trim_end_matches(|letter: char| !letter.is_alphanumeric() && letter != '\'' && letter != '’');
+   let core = word.trim_end_matches(|letter: char| {
+      !letter.is_alphanumeric() && letter != '\'' && letter != '’'
+   });
    let rest = &word[core.len()..];
    let fixed = match core {
       "i" => "I",
@@ -84,7 +91,10 @@ fn ends_sentence(word: &str) -> bool {
 
 fn is_abbreviation(word: &str) -> bool {
    let lower = word.to_lowercase();
-   matches!(lower.as_str(), "e.g." | "i.e." | "etc." | "vs." | "z.b." | "bzw." | "u.a." | "ca." | "mr." | "mrs." | "dr.")
+   matches!(
+      lower.as_str(),
+      "e.g." | "i.e." | "etc." | "vs." | "z.b." | "bzw." | "u.a." | "ca." | "mr." | "mrs." | "dr."
+   )
 }
 
 fn polish(text: &str, options: &Options) -> String {
@@ -106,7 +116,8 @@ fn polish(text: &str, options: &Options) -> String {
             {
                shaped = fixed;
             }
-            if options.sentences && *fresh && shaped.chars().next().is_some_and(char::is_alphabetic) {
+            if options.sentences && *fresh && shaped.chars().next().is_some_and(char::is_alphabetic)
+            {
                shaped = capitalized(&shaped);
             }
             *fresh = ends_sentence(&shaped);
@@ -144,20 +155,19 @@ fn polish(text: &str, options: &Options) -> String {
 struct AutoCapitalize;
 
 #[velacord_sdk::plugin(
-   grants: [messages],
-   settings: Options,
+   options: Options,
    description: "Starts your sentences with a capital letter and writes i as I in the messages you send, leaving links, mentions and code alone",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for AutoCapitalize {
-   async fn init() -> Result<(), String> {
-      HOOK.set(Some(hook_send(0)));
+   async fn start() -> Result<(), String> {
+      HOOK.set(Some(typing::follow(0u32, Moment::Send)?));
       Ok(())
    }
 
-   fn send(_tag: u32, text: String, _place: Place) -> Verdict {
+   fn before_send(_tag: u32, text: String, _place: Spot) -> Verdict {
       let options = options();
       if text.starts_with('/') || text.trim().is_empty() {
          return Verdict::Keep;
@@ -166,10 +176,14 @@ impl Plugin for AutoCapitalize {
          return Verdict::Keep;
       }
       let result = polish(&text, &options);
-      if result == text { Verdict::Keep } else { Verdict::Replace(result) }
+      if result == text {
+         Verdict::Keep
+      } else {
+         Verdict::Swap(result)
+      }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       OPTIONS.set(Some(options));
    }
 }

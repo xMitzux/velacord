@@ -1,30 +1,30 @@
-mod kit;
 mod shared;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   entities::Message,
-   host::now,
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Trouble,
+   app,
+   build,
+   menus::{
+      self,
       Choice,
-      MenuAction,
-      MenuTarget,
-      Mounted,
+      Entry,
+      Menu,
+      On,
+      Row,
+   },
+   screen::{
+      self,
+      Shown,
+   },
+   view::{
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      UiError,
-      add_menu_action,
-      add_message_action,
-      open_page,
-      toast,
+      Touch,
    },
 };
 
@@ -61,12 +61,12 @@ struct Member {
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    _root:    Node,
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
 }
 
@@ -83,7 +83,11 @@ async fn loaded_members(guild: u64) -> Vec<Member> {
    found
       .iter()
       .filter_map(|row| {
-         let user = cell_text(row.first())?.split_once(':')?.1.parse::<u64>().ok()?;
+         let user = cell_text(row.first())?
+            .split_once(':')?
+            .1
+            .parse::<u64>()
+            .ok()?;
          let bot = cell_text(row.get(3)).is_some_and(|value| value == "1" || value == "true");
          let name = cell_text(row.get(4))
             .or_else(|| cell_text(row.get(5)))
@@ -101,7 +105,7 @@ async fn loaded_members(guild: u64) -> Vec<Member> {
 }
 
 fn month_lines(members: &[Member]) -> Vec<(String, usize)> {
-   let (mut year, mut month) = month_of(now());
+   let (mut year, mut month) = month_of(app::clock());
    let mut months = Vec::new();
    for _ in 0..12 {
       months.push((year, month));
@@ -135,101 +139,122 @@ fn bar(count: usize, most: usize) -> String {
 }
 
 fn months_card(members: &[Member]) -> Option<Node> {
-   let card = kit::card(Some("Joins per month"), Some(VIOLET))?;
+   let card = build::card(Some("Joins per month"), Some(VIOLET))?;
    let lines = month_lines(members);
    let most = lines.iter().map(|(_, count)| *count).max().unwrap_or(0);
    for (label, count) in &lines {
-      kit::add(
+      build::add(
          &card,
-         kit::text(&format!("{label}  {} {count}", bar(*count, most)), TextStyle::Code),
+         build::text(
+            &format!("{label}  {} {count}", bar(*count, most)),
+            Lettering::Code,
+         ),
       );
    }
    Some(card)
 }
 
 fn newest_card(members: &[Member]) -> Option<Node> {
-   let card = kit::card(Some("Newest members"), None)?;
+   let card = build::card(Some("Newest members"), None)?;
    let mut newest = members
       .iter()
       .filter(|member| member.joined.is_some())
       .collect::<Vec<_>>();
    newest.sort_by_key(|member| std::cmp::Reverse(member.joined));
    if newest.is_empty() {
-      kit::add(&card, kit::text("No join dates are known yet.", TextStyle::Muted));
+      build::add(
+         &card,
+         build::text("No join dates are known yet.", Lettering::Quiet),
+      );
    }
-   let at = now();
+   let at = app::clock();
    for member in newest.into_iter().take(NEWEST) {
-      let entry = kit::column(0, Space::Xs)?;
-      let head = kit::row(0, Space::Xs)?;
-      kit::add(&head, kit::text(&member.name, TextStyle::Label));
+      let entry = build::column(0, Gap::Tiny)?;
+      let head = build::row(0, Gap::Tiny)?;
+      build::add(&head, build::text(&member.name, Lettering::Label));
       if member.bot {
-         kit::add(&head, kit::badge("Bot", GREY));
+         build::add(&head, build::badge("Bot", GREY));
       }
-      entry.insert(&head, None);
+      entry.put(&head, None);
       let account_age = at.saturating_sub(created_ms(member.user));
       let joined = member.joined.map(date).unwrap_or_default();
       if account_age < FRESH_ACCOUNT_MS {
-         kit::add(
+         build::add(
             &entry,
-            kit::tinted(
-               &format!("Joined {joined} · new account, only {} old", span_words(account_age)),
-               TextStyle::Body,
+            build::colored(
+               &format!(
+                  "Joined {joined} · new account, only {} old",
+                  span_words(account_age)
+               ),
+               Lettering::Normal,
                YELLOW,
             ),
          );
       } else {
-         kit::add(
+         build::add(
             &entry,
-            kit::text(
+            build::text(
                &format!("Joined {joined} · account {} old", span_words(account_age)),
-               TextStyle::Muted,
+               Lettering::Quiet,
             ),
          );
       }
-      card.insert(&entry, None);
+      card.put(&entry, None);
    }
    Some(card)
 }
 
 fn boosters_card(members: &[Member]) -> Option<Node> {
-   let card = kit::card(Some("Boosters"), None)?;
+   let card = build::card(Some("Boosters"), None)?;
    let mut boosters = members
       .iter()
       .filter(|member| member.boosting.is_some())
       .collect::<Vec<_>>();
    boosters.sort_by_key(|member| member.boosting);
    if boosters.is_empty() {
-      kit::add(&card, kit::text("No loaded member is boosting.", TextStyle::Muted));
+      build::add(
+         &card,
+         build::text("No loaded member is boosting.", Lettering::Quiet),
+      );
    }
-   let at = now();
+   let at = app::clock();
    for member in boosters.iter().take(LIST_CAP) {
       let since = member.boosting.unwrap_or(at);
-      let entry = kit::column(0, Space::Xs)?;
-      kit::add(&entry, kit::text(&member.name, TextStyle::Label));
-      kit::add(
+      let entry = build::column(0, Gap::Tiny)?;
+      build::add(&entry, build::text(&member.name, Lettering::Label));
+      build::add(
          &entry,
-         kit::text(
-            &format!("Boosting since {} ({})", date(since), span_words(at.saturating_sub(since))),
-            TextStyle::Muted,
+         build::text(
+            &format!(
+               "Boosting since {} ({})",
+               date(since),
+               span_words(at.saturating_sub(since))
+            ),
+            Lettering::Quiet,
          ),
       );
-      card.insert(&entry, None);
+      card.put(&entry, None);
    }
    if boosters.len() > LIST_CAP {
-      kit::add(&card, kit::text(&more_line(boosters.len() - LIST_CAP), TextStyle::Muted));
+      build::add(
+         &card,
+         build::text(&more_line(boosters.len() - LIST_CAP), Lettering::Quiet),
+      );
    }
    Some(card)
 }
 
 async fn open_insights(guild: u64) {
-   toast("Counting members");
+   screen::toast("Counting members");
    let members = loaded_members(guild).await;
    if members.is_empty() {
-      toast("Discord hasn't loaded any members of this server yet");
+      screen::toast("Discord hasn't loaded any members of this server yet");
       return;
    }
-   let server = server_name(guild).await.unwrap_or_else(|| "this server".to_owned());
-   let at = now();
+   let server = server_name(guild)
+      .await
+      .unwrap_or_else(|| "this server".to_owned());
+   let at = app::clock();
    let joined_within = |days: u64| {
       members
          .iter()
@@ -238,33 +263,71 @@ async fn open_insights(guild: u64) {
          .count()
    };
    let bots = members.iter().filter(|member| member.bot).count();
-   let boosters = members.iter().filter(|member| member.boosting.is_some()).count();
+   let boosters = members
+      .iter()
+      .filter(|member| member.boosting.is_some())
+      .count();
    PAGE.set(None);
    let opened = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      kit::add(
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      build::add(
          &root,
-         kit::tinted(
+         build::colored(
             "Counts only the members Discord has loaded on this device.",
-            TextStyle::Muted,
+            Lettering::Quiet,
             GREY,
          ),
       );
-      let grid = kit::row(0, Space::Sm)?;
-      kit::add(&grid, kit::stat("Loaded members", &members.len().to_string(), None, Some(VIOLET)));
-      kit::add(&grid, kit::stat("Bots", &bots.to_string(), Some("Of those Discord knows"), None));
-      kit::add(&grid, kit::stat("Boosters", &boosters.to_string(), None, None));
-      kit::add(&grid, kit::stat("Joined in 7 days", &joined_within(7).to_string(), None, None));
-      kit::add(&grid, kit::stat("Joined in 30 days", &joined_within(30).to_string(), None, None));
-      root.insert(&grid, None);
-      let holder = kit::scroll()?;
-      let body = kit::column(0, Space::Md)?;
-      kit::add(&body, months_card(&members));
-      kit::add(&body, newest_card(&members));
-      kit::add(&body, boosters_card(&members));
-      holder.insert(&body, None);
-      root.insert(&holder, None);
-      let mounted = open_page(&format!("Members of {server}"), &root).ok()?;
+      let grid = build::row(0, Gap::Small)?;
+      build::add(
+         &grid,
+         build::stat(
+            "Loaded members",
+            &members.len().to_string(),
+            None,
+            Some(VIOLET),
+         ),
+      );
+      build::add(
+         &grid,
+         build::stat(
+            "Bots",
+            &bots.to_string(),
+            Some("Of those Discord knows"),
+            None,
+         ),
+      );
+      build::add(
+         &grid,
+         build::stat("Boosters", &boosters.to_string(), None, None),
+      );
+      build::add(
+         &grid,
+         build::stat(
+            "Joined in 7 days",
+            &joined_within(7).to_string(),
+            None,
+            None,
+         ),
+      );
+      build::add(
+         &grid,
+         build::stat(
+            "Joined in 30 days",
+            &joined_within(30).to_string(),
+            None,
+            None,
+         ),
+      );
+      root.put(&grid, None);
+      let holder = build::scroll()?;
+      let body = build::column(0, Gap::Medium)?;
+      build::add(&body, months_card(&members));
+      build::add(&body, newest_card(&members));
+      build::add(&body, boosters_card(&members));
+      holder.put(&body, None);
+      root.put(&holder, None);
+      let mounted = screen::open_page(&format!("Members of {server}"), &root).ok()?;
       Some(Page {
          _mounted: mounted,
          _root:    root,
@@ -272,39 +335,38 @@ async fn open_insights(guild: u64) {
    })();
    match opened {
       Some(page) => PAGE.set(Some(page)),
-      None => toast("Couldn't open member insights"),
+      None => screen::toast("Couldn't open member insights"),
    }
 }
 
-fn menu_row() -> MenuAction {
-   MenuAction {
-      row:         Choice {
+fn menu_row() -> Row {
+   Row {
+      face:       Choice {
          label:  "Member insights".to_owned(),
-         icon:   Some(Icon::Mana("Group".to_owned())),
+         icon:   Some(Icon::Named("Group".to_owned())),
          danger: false,
       },
-      priority:    0,
-      conditional: false,
-      children:    Vec::new(),
+      order:      0,
+      asks_first: false,
+      children:   Vec::new(),
    }
 }
 
 struct MemberInsights;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Adds a Member insights row that shows when people joined a server, its newest members and its boosters",
    version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for MemberInsights {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let entry = menu_row();
-      let action = match add_menu_action(MENU, MenuTarget::Guild, &entry) {
-         Err(UiError::NotOnThisPlatform) => {
-            add_message_action(MENU, &MenuAction {
-               conditional: true,
+      let action = match menus::add(MENU, On::Guild, &entry) {
+         Err(Trouble::OtherSystem) => {
+            menus::add(MENU, Menu::Message, &Row {
+               asks_first: true,
                ..entry
             })
          },
@@ -315,23 +377,23 @@ impl Plugin for MemberInsights {
       Ok(())
    }
 
-   async fn menu_action(_tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: u32, _child: Option<u32>, _target: On, id: u64) {
       open_insights(id).await;
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       message.guild().is_some()
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       match message.guild() {
          Some(guild) => open_insights(guild).await,
-         None => toast("This message is not in a server"),
+         None => screen::toast("This message is not in a server"),
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
-      if tag == PAGE_ROOT && matches!(event, Event::Dismissed) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
+      if tag == PAGE_ROOT && matches!(event, Touch::Closed) {
          PAGE.set(None);
       }
    }

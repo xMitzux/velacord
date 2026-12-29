@@ -1,10 +1,14 @@
-use std::borrow::Cow;
+use std::{
+   borrow::Cow,
+   collections::BTreeSet,
+};
 
 use memchr::memmem;
+use phoenix_hook::image::WORD;
 
 use super::{
-   Funcs,
-   Index,
+   CodeMap,
+   FuncList,
    Isa,
 };
 
@@ -14,7 +18,7 @@ const LONGEST: usize = 4096;
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
-pub struct StrSlot {
+pub struct TextSlot {
    pub slot: usize,
    pub ptr:  usize,
    pub len:  usize,
@@ -22,19 +26,19 @@ pub struct StrSlot {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Location {
-   pub file:   StrSlot,
+   pub file:   TextSlot,
    pub line:   u32,
    pub column: u32,
 }
 
-impl Index<'_> {
+impl CodeMap<'_> {
    #[must_use]
    pub fn text(&self, needle: &[u8]) -> Vec<usize> {
       self.image.find_data(needle)
    }
 
    #[must_use]
-   pub fn literal(&self, needle: &[u8]) -> Funcs<'_> {
+   pub fn literal(&self, needle: &[u8]) -> FuncList<'_> {
       let texts = self.text(needle).into_iter();
       let sites = texts.flat_map(|text| {
          let loads = self.loads_of(text.saturating_sub(LITERAL_REACH)..text + 1);
@@ -46,11 +50,23 @@ impl Index<'_> {
    }
 
    #[must_use]
-   pub fn spelled(&self, needle: &[u8]) -> Funcs<'_> {
+   pub fn loading_every(&self, texts: &[&[u8]]) -> Vec<usize> {
+      let loading = |text: &&[u8]| {
+         let hits = self.text(text).into_iter();
+         let sites = hits.flat_map(|hit| self.loads_of(hit..hit + 1));
+         let funcs = sites.filter_map(|(site, _)| self.function(site));
+         funcs.map(|func| func.start).collect::<BTreeSet<_>>()
+      };
+      let sets = texts.iter().map(loading);
+      let shared = sets.reduce(|shared, more| &shared & &more);
+      shared.unwrap_or_default().into_iter().collect()
+   }
+
+   #[must_use]
+   pub fn spelled(&self, needle: &[u8]) -> FuncList<'_> {
       let loaded = self.literal(needle);
       let (words, _) = needle.as_chunks::<8>();
-      let is_arm = matches!(self.isa, Isa::Aarch64 | Isa::Thumb2);
-      if is_arm || words.len() < 2 || !loaded.is_empty() {
+      if self.isa == Isa::Aarch64 || words.len() < 2 || !loaded.is_empty() {
          loaded
       } else {
          self.holding(words)
@@ -58,12 +74,12 @@ impl Index<'_> {
    }
 
    #[must_use]
-   pub fn holding(&self, words: &[[u8; 8]]) -> Funcs<'_> {
+   pub fn holding(&self, words: &[[u8; 8]]) -> FuncList<'_> {
       let code = self
          .image
          .segments
          .iter()
-         .filter(|segment| segment.executable);
+         .filter(|segment| segment.holds_code);
       let first = words.first();
       let sites = code.flat_map(|segment| {
          let first = first.into_iter();
@@ -77,46 +93,38 @@ impl Index<'_> {
       })
    }
 
-   fn str_at(&self, slot: usize) -> Option<StrSlot> {
-      let len = self.image.read_usize(slot + self.image.pointer_width)?;
+   fn str_at(&self, slot: usize) -> Option<TextSlot> {
+      let len = self.image.read_usize(slot + WORD)?;
       let ptr = self.image.read_usize(slot)?;
-      (len <= LONGEST).then_some(StrSlot { slot, ptr, len })
+      (len <= LONGEST).then_some(TextSlot { slot, ptr, len })
    }
 
-   pub fn strs(&self) -> &[StrSlot] {
+   pub fn strs(&self) -> &[TextSlot] {
       self.strs.get_or_init(|| {
-         let mut strs = if self.image.pointer_width == 4 {
-            self.strs_of::<4>()
-         } else {
-            self.strs_of::<8>()
-         };
+         let mut strs = self.collect_strs();
          strs.sort_unstable_by_key(|text| (text.ptr, text.slot));
          Cow::Owned(strs)
       })
    }
 
-   fn strs_of<const WIDTH: usize>(&self) -> Vec<StrSlot> {
-      let number = |word: &[u8; WIDTH]| {
-         let bytes = word.iter().rev();
-         bytes.fold(0, |number, byte| number << 8 | usize::from(*byte))
-      };
+   fn collect_strs(&self) -> Vec<TextSlot> {
       let data = self
          .image
          .segments
          .iter()
-         .filter(|segment| !segment.executable);
+         .filter(|segment| !segment.holds_code);
       let strs = data.flat_map(|segment| {
-         let words = segment.bytes.as_chunks::<WIDTH>().0;
+         let words = segment.bytes.as_chunks::<WORD>().0;
          let pairs = words.array_windows::<2>().enumerate();
          pairs.filter_map(move |(at, [ptr, len])| {
-            let len = number(len);
+            let len = usize::from_le_bytes(*len);
             if !(1..=LONGEST).contains(&len) {
                return None;
             }
-            let ptr = number(ptr);
+            let ptr = usize::from_le_bytes(*ptr);
             let text = str::from_utf8(self.image.read(ptr, len)?);
-            text.is_ok().then_some(StrSlot {
-               slot: segment.addr + at * WIDTH,
+            text.is_ok().then_some(TextSlot {
+               slot: segment.addr + at * WORD,
                ptr,
                len,
             })
@@ -125,7 +133,7 @@ impl Index<'_> {
       strs.collect()
    }
 
-   pub fn strs_over(&self, addr: usize) -> impl Iterator<Item = StrSlot> + '_ {
+   pub fn strs_over(&self, addr: usize) -> impl Iterator<Item = TextSlot> + '_ {
       let strs = self.strs();
       let from = strs.partition_point(|text| text.ptr + LONGEST <= addr);
       let near = strs[from..].iter().take_while(move |text| text.ptr <= addr);
@@ -133,16 +141,16 @@ impl Index<'_> {
    }
 
    #[must_use]
-   pub fn str_of(&self, text: StrSlot) -> &str {
+   pub fn str_of(&self, text: TextSlot) -> &str {
       let bytes = self.image.read(text.ptr, text.len).unwrap_or_default();
       str::from_utf8(bytes).unwrap_or_default()
    }
 
-   fn location(&self, file: StrSlot) -> Option<Location> {
+   fn location(&self, file: TextSlot) -> Option<Location> {
       const LINES: std::ops::Range<u32> = 1..1_000_000;
       const COLUMNS: std::ops::Range<u32> = 1..1_000;
       let path = self.image.read(file.ptr, file.len)?;
-      let place = file.slot + 2 * self.image.pointer_width;
+      let place = file.slot + 2 * WORD;
       if !path.ends_with(b".rs") {
          return None;
       }
@@ -165,7 +173,7 @@ impl Index<'_> {
       self.location(self.str_at(addr)?)
    }
 
-   fn loading_paths(&self, wanted: impl Fn(&str) -> bool) -> Funcs<'_> {
+   fn loading_paths(&self, wanted: impl Fn(&str) -> bool) -> FuncList<'_> {
       let places = self
          .locations()
          .filter(|place| wanted(self.str_of(place.file)));
@@ -173,7 +181,7 @@ impl Index<'_> {
    }
 
    #[must_use]
-   pub fn source(&self, suffix: &str) -> Funcs<'_> {
+   pub fn source(&self, suffix: &str) -> FuncList<'_> {
       let whole = self.loading_paths(|path| ends_with(path, suffix));
       if whole.is_empty() {
          self.loading_paths(|path| is_under(path, suffix))
@@ -183,16 +191,16 @@ impl Index<'_> {
    }
 
    #[must_use]
-   pub fn module(&self, suffix: &str) -> Funcs<'_> {
+   pub fn module(&self, suffix: &str) -> FuncList<'_> {
       self.loading_paths(|path| ends_with(path, suffix) || is_under(path, suffix))
    }
 
    #[must_use]
-   pub fn tracing(&self, target: &str) -> Funcs<'_> {
+   pub fn tracing(&self, target: &str) -> FuncList<'_> {
       const NAME_AT: usize = 2;
       const FIELDS: usize = 6;
       const NEAR: usize = 14;
-      let width = self.image.pointer_width;
+      let width = WORD;
       let texts = self.text(target.as_bytes()).into_iter();
       let texts = texts.flat_map(|text| self.strs_over(text).filter(move |slot| slot.ptr == text));
       let named = texts.filter(|text| text.len == target.len());

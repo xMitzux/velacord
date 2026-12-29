@@ -6,8 +6,8 @@ use super::menu::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       Step,
@@ -39,26 +39,7 @@ pub struct FolderMenu {
    pub items:      ItemMenu,
 }
 
-fn loaders(ix: &Index<'_>, needles: &[&[u8]]) -> Vec<usize> {
-   let mut kept: Option<Vec<usize>> = None;
-   for needle in needles {
-      let mut found = ix
-         .text(needle)
-         .into_iter()
-         .flat_map(|hit| ix.loads_of(hit..hit + 1))
-         .filter_map(|(site, _)| Some(ix.function(site)?.start))
-         .collect::<Vec<_>>();
-      found.sort_unstable();
-      found.dedup();
-      kept = Some(match kept {
-         Some(kept) => kept.into_iter().filter(|at| found.contains(at)).collect(),
-         None => found,
-      });
-   }
-   kept.unwrap_or_default()
-}
-
-fn closures(ix: &Index<'_>, build: &Func<'_>) -> Vec<usize> {
+fn closures(ix: &CodeMap<'_>, build: &Func<'_>) -> Vec<usize> {
    let mut found = build
       .callers()
       .iter()
@@ -73,12 +54,11 @@ fn closures(ix: &Index<'_>, build: &Func<'_>) -> Vec<usize> {
          (size <= MOST_CLOSURE && align.is_power_of_two() && ix.func(call).is_ok()).then_some(call)
       })
       .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
+   crate::distinct(&mut found);
    found
 }
 
-fn hookable(ix: &Index<'_>, what: &str, at: usize, most: usize) -> Found<usize> {
+fn hookable(ix: &CodeMap<'_>, what: &str, at: usize, most: usize) -> Found<usize> {
    super::hookable(ix, at)?;
    if super::stack_arity(ix, &ix.func(at)?).is_some_and(|args| args > most) {
       return Err(format!("{what} takes too many arguments"));
@@ -86,7 +66,7 @@ fn hookable(ix: &Index<'_>, what: &str, at: usize, most: usize) -> Found<usize> 
    Ok(at)
 }
 
-fn set_byte(ix: &Index<'_>, what: &str, made_by: usize, size: usize) -> Found<usize> {
+fn set_byte(ix: &CodeMap<'_>, what: &str, made_by: usize, size: usize) -> Found<usize> {
    let found = ix
       .func(made_by)?
       .steps()
@@ -96,9 +76,9 @@ fn set_byte(ix: &Index<'_>, what: &str, made_by: usize, size: usize) -> Found<us
             Op::Store {
                value: Value::Imm(1),
                base,
-               offset,
+               disp,
                size: 1,
-            } if base != ix.isa.sp() => usize::try_from(offset).ok().filter(|&at| at + 1 < size),
+            } if base != ix.isa.sp() => usize::try_from(disp).ok().filter(|&at| at + 1 < size),
             _ => None,
          }
       })
@@ -113,7 +93,7 @@ fn separator(steps: &[Step]) -> Option<u64> {
          match step.op {
             Op::Store {
                value: Value::Imm(tag),
-               offset: 0,
+               disp: 0,
                size: 8,
                ..
             } if tag < MOST_TAG => Some(tag),
@@ -121,19 +101,18 @@ fn separator(steps: &[Step]) -> Option<u64> {
          }
       })
       .collect::<Vec<_>>();
-   tags.sort_unstable();
-   tags.dedup();
+   crate::distinct(&mut tags);
    match tags[..] {
       [tag] => Some(tag),
       _ => None,
    }
 }
 
-pub fn folder_menu(ix: &Index<'_>, server_menu: usize, items: ItemMenu) -> Found<FolderMenu> {
+pub fn folder_menu(ix: &CodeMap<'_>, server_menu: usize, items: ItemMenu) -> Found<FolderMenu> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("the folder menu is x86-64 only".to_owned());
    }
-   let build = one("the folder menu", &loaders(ix, &ROW_IDS))?;
+   let build = one("the folder menu", &ix.loading_every(&ROW_IDS))?;
    let build = hookable(ix, "the folder menu", build, BUILD_ARGS)?;
    let func = ix.func(build)?;
    let steps = func.flat_steps();
@@ -141,7 +120,8 @@ pub fn folder_menu(ix: &Index<'_>, server_menu: usize, items: ItemMenu) -> Found
       return Err("folder rows are not made like server rows".to_owned());
    }
    let calls = closures(ix, &func);
-   let opens = loaders(ix, &MOVE_IDS)
+   let opens = ix
+      .loading_every(&MOVE_IDS)
       .into_iter()
       .filter(|&at| {
          ix.func(at).is_ok_and(|open| {

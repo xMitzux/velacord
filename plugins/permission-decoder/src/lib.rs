@@ -1,18 +1,16 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
+use velacord_sdk::{
    commands::{
+      self,
+      Call,
       Command,
-      CommandOption,
-      CommandShape,
-      Invocation,
-      OptionKind,
-      OptionValue,
-      Outcome,
-      declare_command,
+      Field,
+      Form,
+      Given,
+      Takes,
    },
-   types::Place,
-   ui::toast,
+   screen,
 };
 
 const PERMISSIONS: [(u32, &str, bool); 52] = [
@@ -109,7 +107,11 @@ fn describe(bits: u64) -> String {
          None => lines.push(format!("• Unknown permission (bit {bit})")),
       }
    }
-   let mut text = format!("**{bits}** gives {}:\n{}", plural(lines.len()), lines.join("\n"));
+   let mut text = format!(
+      "**{bits}** gives {}:\n{}",
+      plural(lines.len()),
+      lines.join("\n")
+   );
    if bits & (1 << 3) != 0 {
       text.push_str("\n\nAdministrator alone already allows everything, whatever else is listed.");
    } else if risky > 0 {
@@ -119,53 +121,62 @@ fn describe(bits: u64) -> String {
 }
 
 fn plural(count: usize) -> String {
-   if count == 1 { "1 permission".to_owned() } else { format!("{count} permissions") }
+   if count == 1 {
+      "1 permission".to_owned()
+   } else {
+      format!("{count} permissions")
+   }
 }
 
 struct PermissionDecoder;
 
 #[velacord_sdk::plugin(
-   grants: [],
    description: "Adds /permissions, which turns a permission number or a bot invite link into a readable list and marks the risky ones",
    version: "1.0.0",
    author: "Velacord",
 )]
 impl Plugin for PermissionDecoder {
-   async fn init() -> Result<(), String> {
-      let shape = CommandShape::Options(vec![CommandOption {
+   async fn start() -> Result<(), String> {
+      let shape = Form::Fields(vec![Field {
          name: "value".to_owned(),
-         description: "A permission number like 8, or a bot invite link".to_owned(),
-         kind: OptionKind::Text,
-         required: true,
-         max_length: Some(500),
+         about: "A permission number like 8, or a bot invite link".to_owned(),
+         takes: Takes::Text,
+         needed: true,
+         longest: Some(500),
          ..Default::default()
       }]);
-      let command = declare_command(0, "permissions", "Explain a permission number or bot invite link", None, &shape)
-         .map_err(|err| format!("no /permissions: {err:?}"))?;
+      let command = commands::add(
+         0u32,
+         "permissions",
+         "Explain a permission number or bot invite link",
+         None,
+         &shape,
+      )
+      .map_err(|err| format!("no /permissions: {err:?}"))?;
       COMMAND.set(Some(command));
       Ok(())
    }
 
-   async fn invoked(_tag: u32, invocation: Invocation, _place: Place) -> Outcome {
+   async fn run(_tag: u32, invocation: Call) -> commands::Answer {
       let typed = invocation
-         .arguments
+         .given
          .iter()
          .find_map(|argument| {
-            match &argument.value {
-               OptionValue::Text(text) if argument.name == "value" => Some(text.clone()),
+            match &argument.1 {
+               Given::Text(text) if argument.0 == "value" => Some(text.clone()),
                _ => None,
             }
          })
          .unwrap_or_default();
       match number_in(&typed) {
-         Some(bits) => Outcome::Reply(describe(bits)),
+         Some(bits) => commands::Answer::Reply(describe(bits)),
          None => {
             if typed.contains("discord.com/oauth2") || typed.contains("discord.com/api/oauth2") {
-               toast("This invite link asks for no permissions");
+               screen::toast("This invite link asks for no permissions");
             } else {
-               toast("Type a permission number like 8 or paste a bot invite link");
+               screen::toast("Type a permission number like 8 or paste a bot invite link");
             }
-            Outcome::None
+            commands::Answer::Nothing
          },
       }
    }

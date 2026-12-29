@@ -10,10 +10,15 @@ use std::{
    ops::Range,
 };
 
-use crate::{
+use velacord_sdk::{
    FromJson as _,
-   Options,
    ToJson as _,
+   app,
+   store,
+};
+
+use crate::{
+   Options,
    copies,
    excluded,
    excluded_entry,
@@ -26,14 +31,6 @@ use crate::{
       has_history,
       last_at,
    },
-   velacord::plugin::{
-      host::now,
-      log::{
-         Level,
-         write,
-      },
-      storage,
-   },
 };
 
 pub const PREFIX: &str = "history:";
@@ -45,30 +42,30 @@ const USUAL_DAYS: f64 = 30.0;
 #[derive(Clone, Debug, PartialEq, Eq, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 pub struct Row {
    id:          u64,
-   content:     String,
-   attachments: Vec<File>,
-   changes:     Vec<Change>,
-   deleted_at:  Option<u64>,
-   pub channel: Option<u64>,
-   guild:       Option<u64>,
    author:      Option<u64>,
    bot:         Option<bool>,
+   guild:       Option<u64>,
+   pub channel: Option<u64>,
+   content:     String,
    message:     Option<String>,
+   attachments: Vec<File>,
+   deleted_at:  Option<u64>,
+   changes:     Vec<Change>,
 }
 
 impl Row {
    fn of(id: u64, entry: &Entry) -> Self {
       Self {
          id,
-         content: entry.content.clone(),
-         attachments: entry.files.clone(),
-         changes: entry.changes.clone(),
-         deleted_at: entry.deleted_at,
-         channel: entry.channel,
-         guild: entry.guild,
          author: entry.author,
          bot: entry.bot,
+         guild: entry.guild,
+         channel: entry.channel,
+         content: entry.content.clone(),
          message: entry.message.clone(),
+         attachments: entry.files.clone(),
+         deleted_at: entry.deleted_at,
+         changes: entry.changes.clone(),
       }
    }
 
@@ -93,7 +90,11 @@ impl Row {
 }
 
 fn oldest_allowed(days: f64, now: u64) -> u64 {
-   let days = if days.is_finite() { days.floor().max(0.0) } else { USUAL_DAYS };
+   let days = if days.is_finite() {
+      days.floor().max(0.0)
+   } else {
+      USUAL_DAYS
+   };
    if days == 0.0 {
       return 0;
    }
@@ -123,7 +124,10 @@ fn fingerprint(entry: &Entry) -> u64 {
 
 impl List {
    fn row(&self, id: u64, fingerprint: u64) -> Option<&str> {
-      let row = self.rows.get(&id).filter(|row| row.fingerprint == fingerprint)?;
+      let row = self
+         .rows
+         .get(&id)
+         .filter(|row| row.fingerprint == fingerprint)?;
       self.text.get(row.place.clone())
    }
 
@@ -180,14 +184,14 @@ impl Disk for Saved<'_> {
       if !self.0.keep_across_restarts {
          return Entries::new();
       }
-      let Some(text) = storage::get(&key(account)) else {
+      let Some(text) = store::read(&key(account)) else {
          return Entries::new();
       };
       let Some(rows) = Vec::<Row>::parse(&text) else {
-         write(Level::Warn, "the saved history could not be read");
+         app::warn("the saved history could not be read");
          return Entries::new();
       };
-      let oldest = oldest_allowed(self.0.days_to_keep, now());
+      let oldest = oldest_allowed(self.0.days_to_keep, app::clock());
       rows
          .into_iter()
          .filter_map(|row| {
@@ -196,7 +200,7 @@ impl Disk for Saved<'_> {
          })
          .filter(|(_, entry)| {
             last_at(entry) >= oldest
-               && !excluded(self.0, entry.author, entry.channel, entry.guild, entry.bot)
+               && !excluded(self.0, entry.bot, entry.author, entry.channel, entry.guild)
          })
          .collect()
    }
@@ -205,15 +209,15 @@ impl Disk for Saved<'_> {
       if !self.0.keep_across_restarts {
          return true;
       }
-      let oldest = oldest_allowed(self.0.days_to_keep, now());
+      let oldest = oldest_allowed(self.0.days_to_keep, app::clock());
       let allowed = |entry: &Entry| !excluded_entry(self.0, entry, Some(account));
       let list = LAST.with_borrow(|last| last.next(entries, oldest, allowed));
       let saved = if list.rows.is_empty() {
-         storage::delete(&key(account));
+         store::forget(&key(account));
          true
       } else {
-         storage::set(&key(account), &list.text)
-            .inspect_err(|err| write(Level::Warn, &format!("saving the history: {}", err.name())))
+         store::write(&key(account), &list.text)
+            .inspect_err(|err| app::warn(&format!("saving the history: {}", err.name())))
             .is_ok()
       };
       LAST.set(list);
@@ -224,9 +228,9 @@ impl Disk for Saved<'_> {
 pub fn erase(except: Option<u64>) {
    LAST.take();
    let kept = except.map(key);
-   for key in storage::keys() {
+   for key in store::keys() {
       if key.starts_with(PREFIX) && kept.as_ref() != Some(&key) {
-         storage::delete(&key);
+         store::forget(&key);
       }
    }
 }
@@ -290,10 +294,7 @@ mod tests {
       assert_eq!(
          saved,
          format!(
-            "[{{\"id\":1454109000000000001,\"content\":\"see you at 8\",\"attachments\":[{{\"id\":555,\"filename\":\"map.png\"}}],\
-             \"changes\":[{{\"text\":\"see you at 7\",\"removed\":false,\"at\":1766700000000,\"since\":1766699000000}},\
-             {{\"text\":\"cat.png\",\"removed\":true,\"at\":1766700000000,\"since\":null}}],\"deleted_at\":1766700100000,\
-             \"channel\":222,\"guild\":444,\"author\":333,\"bot\":false,\"message\":\"{copy}\"}}]"
+            "[{{\"id\":1454109000000000001,\"author\":333,\"bot\":false,\"guild\":444,\"channel\":222,\"content\":\"see you at 8\",\"message\":\"{copy}\",\"attachments\":[{{\"id\":555,\"filename\":\"map.png\"}}],\"deleted_at\":1766700100000,\"changes\":[{{\"text\":\"see you at 7\",\"removed\":false,\"at\":1766700000000,\"since\":1766699000000}},{{\"text\":\"cat.png\",\"removed\":true,\"at\":1766700000000,\"since\":null}}]}}]"
          )
       );
    }
@@ -311,7 +312,10 @@ mod tests {
       };
       let (_, entry) = edited.clone().entry(None).unwrap();
       assert_eq!((entry.bot, entry.message), (None, None));
-      assert_eq!(edited.clone().entry(about(10, 3, true)).unwrap().1.bot, Some(true));
+      assert_eq!(
+         edited.clone().entry(about(10, 3, true)).unwrap().1.bot,
+         Some(true)
+      );
 
       let bare = Row {
          id: 11,
@@ -381,7 +385,11 @@ mod tests {
    #[test]
    fn a_long_history_keeps_what_fits() {
       let text = list(&many(300, &"\"".repeat(4000)), 0, |_| true).unwrap();
-      assert!((MOST_BYTES - 9_000..=MOST_BYTES).contains(&text.len()), "{}", text.len());
+      assert!(
+         (MOST_BYTES - 9_000..=MOST_BYTES).contains(&text.len()),
+         "{}",
+         text.len()
+      );
       let ids = saved_ids(&text);
       assert_eq!(ids.last(), Some(&300));
       assert_eq!(ids.len() as u64, 300 - ids[0] + 1);
@@ -395,8 +403,16 @@ mod tests {
    fn a_file_that_was_put_back_is_remembered_as_gone() {
       let mut row = row();
       row.attachments[0].gone = Some(true);
-      let saved = list(&Entries::from([row.clone().entry(None).unwrap()]), 0, |_| true).unwrap();
-      assert!(saved.contains(r#""attachments":[{"id":555,"filename":"map.png","gone":true}]"#), "{saved}");
+      let saved = list(
+         &Entries::from([row.clone().entry(None).unwrap()]),
+         0,
+         |_| true,
+      )
+      .unwrap();
+      assert!(
+         saved.contains(r#""attachments":[{"id":555,"filename":"map.png","gone":true}]"#),
+         "{saved}"
+      );
    }
 
    #[test]
@@ -416,16 +432,28 @@ mod tests {
       entries.get_mut(&7).unwrap().content = "changed".to_owned();
       entries.get_mut(&8).unwrap().deleted_at = Some(5_000);
       entries.get_mut(&9).unwrap().message = Some("{}".to_owned());
-      entries.get_mut(&10).unwrap().note(change("before", false, None));
+      entries
+         .get_mut(&10)
+         .unwrap()
+         .note(change("before", false, None));
       entries.remove(&11);
       entries.extend(many(45, "y").into_iter().filter(|(id, _)| *id > 40));
       for allowed in [40, 20, 45] {
-         let next = last.next(&entries, 1_004, |entry| entry.deleted_at <= Some(1_000 + allowed));
-         let fresh = list(&entries, 1_004, |entry| entry.deleted_at <= Some(1_000 + allowed));
+         let next = last.next(&entries, 1_004, |entry| {
+            entry.deleted_at <= Some(1_000 + allowed)
+         });
+         let fresh = list(&entries, 1_004, |entry| {
+            entry.deleted_at <= Some(1_000 + allowed)
+         });
          assert_eq!(Some(&next.text), fresh.as_ref());
          last = next;
       }
-      assert!(last.row(7, fingerprint(&entries[&7])).unwrap().contains("changed"));
+      assert!(
+         last
+            .row(7, fingerprint(&entries[&7]))
+            .unwrap()
+            .contains("changed")
+      );
       assert_eq!(last.row(7, 0), None);
       assert!(last.next(&Entries::new(), 0, |_| true).text.is_empty());
    }

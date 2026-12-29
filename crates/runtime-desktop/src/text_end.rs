@@ -22,7 +22,7 @@ struct Text {
 
 static TEXT: OnceLock<Text> = OnceLock::new();
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    let found = match crate::located::TEXT_END.get(ix) {
       Ok(found) => found,
       Err(err) => {
@@ -107,7 +107,11 @@ mod tests {
             row += 1;
          }
          let before = (index - start) as f32 * LETTER;
-         let x = if leftward { lines[row] as f32 * LETTER - before } else { before };
+         let x = if leftward {
+            lines[row] as f32 * LETTER - before
+         } else {
+            before
+         };
          Some((x, row as f32))
       }
    }

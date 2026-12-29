@@ -26,7 +26,7 @@ use crate::{
    shared::held,
    traffic,
    wasm::{
-      requests::intercept_response,
+      rest::rewrite_response,
       session::detach,
    },
 };
@@ -37,7 +37,7 @@ const MANY: usize = 64;
 
 type Reply = (i32, Vec<u8>);
 
-pub struct InFlight {
+pub struct PendingCall {
    method: String,
    path:   String,
    hooks:  Vec<u64>,
@@ -45,7 +45,7 @@ pub struct InFlight {
    logged: Option<u64>,
 }
 
-impl InFlight {
+impl PendingCall {
    fn new(method: &str, path: &str, hooks: Vec<u64>) -> Self {
       Self {
          method: method.to_owned(),
@@ -63,47 +63,47 @@ impl InFlight {
 }
 
 #[must_use]
-pub fn watch_response(method: &str, url: &str) -> Option<InFlight> {
+pub fn watch_response(method: &str, url: &str) -> Option<PendingCall> {
    let path = api_path(url)?;
-   let watched = InFlight::new(method, path, RESPONSES.matching(method, path));
+   let watched = PendingCall::new(method, path, RESPONSES.matching(method, path));
    watched.waits_for_plugins().then_some(watched)
 }
 
 #[must_use]
-pub fn watch_logged(
+pub fn watch_call(
    method: &str,
    url: &str,
    headers: &[(String, String)],
    body: &[u8],
-   watched: Option<InFlight>,
-) -> Option<InFlight> {
+   watched: Option<PendingCall>,
+) -> Option<PendingCall> {
    let path = api_path(url);
    let logged = path.and_then(|path| Some((path, traffic::start(method, path, headers, body)?)));
    let Some((path, id)) = logged else {
       return watched;
    };
-   let mut watched = watched.unwrap_or_else(|| InFlight::new(method, path, Vec::new()));
+   let mut watched = watched.unwrap_or_else(|| PendingCall::new(method, path, Vec::new()));
    watched.logged = Some(id);
    Some(watched)
 }
 
-pub fn log_response_headers(in_flight: &InFlight, headers: &[(String, String)]) {
+pub fn log_response_headers(in_flight: &PendingCall, headers: &[(String, String)]) {
    if let Some(id) = in_flight.logged {
       traffic::response_headers(id, headers);
    }
 }
 
-static TRACKED: Mutex<BTreeMap<u64, InFlight>> = Mutex::new(BTreeMap::new());
+static TRACKED: Mutex<BTreeMap<u64, PendingCall>> = Mutex::new(BTreeMap::new());
 static ANY_TRACKED: AtomicBool = AtomicBool::new(false);
 
-fn change<T>(change: impl FnOnce(&mut BTreeMap<u64, InFlight>) -> T) -> T {
+fn change<T>(change: impl FnOnce(&mut BTreeMap<u64, PendingCall>) -> T) -> T {
    let mut tracked = held(&TRACKED);
    let changed = change(&mut tracked);
    ANY_TRACKED.store(!tracked.is_empty(), Ordering::Relaxed);
    changed
 }
 
-pub fn track_response(id: u64, in_flight: InFlight) {
+pub fn track_response(id: u64, in_flight: PendingCall) {
    change(|tracked| {
       if tracked.len() >= MANY {
          tracked.retain(|_, waiting| waiting.since.elapsed() < FORGOTTEN_AFTER);
@@ -112,20 +112,20 @@ pub fn track_response(id: u64, in_flight: InFlight) {
    });
 }
 
-pub fn take_response(id: u64) -> Option<InFlight> {
+pub fn take_response(id: u64) -> Option<PendingCall> {
    let any = ANY_TRACKED.load(Ordering::Relaxed);
    any.then(|| change(|tracked| tracked.remove(&id))).flatten()
 }
 
 #[must_use]
-pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
+pub fn run_response_hooks(in_flight: PendingCall, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
    if let Some(id) = in_flight.logged {
       traffic::finish(id, status, &body, in_flight.since.elapsed());
    }
    if !in_flight.waits_for_plugins() {
       return (status, body);
    }
-   let InFlight {
+   let PendingCall {
       method,
       path,
       hooks,
@@ -135,7 +135,7 @@ pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i
    let (done, reply) = mpsc::channel();
    let original = body.clone();
    detach(move || {
-      let reply = intercept_response(&hooks, &method, &path, status, original);
+      let reply = rewrite_response((&method, &path), &hooks, status, original);
       if done.send(reply).is_err() {
          log::info!("discord onResponse: an answer came too late");
       }
@@ -167,7 +167,7 @@ impl Drop for Original {
 }
 
 #[must_use]
-pub fn check_response(in_flight: InFlight, status: i32, body: Vec<u8>) -> Checked {
+pub fn check_response(in_flight: PendingCall, status: i32, body: Vec<u8>) -> Checked {
    let checked = Arc::new(Answer::default());
    let original = Original {
       checked: Arc::clone(&checked),
@@ -206,7 +206,7 @@ mod tests {
    fn a_response_is_handed_out_once_and_forgotten_after_a_while() {
       let old = Instant::now().checked_sub(FORGOTTEN_AFTER).unwrap();
       for id in 0..=MANY as u64 {
-         let mut waiting = InFlight::new("GET", "/", Vec::new());
+         let mut waiting = PendingCall::new("GET", "/", Vec::new());
          waiting.since = if id == 1 { old } else { waiting.since };
          track_response(id, waiting);
       }
@@ -217,7 +217,7 @@ mod tests {
 
    #[test]
    fn a_response_nobody_waits_for_stays_as_it_is() {
-      let watched = InFlight::new("GET", "/", Vec::new());
+      let watched = PendingCall::new("GET", "/", Vec::new());
       assert_eq!(run_response_hooks(watched, 204, vec![1]), (204, vec![1]));
       assert!(watch_response("GET", "https://discord.com/api/v9/gateway").is_none());
    }

@@ -6,35 +6,28 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   discord::get,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      now,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
-   ui::{
+   rest,
+   screen::{
+      self,
+      Note,
       PictureShape,
-      notify,
-      notify_picture,
    },
+   store,
 };
-use velacord_sdk::Event;
 
 const JOIN_MESSAGE: u64 = 7;
 const FRIEND: u64 = 1;
@@ -45,15 +38,15 @@ const WARNED_LIMIT: usize = 500;
 const FRIENDS_TAG: u32 = 1;
 const MESSAGES_TAG: u32 = 2;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Window {
-   #[choice(value = "1", label = "1 hour")]
+   #[offer(value = "1", label = "1 hour")]
    Hour,
-   #[choice(value = "6", label = "6 hours")]
+   #[offer(value = "6", label = "6 hours")]
    Six,
-   #[choice(value = "24", label = "1 day")]
+   #[offer(value = "24", label = "1 day")]
    Day,
-   #[choice(value = "72", label = "3 days")]
+   #[offer(value = "72", label = "3 days")]
    ThreeDays,
 }
 
@@ -69,13 +62,13 @@ impl Window {
    }
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "window",
       title = "Joined within",
-      description = "Warn when the person joined a shared server this recently",
-      default = Window::Day
+      about = "Warn when the person joined a shared server this recently",
+      usual = Window::Day
    )]
    window: Window,
 }
@@ -87,7 +80,7 @@ struct State {
    friends: HashSet<u64>,
    warned:  Vec<u64>,
    loaded:  bool,
-   hooks:   Vec<Subscription>,
+   hooks:   Vec<Listener>,
 }
 
 thread_local! {
@@ -95,24 +88,34 @@ thread_local! {
 }
 
 fn window_ms() -> u64 {
-   STATE.with_borrow_mut(|state| *state.window.get_or_insert_with(|| Options::load().window.ms()))
+   STATE.with_borrow_mut(|state| {
+      *state
+         .window
+         .get_or_insert_with(|| Options::load().window.ms())
+   })
 }
 
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()).filter(|text| !text.is_empty()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok().filter(|text| !text.is_empty()),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => {
+         String::from_utf8(bytes.clone())
+            .ok()
+            .filter(|text| !text.is_empty())
+      },
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
 }
 
-fn text_of(value: Option<Value>) -> Option<String> {
-   value.and_then(|value| value.text()).filter(|text| !text.is_empty())
+fn text_of(value: Option<Tree>) -> Option<String> {
+   value
+      .and_then(|value| value.as_text())
+      .filter(|text| !text.is_empty())
 }
 
-fn id_of(value: Option<Value>) -> Option<u64> {
-   value.and_then(|value| value.unsigned())
+fn id_of(value: Option<Tree>) -> Option<u64> {
+   value.and_then(|value| value.as_id())
 }
 
 fn new_year(year: i64) -> i64 {
@@ -126,7 +129,11 @@ fn month_lengths(year: i64) -> [i64; 12] {
 }
 
 fn unix_days(year: i64, month: i64, day: i64) -> i64 {
-   let earlier_months = month_lengths(year).into_iter().zip(1..month).map(|(length, _)| length).sum::<i64>();
+   let earlier_months = month_lengths(year)
+      .into_iter()
+      .zip(1..month)
+      .map(|(length, _)| length)
+      .sum::<i64>();
    new_year(year) + earlier_months + day - 1
 }
 
@@ -134,7 +141,10 @@ fn iso_ms(text: &str) -> Option<u64> {
    let number = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
    let days = unix_days(number(0, 4)?, number(5, 7)?, number(8, 10)?);
    let seconds = days * 86_400 + number(11, 13)? * 3600 + number(14, 16)? * 60 + number(17, 19)?;
-   let offset = match text.get(19..).and_then(|rest| rest.rfind(['+', '-']).map(|at| at + 19)) {
+   let offset = match text
+      .get(19..)
+      .and_then(|rest| rest.rfind(['+', '-']).map(|at| at + 19))
+   {
       Some(at) => {
          let sign = if text.as_bytes()[at] == b'-' { -1 } else { 1 };
          sign * (number(at + 1, at + 3)? * 3600 + number(at + 4, at + 6)? * 60)
@@ -145,7 +155,7 @@ fn iso_ms(text: &str) -> Option<u64> {
 }
 
 async fn load_friends() {
-   let rows = match sql(
+   let rows = match past::ask(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.type') FROM relationships".to_owned(),
       Vec::new(),
    )
@@ -153,7 +163,7 @@ async fn load_friends() {
    {
       Ok(rows) => rows,
       Err(err) => {
-         write(Level::Warn, &format!("join-then-dm-alert: reading friends: {err}"));
+         app::warn(&format!("join-then-dm-alert: reading friends: {err}"));
          return;
       },
    };
@@ -170,23 +180,32 @@ async fn load_friends() {
 }
 
 fn load_warned() -> Vec<u64> {
-   storage::get(WARNED_KEY)
-      .and_then(|text| Value::parse(&text))
-      .map(|list| list.items().iter().filter_map(|item| item.unsigned()).collect())
+   store::load::<Tree>(WARNED_KEY)
+      .map(|list| {
+         list
+            .items()
+            .iter()
+            .filter_map(|item| item.as_id())
+            .collect()
+      })
       .unwrap_or_default()
 }
 
 fn save_warned(warned: &[u64]) {
-   let list = warned.iter().map(|id| format!("\"{id}\"")).collect::<Vec<_>>().join(",");
-   if let Err(err) = storage::set(WARNED_KEY, &format!("[{list}]")) {
-      write(Level::Warn, &format!("join-then-dm-alert: saving: {err:?}"));
+   let list = warned
+      .iter()
+      .map(|id| format!("\"{id}\""))
+      .collect::<Vec<_>>()
+      .join(",");
+   if let Err(err) = store::write(WARNED_KEY, &format!("[{list}]")) {
+      app::warn(&format!("join-then-dm-alert: saving: {err:?}"));
    }
 }
 
 fn remember_join(user: u64, guild: u64, at: u64) {
    STATE.with_borrow_mut(|state| {
       if state.joins.len() >= JOIN_LIMIT {
-         let cutoff = now().saturating_sub(HOUR_MS * 72);
+         let cutoff = app::clock().saturating_sub(HOUR_MS * 72);
          state.joins.retain(|_, (_, joined)| *joined >= cutoff);
          if state.joins.len() >= JOIN_LIMIT {
             state.joins.clear();
@@ -197,8 +216,9 @@ fn remember_join(user: u64, guild: u64, at: u64) {
 }
 
 async fn cached_join(user: u64, since: u64) -> Option<(u64, u64)> {
-   let rows = sql(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.joined_at') FROM members WHERE k LIKE ?".to_owned(),
+   let rows = past::ask(
+      "SELECT k, json_extract(CAST(v AS TEXT), '$.joined_at') FROM members WHERE k LIKE ?"
+         .to_owned(),
       vec![format!("%:{user:020}")],
    )
    .await
@@ -207,7 +227,11 @@ async fn cached_join(user: u64, since: u64) -> Option<(u64, u64)> {
       .rows
       .iter()
       .filter_map(|row| {
-         let guild = cell_text(row.first())?.split(':').next()?.parse::<u64>().ok()?;
+         let guild = cell_text(row.first())?
+            .split(':')
+            .next()?
+            .parse::<u64>()
+            .ok()?;
          let joined = iso_ms(&cell_text(row.get(1))?)?;
          Some((guild, joined))
       })
@@ -216,7 +240,7 @@ async fn cached_join(user: u64, since: u64) -> Option<(u64, u64)> {
 }
 
 async fn server_name(guild: u64) -> String {
-   let rows = sql(
+   let rows = past::ask(
       "SELECT coalesce(json_extract(CAST(v AS TEXT), '$.properties.name'), json_extract(CAST(v AS TEXT), '$.name')) \
        FROM guilds WHERE k = ? LIMIT 1"
          .to_owned(),
@@ -231,26 +255,33 @@ async fn server_name(guild: u64) -> String {
 }
 
 async fn earlier_message(channel: u64, message: u64) -> bool {
-   match get(format!("/channels/{channel}/messages?limit=1&before={message}")).await {
+   match rest::get(format!(
+      "/channels/{channel}/messages?limit=1&before={message}"
+   ))
+   .await
+   {
       Ok(response) if (200..300).contains(&response.status) => {
-         Value::parse(&response.body).is_some_and(|list| !list.items().is_empty())
+         response
+            .body
+            .tree()
+            .is_some_and(|list| !list.items().is_empty())
       },
       Ok(response) => {
-         write(
-            Level::Info,
-            &format!("join-then-dm-alert: history answered {}", response.status),
-         );
+         app::note(&format!(
+            "join-then-dm-alert: history answered {}",
+            response.status
+         ));
          false
       },
       Err(err) => {
-         write(Level::Info, &format!("join-then-dm-alert: history: {err:?}"));
+         app::note(&format!("join-then-dm-alert: history: {err:?}"));
          false
       },
    }
 }
 
 async fn talked_before(channel: u64, message: u64, me: u64) -> bool {
-   let rows = sql(
+   let rows = past::ask(
       "SELECT 1 FROM messages WHERE k > ? AND k < ? \
        AND CAST(json_extract(CAST(v AS TEXT), '$.author.id') AS TEXT) = ? LIMIT 1"
          .to_owned(),
@@ -276,30 +307,38 @@ fn ago(ms: u64) -> String {
    }
 }
 
-async fn on_direct(json: &Value) {
-   let Some(me) = current_user() else {
+async fn on_direct(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
-   let Some(author) = json.get("author") else {
+   let Some(author) = json.at("author") else {
       return;
    };
    let (Some(user), Some(channel), Some(message)) = (
-      id_of(author.get("id")),
-      id_of(json.get("channel_id")),
-      id_of(json.get("id")),
+      id_of(author.at("id")),
+      id_of(json.at("channel_id")),
+      id_of(json.at("id")),
    ) else {
       return;
    };
-   if user == me || author.get("bot").and_then(|bot| bot.boolean()).unwrap_or(false) {
+   if user == me || author.truth("bot").unwrap_or(false) {
       return;
    }
-   let skip = STATE.with_borrow(|state| !state.loaded || state.friends.contains(&user) || state.warned.contains(&user));
+   let skip = STATE.with_borrow(|state| {
+      !state.loaded || state.friends.contains(&user) || state.warned.contains(&user)
+   });
    if skip {
       return;
    }
-   let at = now();
+   let at = app::clock();
    let since = at.saturating_sub(window_ms());
-   let seen = STATE.with_borrow(|state| state.joins.get(&user).copied().filter(|(_, joined)| *joined >= since));
+   let seen = STATE.with_borrow(|state| {
+      state
+         .joins
+         .get(&user)
+         .copied()
+         .filter(|(_, joined)| *joined >= since)
+   });
    let join = match seen {
       Some(join) => Some(join),
       None => cached_join(user, since).await,
@@ -324,8 +363,8 @@ async fn on_direct(json: &Value) {
       return;
    };
    save_warned(&warned);
-   let name = text_of(author.get("global_name"))
-      .or_else(|| text_of(author.get("username")))
+   let name = text_of(author.at("global_name"))
+      .or_else(|| text_of(author.at("username")))
       .unwrap_or_else(|| "Someone".to_owned());
    let server = server_name(guild).await;
    let title = format!("First message from {name}");
@@ -333,25 +372,24 @@ async fn on_direct(json: &Value) {
       "{name} just wrote to you for the first time and joined {server} {}. People who join a server only to message its members are often scammers. Be careful with links, files, downloads and offers.",
       ago(at.saturating_sub(joined))
    );
-   match text_of(author.get("avatar")) {
-      Some(hash) => notify_picture(
-         &title,
-         Some(&body),
-         false,
-         &format!("https://cdn.discordapp.com/avatars/{user}/{hash}.png?size=128"),
-         PictureShape::Circle,
-      ),
-      None => notify(&title, Some(&body), false),
+   match text_of(author.at("avatar")) {
+      Some(hash) => {
+         screen::notify(&Note::new(&title, &body).with(
+            &format!("https://cdn.discordapp.com/avatars/{user}/{hash}.png?size=128"),
+            PictureShape::Circle,
+         ))
+      },
+      None => screen::notify(&Note::new(&title, &body)),
    }
 }
 
-async fn on_message(json: &Value) {
-   let kind = json.get("type").and_then(|kind| kind.unsigned()).unwrap_or(0);
-   if let Some(guild) = id_of(json.get("guild_id")) {
+async fn on_message(json: &Tree) {
+   let kind = json.id("type").unwrap_or(0);
+   if let Some(guild) = id_of(json.at("guild_id")) {
       if kind == JOIN_MESSAGE
-         && let Some(user) = id_of(json.get("author").and_then(|author| author.get("id")))
+         && let Some(user) = id_of(json.at("author").and_then(|author| author.at("id")))
       {
-         remember_join(user, guild, now());
+         remember_join(user, guild, app::clock());
       }
       return;
    }
@@ -360,11 +398,11 @@ async fn on_message(json: &Value) {
    }
 }
 
-fn on_relationship(json: &Value, event: &str) {
-   let Some(user) = id_of(json.get("id")) else {
+fn on_relationship(json: &Tree, event: &str) {
+   let Some(user) = id_of(json.at("id")) else {
       return;
    };
-   let friend = event == "RELATIONSHIP_ADD" && json.get("type").and_then(|kind| kind.unsigned()) == Some(FRIEND);
+   let friend = event == "RELATIONSHIP_ADD" && json.id("type") == Some(FRIEND);
    STATE.with_borrow_mut(|state| {
       if friend {
          state.friends.insert(user);
@@ -377,25 +415,20 @@ fn on_relationship(json: &Value, event: &str) {
 struct JoinThenDmAlert;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read],
-   settings: Options,
+   options: Options,
    description: "Warns you when a stranger messages you right after joining a server you share, a typical scam pattern",
    warning: "Before it warns you, it asks Discord whether that chat already had an earlier message, so old chats stay quiet. Keeps the IDs of people it already warned you about on your PC, so it warns only once",
    version: "1.0.4",
    author: "Velacord",
 )]
 impl Plugin for JoinThenDmAlert {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let mut hooks = vec![subscribe(MESSAGES_TAG, Event::MessageCreate.name(), all)?];
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
+      let mut hooks = vec![events::listen(MESSAGES_TAG, Event::MessageCreate, all)?];
       for event in ["RELATIONSHIP_ADD", "RELATIONSHIP_REMOVE"] {
-         match subscribe(FRIENDS_TAG, event, all) {
+         match events::listen(FRIENDS_TAG, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("join-then-dm-alert: no {event}: {err:?}")),
+            Err(err) => app::note(&format!("join-then-dm-alert: no {event}: {err:?}")),
          }
       }
       let warned = load_warned();
@@ -407,16 +440,16 @@ impl Plugin for JoinThenDmAlert {
       Ok(())
    }
 
-   async fn gateway_event(tag: u32, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: u32, payload: &Heard) {
+      let json = payload;
       if tag == FRIENDS_TAG {
-         on_relationship(&json, &payload.event());
+         on_relationship(&json, &payload.name.clone());
       } else {
          on_message(&json).await;
       }
    }
 
-   async fn account_switched(_user: u64) {
+   async fn account(_user: u64) {
       STATE.with_borrow_mut(|state| {
          state.joins.clear();
          state.loaded = false;
@@ -424,7 +457,7 @@ impl Plugin for JoinThenDmAlert {
       load_friends().await;
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| state.window = Some(options.window.ms()));
    }
 }

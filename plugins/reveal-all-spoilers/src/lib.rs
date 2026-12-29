@@ -1,27 +1,26 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   entities::{
-      AttachmentFlags,
-      Message,
+use velacord_sdk::{
+   Icon,
+   Message,
+   app,
+   data::file_mark,
+   events::{
+      self,
+      Event,
    },
-   log::{
-      Level,
-      write,
-   },
-   rewrite::enqueue_update,
-   types::Icon,
-   ui::{
-      Action,
+   menus::{
+      self,
       Choice,
-      MessageAction,
-      add_message_action,
-      toast,
+      Entry,
+      Menu,
+      Row,
    },
+   screen,
 };
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
 }
 
 fn spoiler_pairs(content: &str) -> usize {
@@ -30,9 +29,9 @@ fn spoiler_pairs(content: &str) -> usize {
 
 fn spoiled_files(message: &Message) -> usize {
    message
-      .attachments()
+      .list("attachments")
       .iter()
-      .filter(|attachment| attachment.flags().contains(AttachmentFlags::IS_SPOILER))
+      .filter(|attachment| attachment.marked(file_mark::SPOILER))
       .count()
 }
 
@@ -41,25 +40,25 @@ fn has_spoilers(message: &Message) -> bool {
 }
 
 fn reveal(message: &Message) -> Result<usize, String> {
-   let copy = message.detach().map_err(|err| format!("{err:?}"))?;
+   let copy = message.copy().ok_or("this message can't be copied")?;
    let content = copy.content().unwrap_or_default();
    let mut revealed = spoiler_pairs(&content);
    if revealed > 0 {
       copy
-         .set_content(&content.replace("||", ""))
+         .put_text("content", &content.replace("||", ""))
          .map_err(|err| format!("{err:?}"))?;
    }
-   for attachment in copy.attachments() {
-      let flags = attachment.flags();
-      if flags.contains(AttachmentFlags::IS_SPOILER) {
+   for attachment in copy.list("attachments") {
+      let flags = attachment.marks();
+      if flags & file_mark::SPOILER != 0 {
          attachment
-            .set_flags(flags - AttachmentFlags::IS_SPOILER)
+            .set_marks(flags & !file_mark::SPOILER)
             .map_err(|err| format!("{err:?}"))?;
          revealed += 1;
       }
    }
    if revealed > 0 {
-      enqueue_update(&copy).map_err(|err| format!("{err:?}"))?;
+      events::feed(Event::MessageUpdate, &copy.json(false)).map_err(|err| format!("{err:?}"))?;
    }
    Ok(revealed)
 }
@@ -67,39 +66,38 @@ fn reveal(message: &Message) -> Result<usize, String> {
 struct RevealAllSpoilers;
 
 #[velacord_sdk::plugin(
-   grants: [rewrite],
    description: "Reveals every spoiler in a message at once, text and pictures, from the message menu",
    version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for RevealAllSpoilers {
-   async fn init() -> Result<(), String> {
-      let action = add_message_action(0, &MessageAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let action = menus::add(0u32, Menu::Message, &Row {
+         face:       Choice {
             label:  "Reveal all spoilers".to_owned(),
-            icon:   Some(Icon::Mana("ImageSpoiler".to_owned())),
+            icon:   Some(Icon::Named("ImageSpoiler".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       })?;
       ACTION.set(Some(action));
       Ok(())
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       has_spoilers(message)
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       match reveal(message) {
-         Ok(0) => toast("This message has no spoilers left"),
-         Ok(1) => toast("Spoiler revealed"),
-         Ok(count) => toast(&format!("{count} spoilers revealed")),
+         Ok(0) => screen::toast("This message has no spoilers left"),
+         Ok(1) => screen::toast("Spoiler revealed"),
+         Ok(count) => screen::toast(&format!("{count} spoilers revealed")),
          Err(err) => {
-            write(Level::Warn, &format!("reveal-all-spoilers: {err}"));
-            toast("Couldn't reveal the spoilers in this message");
+            app::warn(&format!("reveal-all-spoilers: {err}"));
+            screen::toast("Couldn't reveal the spoilers in this message");
          },
       }
    }

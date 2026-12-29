@@ -1,48 +1,49 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   entities::Message,
-   types::Icon,
-   ui::{
-      Action,
+use velacord_sdk::{
+   Icon,
+   Message,
+   menus::{
+      self,
       Choice,
-      MessageAction,
-      add_message_action,
-      copy,
-      toast,
+      Entry,
+      Menu,
+      Row,
    },
+   screen,
 };
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "includeEmbeds",
       title = "Include pictures and videos from link previews",
-      description = "Also copy the picture or video links of previews under the message",
-      default = false
+      about = "Also copy the picture or video links of previews under the message",
+      usual = false
    )]
    include_embeds: bool,
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
    static INCLUDE_EMBEDS: RefCell<Option<bool>> = const { RefCell::new(None) };
 }
 
 fn include_embeds() -> bool {
-   INCLUDE_EMBEDS.with_borrow_mut(|cached| *cached.get_or_insert_with(|| Options::load().include_embeds))
+   INCLUDE_EMBEDS
+      .with_borrow_mut(|cached| *cached.get_or_insert_with(|| Options::load().include_embeds))
 }
 
 fn links(message: &Message) -> Vec<String> {
    let mut found = message
-      .attachments()
+      .list("attachments")
       .iter()
-      .filter_map(|attachment| attachment.url())
+      .filter_map(|attachment| attachment.text("url"))
       .collect::<Vec<_>>();
    if include_embeds() {
-      for embed in message.embeds() {
-         for media in [embed.image(), embed.video()].into_iter().flatten() {
-            if let Some(url) = media.url()
+      for embed in message.list("embeds") {
+         for media in [embed.at("image"), embed.at("video")].into_iter().flatten() {
+            if let Some(url) = media.text("url")
                && !found.contains(&url)
             {
                found.push(url);
@@ -56,49 +57,48 @@ fn links(message: &Message) -> Vec<String> {
 struct CopyAttachmentLinks;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [],
+   options: Options,
    description: "Copies the links of every file in a message at once",
    version: "1.0.0",
    author: "Velacord",
 )]
 impl Plugin for CopyAttachmentLinks {
-   async fn init() -> Result<(), String> {
-      let action = add_message_action(0, &MessageAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let action = menus::add(0u32, Menu::Message, &Row {
+         face:       Choice {
             label:  "Copy file links".to_owned(),
-            icon:   Some(Icon::Mana("Link".to_owned())),
+            icon:   Some(Icon::Named("Link".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       })
       .map_err(|err| err.name())?;
       ACTION.set(Some(action));
       Ok(())
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       !links(message).is_empty()
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       let found = links(message);
       match found.len() {
-         0 => toast("This message has no files to copy"),
+         0 => screen::toast("This message has no files to copy"),
          1 => {
-            copy(&found[0]);
-            toast("File link copied");
+            screen::copy(&found[0]);
+            screen::toast("File link copied");
          },
          count => {
-            copy(&found.join("\n"));
-            toast(&format!("{count} file links copied"));
+            screen::copy(&found.join("\n"));
+            screen::toast(&format!("{count} file links copied"));
          },
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       INCLUDE_EMBEDS.set(Some(options.include_embeds));
    }
 }

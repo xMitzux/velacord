@@ -13,7 +13,6 @@ use std::{
    },
    process,
    ptr::NonNull,
-   slice,
    sync::atomic::{
       AtomicPtr,
       Ordering,
@@ -168,11 +167,9 @@ unsafe fn is_relaunch(command: PCWSTR) -> bool {
    if command.is_null() {
       return false;
    }
-   let mut len = 0;
-   while unsafe { *command.add(len) } != 0 {
-      len += 1;
-   }
-   String::from_utf16_lossy(unsafe { slice::from_raw_parts(command, len) }).contains(RELAUNCH)
+   let letters = (0..).map(|at| unsafe { *command.add(at) });
+   let letters = letters.take_while(|&letter| letter != 0);
+   String::from_utf16_lossy(&Vec::from_iter(letters)).contains(RELAUNCH)
 }
 
 pub fn own_launcher() -> Option<PathBuf> {
@@ -214,17 +211,14 @@ fn wide(text: &OsStr) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-   use phoenix_sigs::locate::{
-      RestartVars,
-      WINDOWS_RESTART_SCRIPT,
-   };
+   use phoenix_sigs::locate::RestartVars;
 
    use super::*;
 
    #[test]
    fn our_script_fits_where_discords_was() {
       for vars in [RestartVars::Zed, RestartVars::Gpui] {
-         let discords = vars.named(WINDOWS_RESTART_SCRIPT).len();
+         let discords = vars.script_len();
          let ours = filled(&vars.named(SCRIPT), discords).unwrap();
          assert_eq!(ours.len(), discords);
          assert_eq!(ours.contains("$env:GPUI_"), vars == RestartVars::Gpui);

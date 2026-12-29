@@ -6,8 +6,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Line,
       Native,
       Op,
@@ -53,7 +53,7 @@ pub struct ScaleFade {
 const KEY: &[u8] = b"modal-scale";
 const ELEMENT_ID: isize = 0x28;
 
-pub fn scale_fade(ix: &Index<'_>) -> Found<ScaleFade> {
+pub fn scale_fade(ix: &CodeMap<'_>) -> Found<ScaleFade> {
    const NEAR: usize = 8;
    const LEAD: usize = 6;
    let key = ix.text(KEY).into_iter().single("modal-scale")?;
@@ -137,8 +137,8 @@ fn size(into_any: &Func<'_>) -> Found<isize> {
          (_, Some((false, count, place))) => (count, place),
          _ => return None,
       };
-      let end = place.offset + isize::from(place.size) * isize::from(count);
-      (place.base == 0 && place.offset >= 0).then_some(end)
+      let end = place.disp + isize::from(place.size) * isize::from(count);
+      (place.base == 0 && place.disp >= 0).then_some(end)
    });
    let copied = || {
       steps.windows(2).find_map(|pair| {
@@ -195,7 +195,7 @@ struct Built {
 }
 
 impl Built {
-   fn between(ix: &Index<'_>, layer: &Body, key: usize, window: Range<usize>) -> Self {
+   fn between(ix: &CodeMap<'_>, layer: &Body, key: usize, window: Range<usize>) -> Self {
       let lines = || layer.lines().skip(window.start).take(window.len());
       let halves_first = [2, 1].into_iter();
       let bytes = halves_first.flat_map(|size| lines().flat_map(move |line| bytes(&line, size)));
@@ -227,7 +227,7 @@ impl Built {
                sources[usize::from(reg)] = place.and_then(|place| line.on_stack(place));
             },
             Op::VecStore { value, size, .. }
-            | Op::VecStorePair {
+            | Op::StoreWidePair {
                values: [value, _],
                size,
                ..
@@ -252,7 +252,7 @@ impl Built {
       built
    }
 
-   fn store(&mut self, ix: &Index<'_>, line: &Line<'_>, key: usize) {
+   fn store(&mut self, ix: &CodeMap<'_>, line: &Line<'_>, key: usize) {
       const ZERO_TO_ONE: u64 = (1.0_f32.to_bits() as u64) << 32;
       let Some((value, place)) = line.op().store() else {
          return;
@@ -300,8 +300,8 @@ impl Built {
       let holds_string = |source: isize| (source..source + VECTORS).contains(&string);
       let (id, id_at) = copied(&holds_string, "element_id")?;
       let in_id = |at: isize| {
-         let offset = usize::try_from(at - id).ok()?;
-         (id..id + ELEMENT_ID).contains(&at).then_some(offset)
+         let disp = usize::try_from(at - id).ok()?;
+         (id..id + ELEMENT_ID).contains(&at).then_some(disp)
       };
       let mut tags = self.bytes.iter().filter(|&&(at, _)| at != string);
       let tag = tags.find_map(|&(at, tag)| Some((in_id(at)?, tag)));

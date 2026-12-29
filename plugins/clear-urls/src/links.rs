@@ -22,11 +22,14 @@ fn next_address(text: &str) -> Option<usize> {
 }
 
 const fn fits_in_link(letter: char) -> bool {
-   letter.is_ascii_graphic() && !matches!(letter, '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}')
+   letter.is_ascii_graphic()
+      && !matches!(letter, '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}')
 }
 
 fn link_length(text: &str) -> usize {
-   let mut link = &text[..text.find(|letter| !fits_in_link(letter)).unwrap_or(text.len())];
+   let mut link = &text[..text
+      .find(|letter| !fits_in_link(letter))
+      .unwrap_or(text.len())];
    loop {
       let trimmed = link.trim_end_matches(AFTER_A_LINK);
       let shorter = match trimmed.strip_suffix(')') {
@@ -112,9 +115,18 @@ mod tests {
    #[test]
    fn shops_are_found_in_every_country() {
       check(&[
-         ("https://de.aliexpress.com/item/1.html?spm=a&x=1", "https://de.aliexpress.com/item/1.html?x=1"),
-         ("https://smile.amazon.de/dp/B0?tag=a", "https://smile.amazon.de/dp/B0"),
-         ("https://news.google.com/read/a?hl=de&ved=1", "https://news.google.com/read/a?hl=de"),
+         (
+            "https://de.aliexpress.com/item/1.html?spm=a&x=1",
+            "https://de.aliexpress.com/item/1.html?x=1",
+         ),
+         (
+            "https://smile.amazon.de/dp/B0?tag=a",
+            "https://smile.amazon.de/dp/B0",
+         ),
+         (
+            "https://news.google.com/read/a?hl=de&ved=1",
+            "https://news.google.com/read/a?hl=de",
+         ),
       ]);
    }
 
@@ -130,21 +142,47 @@ mod tests {
    #[test]
    fn preview_mirrors_follow_their_site() {
       for host in ["fixupx.com", "fixvx.com", "fxtwitter.com", "vxtwitter.com"] {
-         check(&[(&format!("https://{host}/velacord?s=20&a=1"), &format!("https://{host}/velacord?a=1"))]);
+         check(&[(
+            &format!("https://{host}/velacord?s=20&a=1"),
+            &format!("https://{host}/velacord?a=1"),
+         )]);
       }
-      for host in ["tnktok.com", "vxtiktok.com", "tfxktok.com", "www.tiktok.com"] {
-         check(&[(&format!("https://{host}/@a?s=1&t=2&_r=1&b=1"), &format!("https://{host}/@a?b=1"))]);
+      for host in [
+         "tnktok.com",
+         "vxtiktok.com",
+         "tfxktok.com",
+         "www.tiktok.com",
+      ] {
+         check(&[(
+            &format!("https://{host}/@a?s=1&t=2&_r=1&b=1"),
+            &format!("https://{host}/@a?b=1"),
+         )]);
       }
-      check(&[("https://soundcloud.com/a/b?si=1&in=c", "https://soundcloud.com/a/b?in=c")]);
+      check(&[(
+         "https://soundcloud.com/a/b?si=1&in=c",
+         "https://soundcloud.com/a/b?in=c",
+      )]);
    }
 
    #[test]
    fn a_link_to_one_post_loses_its_whole_query() {
       check(&[
-         ("https://x.com/a/status/12?lang=de&new=1", "https://x.com/a/status/12"),
-         ("https://fxtwitter.com/a/status/12/photo/1?new=1#b", "https://fxtwitter.com/a/status/12/photo/1#b"),
-         ("https://www.tiktok.com/@a/video/12?new=1", "https://www.tiktok.com/@a/video/12"),
-         ("https://vxtiktok.com/@a/photo/12?new=1", "https://vxtiktok.com/@a/photo/12"),
+         (
+            "https://x.com/a/status/12?lang=de&new=1",
+            "https://x.com/a/status/12",
+         ),
+         (
+            "https://fxtwitter.com/a/status/12/photo/1?new=1#b",
+            "https://fxtwitter.com/a/status/12/photo/1#b",
+         ),
+         (
+            "https://www.tiktok.com/@a/video/12?new=1",
+            "https://www.tiktok.com/@a/video/12",
+         ),
+         (
+            "https://vxtiktok.com/@a/photo/12?new=1",
+            "https://vxtiktok.com/@a/photo/12",
+         ),
       ]);
       for link in [
          "https://x.com/search?q=status/12",
@@ -157,13 +195,22 @@ mod tests {
 
    #[test]
    fn an_encoded_name_is_cut_and_the_rest_stays_as_typed() {
-      check(&[("https://example.com/?utm%5Fsource=a&b%5Fc=%20d", "https://example.com/?b%5Fc=%20d")]);
+      check(&[(
+         "https://example.com/?utm%5Fsource=a&b%5Fc=%20d",
+         "https://example.com/?b%5Fc=%20d",
+      )]);
    }
 
    #[test]
    fn a_search_on_amazon_keeps_its_words() {
-      assert_eq!(cleaned("https://www.amazon.de/gp/search?keywords=lamp"), None);
-      check(&[("https://www.amazon.de/s?k=lamp&crid=1", "https://www.amazon.de/s?k=lamp")]);
+      assert_eq!(
+         cleaned("https://www.amazon.de/gp/search?keywords=lamp"),
+         None
+      );
+      check(&[(
+         "https://www.amazon.de/s?k=lamp&crid=1",
+         "https://www.amazon.de/s?k=lamp",
+      )]);
    }
 
    #[test]

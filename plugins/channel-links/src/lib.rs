@@ -1,6 +1,4 @@
 mod clock;
-mod kit;
-
 use std::{
    cell::RefCell,
    collections::{
@@ -9,33 +7,28 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   Tree,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      Outcome,
-      register,
+      Form,
    },
-   host::sleep,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
-   types::Place,
-   ui::{
-      ButtonStyle,
-      Mounted,
+   screen,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      copy,
-      open_page,
-      toast,
+      Touch,
    },
 };
 
@@ -58,7 +51,7 @@ struct Found {
 }
 
 struct Shown {
-   _mounted: Mounted,
+   _mounted: screen::Shown,
    _root:    Node,
    rows:     Vec<String>,
    all:      Vec<String>,
@@ -72,9 +65,9 @@ thread_local! {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
-      Cell::Real(_) | Cell::Null => None,
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
+      Cell::Number(_) | Cell::Nothing => None,
    }
    .filter(|text| !text.is_empty())
 }
@@ -83,7 +76,9 @@ fn trim_link(raw: &str) -> &str {
    let mut link = raw;
    loop {
       let before = link.len();
-      link = link.trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_', '~', '|', '`', '\'', '"']);
+      link = link.trim_end_matches([
+         '.', ',', ';', ':', '!', '?', '*', '_', '~', '|', '`', '\'', '"',
+      ]);
       if link.ends_with(')') && link.matches('(').count() < link.matches(')').count() {
          link = &link[..link.len() - 1];
       }
@@ -132,10 +127,10 @@ fn shortened(link: &str) -> String {
 }
 
 async fn rows(query: &str, args: Vec<String>) -> Vec<Vec<Cell>> {
-   match sql(query.to_owned(), args).await {
+   match past::ask(query.to_owned(), args).await {
       Ok(found) => found.rows,
       Err(err) => {
-         write(Level::Warn, &format!("channel-links: reading the cache: {err}"));
+         app::warn(&format!("channel-links: reading the cache: {err}"));
          Vec::new()
       },
    }
@@ -185,10 +180,10 @@ async fn gather(channel: u64) -> (Vec<Found>, usize) {
             links_in(&content, &mut links);
          }
          if let Some(embeds) = cell_text(row.get(4)).filter(|text| text.contains("http"))
-            && let Some(list) = Value::parse(&embeds)
+            && let Some(list) = Tree::parse(&embeds)
          {
             for embed in list.items() {
-               if let Some(url) = embed.get("url").and_then(|url| url.text()) {
+               if let Some(url) = embed.text("url") {
                   links_in(&url, &mut links);
                }
             }
@@ -214,7 +209,7 @@ async fn gather(channel: u64) -> (Vec<Found>, usize) {
             }
          }
       }
-      sleep(0).await;
+      app::sleep(0).await;
    }
    (found, total)
 }
@@ -247,67 +242,96 @@ fn site_counts(found: &[Found]) -> Vec<(String, usize)> {
    sorted
 }
 
-fn build(title: &str, found: &[Found], scanned: usize) -> Option<(Node, Mounted)> {
-   let root = kit::column(PAGE_ROOT, Space::Md)?;
-   let body = kit::scroll()?;
-   let column = kit::column(0, Space::Md)?;
+fn build(title: &str, found: &[Found], scanned: usize) -> Option<(Node, screen::Shown)> {
+   let root = build::column(PAGE_ROOT, Gap::Medium)?;
+   let body = build::scroll()?;
+   let column = build::column(0, Gap::Medium)?;
    let sites = site_counts(found);
-   let stats = kit::row(0, Space::Sm)?;
-   kit::add(&stats, kit::stat("Links", &found.len().to_string(), None, None));
-   kit::add(&stats, kit::stat("Sites", &sites.len().to_string(), None, None));
-   kit::add(&stats, kit::stat("Messages checked", &scanned.to_string(), None, None));
-   kit::add(&column, Some(stats));
-   kit::add(
-      &column,
-      kit::text("Only messages Discord has loaded on this device are counted.", TextStyle::Muted),
+   let stats = build::row(0, Gap::Small)?;
+   build::add(
+      &stats,
+      build::stat("Links", &found.len().to_string(), None, None),
    );
-   let actions = kit::row(0, Space::Sm)?;
-   kit::add(&actions, kit::button(COPY_ALL, "Copy all links", ButtonStyle::Secondary));
-   kit::add(&column, Some(actions));
-   let site_card = kit::card(Some("Sites"), None)?;
+   build::add(
+      &stats,
+      build::stat("Sites", &sites.len().to_string(), None, None),
+   );
+   build::add(
+      &stats,
+      build::stat("Messages checked", &scanned.to_string(), None, None),
+   );
+   build::add(&column, Some(stats));
+   build::add(
+      &column,
+      build::text(
+         "Only messages Discord has loaded on this device are counted.",
+         Lettering::Quiet,
+      ),
+   );
+   let actions = build::row(0, Gap::Small)?;
+   build::add(
+      &actions,
+      build::button(COPY_ALL, "Copy all links", ButtonLook::Second),
+   );
+   build::add(&column, Some(actions));
+   let site_card = build::card(Some("Sites"), None)?;
    for (site, count) in sites.iter().take(MOST_SITES) {
       let line = if *count == 1 {
          format!("{site}: 1 link")
       } else {
          format!("{site}: {count} links")
       };
-      kit::add(&site_card, kit::text(&line, TextStyle::Body));
+      build::add(&site_card, build::text(&line, Lettering::Normal));
    }
    if sites.len() > MOST_SITES {
-      kit::add(
+      build::add(
          &site_card,
-         kit::text(&format!("and {} more sites", sites.len() - MOST_SITES), TextStyle::Muted),
-      );
-   }
-   kit::add(&column, Some(site_card));
-   let list = kit::card(Some("Newest first"), None)?;
-   for (index, item) in found.iter().take(MOST_ROWS).enumerate() {
-      let line = kit::row(0, Space::Sm)?;
-      let words = kit::column(0, Space::Xs)?;
-      kit::add(&words, kit::text(&shortened(&item.url), TextStyle::Body));
-      kit::add(
-         &words,
-         kit::text(
-            &format!("{} · {} · {}", item.site, item.author, clock::short(item.at)),
-            TextStyle::Muted,
+         build::text(
+            &format!("and {} more sites", sites.len() - MOST_SITES),
+            Lettering::Quiet,
          ),
       );
-      line.insert(&words, None);
+   }
+   build::add(&column, Some(site_card));
+   let list = build::card(Some("Newest first"), None)?;
+   for (index, item) in found.iter().take(MOST_ROWS).enumerate() {
+      let line = build::row(0, Gap::Small)?;
+      let words = build::column(0, Gap::Tiny)?;
+      build::add(
+         &words,
+         build::text(&shortened(&item.url), Lettering::Normal),
+      );
+      build::add(
+         &words,
+         build::text(
+            &format!(
+               "{} · {} · {}",
+               item.site,
+               item.author,
+               clock::short(item.at)
+            ),
+            Lettering::Quiet,
+         ),
+      );
+      line.put(&words, None);
       let tag = LINK_ROW + u32::try_from(index).unwrap_or(0);
-      kit::add(&line, kit::button(tag, "Copy link", ButtonStyle::Ghost));
-      list.insert(&line, None);
+      build::add(&line, build::button(tag, "Copy link", ButtonLook::Bare));
+      list.put(&line, None);
    }
    if found.len() > MOST_ROWS {
-      kit::add(
+      build::add(
          &list,
-         kit::text(&format!("and {} more", found.len() - MOST_ROWS), TextStyle::Muted),
+         build::text(
+            &format!("and {} more", found.len() - MOST_ROWS),
+            Lettering::Quiet,
+         ),
       );
    }
-   kit::add(&column, Some(list));
-   body.insert(&column, None);
-   root.insert(&body, None);
-   let mounted = open_page(title, &root)
-      .inspect_err(|err| write(Level::Warn, &format!("channel-links: page: {}", err.name())))
+   build::add(&column, Some(list));
+   body.put(&column, None);
+   root.put(&body, None);
+   let mounted = screen::open_page(title, &root)
+      .inspect_err(|err| app::warn(&format!("channel-links: page: {}", err.name())))
       .ok()?;
    Some((root, mounted))
 }
@@ -315,11 +339,11 @@ fn build(title: &str, found: &[Found], scanned: usize) -> Option<(Node, Mounted)
 async fn show_links(channel: u64) {
    let (found, scanned) = gather(channel).await;
    if scanned == 0 {
-      toast("No messages of this channel are loaded yet. Scroll up a little and try again");
+      screen::toast("No messages of this channel are loaded yet. Scroll up a little and try again");
       return;
    }
    if found.is_empty() {
-      toast("No links found in the messages loaded here");
+      screen::toast("No links found in the messages loaded here");
       return;
    }
    let title = place_title(channel).await;
@@ -334,57 +358,66 @@ async fn show_links(channel: u64) {
             .collect();
          SHOWN.set(Some(Shown {
             _mounted: mounted,
-            _root:    root,
-            rows:     found.iter().take(MOST_ROWS).map(|item| item.url.clone()).collect(),
+            _root: root,
+            rows: found
+               .iter()
+               .take(MOST_ROWS)
+               .map(|item| item.url.clone())
+               .collect(),
             all,
          }));
          if found.len() == 1 {
-            toast("Found 1 link");
+            screen::toast("Found 1 link");
          } else {
-            toast(&format!("Found {} links", found.len()));
+            screen::toast(&format!("Found {} links", found.len()));
          }
       },
-      None => toast("The links page could not be opened"),
+      None => screen::toast("The links page could not be opened"),
    }
 }
 
 struct ChannelLinks;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Adds a /links command that lists the links in the messages Discord has loaded for this channel, newest first, with a count per site",
    version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for ChannelLinks {
-   async fn init() -> Result<(), String> {
-      let command = register(COMMAND, "links", "List the links shared in this channel", None)
-         .map_err(|err| format!("no /links command: {}", err.name()))?;
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
+         COMMAND,
+         "links",
+         "List the links shared in this channel",
+         None,
+         &Form::Words,
+      )
+      .map_err(|err| format!("no /links command: {}", err.name()))?;
       SLASH.set(Some(command));
       Ok(())
    }
 
-   async fn command(_tag: u32, _args: String, place: Place) -> Outcome {
+   async fn run(_tag: u32, Call { spot: place, .. }: Call) -> commands::Answer {
       match place.channel {
          Some(channel) => show_links(channel).await,
-         None => toast("Open a channel first"),
+         None => screen::toast("Open a channel first"),
       }
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => SHOWN.set(None),
-         (COPY_ALL, Event::Press) => {
+         (PAGE_ROOT, Touch::Closed) => SHOWN.set(None),
+         (COPY_ALL, Touch::Pressed) => {
             match SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.all.clone())) {
                Some(links) => {
-                  copy(&links.join("\n"));
-                  toast(&format!("Copied {} links", links.len()));
+                  screen::copy(&links.join("\n"));
+                  screen::toast(&format!("Copied {} links", links.len()));
                },
-               None => toast("The links page is no longer open"),
+               None => screen::toast("The links page is no longer open"),
             }
          },
-         (tag, Event::Press) if tag >= LINK_ROW => {
+         (tag, Touch::Pressed) if tag >= LINK_ROW => {
             let link = SHOWN.with_borrow(|shown| {
                shown
                   .as_ref()?
@@ -394,14 +427,13 @@ impl Plugin for ChannelLinks {
             });
             match link {
                Some(link) => {
-                  copy(&link);
-                  toast("Link copied");
+                  screen::copy(&link);
+                  screen::toast("Link copied");
                },
-               None => toast("That link is no longer listed"),
+               None => screen::toast("That link is no longer listed"),
             }
          },
          _ => {},
       }
    }
 }
-

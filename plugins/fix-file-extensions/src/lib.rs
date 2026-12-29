@@ -1,21 +1,17 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::discord_write_handler::RequestVerdict;
-use velacord::plugin::{
-   discord::{
-      Interceptor,
+use velacord_sdk::{
+   Tree,
+   Verdict,
+   rest::{
+      self,
+      Endpoint,
       Method,
       Request,
       Route,
    },
-   discord_write::intercept_requests,
-   entities::{
-      Attachment,
-      Body,
-   },
-   ui::toast,
+   screen,
 };
-use velacord_sdk::Api;
 
 const RENAMES: &[(&str, &str)] = &[
    ("jfif", "jpg"),
@@ -39,19 +35,19 @@ enum Hook {
    Message,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "announce",
       title = "Tell me when a file is renamed",
-      description = "Shows a short note each time a file gets a new ending",
-      default = true
+      about = "Shows a short note each time a file gets a new ending",
+      usual = true
    )]
    announce: bool,
 }
 
 thread_local! {
-   static HOOKS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+   static HOOKS: RefCell<Vec<rest::Watch>> = const { RefCell::new(Vec::new()) };
    static ANNOUNCE: RefCell<Option<bool>> = const { RefCell::new(None) };
 }
 
@@ -69,20 +65,20 @@ fn fixed_name(filename: &str) -> Option<String> {
    Some(format!("{}.{common}", &filename[..dot]))
 }
 
-fn rename(attachment: &Attachment) -> Option<(String, String)> {
-   let filename = attachment.filename()?;
+fn rename(attachment: &Tree) -> Option<(String, String)> {
+   let filename = attachment.text("filename")?;
    let fixed = fixed_name(&filename)?;
-   attachment.set_filename(&fixed).ok()?;
+   attachment.put_text("filename", &fixed).ok()?;
    Some((filename, fixed))
 }
 
-fn rename_uploads(body: &Body) -> Vec<(String, String)> {
-   body.uploads().iter().filter_map(rename).collect()
+fn rename_uploads(body: &Tree) -> Vec<(String, String)> {
+   body.list("").iter().filter_map(rename).collect()
 }
 
-fn rename_attached(body: &Body) {
+fn rename_attached(body: &Tree) {
    for message in body.messages() {
-      for attachment in message.attachments() {
+      for attachment in message.list("attachments") {
          let _ = rename(&attachment);
       }
    }
@@ -93,8 +89,13 @@ fn tell(renamed: &[(String, String)]) {
       return;
    }
    match renamed {
-      [(old, new)] => toast(&format!("Renamed {old} to {new} so it gets a preview")),
-      _ => toast(&format!("Renamed {} files so they get a preview", renamed.len())),
+      [(old, new)] => screen::toast(&format!("Renamed {old} to {new} so it gets a preview")),
+      _ => {
+         screen::toast(&format!(
+            "Renamed {} files so they get a preview",
+            renamed.len()
+         ))
+      },
    }
 }
 
@@ -102,37 +103,36 @@ struct FixFileExtensions;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   settings: Options,
-   grants: [discord_write],
+   options: Options,
    description: "Renames uploads with rare file endings, like .jfif or .m4v, to the common ending so Discord shows a preview",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for FixFileExtensions {
-   async fn init() -> Result<(), String> {
-      let upload = intercept_requests(Hook::Upload.into(), &Route {
-         method:   Some(Method::Post),
-         endpoint: Api::Attachments.into(),
-      });
-      let message = intercept_requests(Hook::Message.into(), &Route {
-         method:   Some(Method::Post),
-         endpoint: Api::Messages.into(),
-      });
+   async fn start() -> Result<(), String> {
+      let upload = rest::hold_requests(
+         Hook::Upload,
+         &Route::to(Endpoint::Attachments).only(Method::Post),
+      );
+      let message = rest::hold_requests(
+         Hook::Message,
+         &Route::to(Endpoint::Messages).only(Method::Post),
+      );
       HOOKS.set(vec![upload, message]);
       Ok(())
    }
 
-   fn discord_request(tag: Hook, _request: Request, body: &Body) -> RequestVerdict {
+   fn asked(tag: Hook, _request: Request, body: &Tree) -> Verdict {
       tell(&rename_uploads(body));
       if matches!(tag, Hook::Message) {
          rename_attached(body);
       }
-      RequestVerdict::Keep
+      Verdict::Keep
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       ANNOUNCE.set(Some(options.announce));
-      toast("Saved");
+      screen::toast("Saved");
    }
 }

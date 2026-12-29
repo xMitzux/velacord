@@ -1,8 +1,8 @@
 use phoenix_runtime::{
-   PageEvent,
    PageKind,
    PageNode,
    PageSpec,
+   PageTouch,
 };
 
 use crate::app::App;
@@ -71,7 +71,7 @@ impl<'app> Page<'app> {
 
    pub fn press(&self, label: &str) {
       let key = self.key(label, button);
-      self.tell(PageEvent::Pressed(key));
+      self.tell(PageTouch::Pressed(key));
    }
 
    pub fn check(&self, label: &str, on: bool) {
@@ -81,7 +81,7 @@ impl<'app> Page<'app> {
             _ => None,
          }
       });
-      self.tell(PageEvent::Toggled(key, on));
+      self.tell(PageTouch::Toggled(key, on));
    }
 
    pub fn write(&self, text: &str) {
@@ -89,7 +89,7 @@ impl<'app> Page<'app> {
       let [field] = fields[..] else {
          panic!("the page has {} fields to write in, not one", fields.len());
       };
-      self.tell(PageEvent::Typed(field, text.to_owned()));
+      self.tell(PageTouch::Typed(field, text.to_owned()));
    }
 
    fn key<'page>(
@@ -105,7 +105,7 @@ impl<'app> Page<'app> {
          .key
    }
 
-   fn tell(&self, event: PageEvent) {
+   fn tell(&self, event: PageTouch) {
       phoenix_runtime::wasm_page_event(self.id, event);
       self.app.settle();
    }

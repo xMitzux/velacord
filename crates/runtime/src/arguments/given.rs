@@ -1,6 +1,6 @@
 use super::{
    Argument,
-   Parameter,
+   ArgumentRule,
    ParameterKind,
    Subcommand,
    Value,
@@ -31,10 +31,10 @@ pub enum Run {
 
 impl Run {
    pub fn of(
-      parameters: Option<&[Parameter]>,
-      subcommands: &[Subcommand],
-      path: &[String],
       input: Input<'_>,
+      path: &[String],
+      parameters: Option<&[ArgumentRule]>,
+      subcommands: &[Subcommand],
    ) -> Result<Self, String> {
       if parameters.is_none() && path.is_empty() {
          return Ok(Self::Text(match input {
@@ -71,18 +71,18 @@ fn invoke(
    Ok((leaf.path, parse(&leaf.parameters, input)?))
 }
 
-pub fn parse(parameters: &[Parameter], input: Input<'_>) -> Result<Vec<Argument>, String> {
+pub fn parse(parameters: &[ArgumentRule], input: Input<'_>) -> Result<Vec<Argument>, String> {
    match input {
       Input::Typed(text) => typed(parameters, text),
       Input::Picked(given) => picked(parameters, &given),
    }
 }
 
-fn missing(parameter: &Parameter) -> String {
+fn missing(parameter: &ArgumentRule) -> String {
    format!("{} is required", parameter.name)
 }
 
-fn typed(parameters: &[Parameter], text: &str) -> Result<Vec<Argument>, String> {
+fn typed(parameters: &[ArgumentRule], text: &str) -> Result<Vec<Argument>, String> {
    let mut arguments = Vec::with_capacity(parameters.len());
    let mut open = parameters;
    let mut rest = text.trim();
@@ -121,7 +121,7 @@ fn next_word(text: &str) -> Result<(&str, &str), String> {
    Ok((word, rest.trim_start()))
 }
 
-fn picked(parameters: &[Parameter], given: &[Argument]) -> Result<Vec<Argument>, String> {
+fn picked(parameters: &[ArgumentRule], given: &[Argument]) -> Result<Vec<Argument>, String> {
    let mut arguments = Vec::with_capacity(parameters.len());
    for parameter in parameters {
       let mut given = given.iter();
@@ -153,7 +153,7 @@ fn same(left: &Value, right: &Value) -> bool {
    }
 }
 
-impl Parameter {
+impl ArgumentRule {
    fn fill(&self, value: Value) -> Result<Argument, String> {
       Ok(Argument {
          value: self.accept(value)?,
@@ -231,8 +231,8 @@ impl Parameter {
          Value::Integer(whole) => as_number(*whole),
          Value::Text(text) => {
             let length = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
-            let short = self.min_length.filter(|&low| length < low);
-            let long = self.max_length.filter(|&high| length > high);
+            let short = self.min_chars.filter(|&low| length < low);
+            let long = self.max_chars.filter(|&high| length > high);
             return match (short, long) {
                (Some(low), _) => Some(format!("{name} takes at least {low} characters")),
                (_, Some(high)) => Some(format!("{name} takes at most {high} characters")),
@@ -241,7 +241,7 @@ impl Parameter {
          },
          _ => return None,
       };
-      match (self.min_value, self.max_value) {
+      match (self.floor_value, self.ceiling_value) {
          (Some(low), _) if number < low => Some(format!("{name} is at least {low}")),
          (_, Some(high)) if number > high => Some(format!("{name} is at most {high}")),
          _ => None,

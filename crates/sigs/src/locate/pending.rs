@@ -1,9 +1,9 @@
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Funcs,
-      Index,
+      FuncList,
       Op,
       Place,
       Step,
@@ -28,7 +28,7 @@ pub struct Announced {
    pub event:  u64,
 }
 
-pub fn pending_delete(ix: &Index<'_>) -> Found<PendingDelete> {
+pub fn pending_delete(ix: &CodeMap<'_>) -> Found<PendingDelete> {
    let record = record(ix)?;
    let removals = Removals::beside(ix, &record)?;
    let (remove, announced) = removals.locate()?;
@@ -39,7 +39,7 @@ pub fn pending_delete(ix: &Index<'_>) -> Found<PendingDelete> {
    })
 }
 
-fn record<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+fn record<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
    let saves = ix.literal(b"pending message actions");
    let (save, load) = key_users(ix)
       .into_iter()
@@ -58,7 +58,7 @@ fn record<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    records.one("pending action record")
 }
 
-fn key_users<'ix>(ix: &'ix Index<'ix>) -> Funcs<'ix> {
+fn key_users<'ix>(ix: &'ix CodeMap<'ix>) -> FuncList<'ix> {
    const KEY: &[u8] = b"libdiscord.pending_message_actions";
    let sites = ix.text(KEY).into_iter().flat_map(|text| {
       let slots = ix.strs_over(text);
@@ -72,15 +72,15 @@ fn key_users<'ix>(ix: &'ix Index<'ix>) -> Funcs<'ix> {
 }
 
 struct Removals<'ix> {
-   ix:       &'ix Index<'ix>,
+   ix:       &'ix CodeMap<'ix>,
    replay:   usize,
    replayed: Vec<usize>,
    steps:    Vec<usize>,
-   messages: Funcs<'ix>,
+   messages: FuncList<'ix>,
 }
 
 impl<'ix> Removals<'ix> {
-   fn beside(ix: &'ix Index<'ix>, record: &Func<'_>) -> Found<Self> {
+   fn beside(ix: &'ix CodeMap<'ix>, record: &Func<'_>) -> Found<Self> {
       let replay = ix
          .literal(b"a pending message edit or delete was refused")
          .one("pending action replay")?;
@@ -210,14 +210,14 @@ impl<'ix> Removals<'ix> {
             Op::Store {
                value,
                base,
-               offset,
+               disp,
                size: 8,
             } if event.is_none() && base != store => {
                let (_, number) = tag.filter(|&(reg, _)| reg == value)?;
-               event = Some((Place::word(base, offset), number));
+               event = Some((Place::word(base, disp), number));
             },
-            Op::Offset { reg, base, offset } if reg == second => {
-               passed = Some(Place::word(base, offset));
+            Op::Offset { reg, base, disp } if reg == second => {
+               passed = Some(Place::word(base, disp));
             },
             Op::Move { dst, src } if (dst, src) == (first, store) => hands_store = true,
             _ => return None,

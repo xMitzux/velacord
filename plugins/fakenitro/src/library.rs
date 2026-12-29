@@ -7,31 +7,25 @@ use std::{
    },
 };
 
+use velacord_sdk::{
+   FromJson as _,
+   Tree,
+   app::{
+      self,
+      Level,
+   },
+   menus,
+   past::{
+      self,
+      Cell,
+   },
+};
+
 use super::{
    Hook,
    swap::{
       Hit,
       Written,
-   },
-};
-use crate::{
-   FromJson as _,
-   velacord::plugin::{
-      entities::StickerFormat,
-      host::{
-         defer,
-         now,
-         sleep,
-      },
-      json::Value,
-      log::{
-         Level,
-         write,
-      },
-      stores::{
-         Cell,
-         sql,
-      },
    },
 };
 
@@ -41,8 +35,7 @@ const FIRST_SERVER: &str = "00000000000000000001";
 const PAUSE_MS: u64 = 15 * 1000;
 const FILLING_MS: u64 = 5 * 60 * 1000;
 
-const SERVER_LISTS: &str = "SELECT k, json_extract(CAST(v AS TEXT), '$.emojis'), \
-                            json_extract(CAST(v AS TEXT), '$.stickers') FROM guilds";
+const SERVER_LISTS: &str = "SELECT k, json_extract(CAST(v AS TEXT), '$.emojis'), json_extract(CAST(v AS TEXT), '$.stickers') FROM guilds";
 const SERVERS_WHOLE: &str = "SELECT k, CAST(v AS TEXT) FROM guilds";
 const EMOJI_LISTS: &str = "SELECT k, CAST(v AS TEXT) FROM guild_emojis";
 const STICKER_LISTS: &str = "SELECT k, CAST(v AS TEXT) FROM guild_stickers";
@@ -60,7 +53,7 @@ pub struct Emoji {
 #[derive(Clone, Debug)]
 pub struct Sticker {
    pub name:      String,
-   pub format:    StickerFormat,
+   pub format:    u8,
    pub available: bool,
    pub guild:     u64,
 }
@@ -69,16 +62,16 @@ pub struct Sticker {
 struct ListedEmoji {
    id:        Option<u64>,
    name:      Option<String>,
-   #[json(default)]
+   #[json(usual)]
    animated:  bool,
    available: Option<bool>,
 }
 
 #[derive(velacord_sdk::FromJson)]
 struct ListedSticker {
+   format_type: Option<u8>,
    id:          Option<u64>,
    name:        Option<String>,
-   format_type: Option<u32>,
    available:   Option<bool>,
 }
 
@@ -96,13 +89,8 @@ impl ListedEmoji {
 
 impl ListedSticker {
    fn at(self, guild: u64) -> Option<(u64, Sticker)> {
-      let format = match self.format_type? {
-         1 => StickerFormat::Png,
-         2 => StickerFormat::Apng,
-         3 => StickerFormat::Lottie,
-         4 => StickerFormat::Gif,
-         _ => return None,
-      };
+      let known = menus::Sticker::PNG..=menus::Sticker::GIF;
+      let format = self.format_type.filter(|format| known.contains(format))?;
       let sticker = Sticker {
          name: self.name.filter(|name| !name.is_empty())?,
          format,
@@ -161,7 +149,11 @@ impl Library {
          .is_some_and(|known| known.name == emoji.name);
       if !same_name {
          self.drop_name(emoji.id);
-         self.named.entry(emoji.name.clone()).or_default().push(emoji.id);
+         self
+            .named
+            .entry(emoji.name.clone())
+            .or_default()
+            .push(emoji.id);
       }
       self.emojis.insert(emoji.id, emoji);
    }
@@ -201,7 +193,10 @@ impl Library {
    }
 
    pub fn pick(&mut self, id: u64, sender: Sender) -> Option<String> {
-      let emoji = self.emojis.get(&id).filter(|emoji| !sender.can_use(emoji))?;
+      let emoji = self
+         .emojis
+         .get(&id)
+         .filter(|emoji| !sender.can_use(emoji))?;
       self.picks.insert(emoji.name.clone(), id);
       Some(format!(":{}: ", emoji.name))
    }
@@ -236,10 +231,9 @@ impl Library {
    }
 
    pub fn pick_sticker(&mut self, id: u64, channel: u64, sender: Sender) -> bool {
-      let replaced = self
-         .stickers
-         .get(&id)
-         .is_some_and(|sticker| !matches!(sticker.format, StickerFormat::Lottie) && !sender.can_send(sticker));
+      let replaced = self.stickers.get(&id).is_some_and(|sticker| {
+         sticker.format != menus::Sticker::LOTTIE && !sender.can_send(sticker)
+      });
       if replaced {
          self.waiting.push_back((id, channel));
       }
@@ -278,14 +272,14 @@ thread_local! {
 
 pub fn read_now() {
    READING.with_borrow_mut(|reading| {
-      reading.since = now();
+      reading.since = app::clock();
       reading.last = reading.since;
    });
-   defer(Hook::Reload.into(), 0);
+   app::later(Hook::Reload, 0);
 }
 
 pub fn refresh() {
-   let at = now();
+   let at = app::clock();
    let due = READING.with_borrow_mut(|reading| {
       let due = reading.due(at);
       if due {
@@ -294,7 +288,7 @@ pub fn refresh() {
       due
    });
    if due {
-      defer(Hook::Reload.into(), 0);
+      app::later(Hook::Reload, 0);
    }
 }
 
@@ -335,17 +329,22 @@ pub async fn load() {
 async fn read_everything() {
    let account = READING.with_borrow(|reading| reading.account);
    let mut servers = HashSet::new();
-   read_table(&[SERVER_LISTS, SERVERS_WHOLE], "", SERVERS_AT_ONCE, |query, row| {
-      let (Some(guild), true) = (server_in(row), same_account(account)) else {
-         return;
-      };
-      servers.insert(guild);
-      if query == 0 {
-         add_lists(guild, text_in(row, 1), text_in(row, 2));
-      } else if let Some(server) = text_in(row, 1).and_then(|text| Value::parse(&text)) {
-         add_server(guild, &server);
-      }
-   })
+   read_table(
+      &[SERVER_LISTS, SERVERS_WHOLE],
+      "",
+      SERVERS_AT_ONCE,
+      |query, row| {
+         let (Some(guild), true) = (server_in(row), same_account(account)) else {
+            return;
+         };
+         servers.insert(guild);
+         if query == 0 {
+            add_lists(guild, text_in(row, 1), text_in(row, 2));
+         } else if let Some(server) = text_in(row, 1).and_then(|text| Tree::parse(&text)) {
+            add_server(guild, &server);
+         }
+      },
+   )
    .await;
    read_table(&[EMOJI_LISTS], "", SERVERS_AT_ONCE, |_, row| {
       if let (Some(guild), true) = (server_in(row), same_account(account)) {
@@ -394,22 +393,32 @@ fn finish(account: u64, servers: usize) {
             library.homes.len()
          )
       });
-      write(Level::Info, &known);
+      app::note(&known);
    }
 }
 
-async fn read_table(selects: &[&str], from: &str, at_once: usize, mut take: impl FnMut(usize, &[Cell])) {
+async fn read_table(
+   selects: &[&str],
+   from: &str,
+   at_once: usize,
+   mut take: impl FnMut(usize, &[Cell]),
+) {
    let mut after = from.to_owned();
    loop {
       let mut found = None;
       for (at, select) in selects.iter().enumerate() {
          let query = format!("{select} WHERE k > ? ORDER BY k LIMIT {at_once}");
-         match sql(query, vec![after.clone()]).await {
+         match past::ask(query, vec![after.clone()]).await {
             Ok(rows) => {
                found = Some((at, rows.rows));
                break;
             },
-            Err(err) => write(Level::Debug, &format!("skipping a part of Discord's cache: {err}")),
+            Err(err) => {
+               app::log(
+                  Level::Debug,
+                  &format!("skipping a part of Discord's cache: {err}"),
+               )
+            },
          }
       }
       let Some((at, rows)) = found else {
@@ -423,14 +432,14 @@ async fn read_table(selects: &[&str], from: &str, at_once: usize, mut take: impl
          return;
       };
       after = last;
-      sleep(0).await;
+      app::sleep(0).await;
    }
 }
 
 fn text_in(row: &[Cell], column: usize) -> Option<String> {
    match row.get(column)? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
       _ => None,
    }
 }
@@ -450,16 +459,26 @@ fn channel_key(key: &str) -> Option<(u64, u64)> {
 }
 
 fn emojis_at(guild: u64, listed: Vec<ListedEmoji>) -> Vec<Emoji> {
-   listed.into_iter().filter_map(|emoji| emoji.at(guild)).collect()
+   listed
+      .into_iter()
+      .filter_map(|emoji| emoji.at(guild))
+      .collect()
 }
 
 fn stickers_at(guild: u64, listed: Vec<ListedSticker>) -> Vec<(u64, Sticker)> {
-   listed.into_iter().filter_map(|sticker| sticker.at(guild)).collect()
+   listed
+      .into_iter()
+      .filter_map(|sticker| sticker.at(guild))
+      .collect()
 }
 
 fn add_lists(guild: u64, emojis: Option<String>, stickers: Option<String>) {
-   let emojis = emojis.and_then(|text| Vec::parse(&text)).unwrap_or_default();
-   let stickers = stickers.and_then(|text| Vec::parse(&text)).unwrap_or_default();
+   let emojis = emojis
+      .and_then(|text| Vec::parse(&text))
+      .unwrap_or_default();
+   let stickers = stickers
+      .and_then(|text| Vec::parse(&text))
+      .unwrap_or_default();
    add(emojis_at(guild, emojis), stickers_at(guild, stickers));
 }
 
@@ -472,42 +491,41 @@ fn add(emojis: Vec<Emoji>, stickers: Vec<(u64, Sticker)>) {
    });
 }
 
-fn id_in(value: &Value, key: &str) -> Option<u64> {
-   value.get(key)?.unsigned()
+fn id_in(value: &Tree, key: &str) -> Option<u64> {
+   value.field(key)?.as_id()
 }
 
-fn emojis_in(value: &Value, guild: u64) -> Option<Vec<Emoji>> {
-   Vec::from_json(value.get("emojis")?).map(|listed| emojis_at(guild, listed))
+fn emojis_in(value: &Tree, guild: u64) -> Option<Vec<Emoji>> {
+   Vec::from_tree(&value.at("emojis")?).map(|listed| emojis_at(guild, listed))
 }
 
-fn stickers_in(value: &Value, guild: u64) -> Option<Vec<(u64, Sticker)>> {
-   Vec::from_json(value.get("stickers")?).map(|listed| stickers_at(guild, listed))
+fn stickers_in(value: &Tree, guild: u64) -> Option<Vec<(u64, Sticker)>> {
+   Vec::from_tree(&value.at("stickers")?).map(|listed| stickers_at(guild, listed))
 }
 
-fn add_server(guild: u64, server: &Value) {
+fn add_server(guild: u64, server: &Tree) {
    add(
       emojis_in(server, guild).unwrap_or_default(),
       stickers_in(server, guild).unwrap_or_default(),
    );
 }
 
-pub fn joined_server(server: &Value) {
+pub fn joined_server(server: &Tree) {
    let Some(guild) = id_in(server, "id") else {
       return;
    };
    add_server(guild, server);
-   let channels = server
-      .get("channels")
-      .map(|channels| channels.items())
-      .unwrap_or_default();
+   let channels = server.list("channels");
    LIBRARY.with_borrow_mut(|library| {
-      library
-         .homes
-         .extend(channels.iter().filter_map(|channel| Some((id_in(channel, "id")?, guild))));
+      library.homes.extend(
+         channels
+            .iter()
+            .filter_map(|channel| Some((id_in(channel, "id")?, guild))),
+      );
    });
 }
 
-pub fn changed_emojis(update: &Value) {
+pub fn changed_emojis(update: &Tree) {
    if let Some(guild) = id_in(update, "guild_id")
       && let Some(emojis) = emojis_in(update, guild)
    {
@@ -515,7 +533,7 @@ pub fn changed_emojis(update: &Value) {
    }
 }
 
-pub fn changed_stickers(update: &Value) {
+pub fn changed_stickers(update: &Tree) {
    if let Some(guild) = id_in(update, "guild_id")
       && let Some(stickers) = stickers_in(update, guild)
    {
@@ -523,7 +541,7 @@ pub fn changed_stickers(update: &Value) {
    }
 }
 
-pub fn new_channel(channel: &Value) {
+pub fn new_channel(channel: &Tree) {
    if let (Some(id), Some(guild)) = (id_in(channel, "id"), id_in(channel, "guild_id")) {
       LIBRARY.with_borrow_mut(|library| library.homes.insert(id, guild));
    }
@@ -547,7 +565,7 @@ pub mod tests {
       }
    }
 
-   pub fn sticker(name: &str, format: StickerFormat) -> Sticker {
+   pub fn sticker(name: &str, format: u8) -> Sticker {
       Sticker {
          name: name.to_owned(),
          format,
@@ -602,15 +620,24 @@ pub mod tests {
       assert!(!FREE.can_use(&moving) && nitro.can_use(&moving) && !always.can_use(&moving));
       assert!(!nitro.can_use(&gone));
       assert!(always.can_use(&emoji(3, "c", HERE)) && !always.can_use(&emoji(3, "c", THERE)));
-      assert!(always.can_send(&sticker("s", StickerFormat::Png)));
-      assert!(!FREE.can_send(&sticker("s", StickerFormat::Png)));
+      assert!(always.can_send(&sticker("s", menus::Sticker::PNG)));
+      assert!(!FREE.can_send(&sticker("s", menus::Sticker::PNG)));
    }
 
    #[test]
    fn a_typed_name_stays_when_one_of_them_is_free() {
-      let known = library(vec![emoji(5, "cat", THERE), emoji(6, "cat", HERE), emoji(7, "dog", THERE)], Vec::new());
+      let known = library(
+         vec![
+            emoji(5, "cat", THERE),
+            emoji(6, "cat", HERE),
+            emoji(7, "dog", THERE),
+         ],
+         Vec::new(),
+      );
       assert!(blocked(&known, ":cat: :bird:", FREE).is_empty());
-      assert_eq!(blocked(&known, ":dog: <:cat:5> <:cat:6> <:x:99>", FREE), [7, 5]);
+      assert_eq!(blocked(&known, ":dog: <:cat:5> <:cat:6> <:x:99>", FREE), [
+         7, 5
+      ]);
    }
 
    #[test]
@@ -625,7 +652,10 @@ pub mod tests {
 
    #[test]
    fn deleted_emojis_of_a_server_are_forgotten() {
-      let mut known = library(vec![emoji(5, "a", THERE), emoji(6, "b", THERE), emoji(7, "c", 3)], Vec::new());
+      let mut known = library(
+         vec![emoji(5, "a", THERE), emoji(6, "b", THERE), emoji(7, "c", 3)],
+         Vec::new(),
+      );
       known.replace_emojis(THERE, vec![emoji(6, "b", THERE)]);
       assert!(blocked(&known, ":a:", FREE).is_empty());
       assert_eq!(blocked(&known, ":b: :c:", FREE), [6, 7]);
@@ -633,7 +663,10 @@ pub mod tests {
 
    #[test]
    fn a_picked_emoji_is_remembered_until_it_was_sent() {
-      let mut known = library(vec![emoji(5, "cat", THERE), emoji(6, "cat", HERE)], Vec::new());
+      let mut known = library(
+         vec![emoji(5, "cat", THERE), emoji(6, "cat", HERE)],
+         Vec::new(),
+      );
       assert_eq!(known.pick(6, FREE), None);
       assert_eq!(known.pick(5, FREE).as_deref(), Some(":cat: "));
       let text = "hi :cat: ";
@@ -645,13 +678,19 @@ pub mod tests {
    #[test]
    fn picked_stickers_wait_in_their_order() {
       let mut known = library(Vec::new(), vec![
-         (8, sticker("wave", StickerFormat::Png)),
-         (9, sticker("lottie", StickerFormat::Lottie)),
+         (8, sticker("wave", menus::Sticker::PNG)),
+         (9, sticker("lottie", menus::Sticker::LOTTIE)),
       ]);
       assert!(!known.pick_sticker(9, 50, FREE) && !known.pick_sticker(1, 50, FREE));
       assert!(known.pick_sticker(8, 50, FREE) && known.pick_sticker(8, 51, FREE));
-      assert_eq!(known.next_sticker().map(|(id, channel, _)| (id, channel)), Some((8, 50)));
-      assert_eq!(known.next_sticker().map(|(id, channel, _)| (id, channel)), Some((8, 51)));
+      assert_eq!(
+         known.next_sticker().map(|(id, channel, _)| (id, channel)),
+         Some((8, 50))
+      );
+      assert_eq!(
+         known.next_sticker().map(|(id, channel, _)| (id, channel)),
+         Some((8, 51))
+      );
       assert!(known.next_sticker().is_none());
    }
 
@@ -673,8 +712,14 @@ pub mod tests {
 
    #[test]
    fn direct_messages_have_no_server() {
-      assert_eq!(channel_key("00000000000000000007:00000000000000000009"), Some((7, 9)));
-      assert_eq!(channel_key("00000000000000000000:00000000000000000009"), None);
+      assert_eq!(
+         channel_key("00000000000000000007:00000000000000000009"),
+         Some((7, 9))
+      );
+      assert_eq!(
+         channel_key("00000000000000000000:00000000000000000009"),
+         None
+      );
       assert_eq!(channel_key("7"), None);
    }
 }

@@ -11,13 +11,13 @@ use std::fmt::{
 
 pub use clock::{
    Clock,
-   TimeStyle,
-   hour12,
-   local_offset,
+   ClockStyle,
+   half_day,
+   offset_here,
    utc_offset,
 };
 pub use names::{
-   Names,
+   KnownNames,
    Role,
    Server,
    channel_guild,
@@ -98,7 +98,7 @@ pub enum Item {
    Mention(Mention),
    Command(String),
    Page(&'static str),
-   Time { secs: i64, style: TimeStyle },
+   Time { secs: i64, style: ClockStyle },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,7 +160,7 @@ impl Markup {
 }
 
 struct Plain<'a> {
-   names: &'a Names,
+   names: &'a KnownNames,
    clock: &'a Clock,
    now:   i64,
 }
@@ -193,7 +193,7 @@ impl Plain<'_> {
 }
 
 #[must_use]
-pub fn plain(markup: &Markup, names: &Names, clock: &Clock, now: i64) -> String {
+pub fn plain(markup: &Markup, names: &KnownNames, clock: &Clock, now: i64) -> String {
    let plain = Plain { names, clock, now };
    let lines = markup.blocks.iter().map(|block| {
       let mut line = String::new();

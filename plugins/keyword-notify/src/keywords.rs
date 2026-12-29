@@ -1,6 +1,6 @@
-use crate::velacord::plugin::regex::{
-   Pattern,
-   PatternFlags,
+use velacord_sdk::pattern::{
+   self,
+   Mode,
 };
 
 const COMMENT: char = '#';
@@ -8,7 +8,7 @@ const FENCE: char = '/';
 
 enum Matcher {
    Text(Vec<char>),
-   Regex(Pattern),
+   Regex(pattern::Matcher),
 }
 
 pub struct Keyword {
@@ -62,14 +62,14 @@ fn find_text(text: &str, wanted: &[char], whole_words: bool) -> Option<String> {
    })
 }
 
-fn flags_in(letters: &str) -> Result<PatternFlags, String> {
-   letters.chars().try_fold(PatternFlags::empty(), |flags, letter| {
+fn flags_in(letters: &str) -> Result<Mode, String> {
+   letters.chars().try_fold(Mode::empty(), |flags, letter| {
       let flag = match letter {
-         'g' => PatternFlags::GLOBAL,
-         'i' => PatternFlags::IGNORE_CASE,
-         'm' => PatternFlags::MULTILINE,
-         's' => PatternFlags::DOT_ALL,
-         'u' => PatternFlags::UNICODE,
+         'g' => Mode::EVERY,
+         'i' => Mode::ANY_CASE,
+         'm' => Mode::BY_LINE,
+         's' => Mode::DOT_IS_ALL,
+         'u' => Mode::UNICODE,
          _ => return Err(format!("unknown flag {letter}")),
       };
       Ok(flags | flag)
@@ -84,7 +84,7 @@ fn regex_parts(line: &str) -> Option<(&str, &str)> {
 
 fn matcher_of(line: &str) -> Result<Matcher, String> {
    match regex_parts(line) {
-      Some((source, flags)) => Pattern::parse(source, flags_in(flags)?).map(Matcher::Regex),
+      Some((source, flags)) => pattern::Matcher::new(source, flags_in(flags)?).map(Matcher::Regex),
       None => Ok(Matcher::Text(lowered(line))),
    }
 }
@@ -95,7 +95,7 @@ impl Keyword {
          Matcher::Text(wanted) => find_text(text, wanted, whole_words),
          Matcher::Regex(pattern) => {
             pattern
-               .find(text)
+               .hits(text)
                .into_iter()
                .filter_map(|found| {
                   let start = usize::try_from(found.whole.start).ok()?;

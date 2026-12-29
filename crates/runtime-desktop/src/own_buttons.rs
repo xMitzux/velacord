@@ -15,7 +15,7 @@ pub fn set(shown: bool) {
    SHOWN.store(shown, Ordering::Release);
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    let found = match crate::located::get("own_buttons::own_buttons", || own_buttons(ix)) {
       Ok(found) => found,
       Err(err) => {
@@ -95,7 +95,9 @@ mod tests {
    #[test]
    fn every_way_out_leads_back_to_discord() {
       let (code, exits) = branch(&[], &CARD, 0x110, 0x1234).unwrap();
-      assert_eq!(exits.iter().map(|&(_, to)| to).collect::<Vec<_>>(), [0x2000, 0x1006, 0x2000, 0x1006]);
+      assert_eq!(exits.iter().map(|&(_, to)| to).collect::<Vec<_>>(), [
+         0x2000, 0x1006, 0x2000, 0x1006
+      ]);
       assert_eq!(exits.last().unwrap().0 + 4, code.len());
       assert!(exits.iter().all(|&(at, _)| code[at..at + 4] == [0; 4]));
    }

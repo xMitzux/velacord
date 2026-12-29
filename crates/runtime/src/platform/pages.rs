@@ -1,7 +1,7 @@
 use crate::{
    ButtonStyle,
-   ChoiceSpec,
-   IconSpec,
+   IconChoice,
+   RowLook,
 };
 
 #[derive(Clone, Debug)]
@@ -34,7 +34,7 @@ pub struct PageNode {
 }
 
 #[derive(Clone, Debug)]
-pub enum PageEvent {
+pub enum PageTouch {
    Dismissed,
    Pressed(u32),
    Toggled(u32, bool),
@@ -120,7 +120,7 @@ pub enum PageKind {
       label: String,
       value: f32,
    },
-   Icon(IconSpec),
+   Icon(IconChoice),
    Image {
       width:     u32,
       height:    u32,
@@ -129,7 +129,7 @@ pub enum PageKind {
    },
 
    Button {
-      icon:     Option<IconSpec>,
+      icon:     Option<IconChoice>,
       label:    String,
       style:    ButtonStyle,
       active:   bool,
@@ -156,17 +156,17 @@ pub enum PageKind {
       step:  f32,
       marks: Vec<SliderMark>,
    },
-   Radio {
-      selected: Option<String>,
+   Select {
       entries:  Vec<SelectEntry>,
+      selected: Option<String>,
    },
    Segmented {
       selected: Option<String>,
       entries:  Vec<SelectEntry>,
    },
-   Select {
-      selected: Option<String>,
+   Radio {
       entries:  Vec<SelectEntry>,
+      selected: Option<String>,
    },
    ListItem(ListItem),
 }
@@ -203,7 +203,7 @@ pub struct ListItem {
    pub label:     String,
    pub color:     Option<u32>,
    pub profile:   Option<Person>,
-   pub menu:      Vec<ChoiceSpec>,
+   pub menu:      Vec<RowLook>,
    pub active:    bool,
    pub pressable: bool,
 }
@@ -211,7 +211,7 @@ pub struct ListItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Lead {
    Dot(u32),
-   Glyph(IconSpec, Option<u32>),
+   Glyph(IconChoice, Option<u32>),
    Picture(String),
 }
 

@@ -36,7 +36,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    switches::locked,
 };
@@ -65,7 +65,7 @@ struct Client {
    seen:  Instant,
 }
 
-pub fn install(ix: &LazyIndex<'_>, render: usize, args: usize) {
+pub fn install(ix: &LazyMap<'_>, render: usize, args: usize) {
    match located::get("front_account::session", || front_session(ix, render, args)) {
       Ok(found) => settle(Session::new(found)),
       Err(err) => {

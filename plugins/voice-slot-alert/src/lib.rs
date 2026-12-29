@@ -6,30 +6,25 @@ use std::{
    collections::HashMap,
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Icon,
+   app,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      now,
-   },
-   log::{
-      Level,
-      write,
-   },
-   types::Icon,
-   ui::{
-      Action,
+   menus::{
+      self,
       Choice,
-      MenuAction,
-      MenuTarget,
-      add_menu_action,
-      notify,
-      toast,
+      Entry,
+      On,
+      Row,
+   },
+   screen::{
+      self,
+      Note,
    },
 };
 
@@ -49,8 +44,8 @@ struct Watch {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
-   menus:   Vec<Action>,
+   hooks:   Vec<Listener>,
+   menus:   Vec<Entry>,
    limits:  HashMap<u64, usize>,
    watches: HashMap<u64, Watch>,
 }
@@ -69,7 +64,11 @@ async fn learn_limits() {
    .await
    .iter()
    .filter_map(|row| {
-      let channel = cache::cell_text(row.first())?.rsplit(':').next()?.parse::<u64>().ok()?;
+      let channel = cache::cell_text(row.first())?
+         .rsplit(':')
+         .next()?
+         .parse::<u64>()
+         .ok()?;
       let limit = cache::cell_text(row.get(1))?.parse::<usize>().ok()?;
       Some((channel, limit))
    })
@@ -77,19 +76,18 @@ async fn learn_limits() {
    STATE.with_borrow_mut(|state| state.limits.extend(found));
 }
 
-fn learn_channel(payload: &Payload) {
-   let json = payload.json();
+fn learn_channel(payload: &Heard) {
+   let json = payload;
    let Some(channel) = cache::id(&json, "id") else {
       return;
    };
    cache::forget_channel(channel);
    let limit = json
-      .get("user_limit")
-      .and_then(|limit| limit.unsigned())
+      .id("user_limit")
       .and_then(|limit| usize::try_from(limit).ok())
       .unwrap_or(0);
    STATE.with_borrow_mut(|state| {
-      if payload.event() == "CHANNEL_DELETE" || limit == 0 {
+      if payload.name.clone() == "CHANNEL_DELETE" || limit == 0 {
          state.limits.remove(&channel);
          state.watches.remove(&channel);
       } else {
@@ -103,37 +101,39 @@ fn learn_channel(payload: &Payload) {
 
 async fn wait_for(channel: u64) {
    let Some(limit) = STATE.with_borrow(|state| state.limits.get(&channel).copied()) else {
-      toast("This voice channel has no user limit");
+      screen::toast("This voice channel has no user limit");
       return;
    };
    let inside = voice::count_in(channel);
    let place = cache::place_label(channel, None).await;
    if inside < limit {
-      toast(&format!("There is room in {place} right now ({inside} of {limit})"));
+      screen::toast(&format!(
+         "There is room in {place} right now ({inside} of {limit})"
+      ));
       return;
    }
    let info = cache::channel_info(channel).await;
    let added = STATE.with_borrow_mut(|state| {
-      state.watches.retain(|_, watch| watch.until > now());
+      state.watches.retain(|_, watch| watch.until > app::clock());
       if state.watches.len() >= WATCH_LIMIT && !state.watches.contains_key(&channel) {
          return false;
       }
       state.watches.insert(channel, Watch {
          guild: info.guild,
          limit,
-         until: now() + WATCH_FOR_MS,
+         until: app::clock() + WATCH_FOR_MS,
       });
       true
    });
    if added {
-      toast(&format!("I'll tell you when a spot opens in {place}"));
+      screen::toast(&format!("I'll tell you when a spot opens in {place}"));
    } else {
-      toast("You are already waiting for 10 channels. Stop one first");
+      screen::toast("You are already waiting for 10 channels. Stop one first");
    }
 }
 
 async fn check(channel: u64) {
-   let at = now();
+   let at = app::clock();
    let watch = STATE.with_borrow_mut(|state| {
       let watch = *state.watches.get(&channel)?;
       if watch.until <= at {
@@ -146,70 +146,71 @@ async fn check(channel: u64) {
       return;
    };
    let inside = voice::in_channel(channel);
-   if inside.len() >= watch.limit || inside.iter().any(|(user, _)| Some(*user) == current_user()) {
-      if inside.iter().any(|(user, _)| Some(*user) == current_user()) {
+   if inside.len() >= watch.limit || inside.iter().any(|(user, _)| Some(*user) == app::me()) {
+      if inside.iter().any(|(user, _)| Some(*user) == app::me()) {
          STATE.with_borrow_mut(|state| state.watches.remove(&channel));
       }
       return;
    }
    STATE.with_borrow_mut(|state| state.watches.remove(&channel));
    let place = cache::place_label(channel, watch.guild).await;
-   notify(
+   screen::notify(&Note::new(
       "A spot opened in voice",
-      Some(&format!("{place} has room now ({} of {}). Be quick before it fills up again.", inside.len(), watch.limit)),
-      false,
-   );
+      &format!(
+         "{place} has room now ({} of {}). Be quick before it fills up again.",
+         inside.len(),
+         watch.limit
+      ),
+   ));
 }
 
-fn menu_row(label: &str) -> MenuAction {
-   MenuAction {
-      row:         Choice {
+fn menu_row(label: &str) -> Row {
+   Row {
+      face:       Choice {
          label:  label.to_owned(),
-         icon:   Some(Icon::Mana("Bell".to_owned())),
+         icon:   Some(Icon::Named("Bell".to_owned())),
          danger: false,
       },
-      priority:    0,
-      conditional: true,
-      children:    Vec::new(),
+      order:      0,
+      asks_first: true,
+      children:   Vec::new(),
    }
 }
 
 struct VoiceSlotAlert;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Adds a Tell me when there is room row to full voice channels and notifies you as soon as a spot opens",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for VoiceSlotAlert {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for event in voice::EVENTS {
-         match subscribe(HOOK_VOICE, event, all) {
+         match events::listen(HOOK_VOICE, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("{event} is not followed: {err:?}")),
+            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
          }
       }
       if hooks.is_empty() {
          return Err("This Discord version doesn't share voice updates with plugins".to_owned());
       }
       for event in ["CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE"] {
-         if let Ok(hook) = subscribe(HOOK_CHANNELS, event, all) {
+         if let Ok(hook) = events::listen(HOOK_CHANNELS, event, all) {
             hooks.push(hook);
          }
       }
       let mut menus = Vec::new();
-      for (tag, label) in [(MENU_WAIT, "Tell me when there is room"), (MENU_STOP, "Stop waiting for room")] {
-         match add_menu_action(tag, MenuTarget::Channel, &menu_row(label)) {
+      for (tag, label) in [
+         (MENU_WAIT, "Tell me when there is room"),
+         (MENU_STOP, "Stop waiting for room"),
+      ] {
+         match menus::add(tag, On::Channel, &menu_row(label)) {
             Ok(action) => menus.push(action),
-            Err(err) => write(Level::Info, &format!("no channel menu row: {}", err.name())),
+            Err(err) => app::note(&format!("no channel menu row: {}", err.name())),
          }
       }
       STATE.with_borrow_mut(|state| {
@@ -220,12 +221,12 @@ impl Plugin for VoiceSlotAlert {
       Ok(())
    }
 
-   async fn gateway_event(tag: u32, payload: &Payload) {
+   async fn heard(tag: u32, payload: &Heard) {
       if tag == HOOK_CHANNELS {
          learn_channel(payload);
          return;
       }
-      let changes = voice::handle(&payload.event(), &payload.json());
+      let changes = voice::handle(&payload.name.clone(), payload);
       let mut left = Vec::new();
       for change in changes {
          if let Some(channel) = change.left()
@@ -240,23 +241,26 @@ impl Plugin for VoiceSlotAlert {
       }
    }
 
-   fn menu_action_visible(tag: u32, _target: MenuTarget, id: u64) -> bool {
-      STATE.with_borrow(|state| match tag {
-         MENU_WAIT => state
-            .limits
-            .get(&id)
-            .is_some_and(|limit| !state.watches.contains_key(&id) && voice::count_in(id) >= *limit),
-         MENU_STOP => state.watches.contains_key(&id),
-         _ => false,
+   fn row_fits(tag: u32, _target: On, id: u64) -> bool {
+      STATE.with_borrow(|state| {
+         match tag {
+            MENU_WAIT => {
+               state.limits.get(&id).is_some_and(|limit| {
+                  !state.watches.contains_key(&id) && voice::count_in(id) >= *limit
+               })
+            },
+            MENU_STOP => state.watches.contains_key(&id),
+            _ => false,
+         }
       })
    }
 
-   async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(tag: u32, _child: Option<u32>, _target: On, id: u64) {
       match tag {
          MENU_WAIT => wait_for(id).await,
          MENU_STOP => {
             STATE.with_borrow_mut(|state| state.watches.remove(&id));
-            toast("Stopped waiting for room");
+            screen::toast("Stopped waiting for room");
          },
          _ => {},
       }

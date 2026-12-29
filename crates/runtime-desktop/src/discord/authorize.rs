@@ -2,8 +2,8 @@ use phoenix_runtime::{
    console::url_encoded,
    discord::{
       AUTHORIZE_TIMEOUT,
-      Authorization,
-      DiscordError,
+      ApiFault,
+      AppConsent,
    },
    fetch::Response,
 };
@@ -15,18 +15,18 @@ use super::{
 };
 use crate::modal::{
    self,
-   ChoiceOption,
-   ModalSection,
+   ChoiceRow,
+   DialogSection,
 };
 
 const PATH: &str = "/oauth2/authorize";
 
-pub fn authorize(asked: &Authorization) -> Result<String, DiscordError> {
+pub fn authorize(asked: &AppConsent) -> Result<String, ApiFault> {
    let path = path(asked);
    let app = send("GET", &path, Headers::new(), Vec::new())?;
    let app = text_in(&app, |answer| &answer["application"]["name"])?;
    if !agrees(&app, asked) {
-      return Err(DiscordError::Declined);
+      return Err(ApiFault::Declined);
    }
    let json = ("content-type".to_owned(), "application/json".to_owned());
    let agreed = br#"{"authorize":true}"#.to_vec();
@@ -36,31 +36,31 @@ pub fn authorize(asked: &Authorization) -> Result<String, DiscordError> {
    })
 }
 
-fn path(asked: &Authorization) -> String {
+fn path(asked: &AppConsent) -> String {
    let query = [
       ("client_id", &asked.client_id),
-      ("response_type", &asked.response_type),
-      ("redirect_uri", &asked.redirect_uri),
+      ("response_type", &asked.answer_type),
+      ("redirect_uri", &asked.return_to),
       ("scope", &asked.scopes.join(" ")),
    ];
    let query = query.map(|(name, value)| format!("{name}={}", url_encoded(value)));
    format!("{PATH}?{}", query.join("&"))
 }
 
-fn agrees(app: &str, asked: &Authorization) -> bool {
+fn agrees(app: &str, asked: &AppConsent) -> bool {
    const AGREED: i32 = 0;
    let option = |label: &str| {
-      ChoiceOption {
+      ChoiceRow {
          label:  label.to_owned(),
          danger: false,
       }
    };
-   let text = ModalSection::Text {
+   let text = DialogSection::Text {
       title: None,
       text:  format!(
          "{app} asks for: {}. Discord sends you back to {}.",
          asked.scopes.join(", "),
-         asked.redirect_uri
+         asked.return_to
       ),
    };
    let options = vec![option("Authorize"), option("Cancel")];
@@ -68,14 +68,11 @@ fn agrees(app: &str, asked: &Authorization) -> bool {
    modal::ask(title, Some(text), options, AUTHORIZE_TIMEOUT) == AGREED
 }
 
-fn text_in(
-   response: &Response,
-   find: impl FnOnce(&Value) -> &Value,
-) -> Result<String, DiscordError> {
+fn text_in(response: &Response, find: impl FnOnce(&Value) -> &Value) -> Result<String, ApiFault> {
    let answer = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
    let text = find(&answer).as_str().map(str::to_owned);
    text.ok_or_else(|| {
-      DiscordError::Network {
+      ApiFault::Network {
          path:    PATH.to_owned(),
          message: format!("unexpected answer, status {}", response.status),
       }
@@ -88,11 +85,11 @@ mod tests {
 
    #[test]
    fn everything_asked_for_is_in_the_path() {
-      let asked = Authorization {
-         client_id:     "42".to_owned(),
-         response_type: "code".to_owned(),
-         redirect_uri:  "https://example.com/a?b".to_owned(),
-         scopes:        vec!["identify".to_owned(), "guilds".to_owned()],
+      let asked = AppConsent {
+         client_id:   "42".to_owned(),
+         answer_type: "code".to_owned(),
+         return_to:   "https://example.com/a?b".to_owned(),
+         scopes:      vec!["identify".to_owned(), "guilds".to_owned()],
       };
       let expected = "/oauth2/authorize?client_id=42&response_type=code&redirect_uri=https%3A%2F%\
                       2Fexample.com%2Fa%3Fb&scope=identify%20guilds";

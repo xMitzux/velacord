@@ -1,4 +1,4 @@
-use crate::velacord::plugin::host::local_offset;
+use velacord_sdk::app;
 
 const MONTHS: [&str; 12] = [
    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -6,7 +6,7 @@ const MONTHS: [&str; 12] = [
 const DAY_MS: i64 = 86_400_000;
 
 fn shifted(at: u64) -> i64 {
-   let offset = local_offset(at).unwrap_or(0);
+   let offset = app::utc_offset(at).unwrap_or(0);
    i64::try_from(at)
       .unwrap_or(i64::MAX)
       .saturating_add(i64::from(offset) * 1000)

@@ -12,24 +12,25 @@ use std::{
 };
 
 use phoenix_runtime::{
+   ButtonSpot,
    Chosen,
-   CommandOutcome,
+   CommandEnd,
    Decoration,
    Gesture,
    Look,
+   MemoryUse,
    MenuTarget,
-   MountSlot,
    PageSpec,
-   PluginState,
+   PluginStatus,
    Tweak,
    arguments::Input,
    discord::{
       self,
-      RequestAction,
+      RequestVerdict,
    },
    gateway::{
       self,
-      SendAction,
+      SendVerdict,
    },
    wasm::commands,
 };
@@ -231,12 +232,12 @@ impl App {
 
    #[must_use]
    pub fn leaves(&self, path: &str, body: &[u8]) -> Option<Vec<u8>> {
-      let action = discord::observe_request("POST", &format!("{API}{path}"), &[], body);
+      let action = discord::watch_request("POST", &format!("{API}{path}"), &[], body);
       self.session.wait().expect("the plugin settles");
       match action {
-         RequestAction::Pass => Some(body.to_vec()),
-         RequestAction::Replace(body) => Some(body),
-         RequestAction::Drop | RequestAction::Respond { .. } => None,
+         RequestVerdict::Pass => Some(body.to_vec()),
+         RequestVerdict::Replace(body) => Some(body),
+         RequestVerdict::Drop | RequestVerdict::Respond { .. } => None,
       }
    }
 
@@ -263,11 +264,11 @@ impl App {
          "d": { "status": "online", "since": 0, "afk": false, "activities": activities.whole() },
       });
       let sent = match gateway::observe_send(&frame.to_string()) {
-         SendAction::Pass => frame,
-         SendAction::Replace(frame) => {
+         SendVerdict::Pass => frame,
+         SendVerdict::Replace(frame) => {
             serde_json::from_str(&frame).expect("the plugin leaves JSON")
          },
-         SendAction::Drop => return Value::Null,
+         SendVerdict::Drop => return Value::Null,
       };
       self.settle();
       let sent = Json::read("presence", sent["d"]["activities"].clone());
@@ -275,7 +276,7 @@ impl App {
    }
 
    #[must_use]
-   pub fn command(&self, name: &str, typed: &str) -> CommandOutcome {
+   pub fn command(&self, name: &str, typed: &str) -> CommandEnd {
       let open = world().open;
       let outcome = commands::run(name, Input::Typed(typed), open);
       self.settle();
@@ -285,6 +286,10 @@ impl App {
    #[must_use]
    pub fn double_tap(&self, message: &Message) -> Option<Gesture> {
       phoenix_runtime::wasm_double_tap(&message.checked(), None)
+   }
+
+   pub fn uses_memory(&self, memory: MemoryUse) {
+      book().memory = Some(memory);
    }
 
    pub fn will_pick(&self, option: u32) {
@@ -352,7 +357,7 @@ impl App {
    }
 
    #[must_use]
-   pub fn button(&self, slot: MountSlot) -> Button<'_> {
+   pub fn button(&self, slot: ButtonSpot) -> Button<'_> {
       let button = held(|held| {
          match held {
             Held::Button(place, id, label) if *place == slot => Some((*id, label.clone())),
@@ -435,20 +440,21 @@ fn read_event(name: &str, event: &str) -> Json {
 }
 
 pub struct Button<'app> {
-   app:   &'app App,
-   id:    u64,
    label: String,
+   id:    u64,
+   app:   &'app App,
 }
 
 impl Button<'_> {
+   pub fn press(&self) {
+      let Self { id, app, .. } = *self;
+      phoenix_runtime::wasm_button_pressed(id);
+      app.settle();
+   }
+
    #[must_use]
    pub fn label(&self) -> &str {
       &self.label
-   }
-
-   pub fn press(&self) {
-      phoenix_runtime::wasm_button_pressed(self.id);
-      self.app.settle();
    }
 }
 
@@ -534,11 +540,11 @@ pub fn with_plugin<F: FnOnce(&App)>(play: F) {
    }
    let session = Session::start(setup, &plugin).unwrap_or_else(|err| panic!("{err}"));
    match session.state().unwrap_or_else(|err| panic!("{err}")) {
-      PluginState::On => {
+      PluginStatus::On => {
          play(&App { session });
          assert_all_asked();
       },
-      PluginState::Unsupported { .. } => {},
+      PluginStatus::Unsupported { .. } => {},
       state => panic!("{plugin} did not start on {}: {state:?}", setup.host),
    }
 }

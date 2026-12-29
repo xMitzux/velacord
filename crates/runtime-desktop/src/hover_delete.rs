@@ -1,8 +1,6 @@
 use std::{
    collections::HashSet,
    panic,
-   thread,
-   time::Instant,
    sync::{
       LazyLock,
       Mutex,
@@ -14,6 +12,8 @@ use std::{
          Ordering,
       },
    },
+   thread,
+   time::Instant,
 };
 
 use phoenix_hook::image::Image;
@@ -40,20 +40,21 @@ static MENU_AT: AtomicU64 = AtomicU64::new(0);
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 static IN_FLIGHT: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found =
-      match crate::located::get("hover_delete::hover_delete", || hover_delete::hover_delete(ix)) {
-         Ok(found) => found,
-         Err(err) => {
-            log::warn!("hover delete: {err}");
-            return;
-         },
-      };
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
+   let found = match crate::located::get("hover_delete::hover_delete", || {
+      hover_delete::hover_delete(ix)
+   }) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("hover delete: {err}");
+         return;
+      },
+   };
    let _ = FOUND.set(found);
    let bar_detour = bar_detour as *const () as usize;
-   let Some(bar) =
-      (unsafe { crate::detour::hook_call::<BarFn>(image, found.bar_call, bar_detour, "hover bar") })
-   else {
+   let Some(bar) = (unsafe {
+      crate::detour::hook_call::<BarFn>(image, found.bar_call, bar_detour, "hover bar")
+   }) else {
       return;
    };
    let _ = BAR.set(bar);
@@ -62,20 +63,26 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    log::info!("hover delete: hooked the bar @ {:#x}", found.bar_call);
 }
 
+pub fn enable(on: bool) {
+   ON.store(on, Ordering::Release);
+   if !on {
+      RECENT
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .clear();
+   }
+}
+
 pub fn ready() -> bool {
    READY.load(Ordering::Acquire)
 }
 
-pub fn enable(on: bool) {
-   ON.store(on, Ordering::Release);
-   if !on {
-      RECENT.lock().unwrap_or_else(PoisonError::into_inner).clear();
-   }
-}
-
 unsafe extern "C" fn bar_detour(kind: u64, parts: *const *mut u8) -> *mut u8 {
    let orig = *BAR.wait();
-   if let Some(found) = FOUND.get().filter(|_| ON.load(Ordering::Acquire) && !parts.is_null()) {
+   if let Some(found) = FOUND
+      .get()
+      .filter(|_| ON.load(Ordering::Acquire) && !parts.is_null())
+   {
       let props = unsafe { parts.read() };
       if !props.is_null() {
          let shown = panic::catch_unwind(|| unsafe { show(found, props) }).unwrap_or(false);
@@ -145,15 +152,15 @@ fn from_trash(message: u64) -> bool {
    millis().saturating_sub(menu_at) > MENU_FRESH_MS && menu_at < shown_at
 }
 
-fn install_ask(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("hover_delete::delete_ask", || hover_delete::delete_ask(ix))
-   {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("hover delete: {err}, the trash button asks first");
-         return;
-      },
-   };
+fn install_ask(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
+   let found =
+      match crate::located::get("hover_delete::delete_ask", || hover_delete::delete_ask(ix)) {
+         Ok(found) => found,
+         Err(err) => {
+            log::warn!("hover delete: {err}, the trash button asks first");
+            return;
+         },
+      };
    let detour = ask_detour as *const () as usize;
    let Some(ask) = (unsafe { crate::hook::<AskFn>(image, found.ask, detour, "delete question") })
    else {
@@ -161,7 +168,10 @@ fn install_ask(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    };
    let _ = ASK.set(ask);
    SKIP_ASK.store(true, Ordering::Release);
-   log::info!("hover delete: hooked the delete question @ {:#x}", found.ask);
+   log::info!(
+      "hover delete: hooked the delete question @ {:#x}",
+      found.ask
+   );
 }
 
 unsafe extern "C" fn ask_detour(
@@ -177,28 +187,42 @@ unsafe extern "C" fn ask_detour(
    let orig = *ASK.wait();
    let skip = panic::catch_unwind(|| from_trash(message)).unwrap_or(false);
    if !skip {
-      return unsafe { orig(pane, channel, message, fourth, fifth, sixth, seventh, eighth) };
+      return unsafe {
+         orig(
+            pane, channel, message, fourth, fifth, sixth, seventh, eighth,
+         )
+      };
    }
    delete_now(channel, message);
    0
 }
 
 fn delete_now(channel: u64, message: u64) {
-   if !IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner).insert(message) {
+   if !IN_FLIGHT
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .insert(message)
+   {
       return;
    }
    let spawned = thread::Builder::new()
       .name("velacord-quick-delete".to_owned())
       .spawn(move || {
          let result = send_delete(channel, message);
-         IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner).remove(&message);
+         IN_FLIGHT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&message);
          if let Err(reason) = result {
             log::warn!("hover delete: {reason}");
             phoenix_runtime::toast(&format!("Delete failed: {reason}"));
          }
       });
    if let Err(err) = spawned {
-      IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner).remove(&message);
+      IN_FLIGHT
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .remove(&message);
       log::warn!("hover delete: no thread: {err}");
       phoenix_runtime::toast("Delete failed: Velacord could not start the request");
    }

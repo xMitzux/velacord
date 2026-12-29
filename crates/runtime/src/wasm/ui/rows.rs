@@ -6,86 +6,94 @@ use std::sync::atomic::{
 use serde_json::Value as Json;
 use wasmtime::component::Resource;
 
-use super::{
-   UiError,
-   platform,
-   refusal,
-   ui,
-};
 use crate::{
-   ChoiceSpec,
+   Denied,
+   GifRow,
    MenuTarget,
    PickedEmoji,
    PickedGif,
    PickedSticker,
    Platform,
-   UiRefusal,
+   RowLook,
    WasmAction,
    WasmEmojiAction,
-   WasmGifAction,
    WasmStickerAction,
    wasm::{
       Guest,
-      bindings::velacord::plugin::entities::StickerItem,
+      bindings::velacord::api::{
+         menus::{
+            Emoji,
+            Gif,
+            Host,
+            HostEntry,
+            Menu,
+            Row,
+            Sticker,
+            Subject,
+         },
+         view::Choice,
+      },
       calls::{
          Registry,
-         lend,
+         hand_over,
       },
-      entities::{
+      data::{
          Document,
          Lease,
-         sticker_format,
       },
       next_id,
+      trouble::{
+         Trouble,
+         platform,
+      },
    },
 };
 
-pub trait Spec: Clone + Send + 'static {
-   fn id(&self) -> u64;
-   fn all() -> &'static Registry<()>;
-   fn show(&self, platform: &dyn Platform) -> Result<(), UiRefusal>;
-   fn hide(&self, platform: &dyn Platform);
+const STICKER_FORMATS: std::ops::RangeInclusive<u64> = 1..=4;
+
+static ENTRIES: Registry<()> = Registry::new();
+
+enum Spec {
+   Action(WasmAction),
+   Gif(GifRow),
+   Emoji(WasmEmojiAction),
+   Sticker(WasmStickerAction),
 }
 
-macro_rules! rows {
-   ($($name:ident = $spec:ident: $show:ident, $hide:ident;)*) => {
-      $(
-         pub type $name = Row<$spec>;
+impl Spec {
+   const fn id(&self) -> u64 {
+      match self {
+         Self::Action(action) => action.id,
+         Self::Gif(action) => action.id,
+         Self::Emoji(action) => action.id,
+         Self::Sticker(action) => action.id,
+      }
+   }
 
-         impl Spec for $spec {
-            fn id(&self) -> u64 {
-               self.id
-            }
+   fn show(&self, platform: &dyn Platform) -> Result<(), Denied> {
+      match self {
+         Self::Action(action) => platform.action_added(action),
+         Self::Gif(action) => platform.gif_row_added(action),
+         Self::Emoji(action) => platform.emoji_action_added(action),
+         Self::Sticker(action) => platform.sticker_action_added(action),
+      }
+   }
 
-            fn all() -> &'static Registry<()> {
-               static ALL: Registry<()> = Registry::new();
-               &ALL
-            }
-
-            fn show(&self, platform: &dyn Platform) -> Result<(), UiRefusal> {
-               platform.$show(self)
-            }
-
-            fn hide(&self, platform: &dyn Platform) {
-               platform.$hide(self);
-            }
-         }
-      )*
-   };
+   fn hide(&self, platform: &dyn Platform) {
+      match self {
+         Self::Action(action) => platform.action_removed(action),
+         Self::Gif(action) => platform.gif_row_removed(action),
+         Self::Emoji(action) => platform.emoji_action_removed(action),
+         Self::Sticker(action) => platform.sticker_action_removed(action),
+      }
+   }
 }
 
-rows! {
-   Action = WasmAction: action_added, action_removed;
-   GifAction = WasmGifAction: gif_action_added, gif_action_removed;
-   EmojiAction = WasmEmojiAction: emoji_action_added, emoji_action_removed;
-   StickerAction = WasmStickerAction: sticker_action_added, sticker_action_removed;
-}
+pub struct Entry(Spec);
 
-pub struct Row<S: Spec>(S);
-
-impl<S: Spec> Drop for Row<S> {
+impl Drop for Entry {
    fn drop(&mut self) {
-      S::all().remove(self.0.id());
+      ENTRIES.remove(self.0.id());
       if let Some(platform) = crate::platform() {
          self.0.hide(platform);
       }
@@ -93,120 +101,77 @@ impl<S: Spec> Drop for Row<S> {
 }
 
 impl Guest {
-   fn add_row<S: Spec>(&mut self, tag: u32, spec: S) -> Result<Resource<Row<S>>, UiError> {
-      spec.show(platform()?).map_err(refusal)?;
-      S::all().add(spec.id(), self.target(tag), ());
-      self.table.push(Row(spec)).map_err(|_| UiError::Failed)
-   }
-
-   pub(super) fn add_menu_row(
-      &mut self,
-      tag: u32,
-      target: MenuTarget,
-      action: ui::MenuAction,
-   ) -> Result<Resource<Action>, UiError> {
+   fn action(&self, target: MenuTarget, row: Row) -> Result<Spec, Trouble> {
       static IDS: AtomicU64 = AtomicU64::new(1);
-      platform()?;
-      let spec = WasmAction {
+      Ok(Spec::Action(WasmAction {
          id: IDS.fetch_add(1, Ordering::Relaxed),
          plugin: self.plugin.name.clone(),
          target,
-         row: self.choice(action.row)?,
-         children: self.choices(action.children)?,
-         priority: action.priority,
-         conditional: action.conditional,
+         row: self.choice(row.face)?,
+         children: self.choices(row.children)?,
+         priority: row.order,
+         conditional: row.asks_first,
+      }))
+   }
+
+   fn picker_row(&self, face: Choice) -> Result<(u64, String, RowLook), Trouble> {
+      if !self.answers(|exports| exports.menu.is_some()) {
+         return Err(Trouble::NotAllowed);
+      }
+      Ok((next_id(), self.plugin.name.clone(), self.choice(face)?))
+   }
+}
+
+impl Host for Guest {
+   fn add(&mut self, tag: u32, menu: Menu, row: Row) -> Result<Resource<Entry>, Trouble> {
+      let platform = platform()?;
+      let spec = match menu {
+         Menu::Message => self.action(MenuTarget::Message, row)?,
+         Menu::Person => self.action(MenuTarget::User, row)?,
+         Menu::Channel => self.action(MenuTarget::Channel, row)?,
+         Menu::Guild => self.action(MenuTarget::Guild, row)?,
+         Menu::Folder => self.action(MenuTarget::Folder, row)?,
+         Menu::Role => self.action(MenuTarget::Role, row)?,
+         Menu::Camera => self.action(MenuTarget::Camera, row)?,
+         Menu::WatchedStream => self.action(MenuTarget::WatchedStream, row)?,
+         Menu::StreamQuality => self.action(MenuTarget::StreamQuality, row)?,
+         Menu::Gif => {
+            let (id, plugin, row) = self.picker_row(row.face)?;
+            Spec::Gif(GifRow { id, plugin, row })
+         },
+         Menu::Emoji => {
+            let (id, plugin, row) = self.picker_row(row.face)?;
+            Spec::Emoji(WasmEmojiAction { id, plugin, row })
+         },
+         Menu::Sticker => {
+            let (id, plugin, row) = self.picker_row(row.face)?;
+            Spec::Sticker(WasmStickerAction { id, plugin, row })
+         },
       };
-      self.add_row(tag, spec)
-   }
-
-   fn picker_row(
-      &self,
-      handles: bool,
-      row: ui::Choice,
-   ) -> Result<(u64, String, ChoiceSpec), UiError> {
-      platform()?;
-      if !handles {
-         return Err(UiError::Refused);
-      }
-      Ok((next_id(), self.plugin.name.clone(), self.choice(row)?))
-   }
-
-   pub(super) fn add_gif_row(
-      &mut self,
-      tag: u32,
-      row: ui::Choice,
-   ) -> Result<Resource<GifAction>, UiError> {
-      let (id, plugin, row) =
-         self.picker_row(self.answers(|exports| exports.gif.is_some()), row)?;
-      self.add_row(tag, WasmGifAction { id, plugin, row })
-   }
-
-   pub(super) fn add_emoji_row(
-      &mut self,
-      tag: u32,
-      row: ui::Choice,
-   ) -> Result<Resource<EmojiAction>, UiError> {
-      let (id, plugin, row) =
-         self.picker_row(self.answers(|exports| exports.emoji.is_some()), row)?;
-      self.add_row(tag, WasmEmojiAction { id, plugin, row })
-   }
-
-   pub(super) fn add_sticker_row(
-      &mut self,
-      tag: u32,
-      row: ui::Choice,
-   ) -> Result<Resource<StickerAction>, UiError> {
-      let (id, plugin, row) =
-         self.picker_row(self.answers(|exports| exports.sticker.is_some()), row)?;
-      self.add_row(tag, WasmStickerAction { id, plugin, row })
+      spec.show(platform)?;
+      ENTRIES.add(spec.id(), self.target(tag), ());
+      self.keep(Entry(spec))
    }
 }
 
-macro_rules! droppable {
-   ($($host:ident $name:ident;)*) => {
-      $(impl ui::$host for Guest {
-         fn drop(&mut self, row: Resource<$name>) -> wasmtime::Result<()> {
-            self.table.delete(row)?;
-            Ok(())
-         }
-      })*
-   };
-}
-
-droppable! {
-   HostAction Action;
-   HostGifAction GifAction;
-   HostEmojiAction EmojiAction;
-   HostStickerAction StickerAction;
-}
-
-impl From<ui::MenuTarget> for MenuTarget {
-   fn from(target: ui::MenuTarget) -> Self {
-      match target {
-         ui::MenuTarget::Guild => Self::Guild,
-         ui::MenuTarget::Channel => Self::Channel,
-         ui::MenuTarget::User => Self::User,
-      }
+impl HostEntry for Guest {
+   fn drop(&mut self, entry: Resource<Entry>) -> wasmtime::Result<()> {
+      self.table.delete(entry)?;
+      Ok(())
    }
 }
 
-impl From<ui::MenuPlace> for MenuTarget {
-   fn from(place: ui::MenuPlace) -> Self {
-      match place {
-         ui::MenuPlace::Folder => Self::Folder,
-         ui::MenuPlace::Camera => Self::Camera,
-         ui::MenuPlace::StreamQuality => Self::StreamQuality,
-         ui::MenuPlace::WatchedStream => Self::WatchedStream,
-      }
-   }
-}
-
-const fn for_plugins(target: MenuTarget) -> Option<ui::MenuTarget> {
+const fn subject(target: MenuTarget, on: u64) -> Option<Subject> {
    match target {
       MenuTarget::Message => None,
-      MenuTarget::User => Some(ui::MenuTarget::User),
-      MenuTarget::Channel => Some(ui::MenuTarget::Channel),
-      _ => Some(ui::MenuTarget::Guild),
+      MenuTarget::User => Some(Subject::Person(on)),
+      MenuTarget::Channel => Some(Subject::Channel(on)),
+      MenuTarget::Guild
+      | MenuTarget::Folder
+      | MenuTarget::Role
+      | MenuTarget::Camera
+      | MenuTarget::StreamQuality
+      | MenuTarget::WatchedStream => Some(Subject::Guild(on)),
    }
 }
 
@@ -217,33 +182,37 @@ pub(super) fn shown_message(message: &str) -> Lease {
 
 #[must_use]
 pub fn asked(id: u64, message: &str) -> Option<bool> {
-   let (session, tag) = WasmAction::all().reach(id)?;
+   let (session, tag) = ENTRIES.reach(id)?;
    let message = shown_message(message);
-   let visible = session.blocking(async |accessor, exports| {
-      match &exports.ui {
+   let fits = session.blocking(async |accessor, exports| {
+      match &exports.menu_open {
          Some(handler) => {
-            let call = |message| handler.call_action_visible(accessor, tag, message);
-            lend(accessor, message.root(), call).await
+            let tree = hand_over(accessor, message.root())?;
+            handler
+               .call_fits(accessor, tag, Subject::Message(tree))
+               .await
          },
-         None => Ok(false),
+         None => Ok(true),
       }
    });
    message.end();
-   visible
+   fits
 }
 
 pub fn press(id: u64, child: Option<u32>, message: &str) {
-   let Some((session, tag)) = WasmAction::all().reach(id) else {
+   let Some((session, tag)) = ENTRIES.reach(id) else {
       return;
    };
    let message = shown_message(message);
    session.run(Box::new(move |accessor, exports| {
       Box::pin(async move {
-         let Some(handler) = &exports.ui else {
+         let Some(handler) = &exports.menu else {
             return Ok(());
          };
-         let call = |message| handler.call_on_message_action(accessor, tag, child, message);
-         let done = lend(accessor, message.root(), call).await;
+         let tree = hand_over(accessor, message.root())?;
+         let done = handler
+            .call_chosen(accessor, tag, child, Subject::Message(tree))
+            .await;
          message.end();
          done
       })
@@ -252,112 +221,121 @@ pub fn press(id: u64, child: Option<u32>, message: &str) {
 
 #[must_use]
 pub fn menu_asked(id: u64, target: MenuTarget, on: u64) -> Option<bool> {
-   let target = for_plugins(target)?;
-   let (session, tag) = WasmAction::all().reach(id)?;
+   let subject = subject(target, on)?;
+   let (session, tag) = ENTRIES.reach(id)?;
    session.blocking(async |accessor, exports| {
-      match &exports.menu {
-         Some(handler) => {
-            handler
-               .call_menu_action_visible(accessor, tag, target, on)
-               .await
-         },
-         None => Ok(false),
+      match &exports.menu_open {
+         Some(handler) => handler.call_fits(accessor, tag, subject).await,
+         None => Ok(true),
       }
    })
 }
 
 #[must_use]
-pub fn menu_children(id: u64, target: MenuTarget, on: u64) -> Option<Vec<ChoiceSpec>> {
-   let target = for_plugins(target)?;
-   let (session, tag) = WasmAction::all().reach(id)?;
+pub fn menu_children(id: u64, target: MenuTarget, on: u64) -> Option<Vec<RowLook>> {
+   let subject = subject(target, on)?;
+   let (session, tag) = ENTRIES.reach(id)?;
    let rows = session.blocking(async |accessor, exports| {
-      match &exports.menu {
-         Some(handler) => handler.call_menu_children(accessor, tag, target, on).await,
+      match &exports.menu_open {
+         Some(handler) => handler.call_children(accessor, tag, subject).await,
          None => Ok(Vec::new()),
       }
    });
-   Some(rows?.into_iter().map(ChoiceSpec::from).collect())
+   Some(rows?.into_iter().map(RowLook::from).collect())
+}
+
+fn chosen(id: u64, child: Option<u32>, subject: Subject) {
+   let Some((session, tag)) = ENTRIES.reach(id) else {
+      return;
+   };
+   session.run(Box::new(move |accessor, exports| {
+      Box::pin(async move {
+         match &exports.menu {
+            Some(handler) => handler.call_chosen(accessor, tag, child, subject).await,
+            None => Ok(()),
+         }
+      })
+   }));
 }
 
 pub fn menu_press(id: u64, child: Option<u32>, target: MenuTarget, on: u64) {
-   if let Some(target) = for_plugins(target)
-      && let Some((session, tag)) = WasmAction::all().reach(id)
-   {
-      session.run(Box::new(move |accessor, exports| {
-         Box::pin(async move {
-            match &exports.menu {
-               Some(handler) => {
-                  handler
-                     .call_on_menu_action(accessor, tag, child, target, on)
-                     .await
-               },
-               None => Ok(()),
-            }
-         })
-      }));
+   if let Some(subject) = subject(target, on) {
+      chosen(id, child, subject);
    }
 }
 
 pub fn gif_press(id: u64, gif: PickedGif) {
-   let Some((session, tag)) = WasmGifAction::all().reach(id) else {
-      return;
-   };
    let PickedGif {
-      url,
-      src,
       width,
       height,
+      src,
+      url,
    } = gif;
-   let gif = ui::PickedGif {
+   let gif = Gif {
       url,
       src,
       width,
       height,
    };
-   session.run(Box::new(move |accessor, exports| {
-      Box::pin(async move {
-         match &exports.gif {
-            Some(handler) => handler.call_on_gif_action(accessor, tag, gif).await,
-            None => Ok(()),
-         }
-      })
-   }));
+   chosen(id, None, Subject::Gif(gif));
 }
 
 pub fn emoji_press(id: u64, emoji: PickedEmoji) {
-   let Some((session, tag)) = WasmEmojiAction::all().reach(id) else {
-      return;
+   let emoji = Emoji {
+      id:    emoji.id,
+      name:  emoji.name,
+      moves: emoji.animated,
    };
-   let PickedEmoji { id, name, animated } = emoji;
-   let emoji = ui::PickedEmoji { id, name, animated };
-   session.run(Box::new(move |accessor, exports| {
-      Box::pin(async move {
-         match &exports.emoji {
-            Some(handler) => handler.call_on_emoji_action(accessor, tag, emoji).await,
-            None => Ok(()),
-         }
-      })
-   }));
+   chosen(id, None, Subject::Emoji(emoji));
+}
+
+fn known_format(number: u64) -> Option<u8> {
+   let known = STICKER_FORMATS.contains(&number);
+   number.try_into().ok().filter(|_| known)
 }
 
 pub fn sticker_press(id: u64, sticker: PickedSticker) {
-   let Some((session, tag)) = WasmStickerAction::all().reach(id) else {
-      return;
-   };
-   let Some(format) = sticker_format(sticker.format_type.into()) else {
-      return;
-   };
-   let sticker = StickerItem {
-      id: sticker.id,
-      name: sticker.name,
-      format,
-   };
-   session.run(Box::new(move |accessor, exports| {
-      Box::pin(async move {
-         match &exports.sticker {
-            Some(handler) => handler.call_on_sticker_action(accessor, tag, sticker).await,
-            None => Ok(()),
-         }
-      })
-   }));
+   if let Some(format) = known_format(sticker.format_type) {
+      let sticker = Sticker {
+         id: sticker.id,
+         name: sticker.name,
+         format,
+      };
+      chosen(id, None, Subject::Sticker(sticker));
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn every_menu_but_a_message_is_about_an_id() {
+      assert!(subject(MenuTarget::Message, 1).is_none());
+      assert!(matches!(
+         subject(MenuTarget::User, 1),
+         Some(Subject::Person(1))
+      ));
+      assert!(matches!(
+         subject(MenuTarget::Channel, 2),
+         Some(Subject::Channel(2))
+      ));
+      for target in [
+         MenuTarget::Guild,
+         MenuTarget::Folder,
+         MenuTarget::Role,
+         MenuTarget::Camera,
+         MenuTarget::StreamQuality,
+         MenuTarget::WatchedStream,
+      ] {
+         assert!(matches!(subject(target, 3), Some(Subject::Guild(3))));
+      }
+   }
+
+   #[test]
+   fn only_known_sticker_formats_reach_a_plugin() {
+      let known = (0..=6).filter_map(known_format).collect::<Vec<_>>();
+      assert_eq!(known, [1, 2, 3, 4]);
+      assert_eq!(known_format(257), None);
+   }
 }

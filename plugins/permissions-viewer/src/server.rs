@@ -6,6 +6,40 @@ use std::{
    collections::HashMap,
 };
 
+use velacord_sdk::{
+   Icon,
+   Tree,
+   Trouble,
+   app,
+   data::Kind,
+   menus::Choice,
+   past,
+   rest,
+   screen::{
+      self,
+      Dialog,
+      DialogSize,
+      Shown,
+   },
+   view::{
+      self,
+      Align,
+      Button,
+      ButtonLook,
+      Front,
+      Gap,
+      Item,
+      Lettering,
+      Node,
+      Offer,
+      Part,
+      Pick,
+      Scroll,
+      Split,
+      Touch,
+   },
+};
+
 use crate::{
    ADMINISTRATOR,
    EVERYONE,
@@ -15,55 +49,12 @@ use crate::{
    Role,
    big,
    colored,
-   exports::velacord::plugin::ui_handler::Event,
    node,
    pad,
    roles_of,
    row_value,
    stack,
    unpad,
-   velacord::plugin::{
-      discord::get,
-      host::sleep,
-      json::{
-         Kind,
-         Value,
-      },
-      log::{
-         Level,
-         write,
-      },
-      stores::{
-         Cell as Field,
-         sql,
-      },
-      types::Icon,
-      ui::{
-         Align,
-         Button,
-         ButtonStyle,
-         Choice,
-         Component,
-         Dialog,
-         DialogSize,
-         Lead,
-         ListItem,
-         Mounted,
-         Node,
-         Scroll,
-         Select,
-         SelectEntry,
-         Space,
-         Split,
-         TextStyle,
-         TintedIcon,
-         copy,
-         Person as Profile,
-         open_dialog,
-         open_url,
-         toast,
-      },
-   },
 };
 
 pub const ROOT: u32 = 100;
@@ -108,16 +99,16 @@ impl Person {
       }
    }
 
-   fn item(&self) -> ListItem {
+   fn item(&self) -> Item {
       let (label, color) = match &self.name {
          Name::Known(name) => (name.as_str(), None),
          Name::Missing => ("Not loaded yet", Some(MUTED)),
          Name::Loading => ("Loading", Some(MUTED)),
       };
-      ListItem {
+      Item {
          label: label.to_owned(),
          color,
-         lead: Some(Lead::Picture(self.avatar.clone())),
+         front: Some(Front::Picture(self.avatar.clone())),
          active: false,
          pressable: true,
          menu: vec![choice("Copy user ID", "Id")],
@@ -134,17 +125,17 @@ struct Holders {
 }
 
 struct View {
-   guild:    u64,
-   roles:    Vec<Role>,
-   rows:     Vec<Node>,
-   persons:  Vec<Node>,
-   picked:   usize,
-   people:   bool,
-   holders:  HashMap<u64, Holders>,
-   counts:   Option<HashMap<u64, usize>>,
-   pane:     Node,
-   shown:    Option<Node>,
-   mounted:  Option<Mounted>,
+   guild:   u64,
+   roles:   Vec<Role>,
+   rows:    Vec<Node>,
+   persons: Vec<Node>,
+   picked:  usize,
+   people:  bool,
+   holders: HashMap<u64, Holders>,
+   counts:  Option<HashMap<u64, usize>>,
+   pane:    Node,
+   shown:   Option<Node>,
+   mounted: Option<Shown>,
 }
 
 thread_local! {
@@ -164,7 +155,7 @@ fn hex(color: u32) -> String {
 fn choice(label: &str, icon: &str) -> Choice {
    Choice {
       label:  label.to_owned(),
-      icon:   Some(Icon::Mana(icon.to_owned())),
+      icon:   Some(Icon::Named(icon.to_owned())),
       danger: false,
    }
 }
@@ -185,35 +176,39 @@ fn role_actions(role: &Role) -> Vec<(RoleAction, Choice)> {
    actions
 }
 
-fn role_item(role: &Role, active: bool) -> ListItem {
-   ListItem {
+fn role_item(role: &Role, active: bool) -> Item {
+   Item {
       label: role.name.clone(),
       color: None,
-      lead: Some(Lead::Dot(if role.color == 0 { NO_COLOR } else { role.color })),
+      front: Some(Front::Dot(if role.color == 0 {
+         NO_COLOR
+      } else {
+         role.color
+      })),
       active,
       pressable: true,
       menu: role_actions(role).into_iter().map(|(_, row)| row).collect(),
    }
 }
 
-fn failed(err: crate::velacord::plugin::ui::UiError) -> String {
+fn failed(err: Trouble) -> String {
    err.name().to_owned()
 }
 
 fn scroll(height: u32) -> Result<Node, String> {
-   node(&Component::Scroll(Scroll {
-      max_height: Some(height),
-      columns:    1,
+   node(&Part::Scroll(Scroll {
+      tallest: Some(height),
+      columns: 1,
    }))
 }
 
 fn button(tag: u32, label: &str) -> Result<Node, String> {
-   Node::create(
+   Node::new(
       tag,
-      &Component::Button(Button {
+      &Part::Button(Button {
          label:    label.to_owned(),
-         icon:     Some(Icon::Mana("Copy".to_owned())),
-         style:    ButtonStyle::Ghost,
+         icon:     Some(Icon::Named("Copy".to_owned())),
+         look:     ButtonLook::Bare,
          active:   false,
          disabled: false,
       }),
@@ -223,17 +218,17 @@ fn button(tag: u32, label: &str) -> Result<Node, String> {
 
 fn tabs(people: bool) -> Result<Node, String> {
    let entry = |value: &str, label: &str| {
-      SelectEntry {
+      Offer {
          value: value.to_owned(),
          label: label.to_owned(),
       }
    };
-   let select = Select {
-      entries:  vec![entry(PERMISSIONS, "Permissions"), entry(PEOPLE, "Members")],
-      selected: Some(if people { PEOPLE } else { PERMISSIONS }.to_owned()),
+   let select = Pick {
+      offers: vec![entry(PERMISSIONS, "Permissions"), entry(PEOPLE, "Members")],
+      chosen: Some(if people { PEOPLE } else { PERMISSIONS }.to_owned()),
    };
-   Node::create_segmented(TABS, &select)
-      .or_else(|_| Node::create_select(TABS, &select))
+   Node::new(TABS, &Part::Segments(select.clone()))
+      .or_else(|_| Node::new(TABS, &Part::Dropdown(select)))
       .map_err(failed)
 }
 
@@ -248,17 +243,17 @@ fn permission_row(name: &str, own: bool, inherited: bool) -> Result<Node, String
    } else {
       name.to_owned()
    };
-   Node::create_list_item(0, &ListItem {
-      label,
-      color: None,
-      lead: Some(Lead::Glyph(TintedIcon {
-         icon:  Icon::Mana(icon.to_owned()),
-         color: Some(color),
-      })),
-      active: false,
-      pressable: false,
-      menu: Vec::new(),
-   })
+   Node::new(
+      0,
+      &Part::Item(Item {
+         label,
+         color: None,
+         front: Some(Front::Icon((Icon::Named(icon.to_owned()), Some(color)))),
+         active: false,
+         pressable: false,
+         menu: Vec::new(),
+      }),
+   )
    .map_err(failed)
 }
 
@@ -266,23 +261,26 @@ fn permission_list(role: &Role, everyone: u64) -> Result<Node, String> {
    let list = scroll(PANE_HEIGHT)?;
    let admin = role.permissions & (1 << ADMINISTRATOR) != 0;
    if admin {
-      list.insert(
+      list.put(
          &colored(
             "This role is an administrator. It has every permission in every channel.",
-            TextStyle::Muted,
+            Lettering::Quiet,
             None,
          )?,
          None,
       );
    }
    for (group, permissions) in GROUPS {
-      let block = node(&Component::Column(stack(Space::None, Align::Stretch)))?;
-      block.insert(&colored(group, TextStyle::Label, None)?, None);
+      let block = node(&Part::Column(stack(Gap::None, Align::Stretch)))?;
+      block.put(&colored(group, Lettering::Label, None)?, None);
       for (bit, name) in permissions {
          let own = admin || role.permissions & (1 << bit) != 0;
-         block.insert(&permission_row(name, own, everyone & (1 << bit) != 0)?, None);
+         block.put(
+            &permission_row(name, own, everyone & (1 << bit) != 0)?,
+            None,
+         );
       }
-      list.insert(&block, None);
+      list.put(&block, None);
    }
    Ok(list)
 }
@@ -291,7 +289,9 @@ fn count_line(holders: &Holders) -> String {
    let shown = holders.people.len();
    let line = match holders.total.max(shown) {
       _ if holders.offline => {
-         format!("Discord didn't answer. These are the {shown} it has already loaded on this device.")
+         format!(
+            "Discord didn't answer. These are the {shown} it has already loaded on this device."
+         )
       },
       0 => return "Nobody has this role.".to_owned(),
       1 => "1 member".to_owned(),
@@ -317,21 +317,21 @@ fn member_list(
       None => "Loading members".to_owned(),
       Some(holders) => count_line(holders),
    };
-   list.insert(&colored(&note, TextStyle::Muted, None)?, None);
-   let block = node(&Component::Column(stack(Space::None, Align::Stretch)))?;
+   list.put(&colored(&note, Lettering::Quiet, None)?, None);
+   let block = node(&Part::Column(stack(Gap::None, Align::Stretch)))?;
    let mut rows = Vec::new();
    for (tag, person) in (MEMBERS..).zip(holders.map_or(&[][..], |holders| &holders.people)) {
-      let row = Node::create_list_item(tag, &person.item()).map_err(failed)?;
-      let card = Profile {
-         user:    person.id,
+      let row = Node::new(tag, &Part::Item(person.item())).map_err(failed)?;
+      let card = view::Person {
+         id:      person.id,
          guild:   Some(guild),
          channel: None,
       };
-      CARDS.set(row.set_profile(Some(card)).is_ok());
-      block.insert(&row, None);
+      CARDS.set(row.opens_profile(Some(card)).is_ok());
+      block.put(&row, None);
       rows.push(row);
    }
-   list.insert(&block, None);
+   list.put(&block, None);
    Ok((list, rows))
 }
 
@@ -344,16 +344,16 @@ fn draw(view: &mut View) -> Result<(), String> {
       .iter()
       .find(|other| other.id == view.guild)
       .map_or(0, |other| other.permissions);
-   let column = node(&Component::Column(stack(Space::Sm, Align::Stretch)))?;
+   let column = node(&Part::Column(stack(Gap::Small, Align::Stretch)))?;
    let color = (role.color != 0).then_some(role.color);
-   column.insert(&colored(&role.name, TextStyle::Heading, color)?, None);
-   let bar = node(&Component::Row(stack(Space::Sm, Align::Center)))?;
-   bar.insert(&tabs(view.people)?, None);
-   bar.insert(&button(COPY_ID, "Copy ID")?, None);
+   column.put(&colored(&role.name, Lettering::Title, color)?, None);
+   let bar = node(&Part::Row(stack(Gap::Small, Align::Middle)))?;
+   bar.put(&tabs(view.people)?, None);
+   bar.put(&button(COPY_ID, "Copy ID")?, None);
    if color.is_some() {
-      bar.insert(&button(COPY_COLOR, "Copy color")?, None);
+      bar.put(&button(COPY_COLOR, "Copy color")?, None);
    }
-   column.insert(&bar, None);
+   column.put(&bar, None);
    let body = if view.people {
       let (list, rows) = member_list(role, view.guild, view.holders.get(&role.id))?;
       view.persons = rows;
@@ -363,11 +363,11 @@ fn draw(view: &mut View) -> Result<(), String> {
       let inherited = if role.id == view.guild { 0 } else { everyone };
       permission_list(role, inherited)?
    };
-   column.insert(&body, None);
+   column.put(&body, None);
    if let Some(old) = view.shown.take() {
-      view.pane.remove(&old);
+      view.pane.take(&old);
    }
-   view.pane.insert(&column, None);
+   view.pane.put(&column, None);
    view.shown = Some(column);
    Ok(())
 }
@@ -375,7 +375,7 @@ fn draw(view: &mut View) -> Result<(), String> {
 fn redraw() {
    let drawn = VIEW.with_borrow_mut(|view| view.as_mut().map_or(Ok(()), draw));
    if let Err(err) = drawn {
-      write(Level::Warn, &format!("permissions-viewer: server window: {err}"));
+      app::warn(&format!("permissions-viewer: server window: {err}"));
    }
 }
 
@@ -387,9 +387,9 @@ fn pick(index: usize) {
       let old = std::mem::replace(&mut view.picked, index);
       for (at, active) in [(old, false), (index, true)] {
          if let (Some(row), Some(role)) = (view.rows.get(at), view.roles.get(at))
-            && let Err(err) = row.update_list_item(&role_item(role, active))
+            && let Err(err) = row.change(&Part::Item(role_item(role, active)))
          {
-            write(Level::Warn, &format!("permissions-viewer: role row: {}", err.name()));
+            app::warn(&format!("permissions-viewer: role row: {}", err.name()));
          }
       }
    });
@@ -414,11 +414,11 @@ fn role_at(index: usize) -> Option<Role> {
    VIEW.with_borrow(|view| view.as_ref()?.roles.get(index).cloned())
 }
 
-fn cell_text(cell: Option<&Field>) -> Option<String> {
+fn cell_text(cell: Option<&past::Cell>) -> Option<String> {
    match cell? {
-      Field::Text(text) => Some(text.clone()),
-      Field::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Field::Integer(number) => Some(number.to_string()),
+      past::Cell::Text(text) => Some(text.clone()),
+      past::Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      past::Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
    .filter(|text| !text.is_empty())
@@ -435,7 +435,10 @@ fn avatar_of(guild: u64, user: u64, server: Option<String>, own: Option<String>)
          format!("https://cdn.discordapp.com/avatars/{user}/{hash}.png?size=64")
       },
       (None, None) => {
-         format!("https://cdn.discordapp.com/embed/avatars/{}.png", (user >> 22) % 6)
+         format!(
+            "https://cdn.discordapp.com/embed/avatars/{}.png",
+            (user >> 22) % 6
+         )
       },
    }
 }
@@ -459,7 +462,7 @@ async fn people(
    query: String,
    keys: Vec<String>,
 ) -> Result<Vec<Person>, String> {
-   let rows = sql(query, keys).await?;
+   let rows = past::ask(query, keys).await?;
    let mut people = rows
       .rows
       .iter()
@@ -507,18 +510,25 @@ async fn loaded_people(guild: u64, role: u64) -> Result<Vec<Person>, String> {
       "SELECT substr(m.k, 22), {PERSON} FROM members m LEFT JOIN users u ON u.k = substr(m.k, 22) \
        WHERE m.k LIKE ? AND instr(json_extract(CAST(m.v AS TEXT), '$.roles'), ?) > 0 LIMIT 500"
    );
-   people(guild, Some(role), query, vec![format!("{guild:020}:%"), role.to_string()]).await
+   people(guild, Some(role), query, vec![
+      format!("{guild:020}:%"),
+      role.to_string(),
+   ])
+   .await
 }
 
-async fn ask(path: String) -> Option<Value> {
-   match get(path.clone()).await {
-      Ok(answer) if answer.status == 200 => Value::parse(&answer.body),
+async fn ask(path: String) -> Option<Tree> {
+   match rest::get(path.clone()).await {
+      Ok(answer) if answer.status == 200 => answer.body.tree(),
       Ok(answer) => {
-         write(Level::Warn, &format!("permissions-viewer: {path} answered {}", answer.status));
+         app::warn(&format!(
+            "permissions-viewer: {path} answered {}",
+            answer.status
+         ));
          None
       },
       Err(err) => {
-         write(Level::Warn, &format!("permissions-viewer: {path}: {err:?}"));
+         app::warn(&format!("permissions-viewer: {path}: {err:?}"));
          None
       },
    }
@@ -527,7 +537,7 @@ async fn ask(path: String) -> Option<Value> {
 async fn holders(guild: u64, role: u64, count: Option<usize>) -> Result<Holders, String> {
    let ids = ask(format!("/guilds/{guild}/roles/{role}/member-ids"))
       .await
-      .filter(|ids| ids.kind() == Kind::Array)
+      .filter(|ids| ids.sort() == Kind::List)
       .map(|ids| {
          ids.items()
             .iter()
@@ -556,13 +566,13 @@ async fn holders(guild: u64, role: u64, count: Option<usize>) -> Result<Holders,
 async fn counts(guild: u64) -> HashMap<u64, usize> {
    ask(format!("/guilds/{guild}/roles/member-counts"))
       .await
-      .filter(|counts| counts.kind() == Kind::Object)
+      .filter(|counts| counts.sort() == Kind::Object)
       .map(|counts| {
          counts
             .entries()
             .into_iter()
             .filter_map(|(role, count)| {
-               Some((role.parse().ok()?, usize::try_from(count.unsigned()?).ok()?))
+               Some((role.parse().ok()?, usize::try_from(count.as_id()?).ok()?))
             })
             .collect()
       })
@@ -576,7 +586,10 @@ fn waiting(guild: u64, role: u64) -> bool {
             && view.people
             && role != guild
             && !view.holders.contains_key(&role)
-            && view.roles.get(view.picked).is_some_and(|picked| picked.id == role)
+            && view
+               .roles
+               .get(view.picked)
+               .is_some_and(|picked| picked.id == role)
       })
    })
 }
@@ -588,7 +601,7 @@ async fn load_people() {
    if !waiting(guild, role) {
       return;
    }
-   sleep(SETTLE_MS).await;
+   app::sleep(SETTLE_MS).await;
    if !waiting(guild, role) {
       return;
    }
@@ -605,7 +618,7 @@ async fn load_people() {
    }
    let count = VIEW.with_borrow(|view| view.as_ref()?.counts.as_ref()?.get(&role).copied());
    let found = holders(guild, role, count).await.unwrap_or_else(|err| {
-      write(Level::Warn, &format!("permissions-viewer: members: {err}"));
+      app::warn(&format!("permissions-viewer: members: {err}"));
       Holders {
          offline: true,
          ..Holders::default()
@@ -626,20 +639,26 @@ fn rename(role: u64, id: u64, change: impl FnOnce(&mut Person)) {
       let Some(view) = view.as_mut() else {
          return;
       };
-      let open = view.people && view.roles.get(view.picked).is_some_and(|open| open.id == role);
-      let Some((index, person)) = view
-         .holders
-         .get_mut(&role)
-         .and_then(|holders| holders.people.iter_mut().enumerate().find(|(_, one)| one.id == id))
-      else {
+      let open = view.people
+         && view
+            .roles
+            .get(view.picked)
+            .is_some_and(|open| open.id == role);
+      let Some((index, person)) = view.holders.get_mut(&role).and_then(|holders| {
+         holders
+            .people
+            .iter_mut()
+            .enumerate()
+            .find(|(_, one)| one.id == id)
+      }) else {
          return;
       };
       change(person);
       if open
          && let Some(row) = view.persons.get(index)
-         && let Err(err) = row.update_list_item(&person.item())
+         && let Err(err) = row.change(&Part::Item(person.item()))
       {
-         write(Level::Warn, &format!("permissions-viewer: member row: {}", err.name()));
+         app::warn(&format!("permissions-viewer: member row: {}", err.name()));
       }
    });
 }
@@ -663,9 +682,9 @@ async fn show_name(guild: u64, role: u64, id: u64) {
    let text = |part: &str, field: &str| {
       profile
          .as_ref()?
-         .get(part)?
-         .get(field)?
-         .text()
+         .field(part)?
+         .field(field)?
+         .as_text()
          .filter(|text| !text.is_empty())
    };
    let name = text("guild_member", "nick")
@@ -673,10 +692,15 @@ async fn show_name(guild: u64, role: u64, id: u64) {
       .or_else(|| text("user", "username"));
    let Some(name) = name else {
       rename(role, id, |person| person.name = Name::Missing);
-      toast("Couldn't load this member. Try again in a moment.");
+      screen::toast("Couldn't load this member. Try again in a moment.");
       return;
    };
-   let avatar = avatar_of(guild, id, text("guild_member", "avatar"), text("user", "avatar"));
+   let avatar = avatar_of(
+      guild,
+      id,
+      text("guild_member", "avatar"),
+      text("user", "avatar"),
+   );
    rename(role, id, |person| {
       person.name = Name::Known(name);
       person.avatar = avatar;
@@ -687,11 +711,11 @@ async fn open_page(person: &Person) {
    if OPENING.replace(true) {
       return;
    }
-   if let Err(err) = open_url(&format!("discord://-/users/{}", person.id)) {
-      write(Level::Warn, &format!("permissions-viewer: profile: {}", err.name()));
-      toast("Couldn't open this profile. Try again in a moment.");
+   if let Err(err) = screen::open_link(&format!("discord://-/users/{}", person.id)) {
+      app::warn(&format!("permissions-viewer: profile: {}", err.name()));
+      screen::toast("Couldn't open this profile. Try again in a moment.");
    }
-   sleep(PROFILE_GAP_MS).await;
+   app::sleep(PROFILE_GAP_MS).await;
    OPENING.set(false);
 }
 
@@ -705,56 +729,56 @@ async fn open_person(guild: u64, role: u64, person: &Person) {
 }
 
 fn copy_color(role: &Role) {
-   copy(&hex(role.color));
-   toast("Copied role color");
+   screen::copy(&hex(role.color));
+   screen::toast("Copied role color");
 }
 
 fn copy_id(role: &Role) {
-   copy(&role.id.to_string());
-   toast("Copied role ID");
+   screen::copy(&role.id.to_string());
+   screen::toast("Copied role ID");
 }
 
 fn index_of(tag: u32, first: u32) -> Option<usize> {
    usize::try_from(tag.checked_sub(first)?).ok()
 }
 
-pub async fn event(tag: u32, event: Event) {
+pub async fn event(tag: u32, event: Touch) {
    match (tag, event) {
-      (ROOT, Event::Dismissed) => VIEW.set(None),
-      (TABS, Event::Input(value)) => {
+      (ROOT, Touch::Closed) => VIEW.set(None),
+      (TABS, Touch::Typed(value)) => {
          show_people(value == PEOPLE);
          redraw();
          load_people().await;
       },
-      (COPY_ID, Event::Press) => {
+      (COPY_ID, Touch::Pressed) => {
          if let Some((_, role)) = picked() {
             copy_id(&role);
          }
       },
-      (COPY_COLOR, Event::Press) => {
+      (COPY_COLOR, Touch::Pressed) => {
          if let Some((_, role)) = picked() {
             copy_color(&role);
          }
       },
-      (MEMBERS.., Event::Input(_)) => {
+      (MEMBERS.., Touch::Typed(_)) => {
          if let Some((_, _, person)) = member_at(tag) {
-            copy(&person.id.to_string());
-            toast("Copied user ID");
+            screen::copy(&person.id.to_string());
+            screen::toast("Copied user ID");
          }
       },
-      (MEMBERS.., Event::Press) => {
+      (MEMBERS.., Touch::Pressed) => {
          if let Some((guild, role, person)) = member_at(tag) {
             open_person(guild, role, &person).await;
          }
       },
-      (ROLES..MEMBERS, Event::Press) => {
+      (ROLES..MEMBERS, Touch::Pressed) => {
          if let Some(index) = index_of(tag, ROLES) {
             pick(index);
             redraw();
             load_people().await;
          }
       },
-      (ROLES..MEMBERS, Event::Input(row)) => {
+      (ROLES..MEMBERS, Touch::Typed(row)) => {
          let Some((index, role)) =
             index_of(tag, ROLES).and_then(|index| Some((index, role_at(index)?)))
          else {
@@ -780,12 +804,12 @@ pub async fn event(tag: u32, event: Event) {
    }
 }
 
-fn server_name(guild: &Value) -> Option<String> {
+fn server_name(guild: &Tree) -> Option<String> {
    guild
-      .get("properties")
-      .and_then(|properties| properties.get("name"))
-      .or_else(|| guild.get("name"))
-      .and_then(|name| name.text())
+      .at("properties")
+      .and_then(|properties| properties.at("name"))
+      .or_else(|| guild.at("name"))
+      .and_then(|name| name.as_text())
       .filter(|name| !name.is_empty())
 }
 
@@ -795,26 +819,33 @@ pub async fn show(guild: u64) -> Result<(), String> {
       .ok_or("Discord hasn't loaded this server yet. Open it once and try again.")?;
    let mut roles = roles_of(&info);
    if roles.is_empty() {
-      return Err("Discord hasn't loaded the roles of this server yet. Open it once and try again.".to_owned());
+      return Err(
+         "Discord hasn't loaded the roles of this server yet. Open it once and try again."
+            .to_owned(),
+      );
    }
    roles.sort_by_key(|role| (role.id == guild, std::cmp::Reverse(role.position), role.id));
 
-   let root = Node::create_split(ROOT, Split {
-      side:   SIDE,
-      height: Some(HEIGHT),
-   }).map_err(failed)?;
+   let root = Node::new(
+      ROOT,
+      &Part::Split(Split {
+         side_width: SIDE,
+         height:     Some(HEIGHT),
+      }),
+   )
+   .map_err(failed)?;
    let side = scroll(HEIGHT)?;
-   let list = node(&Component::Column(stack(Space::None, Align::Stretch)))?;
+   let list = node(&Part::Column(stack(Gap::None, Align::Stretch)))?;
    let mut rows = Vec::with_capacity(roles.len());
    for (index, (tag, role)) in (ROLES..MEMBERS).zip(&roles).enumerate() {
-      let row = Node::create_list_item(tag, &role_item(role, index == 0)).map_err(failed)?;
-      list.insert(&row, None);
+      let row = Node::new(tag, &Part::Item(role_item(role, index == 0))).map_err(failed)?;
+      list.put(&row, None);
       rows.push(row);
    }
-   side.insert(&list, None);
-   root.insert(&side, None);
-   let pane = node(&Component::Column(stack(Space::None, Align::Stretch)))?;
-   root.insert(&pane, None);
+   side.put(&list, None);
+   root.put(&side, None);
+   let pane = node(&Part::Column(stack(Gap::None, Align::Stretch)))?;
+   root.put(&pane, None);
 
    let title = server_name(&info).map_or_else(
       || "Permissions".to_owned(),
@@ -834,7 +865,7 @@ pub async fn show(guild: u64) -> Result<(), String> {
       mounted: None,
    };
    draw(&mut view)?;
-   let mounted = open_dialog(
+   let mounted = screen::open_dialog(
       &Dialog {
          title,
          subtitle: None,

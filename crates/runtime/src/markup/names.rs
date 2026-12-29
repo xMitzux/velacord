@@ -46,13 +46,13 @@ impl Role {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Names {
+pub struct KnownNames {
    pub channels: HashMap<u64, String>,
    pub roles:    HashMap<u64, Role>,
    pub users:    HashMap<u64, String>,
 }
 
-impl Names {
+impl KnownNames {
    #[must_use]
    pub fn label(&self, mention: Mention) -> String {
       let (sign, name) = match mention {
@@ -223,20 +223,20 @@ pub fn message_place(database: &Path, id: u64) -> Option<(u64, Option<u64>)> {
 }
 
 #[must_use]
-pub fn names_for(markup: &Markup, id: u64, server: Server) -> Names {
+pub fn names_for(markup: &Markup, id: u64, server: Server) -> KnownNames {
    let mut mentions = markup.mentions();
    mentions.retain(|mention| !matches!(mention, Mention::Everyone | Mention::Here));
    if mentions.is_empty() {
-      return Names::default();
+      return KnownNames::default();
    }
    let files = crate::state().map(crate::State::files_dir);
    let Some(database) = files.and_then(|files| store::database(&files).ok()) else {
-      return Names::default();
+      return KnownNames::default();
    };
    let guild = match server {
       Server::In(guild) => Some(guild),
       Server::Direct => None,
       Server::Unknown => message_place(&database, id).and_then(|(_, guild)| guild),
    };
-   Names::read(&database, &mentions, guild)
+   KnownNames::read(&database, &mentions, guild)
 }

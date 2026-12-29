@@ -16,13 +16,13 @@ use crate::{
 };
 
 #[repr(C)]
-pub struct Regs {
+pub struct HeldRegs {
    pub x:   [u64; 9],
    pub ret: u64,
    pub v:   [u128; 8],
 }
 
-impl Regs {
+impl HeldRegs {
    #[must_use]
    pub const fn args(&self) -> [u64; 4] {
       let [first, second, third, fourth, ..] = self.x;
@@ -30,7 +30,7 @@ impl Regs {
    }
 }
 
-pub type Observer = extern "C" fn(ctx: usize, regs: &Regs);
+pub type Observer = extern "C" fn(ctx: usize, regs: &HeldRegs);
 
 fn original_slot() -> &'static AtomicPtr<c_void> {
    Box::leak(Box::new(AtomicPtr::new(ptr::null_mut())))
@@ -62,17 +62,17 @@ impl Image<'static> {
       let stub = exec::store(&code::with_fourth_argument(detour, ptr::from_ref(original).addr()));
       let stub = stub.ok_or_else(|| refused(addr, "there is no memory for the stub"))?;
       let [target, stub] = self.ends(addr, stub)?;
-      let hook = unsafe { Inline::attach_into(target, stub, original) }?;
+      let hook = unsafe { Inline::attach_in(Some(self), target, stub, Some(original)) }?;
       Ok(hook.original().addr().get())
    }
 
-   pub unsafe fn hook_sret_entry(
+   pub unsafe fn hook_wide_return(
       &self,
       addr: usize,
       detour: usize,
-      return_arg: Option<u32>,
+      result_arg: Option<u32>,
    ) -> Result<usize, Error> {
-      unsafe { self.hook_with(addr, &code::result_register_first(detour, return_arg)) }
+      unsafe { self.hook_with(addr, &code::result_register_first(detour, result_arg)) }
    }
 
    pub unsafe fn hook_sret_entry_full(&self, addr: usize, detour: usize) -> Result<usize, Error> {
@@ -82,7 +82,7 @@ impl Image<'static> {
    unsafe fn hook_with(&self, addr: usize, entry: &[u8]) -> Result<usize, Error> {
       let no_memory = || refused(addr, "there is no memory for the code around the call");
       let [target, entry] = self.ends(addr, exec::store(entry).ok_or_else(no_memory)?)?;
-      let hook = unsafe { Inline::attach(target, entry) }?;
+      let hook = unsafe { Inline::attach_in(Some(self), target, entry, None) }?;
       let Some(original) = sret_caller(hook.original().addr().get()) else {
          unsafe { hook.detach() }?;
          return Err(no_memory());

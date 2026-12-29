@@ -12,7 +12,7 @@ use crate::{
    host::text_at,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -28,7 +28,7 @@ type Fetch =
 
 static FETCH: Original<Fetch> = Original::new();
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = located::get("locate::media_fetch", || {
       let fetch = locate::media_fetch(ix)?;
       Ok(fetch.start)

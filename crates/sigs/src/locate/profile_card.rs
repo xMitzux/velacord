@@ -1,8 +1,8 @@
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       flow,
@@ -30,26 +30,30 @@ pub struct ProfileCard {
    pub window_kind: [u64; 2],
 }
 
-pub fn profile_card(ix: &Index<'_>) -> Found<ProfileCard> {
+pub fn profile_card(ix: &CodeMap<'_>) -> Found<ProfileCard> {
    let mut opens = records(ix)
       .into_iter()
       .flat_map(|record| type_ids(ix, record))
       .flat_map(|id| listeners(ix, &id))
       .flat_map(|listener| handed_over(ix, &listener))
       .collect::<Vec<_>>();
-   opens.sort_unstable();
-   opens.dedup();
+   crate::distinct(&mut opens);
    Ok(ProfileCard {
       open:        one("profile card", &opens)?,
       window_kind: window_kind(ix)?,
    })
 }
 
-fn window_kind(ix: &Index<'_>) -> Found<[u64; 2]> {
+fn window_kind(ix: &CodeMap<'_>) -> Found<[u64; 2]> {
    let mut kinds = ix
       .text(WINDOW)
       .into_iter()
-      .flat_map(|name| ix.loaders(name..name + 1).iter().copied().collect::<Vec<_>>())
+      .flat_map(|name| {
+         ix.loaders(name..name + 1)
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+      })
       .filter(|func| func.end - func.start <= LABEL_CODE)
       .flat_map(|func| type_ids_between(ix, func.start, func.end))
       .map(|id| {
@@ -58,15 +62,18 @@ fn window_kind(ix: &Index<'_>) -> Found<[u64; 2]> {
          kind
       })
       .collect::<Vec<_>>();
-   kinds.sort_unstable();
-   kinds.dedup();
+   crate::distinct(&mut kinds);
    one("window kind", &kinds)
 }
 
-fn records(ix: &Index<'_>) -> Vec<usize> {
+fn records(ix: &CodeMap<'_>) -> Vec<usize> {
    let mut sites = Vec::new();
    for name in ix.text(ACTION) {
-      sites.extend(ix.loads_of(name..name + 1).into_iter().map(|(site, _)| site));
+      sites.extend(
+         ix.loads_of(name..name + 1)
+            .into_iter()
+            .map(|(site, _)| site),
+      );
       if matches!(ix.isa, Isa::X86_64 { win64: true }) {
          sites.extend(unlisted_loads(ix, name));
       }
@@ -74,17 +81,28 @@ fn records(ix: &Index<'_>) -> Vec<usize> {
    sites
 }
 
-fn unlisted_loads(ix: &Index<'_>, target: usize) -> Vec<usize> {
+fn unlisted_loads(ix: &CodeMap<'_>, target: usize) -> Vec<usize> {
    let mut sites = Vec::new();
-   for segment in ix.image.segments.iter().filter(|segment| segment.executable) {
+   for segment in ix
+      .image
+      .segments
+      .iter()
+      .filter(|segment| segment.holds_code)
+   {
       let bytes = &segment.bytes[..];
       for at in memchr::memchr_iter(0x8D, bytes) {
-         let Some(&[prefix, _, modrm, a, b, c, d]) = at.checked_sub(1).and_then(|from| bytes.get(from..from + LEA_LEN)) else {
+         let Some(&[prefix, _, modrm, a, b, c, d]) = at
+            .checked_sub(1)
+            .and_then(|from| bytes.get(from..from + LEA_LEN))
+         else {
             continue;
          };
          let site = segment.addr + at - 1;
          let away = i32::from_le_bytes([a, b, c, d]);
-         if matches!(prefix, 0x48 | 0x4C) && modrm & 0xC7 == 5 && (site + LEA_LEN).checked_add_signed(away as isize) == Some(target) {
+         if matches!(prefix, 0x48 | 0x4C)
+            && modrm & 0xC7 == 5
+            && (site + LEA_LEN).checked_add_signed(away as isize) == Some(target)
+         {
             sites.push(site);
          }
       }
@@ -92,11 +110,11 @@ fn unlisted_loads(ix: &Index<'_>, target: usize) -> Vec<usize> {
    sites
 }
 
-fn type_ids(ix: &Index<'_>, record: usize) -> Vec<TypeId> {
+fn type_ids(ix: &CodeMap<'_>, record: usize) -> Vec<TypeId> {
    type_ids_between(ix, record, record + RECORD_CODE)
 }
 
-fn type_ids_between(ix: &Index<'_>, start: usize, end: usize) -> Vec<TypeId> {
+fn type_ids_between(ix: &CodeMap<'_>, start: usize, end: usize) -> Vec<TypeId> {
    let mut ids = Vec::new();
    let mut half = None;
    for step in op::decode(ix.image, ix.isa, start, end) {
@@ -108,8 +126,15 @@ fn type_ids_between(ix: &Index<'_>, start: usize, end: usize) -> Vec<TypeId> {
                None => half = Some(value.to_le_bytes()),
             }
          },
-         Op::Addr { target, .. } | Op::Global { target, .. } | Op::VecGlobal { target, .. } if !ix.image.is_code(target) => {
-            if let Some((&[first, second], [])) = ix.image.read(target, 16).map(<[u8]>::as_chunks::<8>).and_then(|(words, rest)| Some((words.first_chunk::<2>()?, rest))) {
+         Op::Addr { target, .. } | Op::Global { target, .. } | Op::VecGlobal { target, .. }
+            if !ix.image.is_code(target) =>
+         {
+            if let Some((&[first, second], [])) = ix
+               .image
+               .read(target, 16)
+               .map(<[u8]>::as_chunks::<8>)
+               .and_then(|(words, rest)| Some((words.first_chunk::<2>()?, rest)))
+            {
                ids.push([first, second]);
             }
          },
@@ -120,11 +145,16 @@ fn type_ids_between(ix: &Index<'_>, start: usize, end: usize) -> Vec<TypeId> {
    ids
 }
 
-fn listeners<'ix>(ix: &'ix Index<'ix>, id: &TypeId) -> Vec<Func<'ix>> {
+fn listeners<'ix>(ix: &'ix CodeMap<'ix>, id: &TypeId) -> Vec<Func<'ix>> {
    let mut users = ix
       .text(id.as_flattened())
       .into_iter()
-      .flat_map(|copy| ix.loaders(copy..copy + 1).iter().copied().collect::<Vec<_>>())
+      .flat_map(|copy| {
+         ix.loaders(copy..copy + 1)
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+      })
       .chain(ix.holding(id).iter().copied())
       .collect::<Vec<_>>();
    users.sort_unstable_by_key(|user| user.start);
@@ -135,13 +165,13 @@ fn listeners<'ix>(ix: &'ix Index<'ix>, id: &TypeId) -> Vec<Func<'ix>> {
    users
 }
 
-fn ways_to(ix: &Index<'_>, code: usize) -> Vec<usize> {
+fn ways_to(ix: &CodeMap<'_>, code: usize) -> Vec<usize> {
    let mut ways = ix.image.pointers_to(code);
    ways.push(code);
    ways
 }
 
-fn handed_over(ix: &Index<'_>, listener: &Func<'_>) -> Vec<usize> {
+fn handed_over(ix: &CodeMap<'_>, listener: &Func<'_>) -> Vec<usize> {
    let mut opens = Vec::new();
    let registrars = ix.funcs(
       ways_to(ix, listener.start)
@@ -157,8 +187,12 @@ fn handed_over(ix: &Index<'_>, listener: &Func<'_>) -> Vec<usize> {
          .map(|(site, _)| site)
          .chain(ix.call_sites(registrar.start));
       for site in sites.collect::<Vec<_>>() {
-         if let Some(open) = ix.function(site).and_then(|caller| second_argument(ix, &caller, site))
-            && ix.function(open).is_some_and(|func| func.start == open && takes_the_action(ix, &func))
+         if let Some(open) = ix
+            .function(site)
+            .and_then(|caller| second_argument(ix, &caller, site))
+            && ix
+               .function(open)
+               .is_some_and(|func| func.start == open && takes_the_action(ix, &func))
          {
             opens.push(open);
          }
@@ -167,7 +201,7 @@ fn handed_over(ix: &Index<'_>, listener: &Func<'_>) -> Vec<usize> {
    opens
 }
 
-fn second_argument(ix: &Index<'_>, caller: &Func<'_>, site: usize) -> Option<usize> {
+fn second_argument(ix: &CodeMap<'_>, caller: &Func<'_>, site: usize) -> Option<usize> {
    let second = ix.isa.arg(1)?;
    let steps = caller.steps();
    let call = steps.iter().position(|step| step.at == site)?;
@@ -178,27 +212,41 @@ fn second_argument(ix: &Index<'_>, caller: &Func<'_>, site: usize) -> Option<usi
       .find(|step| step.writes & 1 << second != 0)?;
    let code = match set.op {
       Op::Addr { target, .. } => target,
-      Op::Global { target, store: false } => ix.image.read_usize(target)?,
+      Op::Global {
+         target,
+         store: false,
+      } => ix.image.read_usize(target)?,
       _ => return None,
    };
    ix.image.is_code(code).then_some(code)
 }
 
-fn takes_the_action(ix: &Index<'_>, open: &Func<'_>) -> bool {
+fn takes_the_action(ix: &CodeMap<'_>, open: &Func<'_>) -> bool {
    let Some(action) = ix.isa.arg(1) else {
       return false;
    };
    let mut read = Vec::new();
    flow::follow(ix.isa, &open.flat_steps(), action, |step, is_action| {
-      let (base, offset, size, count) = match step.op {
-         Op::Load { base, offset, size, .. }
-         | Op::VecLoad { base, offset, size, .. }
-         | Op::CmpMem { base, offset, size, .. } => (base, offset, size, 1),
-         Op::LoadPair { base, offset, size, .. } | Op::VecLoadPair { base, offset, size, .. } => (base, offset, size, 2),
+      let (base, disp, size, count) = match step.op {
+         Op::Load {
+            base, disp, size, ..
+         }
+         | Op::VecLoad {
+            base, disp, size, ..
+         }
+         | Op::CmpMem {
+            base, disp, size, ..
+         } => (base, disp, size, 1),
+         Op::LoadPair {
+            base, disp, size, ..
+         }
+         | Op::LoadWidePair {
+            base, disp, size, ..
+         } => (base, disp, size, 2),
          _ => return,
       };
       if is_action(base) {
-         read.push((offset, offset + isize::from(size) * count));
+         read.push((disp, disp + isize::from(size) * count));
       }
    });
    let reads = |at: isize| read.iter().any(|&(from, to)| from <= at && at < to);

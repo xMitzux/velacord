@@ -32,10 +32,10 @@ use crate::{
    },
    gpui::{
       BtnSize,
-      BtnVariant,
-      RawAnyElement,
+      ButtonKind,
+      ClosureTable,
       RawDiv,
-      RcFnVtbl,
+      RawElement,
       W_FULL,
       argb_to_hsla,
       build_raw_button,
@@ -55,7 +55,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    mana_theme,
    modal,
@@ -63,7 +63,7 @@ use crate::{
    user_panel,
 };
 
-type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> RawAnyElement;
+type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> RawElement;
 type DivIdFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *const u8, usize) -> *mut RawDiv;
 
 const DISPLAY_NONE: u8 = 3;
@@ -75,10 +75,10 @@ const BESIDE_EMOJI_REMS: f32 = 0.875;
 #[derive(PartialEq, Eq)]
 pub struct Button {
    pub id:         u64,
-   pub label:      String,
-   pub tint:       Option<u32>,
-   pub background: Option<u32>,
    pub icon:       Option<&'static str>,
+   pub background: Option<u32>,
+   pub tint:       Option<u32>,
+   pub label:      String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -211,7 +211,7 @@ pub fn account_hooked() -> bool {
    ids_hooked() && user_panel::hooked()
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let bar = match located::get("composer::composer_buttons", || composer_buttons(ix)) {
       Ok(bar) => bar,
       Err(err) => return log::warn!("composer buttons: {err}, plugin buttons stay off"),
@@ -245,7 +245,7 @@ fn in_bar<T>(draw: impl FnOnce() -> T) -> T {
    drawn
 }
 
-unsafe extern "C" fn draw_emoji(a: usize, b: usize, c: usize, d: usize, e: usize) -> RawAnyElement {
+unsafe extern "C" fn draw_emoji(a: usize, b: usize, c: usize, d: usize, e: usize) -> RawElement {
    in_bar(|| unsafe { (EMOJI.function())(a, b, c, d, e) })
 }
 
@@ -255,7 +255,7 @@ unsafe extern "C" fn draw_bar(
    c: usize,
    window: usize,
    cx: usize,
-) -> RawAnyElement {
+) -> RawElement {
    let draw = || in_bar(|| unsafe { (BAR.function())(pane, channel, c, window, cx) });
    #[cfg(any(x86_desktop, target_os = "macos"))]
    let draw = || unsafe { super::view::drawing([pane, channel, c, window, cx], draw) };
@@ -276,16 +276,16 @@ fn guarded(draw: impl FnOnce()) {
 }
 
 unsafe extern "C" fn name_div(
-   out: *mut RawDiv,
-   div: *mut RawDiv,
-   id: *const u8,
+   made: *mut RawDiv,
+   from: *mut RawDiv,
+   letters: *const u8,
    len: usize,
 ) -> *mut RawDiv {
-   let named = unsafe { (DIV_ID.function())(out, div, id, len) };
+   let named = unsafe { (DIV_ID.function())(made, from, letters, len) };
    if let Some(div) = unsafe { named.as_mut() }
-      && !id.is_null()
+      && !letters.is_null()
    {
-      div_named(div, unsafe { slice::from_raw_parts(id, len) });
+      div_named(div, unsafe { slice::from_raw_parts(letters, len) });
    }
    named
 }
@@ -335,7 +335,7 @@ pub fn account_row() -> Option<RawDiv> {
    Place::Account.row()
 }
 
-fn put_beside(bar: &mut RawAnyElement) {
+fn put_beside(bar: &mut RawElement) {
    let buttons = Place::Composer.buttons();
    if buttons.is_empty() {
       return;
@@ -360,11 +360,11 @@ fn put_beside(bar: &mut RawAnyElement) {
    }
 }
 
-pub fn with_tooltip(cell: RawDiv, id: &str, tip: &str) -> Option<RawAnyElement> {
+pub fn with_tooltip(cell: RawDiv, id: &str, tip: &str) -> Option<RawElement> {
    tooltip::wrap(cell, id, tip).ok()
 }
 
-pub fn element(button: &Button) -> Option<RawAnyElement> {
+pub fn element(button: &Button) -> Option<RawElement> {
    let id = button.named("velacord-gif");
    tooltip::wrap(button.cell(0.0)?, &id, &button.label).map_or_else(div_any, Some)
 }
@@ -423,8 +423,8 @@ impl Button {
 
    fn plain(&self) -> Option<crate::gpui::RawButton> {
       let variant = match self.tint {
-         Some(_) => BtnVariant::Primary,
-         None => BtnVariant::Secondary,
+         Some(_) => ButtonKind::Primary,
+         None => ButtonKind::Secondary,
       };
       build_raw_button(
          &self.named("velacord-composer"),
@@ -437,19 +437,19 @@ impl Button {
    }
 }
 
-static MOUSE_DOWN: RcFnVtbl = RcFnVtbl::zst(mouse_down as *const c_void);
-static PRESSED: RcFnVtbl = RcFnVtbl::for_u64(pressed as *const c_void);
+static MOUSE_DOWN: ClosureTable = ClosureTable::zst(mouse_down as *const c_void);
+static PRESSED: ClosureTable = ClosureTable::for_u64(pressed as *const c_void);
 
 unsafe fn mouse_down(
    button: *const u8,
    _event: *mut u8,
    phase: u8,
-   hitbox: *const c_void,
+   hit_area: *const c_void,
    window: *const c_void,
    _app: *mut u8,
 ) {
    guarded(|| {
-      if phase != modal::PHASE_BUBBLE || !modal::hovered(hitbox, window) {
+      if phase != modal::PHASE_BUBBLE || !modal::hovered(hit_area, window) {
          return;
       }
       let id = button.addr() as u64;

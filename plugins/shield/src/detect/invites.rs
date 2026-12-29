@@ -43,9 +43,7 @@ static BAIT_NAME: LazyLock<Pattern> = LazyLock::new(|| {
 });
 static DISCORD_IN_NAME: LazyLock<Pattern> = LazyLock::new(|| Pattern::new("d[il]sc[o]rd"));
 static OFFICIAL_WORDS: LazyLock<Pattern> = LazyLock::new(|| {
-   Pattern::new(
-      "support|staff|team|admin|moderator|safety|trust|official|hypesquad|security|nitro",
-   )
+   Pattern::new("support|staff|team|admin|moderator|safety|trust|official|hypesquad|security|nitro")
 });
 static INVITE_LINK: LazyLock<Pattern> = LazyLock::new(|| {
    Pattern::new(
@@ -104,7 +102,8 @@ pub fn assess_invite(input: &InviteInput<'_>) -> InviteAssessment {
    if !input.verified && claims_to_be_discord(input.guild_name) {
       findings.push(InviteFinding {
          high: true,
-         text: "Calls itself an official Discord server, but Discord hasn't verified it.".to_owned(),
+         text: "Calls itself an official Discord server, but Discord hasn't verified it."
+            .to_owned(),
       });
    }
    if age_days < 30.0 && BAIT_NAME.test(input.guild_name) {

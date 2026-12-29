@@ -1,3 +1,7 @@
+use velacord_sdk::{
+   FromJson as _,
+   ToJson as _,
+};
 mod answers;
 mod art;
 mod community;
@@ -10,73 +14,57 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   discord::{
+use velacord_sdk::{
+   Tree,
+   app,
+   data::Kind,
+   marks::{
+      self,
+      Art,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+      Symbol,
+   },
+   rest::{
+      self,
+      Endpoint,
       Method,
-      Request as DiscordRequest,
-      Response,
       Route,
    },
-   discord_write::intercept_responses,
-   entities::Body,
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   http::{
-      Method as HttpMethod,
-      Request as HttpRequest,
-   },
-   json::Kind,
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   ui::{
-      Decorator,
-      Glyph,
-      GlyphArt,
-      Piece,
-      Rendered,
-      decorate,
-   },
-};
-use velacord_sdk::{
-   Api,
-   Decoration,
+   store,
+   web,
 };
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "showCustom",
       title = "Badge source",
-      description = "In the badge directory, say if a badge comes from Velacord or from the community",
-      default = true
+      about = "In the badge directory, say if a badge comes from Velacord or from the community",
+      usual = true
    )]
-   show_custom: bool,
-   #[setting(
+   show_custom:   bool,
+   #[option(
       key = "badgeVault",
       title = "BadgeVault badges",
-      description = "Also show badges people made for themselves on BadgeVault",
-      default = false
+      about = "Also show badges people made for themselves on BadgeVault",
+      usual = false
    )]
-   badge_vault: bool,
-   #[setting(
+   badge_vault:   bool,
+   #[option(
       key = "velacordUser",
       title = "Velacord User badge",
-      description = "Let other Velacord users see that you use Velacord. Sends your Discord ID to velacord.dev, turning it off deletes it there",
-      default = false
+      about = "Let other Velacord users see that you use Velacord. Sends your Discord ID to velacord.dev, turning it off deletes it there",
+      usual = false
    )]
    velacord_user: bool,
-   #[setting(
+   #[option(
       key = "nextToNames",
       title = "Badge next to names",
-      description = "Show Velacord badges next to names in chat, the member list and DMs",
-      default = true
+      about = "Show Velacord badges next to names in chat, the member list and DMs",
+      usual = true
    )]
    next_to_names: bool,
 }
@@ -122,8 +110,16 @@ const CODE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24
 const SHIELD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M6 2h12a4 4 0 0 1 4 4v12a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V6a4 4 0 0 1 4-4zM12 5.5l5 1.9v3.9c0 3.2-2.1 6-5 7-2.9-1-5-3.8-5-7V7.4z"/></svg>"#;
 const VEE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M6 2h12a4 4 0 0 1 4 4v12a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V6a4 4 0 0 1 4-4zM6.6 7.5h2.7L12 13.4l2.7-5.9h2.7L13.3 16.5h-2.6z"/></svg>"#;
 
-const TITLES: [&str; 8] =
-   ["contributor", "early user", "developer", "dev", "donor", "donator", "staff", "team"];
+const TITLES: [&str; 8] = [
+   "contributor",
+   "early user",
+   "developer",
+   "dev",
+   "donor",
+   "donator",
+   "staff",
+   "team",
+];
 
 #[derive(velacord_sdk::FromJson)]
 struct Entries {
@@ -154,36 +150,40 @@ impl Badge {
 
 fn sounds_like_discords(name: &str) -> bool {
    let name = name.to_lowercase();
-   !name.starts_with(&TEAM_SOURCE.to_lowercase()) && TITLES.iter().any(|title| has_words(&name, title))
+   !name.starts_with(&TEAM_SOURCE.to_lowercase())
+      && TITLES.iter().any(|title| has_words(&name, title))
 }
 
 fn has_words(text: &str, words: &str) -> bool {
    text.match_indices(words).any(|(at, _)| {
       let before = text[..at].chars().next_back();
       let after = text[at + words.len()..].chars().next();
-      ![before, after].into_iter().flatten().any(char::is_alphanumeric)
+      ![before, after]
+         .into_iter()
+         .flatten()
+         .any(char::is_alphanumeric)
    })
 }
 
 #[derive(velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct TeamBadge {
-   #[json(skip_if_none)]
+   #[json(leave_out)]
    label:       Option<String>,
-   #[json(skip_if_none)]
+   #[json(leave_out)]
    description: Option<String>,
-   #[json(skip_if_none)]
+   #[json(leave_out)]
    icon:        Option<String>,
 }
 
 #[derive(velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct TeamFile {
-   #[json(skip_if_none)]
+   #[json(leave_out)]
    version: Option<u32>,
-   #[json(default)]
+   #[json(usual)]
    at:      u64,
-   #[json(default)]
+   #[json(usual)]
    badges:  BTreeMap<String, TeamBadge>,
-   #[json(default)]
+   #[json(usual)]
    users:   BTreeMap<String, Vec<String>>,
 }
 
@@ -237,9 +237,9 @@ impl TeamFile {
 
 #[derive(velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Members {
-   #[json(default)]
+   #[json(usual)]
    at:    u64,
-   #[json(default)]
+   #[json(usual)]
    users: Vec<String>,
 }
 
@@ -251,7 +251,7 @@ struct Hello {
 
 #[derive(velacord_sdk::FromJson)]
 struct Welcome {
-   #[json(default)]
+   #[json(usual)]
    token: String,
 }
 
@@ -271,14 +271,14 @@ struct State {
    members:         BTreeMap<String, (bool, u64)>,
    asking:          Vec<u64>,
    fetching:        bool,
-   author:          Option<Decorator>,
-   names:           Option<Decorator>,
+   author:          Option<Marker>,
+   names:           Option<Marker>,
    greeted:         Option<String>,
    hello:           Option<(String, u64)>,
    tokens:          Vec<(String, String)>,
 }
 
-type Interceptor = velacord::plugin::discord::Interceptor;
+type Interceptor = rest::Watch;
 
 thread_local! {
    static STATE: RefCell<State> = const { RefCell::new(State {
@@ -302,7 +302,8 @@ thread_local! {
 fn read_saved() {
    let cached_at = read_text(CACHED_AT_KEY).and_then(|at| at.parse::<u64>().ok());
    let hello = read_text(HELLO_KEY).and_then(|text| {
-      text.split_once(':')
+      text
+         .split_once(':')
          .map(|(who, at)| (who.to_owned(), at.parse::<u64>().unwrap_or(0)))
    });
    let tokens = read_text(TOKEN_KEY)
@@ -321,7 +322,13 @@ fn read_saved() {
 fn has_users(list: &str) -> bool {
    list
       .split_once("\"users\"")
-      .and_then(|(_, rest)| rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('{'))
+      .and_then(|(_, rest)| {
+         rest
+            .trim_start()
+            .strip_prefix(':')?
+            .trim_start()
+            .strip_prefix('{')
+      })
       .is_some_and(|rest| rest.trim_start().starts_with('"'))
 }
 
@@ -361,14 +368,14 @@ fn retry_wait(fails: u32) -> u64 {
 
 fn retry_users_later() {
    STATE.with_borrow_mut(|state| {
-      state.refresh_at = now() + retry_wait(state.refresh_fails);
+      state.refresh_at = app::clock() + retry_wait(state.refresh_fails);
       state.refresh_fails = state.refresh_fails.saturating_add(1);
    });
 }
 
 async fn refresh_users() {
-   let response = velacord::plugin::http::fetch(HttpRequest {
-      method:  HttpMethod::Get,
+   let response = web::fetch(web::Request {
+      method:  web::Method::Get,
       url:     API.to_owned(),
       headers: vec![],
       body:    None,
@@ -383,20 +390,20 @@ async fn refresh_users() {
       retry_users_later();
       return;
    };
-   if let Err(err) = storage::set(CACHE_KEY, &list) {
-      write(Level::Warn, &format!("saving the badge list: {}", err.name()));
+   if let Err(err) = store::write(CACHE_KEY, &list) {
+      app::warn(&format!("saving the badge list: {}", err.name()));
       retry_users_later();
       return;
    }
-   save_text(CACHED_AT_KEY, &now().to_string());
+   save_text(CACHED_AT_KEY, &app::clock().to_string());
    STATE.with_borrow_mut(|state| {
-      state.refresh_at = now() + TTL;
+      state.refresh_at = app::clock() + TTL;
       state.refresh_fails = 0;
    });
 }
 
 fn read_team_cache() {
-   let Some(json) = storage::get(TEAM_CACHE_KEY) else {
+   let Some(json) = store::read(TEAM_CACHE_KEY) else {
       return;
    };
    let Some(cached) = TeamFile::parse(&json) else {
@@ -414,63 +421,60 @@ fn read_team_cache() {
 async fn refresh_team() {
    let retry_later = || {
       STATE.with_borrow_mut(|state| {
-         state.team_refresh_at = now() + retry_wait(state.team_fails);
+         state.team_refresh_at = app::clock() + retry_wait(state.team_fails);
          state.team_fails = state.team_fails.saturating_add(1);
       });
    };
-   let response = velacord::plugin::http::fetch(HttpRequest {
-      method:  HttpMethod::Get,
+   let response = web::fetch(web::Request {
+      method:  web::Method::Get,
       url:     TEAM_API.to_owned(),
       headers: vec![],
       body:    None,
    })
    .await;
    let Ok(response) = response else {
-      write(Level::Info, "Velacord badges are offline, using the saved list");
+      app::note("Velacord badges are offline, using the saved list");
       retry_later();
       return;
    };
    if response.status != 200 {
-      write(
-         Level::Info,
-         &format!("Velacord badges answered {}, using the saved list", response.status),
-      );
+      app::note(&format!(
+         "Velacord badges answered {}, using the saved list",
+         response.status
+      ));
       retry_later();
       return;
    }
    let body = String::from_utf8_lossy(&response.body);
    let Some(mut team) = TeamFile::parse(&body).filter(TeamFile::readable) else {
-      write(Level::Warn, "Velacord badges came back in a format this version cannot read");
+      app::warn("Velacord badges came back in a format this version cannot read");
       retry_later();
       return;
    };
-   team.at = now();
-   if let Err(err) = storage::set(TEAM_CACHE_KEY, &team.to_json()) {
-      write(
-         Level::Warn,
-         &format!("saving the Velacord badge cache: {}", err.name()),
-      );
+   team.at = app::clock();
+   if let Err(err) = store::save(TEAM_CACHE_KEY, &team) {
+      app::warn(&format!("saving the Velacord badge cache: {}", err.name()));
    }
    STATE.with_borrow_mut(|state| {
       state.team = team;
-      state.team_refresh_at = now() + TTL;
+      state.team_refresh_at = app::clock() + TTL;
       state.team_fails = 0;
    });
    redraw(None);
 }
 
 async fn is_member(user_id: &str) -> bool {
-   if current_user().is_some_and(|me| me.to_string() == user_id) {
+   if app::me().is_some_and(|me| me.to_string() == user_id) {
       return Options::load().velacord_user;
    }
    let cached = STATE.with_borrow(|state| state.members.get(user_id).copied());
    if let Some((member, until)) = cached
-      && now() < until
+      && app::clock() < until
    {
       return member;
    }
-   let Ok(response) = velacord::plugin::http::fetch(HttpRequest {
-      method:  HttpMethod::Get,
+   let Ok(response) = web::fetch(web::Request {
+      method:  web::Method::Get,
       url:     format!("{MEMBERS_API}?ids={user_id}"),
       headers: vec![],
       body:    None,
@@ -488,18 +492,20 @@ async fn is_member(user_id: &str) -> bool {
       if state.members.len() > 5_000 {
          state.members.clear();
       }
-      state.members.insert(user_id.to_owned(), (member, now() + MEMBERS_TTL));
+      state
+         .members
+         .insert(user_id.to_owned(), (member, app::clock() + MEMBERS_TTL));
    });
    member
 }
 
 fn read_text(key: &str) -> Option<String> {
-   storage::get(key).map(|json| json.trim_matches('"').to_owned())
+   store::read(key).map(|json| json.trim_matches('"').to_owned())
 }
 
 fn save_text(key: &str, text: &str) {
-   if let Err(err) = storage::set(key, &format!("\"{text}\"")) {
-      write(Level::Warn, &format!("saving {key}: {}", err.name()));
+   if let Err(err) = store::write(key, &format!("\"{text}\"")) {
+      app::warn(&format!("saving {key}: {}", err.name()));
    }
 }
 
@@ -510,7 +516,7 @@ fn tokens() -> Vec<(String, String)> {
 fn keep_tokens(tokens: &[(String, String)]) {
    STATE.with_borrow_mut(|state| state.tokens = tokens.to_vec());
    if tokens.is_empty() {
-      storage::delete(TOKEN_KEY);
+      store::forget(TOKEN_KEY);
       return;
    }
    let text = tokens
@@ -522,24 +528,42 @@ fn keep_tokens(tokens: &[(String, String)]) {
 }
 
 async fn send(url: &str, body: String) -> Option<(u16, String)> {
-   velacord::plugin::http::fetch(HttpRequest {
-      method:  HttpMethod::Post,
+   web::fetch(web::Request {
+      method:  web::Method::Post,
       url:     url.to_owned(),
       headers: vec![("content-type".to_owned(), "application/json".to_owned())],
       body:    Some(body.into_bytes()),
    })
    .await
    .ok()
-   .map(|response| (response.status, String::from_utf8_lossy(&response.body).into_owned()))
+   .map(|response| {
+      (
+         response.status,
+         String::from_utf8_lossy(&response.body).into_owned(),
+      )
+   })
 }
 
 async fn say_hello(id: String) {
    let last = STATE.with_borrow(|state| state.hello.clone());
    let greeted = STATE.with_borrow(|state| state.greeted.as_deref() == Some(id.as_str()));
-   if greeted && last.as_ref().is_some_and(|(who, at)| *who == id && now() < at + HELLO_TTL) {
+   if greeted
+      && last
+         .as_ref()
+         .is_some_and(|(who, at)| *who == id && app::clock() < at + HELLO_TTL)
+   {
       return;
    }
-   let Some((200, body)) = send(HELLO_API, Hello { id: id.clone(), token: true }.to_json()).await else {
+   let Some((200, body)) = send(
+      HELLO_API,
+      Hello {
+         id:    id.clone(),
+         token: true,
+      }
+      .to_json(),
+   )
+   .await
+   else {
       return;
    };
    if let Some(welcome) = Welcome::parse(&body)
@@ -550,7 +574,7 @@ async fn say_hello(id: String) {
       known.push((id.clone(), welcome.token));
       keep_tokens(&known);
    }
-   let at = now();
+   let at = app::clock();
    save_text(HELLO_KEY, &format!("{id}:{at}"));
    STATE.with_borrow_mut(|state| {
       state.hello = Some((id.clone(), at));
@@ -561,13 +585,21 @@ async fn say_hello(id: String) {
 async fn say_goodbye() {
    let mut left = Vec::new();
    for (id, token) in tokens() {
-      let answer = send(BYE_API, Bye { id: id.clone(), token: token.clone() }.to_json()).await;
+      let answer = send(
+         BYE_API,
+         Bye {
+            id:    id.clone(),
+            token: token.clone(),
+         }
+         .to_json(),
+      )
+      .await;
       if !matches!(answer, Some((200 | 403, _))) {
          left.push((id, token));
       }
    }
    keep_tokens(&left);
-   storage::delete(HELLO_KEY);
+   store::forget(HELLO_KEY);
    STATE.with_borrow_mut(|state| {
       state.hello = None;
       state.greeted = None;
@@ -575,41 +607,46 @@ async fn say_goodbye() {
 }
 
 async fn keep_lists_fresh() -> u32 {
-   if now() >= STATE.with_borrow(|state| state.team_refresh_at) {
+   if app::clock() >= STATE.with_borrow(|state| state.team_refresh_at) {
       refresh_team().await;
    }
-   if now() >= STATE.with_borrow(|state| state.refresh_at) {
+   if app::clock() >= STATE.with_borrow(|state| state.refresh_at) {
       refresh_users().await;
    }
-   nap_until(STATE.with_borrow(|state| state.refresh_at.min(state.team_refresh_at)), now())
+   nap_until(
+      STATE.with_borrow(|state| state.refresh_at.min(state.team_refresh_at)),
+      app::clock(),
+   )
 }
 
 fn nap_until(due: u64, at: u64) -> u32 {
-   u32::try_from(due.saturating_sub(at)).unwrap_or(NAP).clamp(SHORTEST_NAP, NAP)
+   u32::try_from(due.saturating_sub(at))
+      .unwrap_or(NAP)
+      .clamp(SHORTEST_NAP, NAP)
 }
 
 async fn keep_fresh() {
    loop {
       let nap = keep_lists_fresh().await;
       if Options::load().velacord_user {
-         if let Some(me) = current_user() {
+         if let Some(me) = app::me() {
             say_hello(me.to_string()).await;
          } else {
-            sleep(SIGN_IN_WAIT).await;
+            app::sleep(SIGN_IN_WAIT).await;
             continue;
          }
       } else if !tokens().is_empty() {
          say_goodbye().await;
       }
       recheck_shown_members();
-      sleep(nap).await;
+      app::sleep(nap).await;
    }
 }
 
 fn badges_for(user_id: &str, member: bool) -> Vec<Badge> {
    let badge_vault = Options::load().badge_vault;
    let mut badges = STATE.with_borrow(|state| state.team.badges_of(user_id, member));
-   let entries = storage::get(CACHE_KEY)
+   let entries = store::read(CACHE_KEY)
       .and_then(|list| Entries::parse(&format!("{{\"badges\":{}}}", entries_of(&list, user_id)?)))
       .map(|entries| entries.badges)
       .unwrap_or_default();
@@ -624,15 +661,15 @@ fn badges_for(user_id: &str, member: bool) -> Vec<Badge> {
 fn sync_names(on: bool) {
    STATE.with_borrow_mut(|state| {
       for (slot, hook, place) in [
-         (&mut state.author, Hook::Author, Decoration::AuthorName),
-         (&mut state.names, Hook::Members, Decoration::MemberName),
+         (&mut state.author, Hook::Author, Place::AuthorName),
+         (&mut state.names, Hook::Members, Place::MemberName),
       ] {
          if !on {
             *slot = None;
          } else if slot.is_none() {
-            match decorate(hook.into(), place.name(), 0) {
+            match marks::add(hook, place, 0) {
                Ok(decorator) => *slot = Some(decorator),
-               Err(err) => write(Level::Info, &format!("{} badges are off: {}", place.name(), err.name())),
+               Err(err) => app::note(&format!("{} badges are off: {}", place.name(), err.name())),
             }
          }
       }
@@ -642,7 +679,7 @@ fn sync_names(on: bool) {
 fn redraw(user: Option<u64>) {
    STATE.with_borrow(|state| {
       for decorator in [&state.author, &state.names].into_iter().flatten() {
-         decorator.invalidate(user);
+         decorator.refresh(user);
       }
    });
 }
@@ -650,11 +687,11 @@ fn redraw(user: Option<u64>) {
 fn known_member(state: &mut State, id: u64) -> bool {
    let key = id.to_string();
    let known = state.members.get(&key).copied();
-   if known.is_none_or(|(_, until)| now() >= until) && !state.asking.contains(&id) {
+   if known.is_none_or(|(_, until)| app::clock() >= until) && !state.asking.contains(&id) {
       state.asking.push(id);
       if !state.fetching {
          state.fetching = true;
-         defer(Hook::Ask.into(), 0);
+         app::later(Hook::Ask, 0);
       }
    }
    known.is_some_and(|(member, _)| member)
@@ -687,7 +724,7 @@ fn keep_answer(
 
 fn recheck_shown_members() {
    let due = STATE.with_borrow(|state| {
-      let at = now();
+      let at = app::clock();
       state
          .members
          .iter()
@@ -713,9 +750,13 @@ async fn ask_members() {
       if batch.is_empty() {
          return;
       }
-      let ids = batch.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-      let found = velacord::plugin::http::fetch(HttpRequest {
-         method:  HttpMethod::Get,
+      let ids = batch
+         .iter()
+         .map(u64::to_string)
+         .collect::<Vec<_>>()
+         .join(",");
+      let found = web::fetch(web::Request {
+         method:  web::Method::Get,
          url:     format!("{MEMBERS_API}?ids={ids}"),
          headers: vec![],
          body:    None,
@@ -724,8 +765,16 @@ async fn ask_members() {
       .ok()
       .filter(|response| response.status == 200)
       .and_then(|response| Members::parse(&String::from_utf8_lossy(&response.body)))
-      .map(|list| list.users.into_iter().map(|id| id.trim().to_owned()).collect::<HashSet<_>>());
-      let changed = STATE.with_borrow_mut(|state| keep_answer(&mut state.members, &batch, found.as_ref(), now()));
+      .map(|list| {
+         list
+            .users
+            .into_iter()
+            .map(|id| id.trim().to_owned())
+            .collect::<HashSet<_>>()
+      });
+      let changed = STATE.with_borrow_mut(|state| {
+         keep_answer(&mut state.members, &batch, found.as_ref(), app::clock())
+      });
       for id in changed {
          redraw(Some(id));
       }
@@ -733,16 +782,29 @@ async fn ask_members() {
 }
 
 fn rank_of(state: &mut State, id: u64) -> Option<&'static str> {
-   let worn = state.team.users.get(&id.to_string()).cloned().unwrap_or_default();
-   if let Some(rank) = RANKS.iter().copied().find(|rank| worn.iter().any(|badge| badge.trim() == *rank)) {
+   let worn = state
+      .team
+      .users
+      .get(&id.to_string())
+      .cloned()
+      .unwrap_or_default();
+   if let Some(rank) = RANKS
+      .iter()
+      .copied()
+      .find(|rank| worn.iter().any(|badge| badge.trim() == *rank))
+   {
       return Some(rank);
    }
-   let me = current_user() == Some(id);
-   let member = if me { Options::load().velacord_user } else { known_member(state, id) };
+   let me = app::me() == Some(id);
+   let member = if me {
+      Options::load().velacord_user
+   } else {
+      known_member(state, id)
+   };
    member.then_some(MEMBER_BADGE)
 }
 
-fn name_glyph(state: &State, rank: &str) -> Glyph {
+fn name_glyph(state: &State, rank: &str) -> Symbol {
    let (art, color) = match rank {
       "owner" => (CROWN, 0xFFF6_C453),
       "developer" => (CODE, 0xFFB7_9CFF),
@@ -754,56 +816,62 @@ fn name_glyph(state: &State, rank: &str) -> Glyph {
       .and_then(|badge| badge.icon.as_deref())
       .map(str::trim)
       .filter(|icon| art::allowed(icon));
-   let label = badge.and_then(|badge| badge.label.as_deref()).unwrap_or("Velacord").trim();
-   let tip = match badge.and_then(|badge| badge.description.as_deref()).map(str::trim) {
+   let label = badge
+      .and_then(|badge| badge.label.as_deref())
+      .unwrap_or("Velacord")
+      .trim();
+   let tip = match badge
+      .and_then(|badge| badge.description.as_deref())
+      .map(str::trim)
+   {
       Some(about) if !about.is_empty() => format!("{label} \u{2014} {about}"),
       _ => label.to_owned(),
    };
-   Glyph {
-      art:   GlyphArt::Svg(art.to_owned()),
+   Symbol {
+      art:   Art::Still(art.to_owned()),
       color: Some(color),
-      uri:   icon.map(|icon| format!("{icon}{TIP_MARK}{tip}")),
+      link:  icon.map(|icon| format!("{icon}{TIP_MARK}{tip}")),
    }
 }
 
 struct GlobalBadges;
 
-#[velacord_sdk::plugin(settings: Options, tags: Hook, grants: [discord_write, http], description: "Shows the Velacord and community badges other people have. Your own badge is off until you turn it on", version: "0.8.9", author: "Velacord", warning: "Only if you turn on your own Velacord badge, tells velacord.dev your Discord ID so others can see it. To show badges it sends the IDs of people on your screen to velacord.dev, and downloads the list of community badges from an external badge service. The badge list, and a key that lets Velacord delete your ID again, are saved on this PC")]
+#[velacord_sdk::plugin(options: Options, tags: Hook, description: "Shows the Velacord and community badges other people have. Your own badge is off until you turn it on", version: "0.8.9", author: "Velacord", warning: "Only if you turn on your own Velacord badge, tells velacord.dev your Discord ID so others can see it. To show badges it sends the IDs of people on your screen to velacord.dev, and downloads the list of community badges from an external badge service. That service sees your IP address, but not whose profile you open. The badge pictures load from the sites that host them, and those see your IP address and which picture was loaded. The badge list, and a key that lets Velacord delete your ID again, are saved on this PC")]
 impl Plugin for GlobalBadges {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       read_saved();
       read_team_cache();
-      storage::delete(MEMBERS_CACHE_KEY);
-      let profile = intercept_responses(Hook::Profiles.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Api::Profile.into(),
-      });
-      let badges = intercept_responses(Hook::Profiles.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Api::Badges.into(),
-      });
+      store::forget(MEMBERS_CACHE_KEY);
+      let profile = rest::hold_answers(
+         Hook::Profiles,
+         &Route::to(Endpoint::Profile).only(Method::Get),
+      );
+      let badges = rest::hold_answers(
+         Hook::Profiles,
+         &Route::to(Endpoint::Badges).only(Method::Get),
+      );
       STATE.with_borrow_mut(|state| state.hooks = Some((profile, badges)));
       sync_names(Options::load().next_to_names);
-      defer(Hook::Fresh.into(), 0);
+      app::later(Hook::Fresh, 0);
       Ok(())
    }
 
-   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+   fn draw(_tag: Hook, id: u64) -> Option<Drawing> {
       let icon = STATE.with_borrow_mut(|state| {
          let rank = rank_of(state, id)?;
          Some(name_glyph(state, rank))
       })?;
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
-            text:  String::new(),
-            color: None,
-            icons: vec![icon],
+            text:    String::new(),
+            color:   None,
+            symbols: vec![icon],
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       match tag {
          Hook::Fresh => keep_fresh().await,
          Hook::Ask => ask_members().await,
@@ -811,19 +879,19 @@ impl Plugin for GlobalBadges {
       }
    }
 
-   async fn discord_rewrite_response(
+   async fn held(
       _tag: Hook,
-      request: DiscordRequest,
+      request: rest::Request,
       status: u16,
-      body: &Body,
-   ) -> Option<Response> {
-      let directory = request.endpoint.as_deref() == Some(Api::Badges.name());
+      body: &Tree,
+   ) -> Option<(u16, String)> {
+      let directory = request.endpoint.as_deref() == Some(Endpoint::Badges.name());
       let person = request.user?;
       if directory && request.path.starts_with(OWN_PAGES) {
          return None;
       }
       let answer = match status {
-         200..300 => Some(body.json().filter(|answer| answer.kind() == Kind::Object)?),
+         200..300 => Some(body.at("").filter(|answer| answer.sort() == Kind::Object)?),
          404 if directory => None,
          _ => return None,
       };
@@ -838,29 +906,26 @@ impl Plugin for GlobalBadges {
          answers::for_profile(&badges)
       };
       let Some(answer) = answer else {
-         return Some(Response {
-            status: 200,
-            body:   format!("{{\"badges\":{ours}}}"),
-         });
+         return Some((200, format!("{{\"badges\":{ours}}}")));
       };
       let theirs = answer
-         .get("badges")
-         .filter(|badges| badges.kind() == Kind::Array)
-         .map_or_else(String::new, |badges| badges.to_text());
-      if !answer.set("badges", &answers::in_front(&ours, &theirs)) {
-         write(Level::Warn, "the badges could not be put into Discord's answer");
+         .at("badges")
+         .filter(|badges| badges.sort() == Kind::List)
+         .map_or_else(String::new, |badges| badges.json(false));
+      if !answer.change("badges", &answers::in_front(&ours, &theirs)) {
+         app::warn("the badges could not be put into Discord's answer");
       }
       None
    }
 
-   async fn setting_changed(key: OptionsKey, options: Options) {
+   async fn changed(key: OptionsKey, options: Options) {
       match key {
          OptionsKey::NextToNames => sync_names(options.next_to_names),
          OptionsKey::VelacordUser => {
-            redraw(current_user());
+            redraw(app::me());
             if !options.velacord_user {
                say_goodbye().await;
-            } else if let Some(me) = current_user() {
+            } else if let Some(me) = app::me() {
                say_hello(me.to_string()).await;
             }
          },
@@ -910,7 +975,14 @@ mod tests {
       };
       assert_eq!(shown(true, "Developer"), "Velacord Developer");
       assert_eq!(shown(true, "Our EARLY user!"), "Velacord Our EARLY user!");
-      for kept in ["Velacord Developer", "Velacord Owner", "Owner", "Devil", "Steam", "Early Users"] {
+      for kept in [
+         "Velacord Developer",
+         "Velacord Owner",
+         "Owner",
+         "Devil",
+         "Steam",
+         "Early Users",
+      ] {
          assert_eq!(shown(true, kept), kept);
       }
       assert_eq!(shown(false, "Developer"), "Developer");
@@ -930,7 +1002,10 @@ mod tests {
       for list in [new, old] {
          assert!(has_users(list));
          let found = entries_of(list, "1").expect("the first person");
-         assert!(found.starts_with(r#"[{""#) && found.ends_with(r#"{"mod":"y"}]"#), "{found}");
+         assert!(
+            found.starts_with(r#"[{""#) && found.ends_with(r#"{"mod":"y"}]"#),
+            "{found}"
+         );
          assert!(entries_of(list, "12").is_some_and(|found| found.contains(r#""mod":"z""#)));
          assert_eq!(entries_of(list, "2"), None);
       }
@@ -958,7 +1033,12 @@ mod tests {
    #[test]
    fn a_new_badge_shows_up() {
       let mut members = BTreeMap::new();
-      let changed = keep_answer(&mut members, &[7, 8], Some(&HashSet::from(["7".to_owned()])), 200);
+      let changed = keep_answer(
+         &mut members,
+         &[7, 8],
+         Some(&HashSet::from(["7".to_owned()])),
+         200,
+      );
       assert_eq!(changed, vec![7]);
       assert_eq!(members["8"], (false, 200 + MEMBERS_TTL));
    }

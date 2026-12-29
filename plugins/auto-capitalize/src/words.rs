@@ -10,7 +10,13 @@ pub fn map_plain(text: &str, mut each: impl FnMut(&str) -> String) -> String {
    let mut out = String::with_capacity(text.len() + 16);
    let mut rest = text;
    while !rest.is_empty() {
-      let fence = if rest.starts_with("```") { Some("```") } else if rest.starts_with('`') { Some("`") } else { None };
+      let fence = if rest.starts_with("```") {
+         Some("```")
+      } else if rest.starts_with('`') {
+         Some("`")
+      } else {
+         None
+      };
       if let Some(fence) = fence {
          match rest[fence.len()..].find(fence) {
             Some(end) => {

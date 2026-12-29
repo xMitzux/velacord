@@ -22,7 +22,7 @@ use std::{
 use super::tools;
 use crate::{
    Ask,
-   NotifyCaps,
+   NoticePowers,
    Progress,
    notices,
 };
@@ -84,17 +84,17 @@ pub fn notify(title: &str, body: &str) {
    }
 }
 
-pub fn caps() -> NotifyCaps {
-   static CAPS: OnceLock<NotifyCaps> = OnceLock::new();
+pub fn caps() -> NoticePowers {
+   static CAPS: OnceLock<NoticePowers> = OnceLock::new();
    *CAPS.get_or_init(find_caps)
 }
 
-fn find_caps() -> NotifyCaps {
+fn find_caps() -> NoticePowers {
    let text = |mut command: Command| tools::answer(&mut command).flatten().unwrap_or_default();
    let help = text(tools::command("notify-send", ["--help"]));
    if !NEEDED.iter().all(|flag| help.contains(flag)) {
       log::info!("notifications: notify-send has no buttons or ids, Velacord's pages show them");
-      return NotifyCaps::default();
+      return NoticePowers::default();
    }
    let ask_server = |question: &str| {
       let method = format!("org.freedesktop.Notifications.{question}");
@@ -109,7 +109,7 @@ fn find_caps() -> NotifyCaps {
    };
    let server = ask_server("GetServerInformation");
    let name = server.split('\'').nth(1).unwrap_or_default();
-   let caps = NotifyCaps {
+   let caps = NoticePowers {
       actions:  ask_server("GetCapabilities").contains("'actions'"),
       progress: SHOW_PROGRESS.contains(&name),
    };
@@ -153,7 +153,7 @@ pub fn ask(ask: &Ask<'_>) -> bool {
 }
 
 pub fn progress(progress: &Progress<'_>) -> bool {
-   let percent = (progress.fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
+   let percent = (progress.share_done.clamp(0.0, 1.0) * 100.0).round() as u8;
    let args = vec![
       format!("--hint=int:value:{percent}"),
       "--hint=boolean:transient:true".to_owned(),

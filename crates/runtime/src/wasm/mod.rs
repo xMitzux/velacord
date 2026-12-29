@@ -1,42 +1,39 @@
-pub mod appearance;
-mod basics;
+mod app;
 mod bindings;
 mod calls;
 pub mod commands;
-pub mod completions;
+mod completions;
 pub mod composer;
-pub mod decorations;
-pub mod endpoint;
-pub mod entities;
+pub mod data;
+pub mod desktop;
 pub mod events;
 pub mod files;
 mod host;
-pub mod json;
-mod libraries;
 mod limits;
 mod links;
 pub mod lists;
+pub mod looks;
+pub mod marks;
 pub mod media;
 pub mod moves;
+pub mod options;
 mod packed;
-pub mod picks;
+mod past;
+pub mod pattern;
 mod places;
-pub mod recording;
-pub mod regex;
-pub mod requests;
+mod recording;
+pub mod rest;
 mod seen;
-pub mod sends;
 pub mod session;
-pub mod settings;
-pub mod sharing;
+mod sharing;
 mod storage;
-mod stores;
-pub mod system;
 pub mod tabs;
+mod trouble;
 pub mod tweaks;
 pub mod ui;
-pub mod voice;
+mod voice;
 mod web;
+pub mod wire;
 
 use std::{
    collections::BTreeMap,
@@ -55,7 +52,8 @@ use std::{
    },
 };
 
-use bindings::velacord::plugin::settings::Spec;
+use bindings::velacord::api::options::OptionRow;
+use data::Shapes;
 pub(crate) use host::min_velacord;
 pub use host::{
    Choices,
@@ -76,7 +74,7 @@ use session::{
    Session,
 };
 use storage::Stored;
-use tweaks::Held;
+use tweaks::Kept;
 use wasmtime::component::ResourceTable;
 
 use crate::{
@@ -101,7 +99,7 @@ pub struct Shared {
    permissions: Arc<Permissions>,
    storage:     PathBuf,
    stored:      Arc<Mutex<Stored>>,
-   specs:       Mutex<Vec<Spec>>,
+   specs:       Mutex<Vec<OptionRow>>,
    chosen:      Mutex<BTreeMap<String, Chosen>>,
    id_lists:    Mutex<BTreeMap<String, IdKind>>,
    answer:      Mutex<Option<(u16, Vec<u8>)>>,
@@ -143,7 +141,8 @@ pub struct Guest {
    session:  Weak<Session>,
    exports:  Option<Arc<Exports>>,
    table:    ResourceTable,
-   holds:    BTreeMap<String, Held>,
+   holds:    BTreeMap<String, Kept>,
+   shapes:   Shapes,
    refused:  Option<String>,
    blocking: bool,
    budget:   Budget,
@@ -158,6 +157,7 @@ impl Guest {
          exports:  None,
          table:    ResourceTable::new(),
          holds:    BTreeMap::new(),
+         shapes:   Shapes::default(),
          refused:  None,
          blocking: false,
          budget:   Budget::default(),

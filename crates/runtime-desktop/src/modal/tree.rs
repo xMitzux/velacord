@@ -9,10 +9,10 @@ use std::{
 use phoenix_runtime::{
    Align,
    ButtonStyle,
-   IconSpec,
-   PageEvent,
+   IconChoice,
    PageKind,
    PageNode,
+   PageTouch,
    SelectEntry,
    SliderMark,
    TextStyle,
@@ -58,18 +58,18 @@ use super::{
 use crate::{
    gpui::{
       BtnSize,
-      BtnVariant,
+      ButtonKind,
       RawDiv,
       W_FULL,
       chrome::{
          Hsla,
          faded,
       },
-      fraction,
       gpui_px,
       hosted,
       hover_background,
       intern_str,
+      share_done,
       style::{
          ALIGN_CENTER,
          ALIGN_START,
@@ -83,6 +83,13 @@ use crate::{
    icons,
    switches::locked,
 };
+
+#[derive(Clone, Copy)]
+struct Pressable {
+   active:   bool,
+   disabled: bool,
+   style:    ButtonStyle,
+}
 
 pub struct Tree<'a> {
    pub canvas:   &'a Canvas,
@@ -134,17 +141,17 @@ impl<'a> Tree<'a> {
 
    fn pressed(&self, node: &PageNode) -> OnPress {
       let (on_event, key) = (Arc::clone(self.on_event), node.key);
-      Arc::new(move || on_event(PageEvent::Pressed(key)))
+      Arc::new(move || on_event(PageTouch::Pressed(key)))
    }
 
    fn turned(&self, node: &PageNode) -> OnTurn {
       let (on_event, key) = (Arc::clone(self.on_event), node.key);
-      Arc::new(move |on| on_event(PageEvent::Toggled(key, on)))
+      Arc::new(move |on| on_event(PageTouch::Toggled(key, on)))
    }
 
    fn typed(&self, node: &PageNode) -> OnText {
       let (on_event, key) = (Arc::clone(self.on_event), node.key);
-      Arc::new(move |text| on_event(PageEvent::Typed(key, text)))
+      Arc::new(move |text| on_event(PageTouch::Typed(key, text)))
    }
 
    fn picked(&self, node: &PageNode, entry: &SelectEntry) -> OnPress {
@@ -216,8 +223,8 @@ impl<'a> Tree<'a> {
          PageKind::Progress { label, value } => {
             canvas.wide(hosted::progress(&self.id(node), *value, label)?)
          },
-         PageKind::Icon(IconSpec::Url(address)) => canvas.image(address, [20; 2]),
-         PageKind::Icon(icon @ (IconSpec::Svg(_) | IconSpec::Mana(_))) => {
+         PageKind::Icon(IconChoice::Url(address)) => canvas.image(address, [20; 2]),
+         PageKind::Icon(icon @ (IconChoice::Svg(_) | IconChoice::Mana(_))) => {
             let icon = svg_any(icons::path(icon)?, gpui_px(20.0), ui.colors.muted)?;
             canvas.div().holding(icon)
          },
@@ -255,13 +262,18 @@ impl<'a> Tree<'a> {
             active,
             disabled,
          } => {
+            let state = Pressable {
+               active:   *active,
+               disabled: *disabled,
+               style:    *style,
+            };
             let is_soft = matches!(
                style,
                ButtonStyle::Ghost | ButtonStyle::Icon | ButtonStyle::Pill
             );
             let soft = (is_soft && supports_hover_style())
-               .then(|| self.soft_button(node, label, icon.as_ref(), *style, *active, *disabled));
-            let button = || self.button(node, label, *style, *active, *disabled);
+               .then(|| self.soft_button(node, label, icon.as_ref(), state));
+            let button = || self.button(node, label, state);
             Some(soft.flatten().unwrap_or_else(button))
          },
          PageKind::Checkbox { checked, label } => {
@@ -327,7 +339,7 @@ impl<'a> Tree<'a> {
          });
          return row.with_all(self.all(children));
       }
-      let share = fraction(1.0 / pixels(u32::try_from(children.len()).unwrap_or(u32::MAX)));
+      let share = share_done(1.0 / pixels(u32::try_from(children.len()).unwrap_or(u32::MAX)));
       let row = row.styled(|s| {
          full(s);
          s.set(s.at.flex.align, ALIGN_STRETCH);
@@ -540,16 +552,18 @@ impl<'a> Tree<'a> {
       &self,
       node: &PageNode,
       label: &str,
-      style: ButtonStyle,
-      active: bool,
-      disabled: bool,
+      Pressable {
+         active,
+         disabled,
+         style,
+      }: Pressable,
    ) -> RawDiv {
       let canvas = self.canvas;
       let variant = match style {
-         ButtonStyle::Danger => BtnVariant::Critical,
-         ButtonStyle::Primary => BtnVariant::Primary,
-         _ if active => BtnVariant::Primary,
-         _ => BtnVariant::Secondary,
+         ButtonStyle::Danger => ButtonKind::Critical,
+         ButtonStyle::Primary => ButtonKind::Primary,
+         _ if active => ButtonKind::Primary,
+         _ => ButtonKind::Secondary,
       };
       let run: OnPress = if disabled {
          Arc::new(|| {})
@@ -567,10 +581,12 @@ impl<'a> Tree<'a> {
       &self,
       node: &PageNode,
       label: &str,
-      icon: Option<&IconSpec>,
-      style: ButtonStyle,
-      active: bool,
-      disabled: bool,
+      icon: Option<&IconChoice>,
+      Pressable {
+         active,
+         disabled,
+         style,
+      }: Pressable,
    ) -> Option<RawDiv> {
       const GREY: Hsla = [0.0, 0.0, 0.6, 0.45];
       let canvas = self.canvas;

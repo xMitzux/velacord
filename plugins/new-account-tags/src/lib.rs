@@ -3,25 +3,16 @@ use std::cell::{
    RefCell,
 };
 
-use velacord::plugin::{
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
-   ui::{
-      Decorator,
+use velacord_sdk::{
+   app,
+   marks::{
+      self,
+      Drawing,
+      Marker,
       Piece,
-      Rendered,
-      decorate,
+      Place,
    },
 };
-use velacord_sdk::Decoration;
 
 const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 const DAY_MS: u64 = 86_400_000;
@@ -31,13 +22,13 @@ const RED: u32 = 0xFFF2_3F43;
 const TAG: u32 = 1;
 const CLOCK: u32 = 2;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Young {
-   #[choice(value = "7", label = "7 days")]
+   #[offer(value = "7", label = "7 days")]
    Week,
-   #[choice(value = "30", label = "30 days")]
+   #[offer(value = "30", label = "30 days")]
    Month,
-   #[choice(value = "90", label = "90 days")]
+   #[offer(value = "90", label = "90 days")]
    Quarter,
 }
 
@@ -51,13 +42,13 @@ impl Young {
    }
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "young",
       title = "Tag accounts younger than",
-      description = "People whose Discord account is younger than this get a tag next to their name",
-      default = Young::Week
+      about = "People whose Discord account is younger than this get a tag next to their name",
+      usual = Young::Week
    )]
    young: Young,
 }
@@ -66,7 +57,7 @@ thread_local! {
    static NOW: Cell<u64> = const { Cell::new(0) };
    static ME: Cell<u64> = const { Cell::new(0) };
    static LIMIT_DAYS: Cell<u64> = const { Cell::new(7) };
-   static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static DECORATOR: RefCell<Option<Marker>> = const { RefCell::new(None) };
 }
 
 fn label(age_days: u64) -> String {
@@ -89,56 +80,56 @@ fn tag_for(user: u64, at: u64, limit_days: u64) -> Option<(String, u32)> {
 struct NewAccountTags;
 
 #[velacord_sdk::plugin(
-   settings: Options,
+   options: Options,
    description: "Puts a tag next to people in chat whose Discord account is only a few days old, a common sign of spam and alt accounts",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for NewAccountTags {
-   async fn init() -> Result<(), String> {
-      NOW.set(now());
-      ME.set(current_user().unwrap_or(0));
+   async fn start() -> Result<(), String> {
+      NOW.set(app::clock());
+      ME.set(app::me().unwrap_or(0));
       LIMIT_DAYS.set(Options::load().young.days());
-      let decorator = decorate(TAG, Decoration::AuthorName.name(), 0)?;
+      let decorator = marks::add(TAG, Place::AuthorName, 0)?;
       DECORATOR.set(Some(decorator));
-      defer(CLOCK, 0);
+      app::later(CLOCK, 0);
       Ok(())
    }
 
-   fn render(tag: u32, id: u64) -> Option<Rendered> {
+   fn draw(tag: u32, id: u64) -> Option<Drawing> {
       if tag != TAG || id == ME.get() {
          return None;
       }
       let (text, color) = tag_for(id, NOW.get(), LIMIT_DAYS.get())?;
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
             text,
             color: Some(color),
-            icons: Vec::new(),
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag != CLOCK {
          return;
       }
       loop {
-         sleep(TICK_MS).await;
-         NOW.set(now());
-         ME.set(current_user().unwrap_or(0));
+         app::sleep(TICK_MS).await;
+         NOW.set(app::clock());
+         ME.set(app::me().unwrap_or(0));
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       LIMIT_DAYS.set(options.young.days());
       DECORATOR.with_borrow(|decorator| {
          if let Some(decorator) = decorator {
-            decorator.invalidate(None);
+            decorator.refresh(None);
          } else {
-            write(Level::Info, "new-account-tags: no name decoration in this build");
+            app::note("new-account-tags: no name decoration in this build");
          }
       });
    }
@@ -153,7 +144,10 @@ mod tests {
       let at = 1_765_000_000_000;
       let young = (at - 3 * DAY_MS - DISCORD_EPOCH) << 22;
       let old = (at - 400 * DAY_MS - DISCORD_EPOCH) << 22;
-      assert_eq!(tag_for(young, at, 7).map(|(text, _)| text), Some("New account · 3 days".to_owned()));
+      assert_eq!(
+         tag_for(young, at, 7).map(|(text, _)| text),
+         Some("New account · 3 days".to_owned())
+      );
       assert!(tag_for(old, at, 7).is_none());
       assert!(tag_for(0, at, 7).is_none());
    }

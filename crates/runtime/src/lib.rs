@@ -24,7 +24,6 @@ pub mod located;
 mod manage;
 pub mod markup;
 pub mod missing;
-pub mod native;
 pub mod own_voice;
 mod parallel;
 pub mod permissions;
@@ -50,7 +49,7 @@ pub use crate::{
       Header,
       IdKind,
       PluginInfo,
-      PluginState,
+      PluginStatus,
       Setting,
       join_ids,
       split_ids,
@@ -76,7 +75,9 @@ pub use crate::{
       component_reach,
       installed_crc,
       is_installed,
+      is_outdated,
       memory_peak,
+      outdated,
       plugin,
       plugins,
       press,
@@ -88,7 +89,7 @@ pub use crate::{
       ships,
    },
    platform::*,
-   plugin_platform::PluginPlatform,
+   plugin_platform::PluginSystems,
    restarts::{
       cancel_restart,
       offer_pending_restart,
@@ -102,7 +103,7 @@ pub use crate::{
       WASM_MAGIC,
       first_time,
       hook,
-      hook_walked,
+      hook_found,
       is_wasm,
       platform,
       refresh_settings,
@@ -115,7 +116,6 @@ pub use crate::{
       set_safe_mode,
       set_staff_enabled,
       staff_enabled,
-      start,
       start_hooked,
       state,
       target,
@@ -123,27 +123,26 @@ pub use crate::{
    },
    shared::hex,
    wasm::{
-      decorations::{
+      composer::{
+         emoji as wasm_emoji_pick,
+         intercepts_sends as wasm_intercepts_sends,
+         on_send as wasm_on_send,
+         sticker as wasm_sticker_pick,
+      },
+      marks::{
          active as wasm_decorates,
          render as wasm_decorate,
          render_one as wasm_decorate_with,
          render_tried as wasm_decorate_tried,
       },
       moves::moved as wasm_place_moved,
-      picks::{
-         emoji as wasm_emoji_pick,
-         sticker as wasm_sticker_pick,
-      },
-      sends::{
-         intercepts_sends as wasm_intercepts_sends,
-         on_send as wasm_on_send,
-      },
       tabs::opened as wasm_tab_opened,
       ui::{
          asked as wasm_action_asked,
          double_tapped as wasm_double_tap,
          emoji_press as wasm_emoji_press,
          gif_press as wasm_gif_press,
+         join_calls as wasm_voice_join,
          menu_asked as wasm_menu_asked,
          menu_children as wasm_menu_children,
          menu_press as wasm_menu_press,
@@ -156,7 +155,6 @@ pub use crate::{
          slots as wasm_slots,
          sticker_press as wasm_sticker_press,
          submitted as wasm_submitted,
-         voice_join as wasm_voice_join,
       },
    },
 };

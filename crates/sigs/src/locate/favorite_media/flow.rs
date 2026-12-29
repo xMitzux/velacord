@@ -4,11 +4,10 @@ use std::{
 };
 
 use iced_x86::{
+   self as iced,
    Decoder,
-   DecoderOptions,
    FlowControl,
    Instruction,
-   InstructionInfoFactory,
    Mnemonic,
    OpAccess,
    OpKind,
@@ -19,8 +18,8 @@ use phoenix_hook::x86;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
    },
 };
@@ -103,17 +102,17 @@ pub enum Val {
 pub struct Call {
    pub target: Option<usize>,
    pub index:  usize,
-   ints:       Vec<Option<Val>>,
+   wholes:     Vec<Option<Val>>,
    floats:     Vec<Option<Val>>,
 }
 
 impl Call {
    pub fn int(&self, n: usize) -> Option<Val> {
-      *self.ints.get(n)?
+      *self.wholes.get(n)?
    }
 
-   pub fn ints(&self) -> &[Option<Val>] {
-      &self.ints
+   pub fn wholes(&self) -> &[Option<Val>] {
+      &self.wholes
    }
 
    pub fn floats(&self) -> &[Option<Val>] {
@@ -135,11 +134,11 @@ pub struct Compare {
 }
 
 pub struct Store {
-   pub base:   Option<Val>,
-   pub offset: i64,
-   pub size:   usize,
-   pub value:  u64,
-   pub index:  usize,
+   pub base:  Option<Val>,
+   pub disp:  i64,
+   pub size:  usize,
+   pub value: u64,
+   pub index: usize,
 }
 
 #[derive(Default)]
@@ -184,7 +183,7 @@ fn same_register_twice(insn: &Instruction) -> bool {
    registers && insn.op0_register() == insn.op1_register()
 }
 
-pub fn callee(ix: &Index<'_>, insn: &Instruction) -> Option<usize> {
+pub fn callee(ix: &CodeMap<'_>, insn: &Instruction) -> Option<usize> {
    let target = match insn.flow_control() {
       FlowControl::Call => insn.near_branch_target(),
       FlowControl::IndirectCall if insn.is_ip_rel_memory_operand() => {
@@ -197,9 +196,9 @@ pub fn callee(ix: &Index<'_>, insn: &Instruction) -> Option<usize> {
    ix.image.is_code(target).then_some(target)
 }
 
-pub fn decode(ix: &Index<'_>, func: Func<'_>) -> Option<Vec<Instruction>> {
+pub fn decode(ix: &CodeMap<'_>, func: Func<'_>) -> Option<Vec<Instruction>> {
    let code = ix.image.read(func.start, func.size())?;
-   let mut decoder = Decoder::with_ip(64, code, func.start as u64, DecoderOptions::NONE);
+   let mut decoder = Decoder::with_ip(64, code, func.start as u64, iced::DecoderOptions::NONE);
    Some(decoder.iter().collect())
 }
 
@@ -210,7 +209,7 @@ pub struct Body {
 }
 
 impl Body {
-   pub fn new(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Option<Self> {
+   pub fn new(ix: &CodeMap<'_>, abi: Abi, func: Func<'_>) -> Option<Self> {
       let code = decode(ix, func)?;
       Some(Self {
          frame: Frame::of(&code),
@@ -219,7 +218,7 @@ impl Body {
       })
    }
 
-   pub fn at(ix: &Index<'_>, abi: Abi, at: impl TryInto<usize>) -> Option<Self> {
+   pub fn at(ix: &CodeMap<'_>, abi: Abi, at: impl TryInto<usize>) -> Option<Self> {
       let func = ix.function(at.try_into().ok()?)?;
       Self::new(ix, abi, func)
    }
@@ -241,13 +240,13 @@ impl Body {
          .then(|| base + insn.memory_displacement64().cast_signed())
    }
 
-   pub fn flow(&self, ix: &Index<'_>) -> Flow {
+   pub fn flow(&self, ix: &CodeMap<'_>) -> Flow {
       let mut walk = Walk {
          ix,
          body: self,
          state: State::entering(self.abi),
          joins: HashMap::new(),
-         info: InstructionInfoFactory::new(),
+         info: iced::InstructionInfoFactory::new(),
          found: Flow::default(),
       };
       let mut left = false;
@@ -315,11 +314,11 @@ impl State {
 }
 
 struct Walk<'a> {
-   ix:    &'a Index<'a>,
+   ix:    &'a CodeMap<'a>,
    body:  &'a Body,
    state: State,
    joins: HashMap<u64, State>,
-   info:  InstructionInfoFactory,
+   info:  iced::InstructionInfoFactory,
    found: Flow,
 }
 
@@ -368,22 +367,22 @@ impl Walk<'_> {
          }
       };
       let float = |n: u32| state.reg(Register::XMM0 + n);
-      let ints = abi.args().map(int).collect::<Vec<_>>();
+      let wholes = abi.args().map(int).collect::<Vec<_>>();
       let floats = if abi.is_win64() {
-         let (in_regs, spilled) = ints.split_at(abi.regs().len());
+         let (in_regs, spilled) = wholes.split_at(abi.regs().len());
          let vectors = (0..).zip(in_regs).map(|(n, _)| float(n));
          vectors.chain(spilled.iter().copied()).collect()
       } else {
          (0..FLOATS).map(float).collect()
       };
-      let handle = match ints[0] {
+      let handle = match wholes[0] {
          Some(Val::Ret(call)) => call,
          _ => self.found.calls.len(),
       };
       self.found.calls.push(Call {
          target: callee(self.ix, insn),
          index,
-         ints,
+         wholes,
          floats,
       });
       self.lose_volatile();
@@ -476,7 +475,7 @@ impl Walk<'_> {
       };
       self.found.stores.push(Store {
          base: self.state.reg(insn.memory_base()),
-         offset: insn.memory_displacement64().cast_signed(),
+         disp: insn.memory_displacement64().cast_signed(),
          size: insn.memory_size().size(),
          value: match insn.mnemonic() {
             Mnemonic::And => 0,

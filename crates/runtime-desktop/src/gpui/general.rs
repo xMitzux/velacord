@@ -32,14 +32,14 @@ use crate::{
    },
    config::{
       self,
-      LauncherConfig,
+      StarterConfig,
    },
    health,
    modal::{
       self,
-      ModalButton,
-      ModalSection,
-      PageModalSpec,
+      DialogButton,
+      DialogSection,
+      PageDialogSpec,
    },
    recovery,
    safe_mode,
@@ -95,13 +95,13 @@ fn insider() -> bool {
    std::env::var_os("VELACORD_DEVTOOLS").is_some() || on_the_team()
 }
 
-fn change_config(change: impl FnOnce(&mut LauncherConfig)) {
+fn change_config(change: impl FnOnce(&mut StarterConfig)) {
    config::update(change);
    std::thread::spawn(config::save_or_report);
    settings::refresh();
 }
 
-fn setting(set: fn(&mut LauncherConfig, bool)) -> OnTurn {
+fn setting(set: fn(&mut StarterConfig, bool)) -> OnTurn {
    Arc::new(move |on| change_config(|config| set(config, on)))
 }
 
@@ -165,7 +165,7 @@ fn safe_mode_row(ui: &Ui) -> RawDiv {
    } else {
       (
          "Restart Without Plugins",
-         click_apart(safe_mode::restart_without_plugins),
+         click_apart(safe_mode::start_safely),
       )
    };
    let button = Button::medium("velacord-safe-mode", label, run);
@@ -241,14 +241,14 @@ fn confirm_developer_mode() {
                 Discord builds from manifests. Builds installed this way can break Velacord \
                 patches or crash Discord.\n\nYou will not receive support while Developer Mode is \
                 enabled.";
-   let id = modal::open_page(PageModalSpec {
+   let id = modal::open_page(PageDialogSpec {
       title:    "Enable Velacord Developer Mode?".to_owned(),
       sections: vec![
-         ModalSection::Text {
+         DialogSection::Text {
             title: Some("No support while enabled".to_owned()),
             text:  about.to_owned(),
          },
-         ModalSection::Footer(vec![ModalButton {
+         DialogSection::Footer(vec![DialogButton {
             label:    "Enable Developer Mode".to_owned(),
             danger:   true,
             primary:  false,
@@ -340,7 +340,7 @@ fn gate_rows(ui: &Ui, gate: &Gate) -> Vec<RawDiv> {
          ]
       },
       #[cfg(any(windows, target_os = "linux"))]
-      Gate::Staging(pin) => {
+      Gate::Preparing(pin) => {
          let title = format!("Downloading Discord {} for Prerelease", pin.version);
          let (about, done) = discord::progress();
          vec![
@@ -495,9 +495,9 @@ mod tests {
    fn plugins_come_before_a_new_loader() {
       let mut found = Update {
          loader:      None,
-         loader_crcs: std::collections::BTreeMap::new(),
+         core_sums:   std::collections::BTreeMap::new(),
          plugins:     vec!["one".to_owned()],
-         plugin_crcs: std::collections::BTreeMap::new(),
+         plugin_sums: std::collections::BTreeMap::new(),
          origins:     std::collections::BTreeMap::new(),
       };
       let offer = Offer::of(&found, None).expect("an offer");

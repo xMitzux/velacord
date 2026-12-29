@@ -1,8 +1,8 @@
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Native,
       Step,
@@ -12,7 +12,7 @@ use crate::{
 
 const FILE: &[u8] = b"\x07sounds/\xC0\x04.mp3\0";
 
-pub fn play(ix: &Index<'_>) -> Found<usize> {
+pub fn play(ix: &CodeMap<'_>) -> Found<usize> {
    let notify = ix
       .literal(b"notification sound: playing")
       .one("notification sound")?;
@@ -31,7 +31,7 @@ pub fn play(ix: &Index<'_>) -> Found<usize> {
       .map(|func| func.start)
 }
 
-fn saves_volume(ix: &Index<'_>, func: &Func<'_>) -> bool {
+fn saves_volume(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
    const HEAD: usize = 64;
    let first_use = |saves: &dyn Fn(&Step) -> Option<bool>, steps: Vec<Step>| {
       steps.iter().take(HEAD).find_map(saves) == Some(true)
@@ -47,11 +47,10 @@ fn saves_volume(ix: &Index<'_>, func: &Func<'_>) -> bool {
          first_use(&|step| x86_saves(ix, step, volume), body.to_vec())
       },
       Isa::Aarch64 => first_use(&arm64_saves, func.flat_steps()),
-      Isa::Thumb2 => false,
    }
 }
 
-fn x86_saves(ix: &Index<'_>, step: &Step, volume: iced_x86::Register) -> Option<bool> {
+fn x86_saves(ix: &CodeMap<'_>, step: &Step, volume: iced_x86::Register) -> Option<bool> {
    use iced_x86::Mnemonic::{
       Movaps,
       Movss,

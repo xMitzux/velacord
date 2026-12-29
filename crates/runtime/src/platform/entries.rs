@@ -1,8 +1,8 @@
 use crate::{
-   ChoiceSpec,
-   IconSpec,
+   IconChoice,
+   RowLook,
    arguments::{
-      Parameter,
+      ArgumentRule,
       Subcommand,
    },
 };
@@ -25,8 +25,8 @@ pub struct WasmAction {
    pub id:          u64,
    pub target:      MenuTarget,
    pub plugin:      String,
-   pub row:         ChoiceSpec,
-   pub children:    Vec<ChoiceSpec>,
+   pub row:         RowLook,
+   pub children:    Vec<RowLook>,
    pub conditional: bool,
    pub priority:    i32,
 }
@@ -37,7 +37,7 @@ macro_rules! picker_rows {
          #[derive(Clone, Debug)]
          pub struct $name {
             pub id:     u64,
-            pub row:    ChoiceSpec,
+            pub row:    RowLook,
             pub plugin: String,
          }
       )*
@@ -46,7 +46,7 @@ macro_rules! picker_rows {
 
 picker_rows! {
    WasmEmojiAction
-   WasmGifAction
+   GifRow
    WasmStickerAction
 }
 
@@ -79,16 +79,16 @@ pub enum Picker {
 }
 
 #[derive(Clone, Debug)]
-pub struct WasmTab {
+pub struct PluginTab {
    pub id:       u64,
-   pub icon:     Option<IconSpec>,
+   pub icon:     Option<IconChoice>,
    pub title:    String,
    pub plugin:   String,
    pub priority: i32,
 }
 
 #[derive(Clone, Debug)]
-pub struct WasmCompletions {
+pub struct WasmHints {
    pub id:     u64,
    pub rows:   Vec<Completion>,
    pub plugin: String,
@@ -101,18 +101,18 @@ pub struct Completion {
 }
 
 #[derive(Clone, Debug)]
-pub struct WasmCommand {
+pub struct PluginCommand {
    pub id:          u64,
    pub plugin:      String,
-   pub icon:        Option<IconSpec>,
+   pub icon:        Option<IconChoice>,
    pub name:        String,
    pub description: String,
    pub subcommands: Vec<Subcommand>,
-   pub parameters:  Option<Vec<Parameter>>,
+   pub parameters:  Option<Vec<ArgumentRule>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CommandOutcome {
+pub enum CommandEnd {
    Nothing,
    Send(String),
 }
@@ -124,7 +124,7 @@ pub enum Gesture {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct TapModifiers {
+pub struct TapKeys {
    pub ctrl:  bool,
    pub shift: bool,
 }

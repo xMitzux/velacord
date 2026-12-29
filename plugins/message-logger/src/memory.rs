@@ -22,7 +22,7 @@ pub struct Change {
 pub struct File {
    pub id:       u64,
    pub filename: String,
-   #[json(skip_if_none)]
+   #[json(leave_out)]
    pub gone:     Option<bool>,
 }
 
@@ -66,7 +66,11 @@ impl Entry {
    }
 
    fn with_saved(self, saved: Self) -> Self {
-      let (newest, history) = if self.is_known() { (self, saved) } else { (saved, self) };
+      let (newest, history) = if self.is_known() {
+         (self, saved)
+      } else {
+         (saved, self)
+      };
       let mut changes = history.changes;
       changes.extend(newest.changes);
       changes.sort_by_key(|change| change.at);
@@ -195,7 +199,12 @@ impl State {
       if self.seen.contains_key(&id) {
          return;
       }
-      let everything = self.seen.len() + self.parked.values().map(|parked| parked.seen.len()).sum::<usize>();
+      let everything = self.seen.len()
+         + self
+            .parked
+            .values()
+            .map(|parked| parked.seen.len())
+            .sum::<usize>();
       if everything < LIMIT {
          return;
       }
@@ -237,7 +246,9 @@ impl State {
       for parked in self.parked.values_mut() {
          parked.seen.retain(|_, entry| {
             let there = channels.is_none_or(|channels| {
-               entry.channel.is_some_and(|channel| channels.contains(&channel))
+               entry
+                  .channel
+                  .is_some_and(|channel| channels.contains(&channel))
             });
             !(there && has_history(entry))
          });
@@ -265,7 +276,12 @@ mod tests {
 
    impl Disk for FakeDisk {
       fn load(&self, account: u64) -> Entries {
-         self.saved.borrow().get(&account).cloned().unwrap_or_default()
+         self
+            .saved
+            .borrow()
+            .get(&account)
+            .cloned()
+            .unwrap_or_default()
       }
 
       fn save(&self, account: u64, entries: &Entries) -> bool {
@@ -379,11 +395,14 @@ mod tests {
    #[test]
    fn messages_seen_before_the_account_was_known_join_the_saved_ones() {
       let disk = FakeDisk::default();
-      disk.saved.borrow_mut().insert(1, Entries::from([
-         (10, edited("new", "old", 5)),
-         (11, deleted("gone", 6)),
-         (12, deleted("kept", 7)),
-      ]));
+      disk.saved.borrow_mut().insert(
+         1,
+         Entries::from([
+            (10, edited("new", "old", 5)),
+            (11, deleted("gone", 6)),
+            (12, deleted("kept", 7)),
+         ]),
+      );
       let mut state = State::default();
       state.save(&disk);
       assert_eq!(disk.holds(1), [10, 11, 12]);
@@ -396,8 +415,15 @@ mod tests {
       state.seen.insert(13, plain("early"));
       show(&mut state, 1, &disk);
       assert_eq!(ids(&state), [10, 11, 12, 13]);
-      let texts = state.seen[&10].changes.iter().map(|change| change.text.as_str()).collect::<Vec<_>>();
-      assert_eq!((state.seen[&10].content.as_str(), texts), ("newest", vec!["old", "new"]));
+      let texts = state.seen[&10]
+         .changes
+         .iter()
+         .map(|change| change.text.as_str())
+         .collect::<Vec<_>>();
+      assert_eq!(
+         (state.seen[&10].content.as_str(), texts),
+         ("newest", vec!["old", "new"])
+      );
       assert_eq!(state.seen[&11].content, "gone");
       assert_eq!(state.seen[&12], deleted("kept", 7));
 
@@ -443,7 +469,11 @@ mod tests {
       }
       disk.saved.borrow_mut().clear();
       state.save_everyone(&disk);
-      assert_eq!([1, 2, 3].map(|account| disk.holds(account)), [vec![10], vec![20], vec![30]]);
+      assert_eq!([1, 2, 3].map(|account| disk.holds(account)), [
+         vec![10],
+         vec![20],
+         vec![30]
+      ]);
    }
 
    #[test]
@@ -471,7 +501,9 @@ mod tests {
          next += 1;
       }
       state.make_room(next);
-      assert_eq!(state.parked[&1].seen.keys().copied().collect::<Vec<_>>(), [1]);
+      assert_eq!(state.parked[&1].seen.keys().copied().collect::<Vec<_>>(), [
+         1
+      ]);
       state.make_room(next);
       assert_eq!(state.seen.len(), LIMIT - ROOM);
       assert!(state.seen.contains_key(&5_000));
@@ -513,7 +545,10 @@ mod tests {
             since: None,
          });
       }
-      assert_eq!((entry.changes.len(), entry.changes[0].at), (CHANGES_LIMIT, 10));
+      assert_eq!(
+         (entry.changes.len(), entry.changes[0].at),
+         (CHANGES_LIMIT, 10)
+      );
       assert_eq!(last_at(&entry), 59);
    }
 }

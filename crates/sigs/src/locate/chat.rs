@@ -4,9 +4,9 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Funcs,
-      Index,
+      FuncList,
       Isa,
       Native,
       Op,
@@ -18,10 +18,10 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PaneCommands {
+pub struct PaneActions {
    pub reply:     usize,
    pub edit:      usize,
-   pub pane_type: [u8; 16],
+   pub pane_kind: [u8; 16],
 }
 
 const REPLY: u64 = 0;
@@ -31,7 +31,7 @@ const ACTION_CALLERS: usize = 8;
 const ACTION_CASES: usize = 64;
 const CASE_STEPS: usize = 0x200;
 
-pub fn reply_start(ix: &Index<'_>) -> Found<usize> {
+pub fn reply_start(ix: &CodeMap<'_>) -> Found<usize> {
    let mut runners = ix
       .source(ACTIONS_SOURCE)
       .iter()
@@ -86,7 +86,7 @@ fn reached_calls(func: &Func<'_>, from: usize) -> Vec<usize> {
          }
          match step.op {
             Op::Call(callee) => calls.push(callee),
-            Op::Branch(target) if (func.start..func.end).contains(&target) => open.push(target),
+            Op::Fork(target) if (func.start..func.end).contains(&target) => open.push(target),
             Op::Jump(target) if (func.start..func.end).contains(&target) => {
                open.push(target);
                break;
@@ -101,12 +101,12 @@ fn reached_calls(func: &Func<'_>, from: usize) -> Vec<usize> {
 }
 
 struct Commands<'ix> {
-   ix:      &'ix Index<'ix>,
-   entries: Vec<(usize, Funcs<'ix>)>,
+   ix:      &'ix CodeMap<'ix>,
+   entries: Vec<(usize, FuncList<'ix>)>,
 }
 
 impl<'ix> Commands<'ix> {
-   fn find(ix: &'ix Index<'ix>) -> Found<Self> {
+   fn find(ix: &'ix CodeMap<'ix>) -> Found<Self> {
       let handled = ix.source("message_command.rs");
       let around = handled.callers();
       let callers = handled.iter().chain(around.iter()).map(Func::callers);
@@ -138,28 +138,28 @@ impl<'ix> Commands<'ix> {
    }
 }
 
-pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
+pub fn pane_commands(ix: &CodeMap<'_>) -> Found<PaneActions> {
    let commands = Commands::find(ix)?;
    let (replies, reply) = commands.callback(REPLY, b"reply")?;
    let (edits, edit) = commands.callback(EDIT, b"edit")?;
-   let pane_type = pane_type(ix, &edits)?;
-   if self::pane_type(ix, &replies)? != pane_type {
+   let pane_kind = pane_kind(ix, &edits)?;
+   if self::pane_kind(ix, &replies)? != pane_kind {
       return Err("reply and edit check different pane types".to_owned());
    }
-   Ok(PaneCommands {
+   Ok(PaneActions {
       reply,
       edit,
-      pane_type,
+      pane_kind,
    })
 }
 
-fn menu_item_runs(ix: &Index<'_>, item: &[u8], handler: usize) -> bool {
+fn menu_item_runs(ix: &CodeMap<'_>, item: &[u8], handler: usize) -> bool {
    let sites = item_sites(ix, handler);
    let mut items = sites.iter().filter_map(|(func, at)| item_id(ix, func, *at));
    items.any(|id| id == item)
 }
 
-fn item_sites<'ix>(ix: &'ix Index<'ix>, handler: usize) -> Vec<(Func<'ix>, usize)> {
+fn item_sites<'ix>(ix: &'ix CodeMap<'ix>, handler: usize) -> Vec<(Func<'ix>, usize)> {
    const RUN_SLOTS: [usize; 3] = [0x18, 0x20, 0x28];
    const LAYERS: usize = 3;
    const WRAPPER: usize = 0x200;
@@ -189,7 +189,7 @@ fn item_sites<'ix>(ix: &'ix Index<'ix>, handler: usize) -> Vec<(Func<'ix>, usize
    sites
 }
 
-fn spelled(ix: &Index<'_>, text: Val, len: Val) -> Option<Vec<u8>> {
+fn spelled(ix: &CodeMap<'_>, text: Val, len: Val) -> Option<Vec<u8>> {
    let (Val::Addr(at), Val::Imm(len)) = (text, len) else {
       return None;
    };
@@ -220,7 +220,7 @@ fn straightened(func: &Func<'_>, steps: &[Step], from: usize, most: usize) -> Ve
    path
 }
 
-fn item_id(ix: &Index<'_>, builder: &Func<'_>, at: usize) -> Option<Vec<u8>> {
+fn item_id(ix: &CodeMap<'_>, builder: &Func<'_>, at: usize) -> Option<Vec<u8>> {
    const BEFORE: usize = 16;
    const AFTER: usize = 24;
    let steps = builder.flat_steps();
@@ -267,7 +267,7 @@ fn jump_table(func: &Func<'_>, steps: &[Step]) -> Option<JumpTable> {
       let mut held = true;
       for (index, step) in ahead.enumerate() {
          match step.op {
-            Op::LoadIndexed {
+            Op::LoadAt {
                base,
                scale: 4,
                size: 4,
@@ -279,7 +279,7 @@ fn jump_table(func: &Func<'_>, steps: &[Step]) -> Option<JumpTable> {
                   base:  None,
                });
             },
-            Op::LoadIndexed {
+            Op::LoadAt {
                base,
                scale,
                size: entry @ (1 | 2),
@@ -312,7 +312,7 @@ fn jump_table(func: &Func<'_>, steps: &[Step]) -> Option<JumpTable> {
    })
 }
 
-fn table_cases(ix: &Index<'_>, func: &Func<'_>, table: JumpTable, cases: usize) -> Vec<usize> {
+fn table_cases(ix: &CodeMap<'_>, func: &Func<'_>, table: JumpTable, cases: usize) -> Vec<usize> {
    let mut targets = Vec::new();
    for index in 0..cases {
       let Some(bytes) = ix.image.read(table.at + table.entry * index, table.entry) else {
@@ -322,7 +322,7 @@ fn table_cases(ix: &Index<'_>, func: &Func<'_>, table: JumpTable, cases: usize) 
          (None, &[a, b, c, d]) => {
             isize::try_from(i32::from_le_bytes([a, b, c, d]))
                .ok()
-               .and_then(|offset| table.at.checked_add_signed(offset))
+               .and_then(|disp| table.at.checked_add_signed(disp))
          },
          (Some(base), &[low]) => Some(base + 4 * usize::from(low)),
          (Some(base), &[low, high]) => {
@@ -338,11 +338,8 @@ fn table_cases(ix: &Index<'_>, func: &Func<'_>, table: JumpTable, cases: usize) 
    targets
 }
 
-fn switch_case(ix: &Index<'_>, builder: &Func<'_>, site: usize) -> Option<usize> {
+fn switch_case(ix: &CodeMap<'_>, builder: &Func<'_>, site: usize) -> Option<usize> {
    const CASES: usize = 256;
-   if ix.isa == Isa::Thumb2 {
-      return None;
-   }
    let steps = builder.steps();
    let table = jump_table(builder, &steps)?;
    let targets = table_cases(ix, builder, table, CASES);
@@ -367,15 +364,11 @@ fn switch_case(ix: &Index<'_>, builder: &Func<'_>, site: usize) -> Option<usize>
    }
 }
 
-fn action_id(ix: &Index<'_>, func: usize, number: usize) -> Option<Vec<u8>> {
+fn action_id(ix: &CodeMap<'_>, func: usize, number: usize) -> Option<Vec<u8>> {
    const CASES: usize = 256;
    const LONGEST: u64 = 64;
    const SPAN: usize = 8;
-   let len = match ix.isa {
-      Isa::Aarch64 => 1,
-      Isa::Thumb2 => return None,
-      _ => 2,
-   };
+   let len = if ix.isa == Isa::Aarch64 { 1 } else { 2 };
    let func = ix.function(func)?;
    let table = jump_table(&func, &func.steps())?;
    if number >= CASES {
@@ -427,7 +420,7 @@ fn passes(func: &Func<'_>, shim: usize, command: u64) -> bool {
    })
 }
 
-fn pane_type(ix: &Index<'_>, callback: &Func<'_>) -> Found<[u8; 16]> {
+fn pane_kind(ix: &CodeMap<'_>, callback: &Func<'_>) -> Found<[u8; 16]> {
    if ix.isa == Isa::Aarch64 {
       return built_type(ix, callback);
    }
@@ -445,7 +438,7 @@ fn pane_type(ix: &Index<'_>, callback: &Func<'_>) -> Found<[u8; 16]> {
       .ok_or_else(|| format!("{callback:?} reads no pane type"))
 }
 
-fn handler(ix: &Index<'_>, callback: &Func<'_>) -> Found<usize> {
+fn handler(ix: &CodeMap<'_>, callback: &Func<'_>) -> Found<usize> {
    const CALL_MUT: usize = 0x20;
    const MOST_ALIGN: usize = 16;
    let slots = ix.image.pointers_to(callback.start).into_iter();
@@ -459,7 +452,7 @@ fn handler(ix: &Index<'_>, callback: &Func<'_>) -> Found<usize> {
    Ok(makers.one("pane command handler")?.start)
 }
 
-fn built_type(ix: &Index<'_>, callback: &Func<'_>) -> Found<[u8; 16]> {
+fn built_type(ix: &CodeMap<'_>, callback: &Func<'_>) -> Found<[u8; 16]> {
    const STUB: usize = 0x40;
    let called = callback
       .calls()

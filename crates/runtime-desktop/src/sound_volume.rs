@@ -14,7 +14,7 @@ use crate::{
    detour,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -23,7 +23,7 @@ const LOUD: u32 = 1.0_f32.to_bits();
 static SHARE: AtomicU32 = AtomicU32::new(LOUD);
 static PLAY: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let play = match located::get("sounds::play", || sounds::play(ix)) {
       Ok(play) => play,
       Err(err) => {

@@ -8,7 +8,6 @@ use std::{
       Mutex,
       OnceLock,
       PoisonError,
-      mpsc,
    },
 };
 
@@ -16,11 +15,14 @@ use phoenix_hook::image::Image;
 use phoenix_runtime::Decoration;
 use phoenix_sigs::locate::reaction_pill::reaction_pill;
 
-use crate::os;
+use crate::{
+   os,
+   soon::Queue,
+};
 
 type RenderFn = unsafe extern "C" fn(usize, usize, usize) -> usize;
 type ListFn = unsafe extern "C" fn(usize, usize) -> usize;
-type BuildFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
+type BuildMenuFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
 
 const VARIANT_BEFORE_COUNT: usize = 56;
 const CUSTOM_BEFORE_COUNT: usize = 48;
@@ -50,15 +52,15 @@ enum Entry {
 static RENDER: OnceLock<RenderFn> = OnceLock::new();
 static COUNT_AT: OnceLock<usize> = OnceLock::new();
 static LIST: OnceLock<ListFn> = OnceLock::new();
-static BUILDERS: [OnceLock<BuildFn>; 2] = [OnceLock::new(), OnceLock::new()];
+static BUILDERS: [OnceLock<BuildMenuFn>; 2] = [OnceLock::new(), OnceLock::new()];
 static CACHE: LazyLock<Mutex<HashMap<u64, Entry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
+static ASKED: Queue = Queue::new("velacord-reaction-faces", |message, _| render(message));
 
 thread_local! {
    static PILL: Cell<Option<(u64, usize)>> = const { Cell::new(None) };
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    let found = match crate::located::get("reaction_pill::pill", || reaction_pill(ix)) {
       Ok(found) => found,
       Err(err) => {
@@ -71,7 +73,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    };
    if found.count < VARIANT_BEFORE_COUNT {
-      log::warn!("reaction faces: no emoji before the count at +{:#x}", found.count);
+      log::warn!(
+         "reaction faces: no emoji before the count at +{:#x}",
+         found.count
+      );
       return;
    }
    let _ = COUNT_AT.set(found.count);
@@ -93,7 +98,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    ];
    for ((&builder, detour), slot) in found.builders.iter().zip(detours).zip(&BUILDERS) {
       if let Some(original) = unsafe {
-         crate::hook::<BuildFn>(
+         crate::hook::<BuildMenuFn>(
             image,
             builder,
             detour,
@@ -247,55 +252,31 @@ fn faces_for(message: u64, key: &Key) -> Option<Vec<Arc<str>>> {
    }
    cache.insert(message, Entry::Pending);
    drop(cache);
-   if let Some(tx) = worker() {
-      let _ = tx.send(message);
-   }
+   ASKED.send(message);
    None
 }
 
-fn worker() -> Option<&'static mpsc::Sender<u64>> {
-   if let Some(tx) = WORKER.get() {
-      return Some(tx);
+fn render(message: u64) {
+   if !active() {
+      return;
    }
-   let (tx, rx) = mpsc::channel::<u64>();
-   let spawned = std::thread::Builder::new()
-      .name("velacord-reaction-faces".to_owned())
-      .spawn(move || render_requests(&rx));
-   if let Err(err) = spawned {
-      log::warn!("reaction faces: no thread to render on: {err}");
-      return None;
+   let rendered = phoenix_runtime::wasm_decorate(Decoration::ReactionFaces, message);
+   let pieces = rendered.iter().flat_map(|rendered| &rendered.pieces);
+   let lines = pieces.filter_map(|piece| {
+      let pictures = piece.icons.iter().filter_map(|glyph| glyph.uri.as_deref());
+      Some((key_from(&piece.text)?, pictures.map(Arc::from).collect()))
+   });
+   let lines = lines.collect::<Vec<(Key, Vec<Arc<str>>)>>();
+   let is_drawn = lines.iter().any(|(_, faces)| !faces.is_empty());
+   if let Some(entry @ Entry::Pending) = CACHE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get_mut(&message)
+   {
+      *entry = Entry::Ready(lines);
    }
-   let _ = WORKER.set(tx);
-   WORKER.get()
-}
-
-fn render_requests(rx: &mpsc::Receiver<u64>) {
-   while let Ok(message) = rx.recv() {
-      if !active() {
-         continue;
-      }
-      let lines = phoenix_runtime::wasm_decorate(Decoration::ReactionFaces, message)
-         .iter()
-         .flat_map(|rendered| &rendered.pieces)
-         .filter_map(|piece| {
-            let key = key_from(&piece.text)?;
-            let faces = piece
-               .icons
-               .iter()
-               .filter_map(|glyph| glyph.uri.as_deref().map(Arc::<str>::from))
-               .collect::<Vec<_>>();
-            Some((key, faces))
-         })
-         .collect::<Vec<_>>();
-      let drawn = lines.iter().any(|(_, faces)| !faces.is_empty());
-      let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-      if matches!(cache.get(&message), Some(Entry::Pending)) {
-         cache.insert(message, Entry::Ready(lines));
-      }
-      drop(cache);
-      if drawn {
-         redraw();
-      }
+   if is_drawn {
+      redraw();
    }
 }
 

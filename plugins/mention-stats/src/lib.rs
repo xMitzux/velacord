@@ -1,5 +1,8 @@
+use velacord_sdk::{
+   ToJson as _,
+   build,
+};
 mod clock;
-mod kit;
 mod names;
 mod page;
 
@@ -8,57 +11,44 @@ use std::cell::{
    RefCell,
 };
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   ui_handler::Event,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   Tree,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      register,
+      Form,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   data,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   settings::{
-      Kind,
-      Spec,
-      SwitchSpec,
-      Value as SettingValue,
-      define,
-      get,
-   },
-   storage,
-   types::Place,
-   ui::{
-      ButtonStyle,
-      Decorator,
+   marks::{
+      self,
+      Drawing,
+      Marker,
       Piece,
-      Rendered,
-      Space,
-      add_profile_section,
-      copy,
-      toast,
+   },
+   options::{
+      self,
+      Control,
+      OptionRow,
+      Switch,
+   },
+   screen,
+   store,
+   view::{
+      ButtonLook,
+      Gap,
+      Node,
+      Touch,
    },
 };
-use velacord_sdk::Event as GatewayEvent;
 
 use crate::page::Page;
 
@@ -78,48 +68,48 @@ const RESET: u32 = 12;
 
 #[derive(Clone, Default, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Person {
-   #[json(rename = "i", default)]
+   #[json(name = "i", usual)]
    id:      u64,
-   #[json(rename = "n", default)]
+   #[json(name = "n", usual)]
    name:    String,
-   #[json(rename = "c", default)]
+   #[json(name = "c", usual)]
    count:   u64,
-   #[json(rename = "r", default)]
+   #[json(name = "r", usual)]
    replies: u64,
-   #[json(rename = "l", default)]
+   #[json(name = "l", usual)]
    last:    u64,
 }
 
 #[derive(Clone, Default, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Server {
-   #[json(rename = "i", default)]
+   #[json(name = "i", usual)]
    id:    u64,
-   #[json(rename = "n", default)]
+   #[json(name = "n", usual)]
    name:  String,
-   #[json(rename = "c", default)]
+   #[json(name = "c", usual)]
    count: u64,
-   #[json(rename = "l", default)]
+   #[json(name = "l", usual)]
    last:  u64,
 }
 
 #[derive(Clone, Default, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Stats {
-   #[json(default)]
+   #[json(usual)]
    since:   u64,
-   #[json(default)]
+   #[json(usual)]
    total:   u64,
-   #[json(default)]
+   #[json(usual)]
    replies: u64,
-   #[json(default)]
+   #[json(usual)]
    people:  Vec<Person>,
-   #[json(default)]
+   #[json(usual)]
    servers: Vec<Server>,
 }
 
 struct Held {
-   _hooks:   Vec<Subscription>,
+   _hooks:   Vec<Listener>,
    _command: Option<Command>,
-   section:  Option<Decorator>,
+   section:  Option<Marker>,
 }
 
 thread_local! {
@@ -135,12 +125,11 @@ fn storage_key(me: u64) -> String {
 }
 
 fn load_stats(me: u64) -> Stats {
-   storage::get(&storage_key(me))
-      .and_then(|text| Stats::parse(&text))
+   store::load::<Stats>(&storage_key(me))
       .filter(|stats| stats.since > 0)
       .unwrap_or_else(|| {
          Stats {
-            since: now(),
+            since: app::clock(),
             ..Stats::default()
          }
       })
@@ -161,129 +150,152 @@ fn with_stats<R>(me: u64, work: impl FnOnce(&mut Stats) -> R) -> R {
 }
 
 fn current_stats() -> Option<Stats> {
-   let me = current_user()?;
+   let me = app::me()?;
    Some(with_stats(me, |stats| stats.clone()))
 }
 
 fn save_soon() {
    if !SAVING.replace(true) {
-      defer(HOOK_SAVE, 0);
+      app::later(HOOK_SAVE, 0);
    }
 }
 
 fn save_now() {
    let Some((me, json)) = DATA.with_borrow_mut(|data| {
       let (me, stats) = data.as_mut()?;
-      stats.people.sort_by(|left, right| right.count.cmp(&left.count).then(right.last.cmp(&left.last)));
+      stats.people.sort_by(|left, right| {
+         right
+            .count
+            .cmp(&left.count)
+            .then(right.last.cmp(&left.last))
+      });
       stats.people.truncate(PEOPLE_LIMIT);
-      stats.servers.sort_by(|left, right| right.count.cmp(&left.count).then(right.last.cmp(&left.last)));
+      stats.servers.sort_by(|left, right| {
+         right
+            .count
+            .cmp(&left.count)
+            .then(right.last.cmp(&left.last))
+      });
       stats.servers.truncate(SERVER_LIMIT);
       Some((*me, stats.to_json()))
    }) else {
       return;
    };
-   if let Err(err) = storage::set(&storage_key(me), &json) {
-      write(Level::Warn, &format!("mention-stats: saving failed: {}", err.name()));
-      toast("Couldn't save mention stats");
+   if let Err(err) = store::write(&storage_key(me), &json) {
+      app::warn(&format!("mention-stats: saving failed: {}", err.name()));
+      screen::toast("Couldn't save mention stats");
    }
 }
 
 fn switch_setting(key: &str, default: bool) -> bool {
-   match get(key) {
-      SettingValue::Switch(on) => on,
+   match options::read(key) {
+      options::Value::Switch(on) => on,
       _ => default,
    }
 }
 
 fn define_settings() {
-   define(&[
-      Spec {
-         key:         "skipBots".to_owned(),
-         title:       "Ignore bots".to_owned(),
-         description: Some("Don't count mentions from bots and apps".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
+   options::show(&[
+      OptionRow {
+         key:     "skipBots".to_owned(),
+         title:   "Ignore bots".to_owned(),
+         about:   Some("Don't count mentions from bots and apps".to_owned()),
+         control: Control::Switch(Switch {
+            on:    true,
+            holds: None,
          }),
       },
-      Spec {
-         key:         "open".to_owned(),
-         title:       "Open mention stats".to_owned(),
-         description: Some("See who mentions you most and where. You can also type /mentionstats".to_owned()),
-         kind:        Kind::Button(None),
+      OptionRow {
+         key:     "open".to_owned(),
+         title:   "Open mention stats".to_owned(),
+         about:   Some(
+            "See who mentions you most and where. You can also type /mentionstats".to_owned(),
+         ),
+         control: Control::Button(None),
       },
    ]);
 }
 
-fn id_of(value: Option<Value>) -> Option<u64> {
-   value?.unsigned()
+fn id_of(value: Option<Tree>) -> Option<u64> {
+   value?.as_id()
 }
 
-fn display_name(user: &Value) -> String {
+fn display_name(user: &Tree) -> String {
    ["global_name", "username"]
       .into_iter()
       .find_map(|key| {
          user
-            .get(key)
-            .and_then(|name| name.text())
+            .field(key)
+            .and_then(|name| name.as_text())
             .filter(|name| !name.trim().is_empty())
       })
       .unwrap_or_else(|| "Unknown user".to_owned())
 }
 
-async fn on_message(json: &Value) {
-   let Some(me) = current_user() else {
+async fn on_message(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
-   let Some(author) = json.get("author").filter(|author| author.kind() == JsonKind::Object) else {
+   let Some(author) = json
+      .at("author")
+      .filter(|author| author.sort() == data::Kind::Object)
+   else {
       return;
    };
-   let Some(author_id) = id_of(author.get("id")) else {
+   let Some(author_id) = id_of(author.at("id")) else {
       return;
    };
    if author_id == me {
       return;
    }
-   if SKIP_BOTS.get() && author.get("bot").and_then(|bot| bot.boolean()) == Some(true) {
+   if SKIP_BOTS.get() && author.truth("bot") == Some(true) {
       return;
    }
-   let content = json.get("content").and_then(|content| content.text()).unwrap_or_default();
+   let content = json.text("content").unwrap_or_default();
    let direct = content.contains(&format!("<@{me}>")) || content.contains(&format!("<@!{me}>"));
    let listed = json
-      .get("mentions")
-      .map(|list| list.items())
-      .unwrap_or_default()
+      .list("mentions")
       .iter()
-      .any(|user| id_of(user.get("id")).or_else(|| user.unsigned()) == Some(me));
+      .any(|user| id_of(user.at("id")).or_else(|| user.as_id()) == Some(me));
    let replied_to_me = json
-      .get("referenced_message")
-      .filter(|reference| reference.kind() == JsonKind::Object)
-      .and_then(|reference| id_of(reference.get("author")?.get("id")))
+      .at("referenced_message")
+      .filter(|reference| reference.sort() == data::Kind::Object)
+      .and_then(|reference| id_of(reference.at("author")?.at("id")))
       == Some(me);
    let reply_ping = !direct && listed && replied_to_me;
    if !direct && !reply_ping {
       return;
    }
-   let Some(id) = id_of(json.get("id")) else {
+   let Some(id) = id_of(json.at("id")) else {
       return;
    };
    let at = (id >> 22) + 1_420_070_400_000;
    let name = display_name(&author);
-   let guild = id_of(json.get("guild_id")).unwrap_or(0);
-   let known_server = with_stats(me, |stats| stats.servers.iter().any(|server| server.id == guild));
+   let guild = id_of(json.at("guild_id")).unwrap_or(0);
+   let known_server = with_stats(me, |stats| {
+      stats.servers.iter().any(|server| server.id == guild)
+   });
    let server_name = if known_server {
       None
    } else if guild == 0 {
       Some("Direct messages".to_owned())
    } else {
-      Some(names::server_name(guild).await.unwrap_or_else(|| "Unknown server".to_owned()))
+      Some(
+         names::server_name(guild)
+            .await
+            .unwrap_or_else(|| "Unknown server".to_owned()),
+      )
    };
    with_stats(me, |stats| {
       stats.total += 1;
       if reply_ping {
          stats.replies += 1;
       }
-      match stats.people.iter_mut().find(|person| person.id == author_id) {
+      match stats
+         .people
+         .iter_mut()
+         .find(|person| person.id == author_id)
+      {
          Some(person) => {
             person.count += 1;
             person.name.clone_from(&name);
@@ -294,15 +306,20 @@ async fn on_message(json: &Value) {
          },
          None => {
             if stats.people.len() >= PEOPLE_LIMIT * 2 {
-               stats.people.sort_by(|left, right| right.count.cmp(&left.count).then(right.last.cmp(&left.last)));
+               stats.people.sort_by(|left, right| {
+                  right
+                     .count
+                     .cmp(&left.count)
+                     .then(right.last.cmp(&left.last))
+               });
                stats.people.truncate(PEOPLE_LIMIT);
             }
             stats.people.push(Person {
-               id: author_id,
-               name: name.clone(),
-               count: 1,
+               id:      author_id,
+               name:    name.clone(),
+               count:   1,
                replies: u64::from(reply_ping),
-               last: at,
+               last:    at,
             });
          },
       }
@@ -313,17 +330,17 @@ async fn on_message(json: &Value) {
          },
          None => {
             stats.servers.push(Server {
-               id: guild,
-               name: server_name.unwrap_or_else(|| "Unknown server".to_owned()),
+               id:    guild,
+               name:  server_name.unwrap_or_else(|| "Unknown server".to_owned()),
                count: 1,
-               last: at,
+               last:  at,
             });
          },
       }
    });
    HELD.with_borrow(|held| {
       if let Some(section) = held.as_ref().and_then(|held| held.section.as_ref()) {
-         section.invalidate(Some(author_id));
+         section.refresh(Some(author_id));
       }
    });
    save_soon();
@@ -331,7 +348,7 @@ async fn on_message(json: &Value) {
 }
 
 fn when(at: u64) -> String {
-   if clock::day(at) == clock::day(now()) {
+   if clock::day(at) == clock::day(app::clock()) {
       format!("today at {}", clock::time(at))
    } else {
       format!("on {}, {}", clock::date(at), clock::time(at))
@@ -340,13 +357,23 @@ fn when(at: u64) -> String {
 
 fn ranked_people(stats: &Stats) -> Vec<Person> {
    let mut people = stats.people.clone();
-   people.sort_by(|left, right| right.count.cmp(&left.count).then(right.last.cmp(&left.last)));
+   people.sort_by(|left, right| {
+      right
+         .count
+         .cmp(&left.count)
+         .then(right.last.cmp(&left.last))
+   });
    people
 }
 
 fn ranked_servers(stats: &Stats) -> Vec<Server> {
    let mut servers = stats.servers.clone();
-   servers.sort_by(|left, right| right.count.cmp(&left.count).then(right.last.cmp(&left.last)));
+   servers.sort_by(|left, right| {
+      right
+         .count
+         .cmp(&left.count)
+         .then(right.last.cmp(&left.last))
+   });
    servers
 }
 
@@ -367,17 +394,36 @@ fn summary(stats: &Stats) -> String {
       page::plural(stats.total, "mention", "mentions"),
       stats.total - stats.replies,
       stats.replies,
-      page::plural(u64::try_from(stats.people.len()).unwrap_or(0), "person", "people")
+      page::plural(
+         u64::try_from(stats.people.len()).unwrap_or(0),
+         "person",
+         "people"
+      )
    )
 }
 
-fn content_node(stats: &Stats) -> Option<velacord::plugin::ui::Node> {
-   let column = kit::column(0, Space::Md)?;
-   if let Some(overview) = kit::card(Some("Overview"), Some(page::VIOLET)) {
+fn content_node(stats: &Stats) -> Option<Node> {
+   let column = build::column(0, Gap::Medium)?;
+   if let Some(overview) = build::card(Some("Overview"), Some(page::VIOLET)) {
       page::tiles(&overview, &[
-         ("Mentions", page::count_or_dash(stats.total), Some("in total".to_owned()), Some(page::VIOLET)),
-         ("Direct", page::count_or_dash(stats.total - stats.replies), Some("pinged by name".to_owned()), Some(page::BLUE)),
-         ("Replies", page::count_or_dash(stats.replies), Some("pinged by replying".to_owned()), Some(page::BLUE)),
+         (
+            "Mentions",
+            page::count_or_dash(stats.total),
+            Some("in total".to_owned()),
+            Some(page::VIOLET),
+         ),
+         (
+            "Direct",
+            page::count_or_dash(stats.total - stats.replies),
+            Some("pinged by name".to_owned()),
+            Some(page::BLUE),
+         ),
+         (
+            "Replies",
+            page::count_or_dash(stats.replies),
+            Some("pinged by replying".to_owned()),
+            Some(page::BLUE),
+         ),
          (
             "People",
             page::count_or_dash(u64::try_from(stats.people.len()).unwrap_or(0)),
@@ -386,8 +432,11 @@ fn content_node(stats: &Stats) -> Option<velacord::plugin::ui::Node> {
          ),
       ]);
       page::body(&overview, &summary(stats));
-      page::muted(&overview, &format!("Counting since {}", clock::date(stats.since)));
-      column.insert(&overview, None);
+      page::muted(
+         &overview,
+         &format!("Counting since {}", clock::date(stats.since)),
+      );
+      column.put(&overview, None);
    }
    let people = ranked_people(stats)
       .iter()
@@ -407,14 +456,24 @@ fn content_node(stats: &Stats) -> Option<velacord::plugin::ui::Node> {
       .map(|server| {
          (
             server.name.clone(),
-            format!("{}, last {}", page::plural(server.count, "mention", "mentions"), when(server.last)),
+            format!(
+               "{}, last {}",
+               page::plural(server.count, "mention", "mentions"),
+               when(server.last)
+            ),
          )
       })
       .collect::<Vec<_>>();
-   page::listing(&column, "Where you get mentioned", None, "No servers yet.", &servers);
+   page::listing(
+      &column,
+      "Where you get mentioned",
+      None,
+      "No servers yet.",
+      &servers,
+   );
    page::actions(&column, &[
-      (COPY_TEXT, "Copy as text", ButtonStyle::Secondary),
-      (RESET, "Reset mention stats", ButtonStyle::Danger),
+      (COPY_TEXT, "Copy as text", ButtonLook::Second),
+      (RESET, "Reset mention stats", ButtonLook::Danger),
    ]);
    Some(column)
 }
@@ -438,8 +497,8 @@ fn refresh_page() {
 
 fn open_stats() {
    PAGE.set(None);
-   if current_user().is_none() {
-      toast("Mention stats are not ready yet, try again in a moment");
+   if app::me().is_none() {
+      screen::toast("Mention stats are not ready yet, try again in a moment");
       return;
    }
    match Page::open("Mention stats", PAGE_ROOT) {
@@ -447,7 +506,7 @@ fn open_stats() {
          PAGE.set(Some(page));
          refresh_page();
       },
-      None => toast("Couldn't open mention stats"),
+      None => screen::toast("Couldn't open mention stats"),
    }
 }
 
@@ -464,7 +523,11 @@ fn as_text(stats: &Stats) -> String {
    lines.push(String::new());
    lines.push("Where:".to_owned());
    for server in ranked_servers(stats).iter().take(SERVERS_SHOWN) {
-      lines.push(format!("{}: {}", server.name, page::plural(server.count, "mention", "mentions")));
+      lines.push(format!(
+         "{}: {}",
+         server.name,
+         page::plural(server.count, "mention", "mentions")
+      ));
    }
    lines.join("\n")
 }
@@ -477,26 +540,26 @@ async fn reset() {
    )
    .await
    {
-      toast("Nothing was deleted");
+      screen::toast("Nothing was deleted");
       return;
    }
-   let Some(me) = current_user() else {
+   let Some(me) = app::me() else {
       return;
    };
    with_stats(me, |stats| {
       *stats = Stats {
-         since: now(),
+         since: app::clock(),
          ..Stats::default()
       };
    });
    save_now();
    HELD.with_borrow(|held| {
       if let Some(section) = held.as_ref().and_then(|held| held.section.as_ref()) {
-         section.invalidate(None);
+         section.refresh(None);
       }
    });
    refresh_page();
-   toast("Mention stats reset");
+   screen::toast("Mention stats reset");
 }
 
 fn section_text(user: u64) -> Option<String> {
@@ -505,15 +568,21 @@ fn section_text(user: u64) -> Option<String> {
       if *me == user {
          return None;
       }
-      let person = stats.people.iter().find(|person| person.id == user && person.count > 0)?;
-      Some(format!("Mentioned you {}, last {}", page::times(person.count), when(person.last)))
+      let person = stats
+         .people
+         .iter()
+         .find(|person| person.id == user && person.count > 0)?;
+      Some(format!(
+         "Mentioned you {}, last {}",
+         page::times(person.count),
+         when(person.last)
+      ))
    })
 }
 
 struct MentionStats;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Counts who mentions you and where, with a stats page, a /mentionstats command and a line on their profile",
    version: "1.1.2",
    author: "Velacord",
@@ -521,84 +590,91 @@ struct MentionStats;
    enabled: false,
 )]
 impl Plugin for MentionStats {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       define_settings();
       SKIP_BOTS.set(switch_setting("skipBots", true));
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let hook = subscribe(HOOK_MESSAGE, GatewayEvent::MessageCreate.name(), all)?;
-      let command = register(COMMAND, "mentionstats", "Shows who mentions you most and where", None)
-         .inspect_err(|err| write(Level::Info, &format!("mention-stats: no /mentionstats: {err:?}")))
-         .ok();
-      let section = add_profile_section(SECTION, "Mentions", 60)
-         .inspect_err(|err| write(Level::Info, &format!("mention-stats: no profile section: {}", err.name())))
+      let all = Only::ALL;
+      let hook = events::listen(HOOK_MESSAGE, events::Event::MessageCreate, all)?;
+      let command = commands::add(
+         COMMAND,
+         "mentionstats",
+         "Shows who mentions you most and where",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("mention-stats: no /mentionstats: {err:?}")))
+      .ok();
+      let section = marks::add_section(SECTION, "Mentions", 60)
+         .inspect_err(|err| {
+            app::note(&format!(
+               "mention-stats: no profile section: {}",
+               err.name()
+            ))
+         })
          .ok();
       HELD.set(Some(Held {
          _hooks: vec![hook],
          _command: command,
          section,
       }));
-      if let Some(me) = current_user() {
+      if let Some(me) = app::me() {
          with_stats(me, |_| ());
       }
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      on_message(&payload.json()).await;
+   async fn heard(_tag: u32, payload: &Heard) {
+      on_message(payload).await;
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag == HOOK_SAVE {
-         sleep(SAVE_DELAY_MS).await;
+         app::sleep(SAVE_DELAY_MS).await;
          SAVING.set(false);
          save_now();
       }
    }
 
-   async fn setting_changed(key: String, _value: SettingValue) {
+   async fn changed(key: String, _value: options::Value) {
       if key == "skipBots" {
          SKIP_BOTS.set(switch_setting("skipBots", true));
       }
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == "open" {
          open_stats();
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open_stats();
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (COPY_TEXT, Event::Press) => {
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (COPY_TEXT, Touch::Pressed) => {
             if let Some(stats) = current_stats() {
-               copy(&as_text(&stats));
-               toast("Copied mention stats");
+               screen::copy(&as_text(&stats));
+               screen::toast("Copied mention stats");
             }
          },
-         (RESET, Event::Press) => reset().await,
+         (RESET, Touch::Pressed) => reset().await,
          _ => {},
       }
    }
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
+   fn draw(_tag: u32, id: u64) -> Option<Drawing> {
       let text = section_text(id)?;
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
             text,
             color: None,
-            icons: Vec::new(),
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 }

@@ -6,8 +6,8 @@ use std::collections::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       Reg,
@@ -30,49 +30,49 @@ mod table;
 pub use self::{
    choices::{
       Bound,
-      BuiltinChoices,
       CHOICE_INTEGER,
       ChoiceRecord,
+      CommandChoices,
       ListLayout,
       OptionLayout,
       OptionRecord,
       Span,
-      builtin_choices,
-      builtin_option_layout,
+      command_choices,
+      command_option_layout,
    },
    code::{
-      BuiltinCode,
+      CommandCode,
       CommandRecord,
       Converter,
       LOOKUP_ARGS,
       LOOKUP_EXTRA_ARGS,
       Matcher,
-      builtin_code,
+      command_code,
       submit,
    },
    lookup::{
-      BuiltinLookup,
-      builtin_analytics,
-      builtin_lookup,
+      CommandLookup,
+      command_analytics,
+      command_lookup,
    },
    run::{
-      BuiltinRun,
       Clear,
+      CommandRunner,
       OK_TAG,
       ResultShape,
-      builtin_run,
+      command_runner,
    },
    sections::{
-      BuiltinSections,
+      CommandSections,
       SectionRecord,
       SectionTags,
-      builtin_sections,
+      command_sections,
    },
    table::{
-      BuiltinTable,
+      CommandTable,
       EntryFields,
       Rows,
-      builtin_table,
+      command_table,
       entry,
       option,
    },
@@ -88,7 +88,7 @@ pub struct Commands {
    pub pending_get: Option<usize>,
 }
 
-pub fn commands(ix: &Index<'_>) -> Found<Commands> {
+pub fn commands(ix: &CodeMap<'_>) -> Found<Commands> {
    const WIDEST: usize = 64;
    let polls = ix.source("client/src/command.rs").starts();
    let slots = polls
@@ -111,7 +111,7 @@ pub fn commands(ix: &Index<'_>) -> Found<Commands> {
    })
 }
 
-fn name_at<'a>(ix: &Index<'a>, row: usize) -> Option<&'a str> {
+fn name_at<'a>(ix: &CodeMap<'a>, row: usize) -> Option<&'a str> {
    const LONGEST: usize = 128;
    let len = ix.image.read_usize(row + 8)?;
    if !(1..=LONGEST).contains(&len) {
@@ -122,24 +122,24 @@ fn name_at<'a>(ix: &Index<'a>, row: usize) -> Option<&'a str> {
    name.bytes().all(is_plain).then_some(name)
 }
 
-fn entry_of<'ix>(ix: &'ix Index<'_>, row: usize) -> Option<Func<'ix>> {
+fn entry_of<'ix>(ix: &'ix CodeMap<'_>, row: usize) -> Option<Func<'ix>> {
    let entry = ix.image.read_usize(row + 16)?;
    ix.function(entry).filter(|func| func.start == entry)
 }
 
-fn rows_naming(ix: &Index<'_>, name: &str) -> Vec<usize> {
+fn rows_naming(ix: &CodeMap<'_>, name: &str) -> Vec<usize> {
    let texts = ix.text(name.as_bytes()).into_iter();
    let rows = texts.flat_map(|text| ix.image.pointers_to(text));
    rows.filter(|&row| name_at(ix, row) == Some(name)).collect()
 }
 
-pub fn names<'a>(ix: &Index<'a>) -> Found<Vec<&'a str>> {
+pub fn names<'a>(ix: &CodeMap<'a>) -> Found<Vec<&'a str>> {
    const VARIANT: usize = 16;
    let data = ix
       .image
       .segments
       .iter()
-      .filter(|segment| !segment.executable);
+      .filter(|segment| !segment.holds_code);
    let words = data.flat_map(|segment| {
       let end = segment.addr + segment.bytes.len();
       (segment.addr.next_multiple_of(8)..end).step_by(8)
@@ -158,7 +158,7 @@ pub fn names<'a>(ix: &Index<'a>) -> Found<Vec<&'a str>> {
    Ok(names)
 }
 
-fn store_call(ix: &Index<'_>, entry: &Func<'_>) -> Option<usize> {
+fn store_call(ix: &CodeMap<'_>, entry: &Func<'_>) -> Option<usize> {
    const RCX: Reg = 1;
    let steps = entry.flat_steps();
    let len = match ix.isa {
@@ -168,15 +168,15 @@ fn store_call(ix: &Index<'_>, entry: &Func<'_>) -> Option<usize> {
    let mut numbers = steps.iter().filter_map(|step| step.op.constant());
    let (_, args) = numbers.find(|&(reg, _)| reg == len)?;
    let args = isize::try_from(args).ok()?;
-   let behind_args = |base: Reg, offset: isize| {
-      offset == args
+   let behind_args = |base: Reg, disp: isize| {
+      disp == args
          || steps.iter().any(|step| {
-            matches!(step.op, Op::Offset { base: from, offset: start, .. }
-               if from == base && start + args == offset)
+            matches!(step.op, Op::Offset { base: from, disp: start, .. }
+               if from == base && start + args == disp)
          })
    };
    let mut stores = steps.iter().filter_map(|step| step.op.store());
-   if !stores.any(|(_, into)| into.size == 8 && behind_args(into.base, into.offset)) {
+   if !stores.any(|(_, into)| into.size == 8 && behind_args(into.base, into.disp)) {
       return None;
    }
    let mut addresses = steps.iter().rev().filter_map(|step| step.op.address());
@@ -185,7 +185,7 @@ fn store_call(ix: &Index<'_>, entry: &Func<'_>) -> Option<usize> {
    client_call(ix, &poll, args)
 }
 
-fn client_call(ix: &Index<'_>, poll: &Func<'_>, client: isize) -> Option<usize> {
+fn client_call(ix: &CodeMap<'_>, poll: &Func<'_>, client: isize) -> Option<usize> {
    let args = [ix.isa.arg(0)?, ix.isa.slot_arg(0)?];
    let mut holds = RegSet::default();
    let mut arriving = HashMap::<usize, RegSet>::new();
@@ -195,12 +195,12 @@ fn client_call(ix: &Index<'_>, poll: &Func<'_>, client: isize) -> Option<usize> 
       }
       match step.op {
          Op::Call(callee) if args.iter().any(|&arg| holds.has(arg)) => return Some(callee),
-         Op::Branch(target) => arriving.entry(target).or_default().join(holds),
+         Op::Fork(target) => arriving.entry(target).or_default().join(holds),
          _ => {},
       }
       holds.pass(ix.isa, step);
       if let Some((reg, from)) = step.op.loads_word()
-         && from.offset == client
+         && from.disp == client
       {
          holds.add(reg);
       }
@@ -208,7 +208,7 @@ fn client_call(ix: &Index<'_>, poll: &Func<'_>, client: isize) -> Option<usize> 
    None
 }
 
-pub fn client_new(ix: &Index<'_>) -> Found<usize> {
+pub fn client_new(ix: &CodeMap<'_>) -> Found<usize> {
    const WHAT: &str = "Client::new";
    let whole = ix.spelled(b"Client::new must run on a tokio runtime");
    if !whole.is_empty() {
@@ -229,14 +229,14 @@ pub struct Callee {
 }
 
 impl Callee {
-   fn of(ix: &Index<'_>, func: &Func<'_>) -> Self {
+   fn of(ix: &CodeMap<'_>, func: &Func<'_>) -> Self {
       Self {
          at:     func.start,
          out_x8: reads_x8(ix, func),
       }
    }
 
-   fn slot(self, ix: &Index<'_>) -> Found<Reg> {
+   fn slot(self, ix: &CodeMap<'_>) -> Found<Reg> {
       if self.out_x8 {
          ix.isa.returns_through()
       } else {
@@ -245,7 +245,7 @@ impl Callee {
    }
 }
 
-fn reads_x8(ix: &Index<'_>, func: &Func<'_>) -> bool {
+fn reads_x8(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
    const X8: Reg = 8;
    let steps = func.flat_steps();
    let mut uses = steps.iter().filter_map(|step| {
@@ -258,7 +258,7 @@ fn reads_x8(ix: &Index<'_>, func: &Func<'_>) -> bool {
    ix.isa == Isa::Aarch64 && uses.next() == Some(true)
 }
 
-fn reached_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+fn reached_arity(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<usize> {
    let body = func.flat_body();
    let mut targets = HashSet::new();
    let mut reachable = true;
@@ -269,7 +269,7 @@ fn reached_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
          continue;
       }
       let op = line.op();
-      if let Op::Branch(target) | Op::Jump(target) = op {
+      if let Op::Fork(target) | Op::Jump(target) = op {
          targets.insert(target);
       }
       last = last.max(
@@ -281,7 +281,7 @@ fn reached_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
    last.map(|arg| arg + 1)
 }
 
-fn at_most(ix: &Index<'_>, func: usize, most: usize, what: &str) -> Found<()> {
+fn at_most(ix: &CodeMap<'_>, func: usize, most: usize, what: &str) -> Found<()> {
    let func = ix.func(func)?;
    if let Some(arity) = reached_arity(ix, &func).filter(|&arity| arity > most) {
       return Err(format!(

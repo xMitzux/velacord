@@ -15,15 +15,15 @@ use super::plugins::{
 use crate::{
    shared::held,
    wasm::{
-      sends,
       session::Session,
+      wire,
    },
 };
 
 pub const BLOCKED_SEND_OPS: [u32; 2] = [2, 6];
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum SendAction {
+pub enum SendVerdict {
    Pass,
    Drop,
    Replace(String),
@@ -84,23 +84,23 @@ fn matching_send_hooks(op: u32) -> Vec<WasmSend> {
 }
 
 #[must_use]
-pub fn observe_send(frame: &str) -> SendAction {
+pub fn observe_send(frame: &str) -> SendVerdict {
    #[derive(serde::Deserialize)]
    struct Frame {
       op: u32,
    }
 
    if !ANY.load(Ordering::Acquire) || running() {
-      return SendAction::Pass;
+      return SendVerdict::Pass;
    }
    let Ok(Frame { op }) = serde_json::from_str(frame) else {
-      return SendAction::Pass;
+      return SendVerdict::Pass;
    };
    let hooks = matching_send_hooks(op);
    if hooks.is_empty() {
-      return SendAction::Pass;
+      return SendVerdict::Pass;
    }
-   guarded(|| sends::intercept_gateway_send(&hooks, op, frame)).unwrap_or(SendAction::Pass)
+   guarded(|| wire::rewrite_send(&hooks, op, frame)).unwrap_or(SendVerdict::Pass)
 }
 
 #[cfg(test)]

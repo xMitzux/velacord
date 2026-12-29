@@ -15,7 +15,7 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_themes::{
    Color,
-   ThemeConfig,
+   ThemeChoice,
    ThemeMode,
 };
 use serde::Serialize;
@@ -54,12 +54,12 @@ pub use saved::{
    load_persisted,
    quick_css,
    reload_active,
-   restore_persisted,
+   reload_choice,
+   restore_choice,
    saved_shown,
    set_css,
    set_quick_css,
    set_theme_settings,
-   show_saved,
    theme_settings,
 };
 
@@ -70,7 +70,7 @@ use crate::{
       guarded,
    },
    located::{
-      LazyIndex,
+      LazyMap,
       MANA_THEME,
    },
    modal::force_redraw,
@@ -119,7 +119,7 @@ impl Base {
 
 struct State {
    home:    Option<PathBuf>,
-   config:  ThemeConfig,
+   config:  ThemeChoice,
    look:    Option<Look>,
    by_css:  bool,
    watched: Option<saved::Watched>,
@@ -136,7 +136,7 @@ impl Default for State {
    fn default() -> Self {
       Self {
          home:    None,
-         config:  ThemeConfig::default(),
+         config:  ThemeChoice::default(),
          look:    None,
          by_css:  false,
          watched: None,
@@ -177,13 +177,13 @@ pub fn radius_scale() -> Option<f32> {
    Some(RADIUS.get()).filter(|scale| scale.is_finite())
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    if let Err(err) = hook(image, ix) {
       log::warn!("mana theme: {err}, Discord keeps its own colors");
    }
 }
 
-fn hook(image: &Image<'static>, ix: &LazyIndex<'_>) -> Result<(), String> {
+fn hook(image: &Image<'static>, ix: &LazyMap<'_>) -> Result<(), String> {
    let found = MANA_THEME.get(ix)?;
    let places = Places::checked(found)?;
    if guarded(|| raw::finds_colors(function_at(found.colors.get_mut), found.colors.size))
@@ -231,18 +231,13 @@ fn redraw_with_theme() {
 
 fn request_apply() {
    redraw_with_theme();
-   crate::backdrop::check_soon();
-}
-
-#[must_use]
-pub fn background_shader() -> bool {
-   locked(&STATE).look.as_ref().is_some_and(|look| look.shader)
-}
-
-pub fn backdrop_changed() {
    if background_shader() {
-      redraw_with_theme();
+      log::info!("themes: a background shader is not drawn, the surfaces stay opaque");
    }
+}
+
+fn background_shader() -> bool {
+   locked(&STATE).look.as_ref().is_some_and(|look| look.shader)
 }
 
 #[must_use]
@@ -251,31 +246,31 @@ pub fn read_token(name: &str) -> Option<Color> {
 }
 
 #[derive(Serialize)]
-pub struct DebugTokens {
-   pub supported: bool,
-   pub mode:      &'static str,
+pub struct ShownTokens {
    pub active:    Option<String>,
+   pub mode:      &'static str,
    pub tokens:    BTreeMap<String, String>,
+   pub supported: bool,
 }
 
 #[must_use]
-pub fn debug_tokens(requested: Option<&[String]>) -> DebugTokens {
+pub fn debug_tokens(requested: Option<&[String]>) -> ShownTokens {
    const USUAL: [&str; 15] = [
-      "background-base-lowest",
-      "background-base-lower",
-      "background-base-low",
-      "background-surface-high",
-      "background-surface-higher",
       "background-brand",
-      "text-default",
-      "text-strong",
-      "text-muted",
-      "text-brand",
-      "border-subtle",
-      "border-normal",
-      "button-filled-brand-background",
-      "button-filled-brand-text",
+      "background-base-low",
+      "background-base-lower",
+      "background-base-lowest",
+      "background-surface-higher",
+      "background-surface-high",
       "chat-input-container-background",
+      "button-filled-brand-text",
+      "button-filled-brand-background",
+      "border-normal",
+      "border-subtle",
+      "text-brand",
+      "text-default",
+      "text-muted",
+      "text-strong",
    ];
    let wanted = match requested {
       Some(names) if !names.is_empty() => names.iter().map(String::as_str).collect(),
@@ -287,7 +282,7 @@ pub fn debug_tokens(requested: Option<&[String]>) -> DebugTokens {
       .into_iter()
       .filter_map(|name| Some((name.to_owned(), color(name)?.to_hex())))
       .collect();
-   DebugTokens {
+   ShownTokens {
       supported: is_supported(),
       mode: match state.mode {
          ThemeMode::Dark => "dark",
@@ -506,8 +501,8 @@ mod tests {
    use phoenix_themes::{
       Picked,
       ThemeSpec,
-      load_config,
-      save_config,
+      load_choice,
+      save_choice,
    };
    use serde_json::json;
 
@@ -555,15 +550,15 @@ mod tests {
       }
 
       fn choose(&self, file: &str) {
-         let config = ThemeConfig {
+         let config = ThemeChoice {
             active: Some(file.to_owned()),
-            ..ThemeConfig::default()
+            ..ThemeChoice::default()
          };
-         save_config(&self.path.join("themes.json"), &config).expect("themes.json");
+         save_choice(&self.path.join("themes.json"), &config).expect("themes.json");
       }
 
-      fn saved(&self) -> ThemeConfig {
-         load_config(&self.path.join("themes.json"))
+      fn saved(&self) -> ThemeChoice {
+         load_choice(&self.path.join("themes.json"))
       }
 
       fn clear(&self) {
@@ -573,7 +568,7 @@ mod tests {
             ..State::default()
          };
          drop(mem::replace(&mut *locked(&STATE), fresh));
-         show_saved(true);
+         reload_choice(true);
          set_radius(None);
          if self.path.exists() {
             fs::remove_dir_all(&self.path).expect("empty test folder");
@@ -691,20 +686,20 @@ mod tests {
       home.write("base.theme.css", &radius("1.2"));
       home.choose("base.theme.css");
 
-      assert!(show_saved(false));
-      assert!(!show_saved(false));
+      assert!(reload_choice(false));
+      assert!(!reload_choice(false));
       load_persisted(&home.path);
       assert_eq!(radius_scale(), None);
       assert_eq!(set_quick_css(&radius("1.6")), Ok(()));
       assert_eq!(radius_scale(), None);
       assert_eq!(home.saved().active.as_deref(), Some("base.theme.css"));
 
-      assert!(show_saved(true));
-      restore_persisted();
+      assert!(reload_choice(true));
+      restore_choice();
       assert_eq!(radius_scale(), Some(1.6));
 
-      assert!(show_saved(false));
-      restore_persisted();
+      assert!(reload_choice(false));
+      restore_choice();
       assert_eq!(radius_scale(), None);
       assert_eq!(home.saved().active.as_deref(), Some("base.theme.css"));
    }

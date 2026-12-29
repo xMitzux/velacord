@@ -1,12 +1,9 @@
+lib.crate-type = ["cdylib"]
+dependencies.velacord-sdk.workspace = true
+dependencies.base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+
 [package]
-name              = "voice-indicator"
-version           = "0.1.2"
-edition.workspace = true
+name = "voice-indicator"
+version = "0.1.2"
 publish.workspace = true
-
-[lib]
-crate-type = [ "cdylib" ]
-
-[dependencies]
-base64      = { version = "0.23", default-features = false, features = [ "alloc" ] }
-velacord-sdk = { workspace = true }
+edition.workspace = true

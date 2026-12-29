@@ -5,10 +5,8 @@ use phoenix_hook::{
    image::Image,
 };
 
-use crate::index::thumb;
-
 mod aarch64;
-#[cfg(desktop_locators)] mod x86;
+mod x86;
 
 pub type Reg = u8;
 
@@ -16,19 +14,13 @@ pub const PAIR_REACH: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Isa {
-   #[cfg(desktop_locators)]
-   X86_64 {
-      win64: bool,
-   },
+   X86_64 { win64: bool },
    Aarch64,
-   Thumb2,
 }
 
 impl Isa {
    #[cfg(target_arch = "aarch64")]
    pub const HOST: Self = Self::Aarch64;
-   #[cfg(target_arch = "arm")]
-   pub const HOST: Self = Self::Thumb2;
    #[cfg(target_arch = "x86_64")]
    pub const HOST: Self = Self::X86_64 {
       win64: cfg!(windows),
@@ -36,12 +28,9 @@ impl Isa {
 
    const fn args(self) -> &'static [Reg] {
       match self {
-         #[cfg(desktop_locators)]
          Self::X86_64 { win64: false } => &[7, 6, 2, 1, 8, 9],
-         #[cfg(desktop_locators)]
          Self::X86_64 { win64: true } => &[1, 2, 8, 9],
          Self::Aarch64 => &[0, 1, 2, 3, 4, 5, 6, 7],
-         Self::Thumb2 => &[0, 1, 2, 3],
       }
    }
 
@@ -83,10 +72,8 @@ impl Isa {
    #[must_use]
    pub const fn sp(self) -> Reg {
       match self {
-         #[cfg(desktop_locators)]
          Self::X86_64 { .. } => 4,
          Self::Aarch64 => 31,
-         Self::Thumb2 => 13,
       }
    }
 
@@ -110,12 +97,9 @@ impl Isa {
    #[must_use]
    pub const fn caller_saved(self) -> u32 {
       match self {
-         #[cfg(desktop_locators)]
          Self::X86_64 { win64: true } => 0x0F07,
-         #[cfg(desktop_locators)]
          Self::X86_64 { win64: false } => 0x0FC7,
          Self::Aarch64 => 0x4007_FFFF,
-         Self::Thumb2 => 0x500F,
       }
    }
 }
@@ -130,7 +114,7 @@ pub enum Value {
 pub enum Op {
    Call(usize),
    Jump(usize),
-   Branch(usize),
+   Fork(usize),
    Ret,
    Move {
       dst: Reg,
@@ -145,40 +129,40 @@ pub enum Op {
       target: usize,
    },
    Offset {
-      reg:    Reg,
-      base:   Reg,
-      offset: isize,
+      reg:  Reg,
+      base: Reg,
+      disp: isize,
    },
    Load {
-      reg:    Reg,
-      base:   Reg,
-      offset: isize,
-      size:   u8,
+      reg:  Reg,
+      base: Reg,
+      disp: isize,
+      size: u8,
    },
    LoadPair {
-      regs:   [Reg; 2],
-      base:   Reg,
-      offset: isize,
-      size:   u8,
+      regs: [Reg; 2],
+      base: Reg,
+      disp: isize,
+      size: u8,
    },
-   LoadIndexed {
-      reg:    Reg,
-      base:   Reg,
-      index:  Reg,
-      scale:  u8,
-      offset: isize,
-      size:   u8,
+   LoadAt {
+      reg:   Reg,
+      base:  Reg,
+      index: Reg,
+      scale: u8,
+      disp:  isize,
+      size:  u8,
    },
    Store {
-      value:  Value,
-      base:   Reg,
-      offset: isize,
-      size:   u8,
+      value: Value,
+      base:  Reg,
+      disp:  isize,
+      size:  u8,
    },
    StorePair {
       values: [Reg; 2],
       base:   Reg,
-      offset: isize,
+      disp:   isize,
       size:   u8,
    },
    Global {
@@ -186,27 +170,27 @@ pub enum Op {
       store:  bool,
    },
    VecLoad {
-      reg:    Reg,
-      base:   Reg,
-      offset: isize,
-      size:   u8,
+      reg:  Reg,
+      base: Reg,
+      disp: isize,
+      size: u8,
    },
-   VecLoadPair {
-      regs:   [Reg; 2],
-      base:   Reg,
-      offset: isize,
-      size:   u8,
+   LoadWidePair {
+      regs: [Reg; 2],
+      base: Reg,
+      disp: isize,
+      size: u8,
    },
    VecStore {
-      value:  Reg,
-      base:   Reg,
-      offset: isize,
-      size:   u8,
+      value: Reg,
+      base:  Reg,
+      disp:  isize,
+      size:  u8,
    },
-   VecStorePair {
+   StoreWidePair {
       values: [Reg; 2],
       base:   Reg,
-      offset: isize,
+      disp:   isize,
       size:   u8,
    },
    VecGlobal {
@@ -219,52 +203,50 @@ pub enum Op {
       value: u64,
    },
    CmpMem {
-      base:   Reg,
-      offset: isize,
-      size:   u8,
-      value:  u64,
+      base:  Reg,
+      disp:  isize,
+      size:  u8,
+      value: u64,
    },
    TestMem {
-      base:   Reg,
-      offset: isize,
-      size:   u8,
-      value:  u64,
+      base:  Reg,
+      disp:  isize,
+      size:  u8,
+      value: u64,
    },
    Atomic {
-      base:   Reg,
-      offset: isize,
+      base: Reg,
+      disp: isize,
    },
    Other,
 }
 
 impl Op {
-   #[cfg(desktop_locators)]
    const fn place(&mut self) -> Option<(&mut Reg, &mut isize)> {
       match self {
-         Self::Offset { base, offset, .. }
-         | Self::Load { base, offset, .. }
-         | Self::LoadPair { base, offset, .. }
-         | Self::LoadIndexed { base, offset, .. }
-         | Self::Store { base, offset, .. }
-         | Self::StorePair { base, offset, .. }
-         | Self::VecLoad { base, offset, .. }
-         | Self::VecLoadPair { base, offset, .. }
-         | Self::VecStore { base, offset, .. }
-         | Self::VecStorePair { base, offset, .. }
-         | Self::CmpMem { base, offset, .. }
-         | Self::TestMem { base, offset, .. }
-         | Self::Atomic { base, offset } => Some((base, offset)),
+         Self::Offset { base, disp, .. }
+         | Self::Load { base, disp, .. }
+         | Self::LoadPair { base, disp, .. }
+         | Self::LoadAt { base, disp, .. }
+         | Self::Store { base, disp, .. }
+         | Self::StorePair { base, disp, .. }
+         | Self::VecLoad { base, disp, .. }
+         | Self::LoadWidePair { base, disp, .. }
+         | Self::VecStore { base, disp, .. }
+         | Self::StoreWidePair { base, disp, .. }
+         | Self::CmpMem { base, disp, .. }
+         | Self::TestMem { base, disp, .. }
+         | Self::Atomic { base, disp } => Some((base, disp)),
          _ => None,
       }
    }
 
-   #[cfg(desktop_locators)]
    const fn rebased(mut self, from: Reg, to: Reg, by: isize) -> Self {
-      if let Some((base, offset)) = self.place()
+      if let Some((base, disp)) = self.place()
          && *base == from
       {
          *base = to;
-         *offset += by;
+         *disp += by;
       }
       self
    }
@@ -272,20 +254,18 @@ impl Op {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Native {
-   #[cfg(desktop_locators)]
    X86(iced_x86::Mnemonic),
    Arm64(Insn),
-   Thumb(u32),
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Step {
-   pub at:        usize,
-   pub len:       u8,
-   pub op:        Op,
-   pub writeback: Option<(Reg, isize)>,
-   pub writes:    u32,
-   pub native:    Native,
+   pub at:         usize,
+   pub len:        u8,
+   pub op:         Op,
+   pub moved_base: Option<(Reg, isize)>,
+   pub writes:     u32,
+   pub native:     Native,
 }
 
 #[derive(Clone, Copy)]
@@ -333,10 +313,8 @@ pub(crate) fn decode_into(
       return;
    };
    match (isa, detail) {
-      #[cfg(desktop_locators)]
       (Isa::X86_64 { .. }, _) => x86::decode(image, code, span.start, limit, detail, steps),
       (Isa::Aarch64, _) => aarch64::decode(image, code, span.start, limit, steps),
-      (Isa::Thumb2, _) => thumb::decode(image, code, span.start, steps),
    }
    steps.truncate(limit);
 }

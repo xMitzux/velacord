@@ -9,41 +9,31 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   entities::Message,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      defer,
-      now,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::{
-      Cell,
-      find_message,
-      sql,
-   },
-   ui::{
-      Decorator,
-      Glyph,
-      GlyphArt,
-      Piece,
-      Rendered,
-      current_place,
-      decorate,
-   },
-};
 use velacord_sdk::{
-   Decoration,
-   Event,
+   Message,
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Art,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+      Symbol,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   screen,
 };
 
 const MOST_MESSAGES: usize = 6000;
@@ -71,8 +61,8 @@ struct State {
    oldest:    VecDeque<u64>,
    ends:      HashMap<Member, Option<u64>>,
    asked:     HashSet<u64>,
-   headers:   Option<Decorator>,
-   listeners: Vec<Subscription>,
+   headers:   Option<Marker>,
+   listeners: Vec<Listener>,
 }
 
 impl State {
@@ -101,7 +91,7 @@ impl State {
       };
       for (message, writer) in &self.writers {
          if *writer == Some(member) {
-            headers.invalidate(Some(*message));
+            headers.refresh(Some(*message));
          }
       }
    }
@@ -111,24 +101,24 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-fn end_in(member: &Value) -> Option<Option<u64>> {
-   let end = member.get(TIMEOUT_END)?;
-   Some(end.text().and_then(|stamp| clock::unix_ms(&stamp)))
+fn end_in(member: &Tree) -> Option<Option<u64>> {
+   let end = member.at(TIMEOUT_END)?;
+   Some(end.as_text().and_then(|stamp| clock::unix_ms(&stamp)))
 }
 
 fn text_in(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Null | Cell::Integer(_) | Cell::Real(_) => None,
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Nothing | Cell::Whole(_) | Cell::Number(_) => None,
    }
 }
 
 async fn first_row(query: &str, key: String) -> Option<Vec<Cell>> {
-   match sql(query.to_owned(), vec![key]).await {
+   match past::ask(query.to_owned(), vec![key]).await {
       Ok(found) => found.rows.into_iter().next(),
       Err(err) => {
-         write(Level::Warn, &format!("Discord's saved data can't be read: {err}"));
+         app::warn(&format!("Discord's saved data can't be read: {err}"));
          None
       },
    }
@@ -145,12 +135,12 @@ async fn server_of(channel: u64) -> Option<u64> {
       let guild = key.split(':').next()?.parse::<u64>().ok()?;
       return (guild != 0).then_some(guild);
    }
-   let place = current_place();
+   let place = screen::here();
    place.guild.filter(|_| place.channel == Some(channel))
 }
 
 async fn writer_of(message: &Message) -> Option<Member> {
-   let user = message.author()?.id()?;
+   let user = message.at("author")?.id("id")?;
    let guild = match message.guild() {
       Some(guild) => guild,
       None => server_of(message.channel()?).await?,
@@ -172,11 +162,11 @@ async fn look_up(member: Member) {
    }
 }
 
-fn piece(text: String, icons: Vec<Glyph>) -> Piece {
+fn piece(text: String, icons: Vec<Symbol>) -> Piece {
    Piece {
       text,
       color: Some(RED),
-      icons,
+      symbols: icons,
    }
 }
 
@@ -184,23 +174,18 @@ struct ShowTimeoutDuration;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway],
    description: "When someone is in timeout, the time until they can write again shows next to their name in chat",
    version: "0.2.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for ShowTimeoutDuration {
-   async fn init() -> Result<(), String> {
-      let headers = decorate(Hook::Header.into(), Decoration::MessageHeader.name(), 0)?;
-      let everywhere = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let headers = marks::add(Hook::Header, Place::MessageHeader, 0)?;
+      let everywhere = Only::ALL;
       let listeners = vec![
-         subscribe(Hook::Written.into(), Event::MessageCreate.name(), everywhere)?,
-         subscribe(Hook::MemberChanged.into(), Event::GuildMemberUpdate.name(), everywhere)?,
+         events::listen(Hook::Written, Event::MessageCreate, everywhere)?,
+         events::listen(Hook::MemberChanged, Event::GuildMemberUpdate, everywhere)?,
       ];
       STATE.with_borrow_mut(|state| {
          state.headers = Some(headers);
@@ -209,7 +194,7 @@ impl Plugin for ShowTimeoutDuration {
       Ok(())
    }
 
-   fn render(_tag: Hook, message: u64) -> Option<Rendered> {
+   fn draw(_tag: Hook, message: u64) -> Option<Drawing> {
       STATE.with_borrow_mut(|state| {
          let end = match state.writers.get(&message) {
             Some(None) => return None,
@@ -218,34 +203,36 @@ impl Plugin for ShowTimeoutDuration {
          };
          let Some(end) = end else {
             if state.asked.insert(message) {
-               defer(Hook::Header.into(), message);
+               app::later(Hook::Header, message);
             }
             return None;
          };
-         let left = clock::time_left(end?, now())?;
-         let clock = Glyph {
-            art:   GlyphArt::Svg(CLOCK.to_owned()),
+         let left = clock::time_left(end?, app::clock())?;
+         let clock = Symbol {
+            art:   Art::Still(CLOCK.to_owned()),
             color: Some(RED),
-            uri:   None,
+            link:  None,
          };
-         Some(Rendered {
+         Some(Drawing {
             pieces: vec![piece(String::new(), vec![clock]), piece(left, Vec::new())],
-            tint:   None,
+            wash:   None,
          })
       })
    }
 
-   async fn deferred(_tag: Hook, id: u64) {
+   async fn later(_tag: Hook, id: u64) {
       let known = STATE.with_borrow(|state| state.writers.get(&id).copied());
       let writer = match known {
          Some(writer) => writer,
-         None => match find_message(id).await {
-            Some(message) => {
-               let writer = writer_of(&message).await;
-               STATE.with_borrow_mut(|state| state.note_writer(id, writer));
-               writer
-            },
-            None => None,
+         None => {
+            match past::message(id).await {
+               Some(message) => {
+                  let writer = writer_of(&message).await;
+                  STATE.with_borrow_mut(|state| state.note_writer(id, writer));
+                  writer
+               },
+               None => None,
+            }
          },
       };
       if let Some(member) = writer {
@@ -254,17 +241,17 @@ impl Plugin for ShowTimeoutDuration {
       STATE.with_borrow_mut(|state| state.asked.remove(&id));
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       let Some(guild) = payload.guild() else {
          return;
       };
-      let json = payload.json();
+      let json = payload;
       if tag == Hook::Written {
-         let (Some(id), Some(user)) = (payload.id(), payload.author()) else {
+         let (Some(id), Some(user)) = (payload.id("id"), payload.author()) else {
             return;
          };
          let member = Member { guild, user };
-         let end = json.get("member").as_ref().and_then(end_in);
+         let end = json.at("member").as_ref().and_then(end_in);
          STATE.with_borrow_mut(|state| {
             state.note_writer(id, Some(member));
             if let Some(end) = end {
@@ -273,7 +260,7 @@ impl Plugin for ShowTimeoutDuration {
          });
          return;
       }
-      let user = json.get("user").and_then(|user| user.get("id")?.unsigned());
+      let user = json.id("user/id");
       if let (Some(user), Some(end)) = (user, end_in(&json)) {
          STATE.with_borrow_mut(|state| state.note_end(Member { guild, user }, end));
       }

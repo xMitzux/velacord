@@ -1,7 +1,5 @@
 mod cache;
 mod clock;
-mod kit;
-
 use std::{
    cell::RefCell,
    collections::{
@@ -10,28 +8,30 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      CommandShape,
-      Invocation,
-      Outcome,
-      declare_command,
+      Form,
    },
-   host::now,
-   navigation::open_channel,
-   stores::Cell,
-   types::Place,
-   ui::{
-      ButtonStyle,
-      Mounted,
+   past::Cell,
+   screen::{
+      self,
+      Shown,
+   },
+   travel,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      open_page,
-      toast,
+      Touch,
    },
+   wording,
 };
 
 use crate::{
@@ -64,7 +64,7 @@ struct Server {
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    _root:    Node,
    targets:  Vec<(u64, u64)>,
 }
@@ -76,7 +76,7 @@ thread_local! {
 
 fn id_cell(cell: Option<&Cell>) -> Option<u64> {
    match cell? {
-      Cell::Integer(number) => u64::try_from(*number).ok(),
+      Cell::Whole(number) => u64::try_from(*number).ok(),
       other => cell_text(Some(other))?.trim().parse().ok(),
    }
 }
@@ -91,7 +91,12 @@ async fn last_reads() -> HashMap<u64, (u64, u64)> {
    )
    .await
    .iter()
-   .filter_map(|row| Some((id_cell(row.first())?, (id_cell(row.get(1))?, id_cell(row.get(2))?))))
+   .filter_map(|row| {
+      Some((
+         id_cell(row.first())?,
+         (id_cell(row.get(1))?, id_cell(row.get(2))?),
+      ))
+   })
    .filter(|(_, (ack, _))| *ack > 0)
    .collect()
 }
@@ -137,65 +142,103 @@ async fn gather() -> Vec<Server> {
 
 fn quiet_line(server: &Server, at: u64) -> String {
    match server.read {
-      Some(read) => format!("Last read something {} ago, on {}", span(at.saturating_sub(read)), date(read)),
+      Some(read) => {
+         format!(
+            "Last read something {} ago, on {}",
+            span(at.saturating_sub(read)),
+            date(read)
+         )
+      },
       None => "Nothing read here on this device".to_owned(),
    }
 }
 
 fn show(servers: &[Server]) {
    PAGE.set(None);
-   let at = now();
+   let at = app::clock();
    let quiet = servers
       .iter()
-      .filter(|server| server.read.is_none_or(|read| at.saturating_sub(read) > QUIET_DAYS * DAY_MS))
+      .filter(|server| {
+         server
+            .read
+            .is_none_or(|read| at.saturating_sub(read) > QUIET_DAYS * DAY_MS)
+      })
       .count();
    let mut targets = Vec::new();
    let page = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      let stats = kit::row(0, Space::Sm)?;
-      kit::add(&stats, kit::stat("Servers", &servers.len().to_string(), None, None));
-      kit::add(&stats, kit::stat("Quiet for 3 months", &quiet.to_string(), Some("Or never read"), Some(ORANGE)));
-      kit::add(
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      let stats = build::row(0, Gap::Small)?;
+      build::add(
          &stats,
-         kit::stat("Muted", &servers.iter().filter(|server| server.muted).count().to_string(), None, Some(GREY)),
+         build::stat("Servers", &servers.len().to_string(), None, None),
       );
-      root.insert(&stats, None);
-      kit::add(
-         &root,
-         kit::text(
-            "Servers you haven't looked at in the longest time come first. Leave the ones you don't need from their menu.",
-            TextStyle::Muted,
+      build::add(
+         &stats,
+         build::stat(
+            "Quiet for 3 months",
+            &quiet.to_string(),
+            Some("Or never read"),
+            Some(ORANGE),
          ),
       );
-      let holder = kit::scroll()?;
-      let list = kit::column(0, Space::Sm)?;
+      build::add(
+         &stats,
+         build::stat(
+            "Muted",
+            &servers
+               .iter()
+               .filter(|server| server.muted)
+               .count()
+               .to_string(),
+            None,
+            Some(GREY),
+         ),
+      );
+      root.put(&stats, None);
+      build::add(
+         &root,
+         build::text(
+            "Servers you haven't looked at in the longest time come first. Leave the ones you don't need from their menu.",
+            Lettering::Quiet,
+         ),
+      );
+      let holder = build::scroll()?;
+      let list = build::column(0, Gap::Small)?;
       for server in servers {
-         let stale = server.read.is_none_or(|read| at.saturating_sub(read) > QUIET_DAYS * DAY_MS);
-         let card = kit::card(Some(&server.name), stale.then_some(ORANGE))?;
-         kit::add(&card, kit::text(&quiet_line(server, at), TextStyle::Body));
+         let stale = server
+            .read
+            .is_none_or(|read| at.saturating_sub(read) > QUIET_DAYS * DAY_MS);
+         let card = build::card(Some(&server.name), stale.then_some(ORANGE))?;
+         build::add(
+            &card,
+            build::text(&quiet_line(server, at), Lettering::Normal),
+         );
          let mut facts = Vec::new();
          if let Some(joined) = server.joined {
             facts.push(format!("joined {}", date(joined)));
          }
          if server.members > 0 {
-            facts.push(kit::count(server.members as usize, "member", "members"));
+            facts.push(wording::count(server.members as usize, "member", "members"));
          }
          if server.muted {
             facts.push("muted".to_owned());
          }
          if !facts.is_empty() {
-            kit::add(&card, kit::text(&facts.join(" · "), TextStyle::Muted));
+            build::add(&card, build::text(&facts.join(" · "), Lettering::Quiet));
          }
          if let Some(channel) = server.channel {
             let index = u32::try_from(targets.len()).ok()?;
             targets.push((server.guild, channel));
-            kit::add(&card, kit::button(OPEN + index, "Open this server", ButtonStyle::Secondary));
+            build::add(
+               &card,
+               build::button(OPEN + index, "Open this server", ButtonLook::Second),
+            );
          }
-         list.insert(&card, None);
+         list.put(&card, None);
       }
-      holder.insert(&list, None);
-      root.insert(&holder, None);
-      let mounted = open_page("Server cleanup", &root).ok()?;
+      holder.put(&list, None);
+      root.put(&holder, None);
+      let mounted = screen::open_page("Server cleanup", &root).ok()?;
       Some(Page {
          _mounted: mounted,
          _root:    root,
@@ -204,51 +247,56 @@ fn show(servers: &[Server]) {
    })();
    match page {
       Some(page) => PAGE.set(Some(page)),
-      None => toast("Couldn't open the server list"),
+      None => screen::toast("Couldn't open the server list"),
    }
 }
 
 struct ServerCleanup;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, navigation],
    description: "Adds /servercleanup, which lists your servers by when you last read anything there, so you can spot the ones you no longer use",
    version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for ServerCleanup {
-   async fn init() -> Result<(), String> {
-      let command = declare_command(
-         0,
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
+         0u32,
          "servercleanup",
          "Find servers you haven't looked at in a long time",
          None,
-         &CommandShape::Options(Vec::new()),
+         &Form::Fields(Vec::new()),
       )
       .map_err(|err| format!("no /servercleanup: {err:?}"))?;
       COMMAND.set(Some(command));
       Ok(())
    }
 
-   async fn invoked(_tag: u32, _invocation: Invocation, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _invocation: Call) -> commands::Answer {
       let servers = gather().await;
       if servers.is_empty() {
-         toast("Your servers aren't loaded yet. Try again in a moment");
+         screen::toast("Your servers aren't loaded yet. Try again in a moment");
       } else {
          show(&servers);
       }
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (tag, Event::Press) if tag >= OPEN => {
-            let target = PAGE.with_borrow(|page| page.as_ref()?.targets.get(usize::try_from(tag - OPEN).ok()?).copied());
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (tag, Touch::Pressed) if tag >= OPEN => {
+            let target = PAGE.with_borrow(|page| {
+               page
+                  .as_ref()?
+                  .targets
+                  .get(usize::try_from(tag - OPEN).ok()?)
+                  .copied()
+            });
             if let Some((guild, channel)) = target
-               && open_channel(Some(guild), channel).is_err()
+               && travel::to_channel(Some(guild), channel).is_err()
             {
-               toast("Couldn't open that server");
+               screen::toast("Couldn't open that server");
             }
          },
          _ => {},

@@ -11,7 +11,7 @@ use crate::{
    palette,
    params::{
       self,
-      Param,
+      Knob,
       Picked,
    },
    variables::{
@@ -39,19 +39,19 @@ impl ThemeMode {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct ThemeMeta {
+pub struct ThemeAbout {
    pub name:        String,
-   pub description: Option<String>,
-   pub author:      Option<String>,
-   pub version:     Option<String>,
-   pub source:      Option<String>,
    pub mode:        Option<ThemeMode>,
-   pub params:      Vec<Param>,
+   pub version:     Option<String>,
+   pub author:      Option<String>,
+   pub description: Option<String>,
+   pub params:      Vec<Knob>,
+   pub source:      Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThemeSpec {
-   pub meta:         ThemeMeta,
+   pub meta:         ThemeAbout,
    pub root:         Values,
    pub dark:         Values,
    pub light:        Values,
@@ -61,7 +61,7 @@ pub struct ThemeSpec {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct ResolvedPalette {
+pub struct FinalPalette {
    pub mode:         ThemeMode,
    pub tokens:       BTreeMap<String, Color>,
    pub radius_scale: Option<f32>,
@@ -81,7 +81,7 @@ struct Manifest {
    light_tokens: Values,
    radius_scale: Option<f32>,
    shaders:      BTreeMap<String, String>,
-   params:       Vec<Param>,
+   params:       Vec<Knob>,
 }
 
 fn sane_radius(scale: f32) -> Option<f32> {
@@ -116,22 +116,23 @@ impl From<Manifest> for ThemeSpec {
    fn from(manifest: Manifest) -> Self {
       let mut params = Vec::new();
       params::add(&mut params, manifest.params);
+      let meta = ThemeAbout {
+         params,
+         mode: manifest.mode,
+         name: manifest.name,
+         source: manifest.source,
+         version: manifest.version,
+         author: manifest.author,
+         description: manifest.description,
+      };
       Self {
-         meta:         ThemeMeta {
-            name: manifest.name,
-            description: manifest.description,
-            author: manifest.author,
-            version: manifest.version,
-            source: manifest.source,
-            mode: manifest.mode,
-            params,
-         },
-         root:         as_variables(manifest.tokens),
-         dark:         as_variables(manifest.dark_tokens),
-         light:        as_variables(manifest.light_tokens),
+         meta,
+         root: as_variables(manifest.tokens),
+         dark: as_variables(manifest.dark_tokens),
+         light: as_variables(manifest.light_tokens),
          radius_scale: manifest.radius_scale.and_then(sane_radius),
-         has_shader:   manifest.shaders.contains_key("background"),
-         picked:       Picked::new(),
+         has_shader: manifest.shaders.contains_key("background"),
+         picked: Picked::new(),
       }
    }
 }
@@ -187,7 +188,7 @@ impl ThemeSpec {
    }
 
    #[must_use]
-   pub fn resolve(&self, seen: ThemeMode) -> ResolvedPalette {
+   pub fn resolve(&self, seen: ThemeMode) -> FinalPalette {
       let mode = self.meta.mode.unwrap_or(seen);
       let mut written = self.root.clone();
       written.extend(match mode {
@@ -202,7 +203,7 @@ impl ThemeSpec {
             .map(|param| (param.variable(), param.css(&self.picked))),
       );
       let values = variables::resolve(&written);
-      ResolvedPalette {
+      FinalPalette {
          mode,
          tokens: palette::tokens(&values, mode),
          radius_scale: radius_scale(&values).or(self.radius_scale),
@@ -217,7 +218,7 @@ impl ThemeSpec {
    }
 }
 
-impl ResolvedPalette {
+impl FinalPalette {
    #[must_use]
    pub fn is_active(&self) -> bool {
       self.radius_scale.is_some() || !self.tokens.is_empty()

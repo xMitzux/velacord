@@ -10,8 +10,8 @@ use iced_x86::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
    },
 };
 
@@ -42,14 +42,17 @@ struct Check {
    branch:  Instruction,
 }
 
-pub fn own_buttons(ix: &Index<'_>) -> Found<OwnButtons> {
+pub fn own_buttons(ix: &CodeMap<'_>) -> Found<OwnButtons> {
    let named = ix.literal(CARD_BUTTON);
    let mut cards = named
       .iter()
       .filter_map(|card| Some((card, decided(ix, card)?)))
       .collect::<Vec<_>>();
    if cards.len() != 1 {
-      return Err(format!("{} activity cards pick their buttons after an own user check", cards.len()));
+      return Err(format!(
+         "{} activity cards pick their buttons after an own user check",
+         cards.len()
+      ));
    }
    let (card, (check, wrapper, decide)) = cards.pop().ok_or("no activity card")?;
    let count = button_count(ix, decide)?;
@@ -63,9 +66,15 @@ pub fn own_buttons(ix: &Index<'_>) -> Found<OwnButtons> {
       .filter(|&start| start != wrapper)
       .collect::<Vec<_>>();
    let [list_wrapper] = others[..] else {
-      return Err(format!("{} other functions pick the activity buttons", others.len()));
+      return Err(format!(
+         "{} other functions pick the activity buttons",
+         others.len()
+      ));
    };
-   let list = ix.func(list_wrapper)?.callers().one("activity button list")?;
+   let list = ix
+      .func(list_wrapper)?
+      .callers()
+      .one("activity button list")?;
    let checks = checks(ix, &list);
    let [check] = &checks[..] else {
       return Err(format!("{} own user checks in {list:?}", checks.len()));
@@ -78,7 +87,7 @@ pub fn own_buttons(ix: &Index<'_>) -> Found<OwnButtons> {
    })
 }
 
-fn decided(ix: &Index<'_>, card: &Func<'_>) -> Option<(Check, usize, usize)> {
+fn decided(ix: &CodeMap<'_>, card: &Func<'_>) -> Option<(Check, usize, usize)> {
    checks(ix, card).into_iter().find_map(|check| {
       let others = usize::try_from(check.branch.near_branch_target()).ok()?;
       let (_, wrapper) = calls_after(card, others).nth(1)?;
@@ -95,7 +104,7 @@ fn calls_after(func: &Func<'_>, from: usize) -> impl Iterator<Item = (usize, usi
       .filter(move |&(site, _)| site >= from)
 }
 
-fn checks(ix: &Index<'_>, func: &Func<'_>) -> Vec<Check> {
+fn checks(ix: &CodeMap<'_>, func: &Func<'_>) -> Vec<Check> {
    let code = decode(ix, func.start, func.end);
    code
       .iter()
@@ -143,7 +152,7 @@ fn checks(ix: &Index<'_>, func: &Func<'_>) -> Vec<Check> {
       .collect()
 }
 
-fn own_check(ix: &Index<'_>, func: &Func<'_>, check: &Check, wrapper: usize) -> Found<OwnCheck> {
+fn own_check(ix: &CodeMap<'_>, func: &Func<'_>, check: &Check, wrapper: usize) -> Found<OwnCheck> {
    let others = check.branch.near_branch_target() as usize;
    let (call, _) = calls_after(func, others)
       .find(|&(_, callee)| callee == wrapper)
@@ -201,7 +210,7 @@ fn model(code: &[Instruction]) -> Option<(i32, bool)> {
    }
 }
 
-fn button_count(ix: &Index<'_>, decide: usize) -> Found<i32> {
+fn button_count(ix: &CodeMap<'_>, decide: usize) -> Found<i32> {
    let func = ix.func(decide)?;
    let code = decode(ix, func.start, func.end);
    let head = code.get(..30).unwrap_or(&code);
@@ -229,8 +238,11 @@ fn button_count(ix: &Index<'_>, decide: usize) -> Found<i32> {
       .ok_or_else(|| format!("{func:?} never counts the buttons"))
 }
 
-fn decode(ix: &Index<'_>, start: usize, end: usize) -> Vec<Instruction> {
-   let Some(code) = end.checked_sub(start).and_then(|len| ix.image.read(start, len)) else {
+fn decode(ix: &CodeMap<'_>, start: usize, end: usize) -> Vec<Instruction> {
+   let Some(code) = end
+      .checked_sub(start)
+      .and_then(|len| ix.image.read(start, len))
+   else {
       return Vec::new();
    };
    Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)

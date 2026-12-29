@@ -1,8 +1,6 @@
 mod access;
-mod kit;
 mod rest;
 mod shared;
-
 use std::{
    cell::RefCell,
    collections::{
@@ -11,30 +9,31 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   entities::Message,
-   json::Value,
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      ButtonStyle,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Tree,
+   Trouble,
+   build,
+   menus::{
+      self,
       Choice,
-      MenuAction,
-      MenuTarget,
-      Mounted,
+      Entry,
+      Menu,
+      On,
+      Row,
+   },
+   screen::{
+      self,
+      Shown,
+   },
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      UiError,
-      add_menu_action,
-      add_message_action,
-      copy,
-      open_page,
-      toast,
+      Touch,
    },
 };
 
@@ -73,13 +72,13 @@ struct Role {
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    _root:    Node,
    colors:   Vec<String>,
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
 }
 
@@ -87,7 +86,7 @@ fn hex(color: u32) -> String {
    format!("#{color:06x}")
 }
 
-fn flags_of(role: &Value) -> Vec<&'static str> {
+fn flags_of(role: &Tree) -> Vec<&'static str> {
    let mut flags = Vec::new();
    if flag(role, "hoist") {
       flags.push("Shown separately");
@@ -95,8 +94,8 @@ fn flags_of(role: &Value) -> Vec<&'static str> {
    if flag(role, "mentionable") {
       flags.push("Mentionable");
    }
-   let tags = role.get("tags");
-   let has_tag = |key: &str| tags.as_ref().is_some_and(|tags| tags.get(key).is_some());
+   let tags = role.at("tags");
+   let has_tag = |key: &str| tags.as_ref().is_some_and(|tags| tags.field(key).is_some());
    if has_tag("bot_id") {
       flags.push("Managed by a bot");
    } else if has_tag("premium_subscriber") {
@@ -126,75 +125,85 @@ async fn member_counts(guild: u64) -> (usize, HashMap<u64, usize>) {
 }
 
 fn role_node(role: &Role, everyone: bool, index: Option<u32>) -> Option<Node> {
-   let card = kit::column(0, Space::Xs)?;
-   let head = kit::row(0, Space::Sm)?;
-   let title = if everyone { "@everyone".to_owned() } else { role.name.clone() };
-   if role.color == 0 {
-      kit::add(&head, kit::text(&title, TextStyle::Label));
-      kit::add(&head, kit::text("No color", TextStyle::Muted));
+   let card = build::column(0, Gap::Tiny)?;
+   let head = build::row(0, Gap::Small)?;
+   let title = if everyone {
+      "@everyone".to_owned()
    } else {
-      kit::add(&head, kit::tinted(&title, TextStyle::Label, role.color));
-      kit::add(&head, kit::text(&hex(role.color), TextStyle::Code));
+      role.name.clone()
+   };
+   if role.color == 0 {
+      build::add(&head, build::text(&title, Lettering::Label));
+      build::add(&head, build::text("No color", Lettering::Quiet));
+   } else {
+      build::add(&head, build::colored(&title, Lettering::Label, role.color));
+      build::add(&head, build::text(&hex(role.color), Lettering::Code));
    }
-   card.insert(&head, None);
-   kit::add(
+   card.put(&head, None);
+   build::add(
       &card,
-      kit::text(
+      build::text(
          &format!(
             "Created {} · {} with it",
             created_on(role.id),
             plural(role.members, "loaded member", "loaded members")
          ),
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
    if !role.flags.is_empty() {
-      let badges = kit::row(0, Space::Xs)?;
+      let badges = build::row(0, Gap::Tiny)?;
       for flag in &role.flags {
          let color = if flag.starts_with("Managed") || flag.starts_with("Given") {
             YELLOW
          } else {
             BLUE
          };
-         kit::add(&badges, kit::badge(flag, color));
+         build::add(&badges, build::badge(flag, color));
       }
-      card.insert(&badges, None);
+      card.put(&badges, None);
    }
    if let Some(index) = index {
-      kit::add(
+      build::add(
          &card,
-         kit::button(ROWS + index, &format!("Copy {}", hex(role.color)), ButtonStyle::Secondary),
+         build::button(
+            ROWS + index,
+            &format!("Copy {}", hex(role.color)),
+            ButtonLook::Second,
+         ),
       );
    }
-   kit::add(&card, kit::divider());
+   build::add(&card, build::line());
    Some(card)
 }
 
 async fn open_palette(guild: u64) {
-   toast("Loading roles");
+   screen::toast("Loading roles");
    let info = match fetch(&format!("/guilds/{guild}"), "this server's roles").await {
       Ok(info) => info,
       Err(reason) => {
-         toast(&reason);
+         screen::toast(&reason);
          return;
       },
    };
    let server = word(&info, "name").unwrap_or_else(|| "this server".to_owned());
    let (loaded, counts) = member_counts(guild).await;
    let mut roles = info
-      .get("roles")
-      .map(|list| list.items())
-      .unwrap_or_default()
+      .list("roles")
       .iter()
       .filter_map(|role| {
-         let id = snowflake(role.get("id"))?;
+         let id = snowflake(role.at("id"))?;
          Some(Role {
             id,
             name: word(role, "name").unwrap_or_else(|| "Unnamed role".to_owned()),
             color: role_color(role),
-            position: role.get("position").and_then(|position| position.integer()).unwrap_or(0),
+            position: role.whole("position").unwrap_or(0),
             flags: flags_of(role),
-            members: if id == guild { loaded } else { counts.get(&id).copied().unwrap_or(0) },
+            members: if id == guild {
+               loaded
+            } else {
+               counts.get(&id).copied().unwrap_or(0)
+            },
          })
       })
       .collect::<Vec<_>>();
@@ -208,24 +217,33 @@ async fn open_palette(guild: u64) {
       .len();
    PAGE.set(None);
    let opened = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      let grid = kit::row(0, Space::Sm)?;
-      kit::add(&grid, kit::stat("Roles", &roles.len().to_string(), None, Some(VIOLET)));
-      kit::add(&grid, kit::stat("Colored roles", &colored.to_string(), None, None));
-      kit::add(&grid, kit::stat("Distinct colors", &distinct.to_string(), None, None));
-      root.insert(&grid, None);
-      kit::add(
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      let grid = build::row(0, Gap::Small)?;
+      build::add(
+         &grid,
+         build::stat("Roles", &roles.len().to_string(), None, Some(VIOLET)),
+      );
+      build::add(
+         &grid,
+         build::stat("Colored roles", &colored.to_string(), None, None),
+      );
+      build::add(
+         &grid,
+         build::stat("Distinct colors", &distinct.to_string(), None, None),
+      );
+      root.put(&grid, None);
+      build::add(
          &root,
-         kit::tinted(
+         build::colored(
             &format!(
                "Member counts are of the members Discord has loaded on this device ({loaded} right now), not the whole server."
             ),
-            TextStyle::Muted,
+            Lettering::Quiet,
             GREY,
          ),
       );
-      let holder = kit::scroll()?;
-      let list = kit::column(0, Space::Sm)?;
+      let holder = build::scroll()?;
+      let list = build::column(0, Gap::Small)?;
       let mut colors = Vec::new();
       for role in roles.iter().take(LIST_CAP) {
          let index = if role.color == 0 {
@@ -234,14 +252,17 @@ async fn open_palette(guild: u64) {
             colors.push(hex(role.color));
             u32::try_from(colors.len() - 1).ok()
          };
-         kit::add(&list, role_node(role, role.id == guild, index));
+         build::add(&list, role_node(role, role.id == guild, index));
       }
       if roles.len() > LIST_CAP {
-         kit::add(&list, kit::text(&more_line(roles.len() - LIST_CAP), TextStyle::Muted));
+         build::add(
+            &list,
+            build::text(&more_line(roles.len() - LIST_CAP), Lettering::Quiet),
+         );
       }
-      holder.insert(&list, None);
-      root.insert(&holder, None);
-      let mounted = open_page(&format!("Role colors in {server}"), &root).ok()?;
+      holder.put(&list, None);
+      root.put(&holder, None);
+      let mounted = screen::open_page(&format!("Role colors in {server}"), &root).ok()?;
       Some(Page {
          _mounted: mounted,
          _root: root,
@@ -250,39 +271,38 @@ async fn open_palette(guild: u64) {
    })();
    match opened {
       Some(page) => PAGE.set(Some(page)),
-      None => toast("Couldn't open the role colors"),
+      None => screen::toast("Couldn't open the role colors"),
    }
 }
 
-fn menu_row() -> MenuAction {
-   MenuAction {
-      row:         Choice {
+fn menu_row() -> Row {
+   Row {
+      face:       Choice {
          label:  "Role colors".to_owned(),
-         icon:   Some(Icon::Mana("PaintPalette".to_owned())),
+         icon:   Some(Icon::Named("PaintPalette".to_owned())),
          danger: false,
       },
-      priority:    0,
-      conditional: false,
-      children:    Vec::new(),
+      order:      0,
+      asks_first: false,
+      children:   Vec::new(),
    }
 }
 
 struct RolePalette;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read],
    description: "Adds a Role colors row that shows every role of a server in its color with the hex code, ready to copy",
    version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for RolePalette {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let entry = menu_row();
-      let action = match add_menu_action(MENU, MenuTarget::Guild, &entry) {
-         Err(UiError::NotOnThisPlatform) => {
-            add_message_action(MENU, &MenuAction {
-               conditional: true,
+      let action = match menus::add(MENU, On::Guild, &entry) {
+         Err(Trouble::OtherSystem) => {
+            menus::add(MENU, Menu::Message, &Row {
+               asks_first: true,
                ..entry
             })
          },
@@ -293,25 +313,25 @@ impl Plugin for RolePalette {
       Ok(())
    }
 
-   async fn menu_action(_tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: u32, _child: Option<u32>, _target: On, id: u64) {
       open_palette(id).await;
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       message.guild().is_some()
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       match message.guild() {
          Some(guild) => open_palette(guild).await,
-         None => toast("This message is not in a server"),
+         None => screen::toast("This message is not in a server"),
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (tag, Event::Press) if tag >= ROWS => {
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (tag, Touch::Pressed) if tag >= ROWS => {
             let color = PAGE.with_borrow(|page| {
                page
                   .as_ref()?
@@ -320,8 +340,8 @@ impl Plugin for RolePalette {
                   .cloned()
             });
             if let Some(color) = color {
-               copy(&color);
-               toast(&format!("Copied {color}"));
+               screen::copy(&color);
+               screen::toast(&format!("Copied {color}"));
             }
          },
          _ => {},

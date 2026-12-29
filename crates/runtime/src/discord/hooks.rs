@@ -16,14 +16,14 @@ use crate::{
 };
 
 #[derive(Clone, Default)]
-pub struct RequestFilter {
-   pub method:        Option<String>,
-   pub path_prefix:   Option<String>,
-   pub path_suffix:   Option<String>,
-   pub path_includes: Option<String>,
+pub struct CallFilter {
+   pub method:      Option<String>,
+   pub path_prefix: Option<String>,
+   pub path_end:    Option<String>,
+   pub path_part:   Option<String>,
 }
 
-impl RequestFilter {
+impl CallFilter {
    #[must_use]
    pub fn matches(&self, method: &str, path: &str) -> bool {
       let place = path.split(['?', '#']).next().unwrap_or(path);
@@ -36,14 +36,14 @@ impl RequestFilter {
             |place, start| place.starts_with(start),
             place,
          )
-         && fits(&self.path_suffix, |place, end| place.ends_with(end), place)
-         && fits(&self.path_includes, |path, part| path.contains(part), path)
+         && fits(&self.path_end, |place, end| place.ends_with(end), place)
+         && fits(&self.path_part, |path, part| path.contains(part), path)
    }
 }
 
 struct Hook {
    id:          u64,
-   filter:      RequestFilter,
+   filter:      CallFilter,
    permissions: Arc<Permissions>,
    needs:       Permission,
 }
@@ -82,7 +82,7 @@ impl Hooks {
    }
 }
 
-pub fn add_request_hook(id: u64, filter: RequestFilter, permissions: Arc<Permissions>) {
+pub fn add_request_hook(id: u64, filter: CallFilter, permissions: Arc<Permissions>) {
    let hook = Hook {
       id,
       filter,
@@ -94,7 +94,7 @@ pub fn add_request_hook(id: u64, filter: RequestFilter, permissions: Arc<Permiss
 
 pub fn add_response_hook(
    id: u64,
-   filter: RequestFilter,
+   filter: CallFilter,
    permissions: Arc<Permissions>,
    needs: Permission,
 ) {
@@ -122,20 +122,20 @@ mod tests {
    #[test]
    fn a_filter_checks_only_what_it_names() {
       let some = |text: &str| Some(text.to_owned());
-      let all = RequestFilter::default();
+      let all = CallFilter::default();
       assert!(all.matches("PUT", "/anything"));
-      let badges = RequestFilter {
+      let badges = CallFilter {
          method: some("get"),
          path_prefix: some("/users/"),
-         path_suffix: some("/badges"),
+         path_end: some("/badges"),
          ..all.clone()
       };
       assert!(badges.matches("GET", "/users/@me/badges?hidden=true#top"));
       assert!(!badges.matches("POST", "/users/@me/badges"));
       assert!(!badges.matches("GET", "/users/@me/profile?x=/badges"));
       assert!(!badges.matches("GET", "/guilds/1/badges"));
-      let query = RequestFilter {
-         path_includes: some("limit=50"),
+      let query = CallFilter {
+         path_part: some("limit=50"),
          ..all
       };
       assert!(query.matches("GET", "/channels/1/messages?limit=50"));
@@ -148,7 +148,7 @@ mod tests {
       let hook = |id: u64, permission: Permission| {
          Hook {
             id,
-            filter: RequestFilter::default(),
+            filter: CallFilter::default(),
             permissions: Arc::new(Permissions([permission].into())),
             needs: Permission::DiscordRead,
          }

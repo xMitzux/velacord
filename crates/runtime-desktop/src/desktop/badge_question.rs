@@ -5,9 +5,9 @@ use std::{
 };
 
 use phoenix_runtime::{
-   ChoiceSpec,
    Chosen,
-   PluginState,
+   PluginStatus,
+   RowLook,
 };
 
 const PLUGIN: &str = "global-badges";
@@ -72,11 +72,11 @@ pub fn ask() {
 fn has_badges() -> bool {
    let plugins = phoenix_runtime::plugins();
    let badges = plugins.iter().find(|plugin| plugin.name == PLUGIN);
-   badges.is_some_and(|plugin| matches!(plugin.state, PluginState::On))
+   badges.is_some_and(|plugin| matches!(plugin.state, PluginStatus::On))
 }
 
 fn choose() -> Option<bool> {
-   let answers = ["Show my badge", "No thanks"].map(|answer| ChoiceSpec::new(answer, false));
+   let answers = ["Show my badge", "No thanks"].map(|answer| RowLook::new(answer, false));
    let picked = phoenix_runtime::platform()?.choose(Some(TITLE), Some(TEXT), &answers);
    Some(picked.ok()? == Some(0))
 }

@@ -88,14 +88,14 @@ pub enum Format {
    MachO,
 }
 
-pub struct Segment<'a> {
+pub struct MappedPart<'a> {
    pub addr:       usize,
    pub bytes:      Cow<'a, [u8]>,
-   pub executable: bool,
+   pub holds_code: bool,
    pub writable:   bool,
 }
 
-impl Segment<'_> {
+impl MappedPart<'_> {
    #[must_use]
    pub fn end(&self) -> usize {
       self.addr + self.bytes.len()
@@ -107,13 +107,14 @@ impl Segment<'_> {
    }
 }
 
+pub const WORD: usize = size_of::<usize>();
+
 pub struct Image<'a> {
+   pub segments:          Vec<MappedPart<'a>>,
+   pub build_id:          Option<BuildId>,
    pub path:              String,
    pub format:            Format,
-   pub build_id:          Option<BuildId>,
-   pub segments:          Vec<Segment<'a>>,
    pub table:             FunctionTable,
-   pub pointer_width:     usize,
    pub(crate) remembered: Remembered,
    pub(crate) references: Mutex<Option<Vec<u64>>>,
 }
@@ -127,7 +128,6 @@ impl Image<'_> {
          build_id: None,
          segments: Vec::new(),
          table: FunctionTable::Unlisted,
-         pointer_width: size_of::<usize>(),
          remembered: Remembered::default(),
          references: Mutex::default(),
       }
@@ -144,8 +144,8 @@ impl Image<'_> {
       name.and_then(|name| name.to_str()).unwrap_or(&self.path)
    }
 
-   pub(crate) fn code(&self) -> impl Iterator<Item = &Segment<'_>> {
-      self.segments.iter().filter(|segment| segment.executable)
+   pub(crate) fn code(&self) -> impl Iterator<Item = &MappedPart<'_>> {
+      self.segments.iter().filter(|segment| segment.holds_code)
    }
 
    #[must_use]
@@ -171,8 +171,8 @@ impl Image<'_> {
 
    #[must_use]
    pub fn read_usize(&self, addr: usize) -> Option<usize> {
-      let bytes = self.read(addr, self.pointer_width)?;
-      Some(bytes.iter().rev().fold(0, |value, byte| value << 8 | usize::from(*byte)))
+      let bytes = self.read(addr, WORD)?.first_chunk()?;
+      Some(usize::from_le_bytes(*bytes))
    }
 }
 
@@ -213,15 +213,14 @@ mod tests {
    fn reading_stops_at_the_end_of_a_segment() {
       let mut image = Image::new("/opt/discord/Discord", Format::Elf);
       let bytes = Cow::Borrowed(&[1, 2, 3, 4, 5, 6, 7, 8, 9][..]);
-      image.segments.push(Segment { addr: 0x100, bytes, executable: false, writable: false });
+      image.segments.push(MappedPart { addr: 0x100, bytes, holds_code: false, writable: false });
       assert_eq!(image.file_name(), "Discord");
       assert_eq!(image.read(0x108, 1), Some(&[9][..]));
       assert_eq!(image.read(0x108, 2), None);
       assert_eq!(image.read(0x100, usize::MAX), None);
       assert_eq!(image.read_u32(0x101), Some(0x0504_0302));
       assert_eq!(image.read_usize(0x101), Some(0x0908_0706_0504_0302));
-      image.pointer_width = 4;
-      assert_eq!(image.read_usize(0x101), Some(0x0504_0302));
+      assert_eq!(image.read_usize(0x102), None);
       assert!(!image.is_code(0x100));
    }
 }

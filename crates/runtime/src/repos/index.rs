@@ -3,8 +3,8 @@ use super::{
    RepoError,
 };
 use crate::{
-   PluginPlatform,
-   update::Listed,
+   PluginSystems,
+   update::CatalogPlugin,
 };
 
 const LIMIT_KIB: usize = 1024;
@@ -57,14 +57,14 @@ pub fn label(url: &str) -> String {
 #[derive(serde::Deserialize)]
 struct Entry {
    name:        String,
+   url:         Option<String>,
+   format:      Option<String>,
+   sha256:      Option<String>,
    #[serde(default)]
-   description: String,
+   platform:    PluginSystems,
    warning:     Option<String>,
    #[serde(default)]
-   platform:    PluginPlatform,
-   format:      Option<String>,
-   url:         Option<String>,
-   sha256:      Option<String>,
+   description: String,
 }
 
 fn names_a_script(url: &str) -> bool {
@@ -74,7 +74,7 @@ fn names_a_script(url: &str) -> bool {
 }
 
 impl Entry {
-   fn listed_in(self, index: &str) -> Result<Listed, String> {
+   fn listed_in(self, index: &str) -> Result<CatalogPlugin, String> {
       let Self { name, url, .. } = self;
       let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_".contains(&byte);
       if !(1..=64).contains(&name.len()) || !name.bytes().all(plain) {
@@ -97,24 +97,24 @@ impl Entry {
       if let Some(hash) = sha256.as_deref().filter(|hash| !is_hash(hash)) {
          return Err(format!("{name}: {hash:?} is not a SHA-256"));
       }
-      Ok(Listed {
+      Ok(CatalogPlugin {
          name,
-         description: self.description,
-         warning: self.warning.filter(|warning| !warning.is_empty()),
          platform: self.platform,
-         repo: Some(index.to_owned()),
          download: Some(Download { url, sha256 }),
+         repo: Some(index.to_owned()),
+         warning: self.warning.filter(|warning| !warning.is_empty()),
+         description: self.description,
       })
    }
 }
 
-pub fn parse_index(index: &str, body: &[u8]) -> Result<Vec<Listed>, String> {
+pub fn parse_index(index: &str, body: &[u8]) -> Result<Vec<CatalogPlugin>, String> {
    if body.len() > LIMIT_KIB << 10 {
       return Err(format!("the index is over {LIMIT_KIB} KiB"));
    }
    let entries: Vec<Entry> =
       serde_json::from_slice(body).map_err(|error| format!("not a plugin index: {error}"))?;
-   let mut found: Vec<Listed> = Vec::with_capacity(entries.len());
+   let mut found: Vec<CatalogPlugin> = Vec::with_capacity(entries.len());
    for entry in entries {
       let problem = match entry.listed_in(index) {
          Ok(plugin) if found.iter().all(|other| other.name != plugin.name) => {
@@ -129,7 +129,7 @@ pub fn parse_index(index: &str, body: &[u8]) -> Result<Vec<Listed>, String> {
    Ok(found)
 }
 
-pub(super) fn fetch(url: &str) -> Result<Vec<Listed>, String> {
+pub(super) fn fetch(url: &str) -> Result<Vec<CatalogPlugin>, String> {
    match crate::fetch::get(url) {
       Ok(body) => parse_index(url, &body),
       Err(error) => Err(error.to_string()),

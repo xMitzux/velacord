@@ -1,30 +1,27 @@
-use velacord::plugin::{
-   log::{
-      Level,
-      write,
-   },
-   ui::set_volume_boost,
+use velacord_sdk::{
+   app,
+   chat,
 };
 
-#[derive(Clone, Copy, PartialEq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, velacord_sdk::Offers)]
 enum Multiplier {
-   #[choice(value = "1", label = "1x (200%)")]
+   #[offer(value = "1", label = "1x (200%)")]
    One,
-   #[choice(value = "1.5", label = "1.5x (300%)")]
+   #[offer(value = "1.5", label = "1.5x (300%)")]
    OneHalf,
-   #[choice(value = "2", label = "2x (400%)")]
+   #[offer(value = "2", label = "2x (400%)")]
    Two,
-   #[choice(value = "2.5", label = "2.5x (500%)")]
+   #[offer(value = "2.5", label = "2.5x (500%)")]
    TwoHalf,
-   #[choice(value = "3", label = "3x (600%)")]
+   #[offer(value = "3", label = "3x (600%)")]
    Three,
-   #[choice(value = "3.5", label = "3.5x (700%)")]
+   #[offer(value = "3.5", label = "3.5x (700%)")]
    ThreeHalf,
-   #[choice(value = "4", label = "4x (800%)")]
+   #[offer(value = "4", label = "4x (800%)")]
    Four,
-   #[choice(value = "4.5", label = "4.5x (900%)")]
+   #[offer(value = "4.5", label = "4.5x (900%)")]
    FourHalf,
-   #[choice(value = "5", label = "5x (1000%)")]
+   #[offer(value = "5", label = "5x (1000%)")]
    Five,
 }
 
@@ -44,39 +41,39 @@ impl Multiplier {
    }
 }
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "multiplier",
       title = "Volume multiplier",
-      description = "How far the user and stream volume sliders go. 1x keeps Discord's 200%",
-      default = Multiplier::OneHalf
+      about = "How far the user and stream volume sliders go. 1x keeps Discord's 200%",
+      usual = Multiplier::OneHalf
    )]
    multiplier: Multiplier,
 }
 
 fn apply(options: &Options) {
-   if !set_volume_boost(options.multiplier.factor()) {
-      write(Level::Info, "volume-booster: the volume sliders cannot be changed on this build of Discord");
+   if !chat::louder(options.multiplier.factor()) {
+      app::note("volume-booster: the volume sliders cannot be changed on this build of Discord");
    }
 }
 
 struct VolumeBooster;
 
 #[velacord_sdk::plugin(
-   settings: Options,
+   options: Options,
    description: "Lets you turn the user and stream volume up past 200% and remembers it for every person",
    version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for VolumeBooster {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       apply(&Options::load());
       Ok(())
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       apply(&options);
    }
 }

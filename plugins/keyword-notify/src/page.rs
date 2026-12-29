@@ -3,20 +3,20 @@ use std::collections::{
    HashSet,
 };
 
+use velacord_sdk::options::{
+   self,
+   Choice,
+   Control,
+   Offer,
+   OptionRow,
+   Switch,
+   Value,
+};
+
 use crate::{
    clock::in_utc,
    history::Match,
    keywords::Keywords,
-   velacord::plugin::settings::{
-      Choice,
-      Kind,
-      Select,
-      Spec,
-      SwitchSpec,
-      Value,
-      define,
-      get,
-   },
 };
 
 pub const KEYWORDS: &str = "keywords";
@@ -39,14 +39,14 @@ pub struct Choices {
 }
 
 fn text_of(key: &str) -> String {
-   match get(key) {
+   match options::read(key) {
       Value::Text(text) => text,
       _ => String::new(),
    }
 }
 
 fn is_on(key: &str) -> bool {
-   matches!(get(key), Value::Switch(true))
+   matches!(options::read(key), Value::Switch(true))
 }
 
 impl Choices {
@@ -54,7 +54,10 @@ impl Choices {
       Self {
          keywords:       Keywords::read(&text_of(KEYWORDS)),
          whole_words:    is_on(WHOLE_WORDS),
-         catch_up_after: text_of(CATCH_UP).parse().ok().filter(|minutes| *minutes > 0),
+         catch_up_after: text_of(CATCH_UP)
+            .parse()
+            .ok()
+            .filter(|minutes| *minutes > 0),
          everywhere:     text_of(SCOPE) == EVERYWHERE,
          picked:         servers
             .keys()
@@ -73,33 +76,33 @@ pub fn match_in(key: &str) -> Option<usize> {
    key.strip_prefix(MATCH)?.parse().ok()
 }
 
-fn spec(key: &str, title: &str, description: Option<&str>, kind: Kind) -> Spec {
-   Spec {
-      key: key.to_owned(),
-      title: title.to_owned(),
-      description: description.map(str::to_owned),
-      kind,
+fn spec(key: &str, title: &str, description: Option<&str>, kind: Control) -> OptionRow {
+   OptionRow {
+      key:     key.to_owned(),
+      title:   title.to_owned(),
+      about:   description.map(str::to_owned),
+      control: kind,
    }
 }
 
-fn select(options: &[(&str, &str)], default: &str) -> Kind {
-   Kind::Select(Select {
-      options: options
+fn select(options: &[(&str, &str)], default: &str) -> Control {
+   Control::Choice(Choice {
+      offers: options
          .iter()
          .map(|&(value, label)| {
-            Choice {
+            Offer {
                value: value.to_owned(),
                label: label.to_owned(),
             }
          })
          .collect(),
-      default: default.to_owned(),
+      usual:  default.to_owned(),
    })
 }
 
-const fn switch(default: bool) -> Kind {
-   Kind::Switch(SwitchSpec {
-      default,
+const fn switch(default: bool) -> Control {
+   Control::Switch(Switch {
+      on:    default,
       holds: None,
    })
 }
@@ -113,9 +116,14 @@ fn keyword_help(broken: &[String]) -> String {
    }
 }
 
-fn first_rows(broken: &[String]) -> Vec<Spec> {
+fn first_rows(broken: &[String]) -> Vec<OptionRow> {
    vec![
-      spec(KEYWORDS, "Keywords", Some(&keyword_help(broken)), Kind::Multiline(String::new())),
+      spec(
+         KEYWORDS,
+         "Keywords",
+         Some(&keyword_help(broken)),
+         Control::Lines(String::new()),
+      ),
       spec(
          WHOLE_WORDS,
          "Whole words only",
@@ -125,7 +133,9 @@ fn first_rows(broken: &[String]) -> Vec<Spec> {
       spec(
          CATCH_UP,
          "Catch up on missed messages",
-         Some("Searches the watched servers by itself with your account for what came in since the last check. Discord doesn't allow automated use of an account and can punish it"),
+         Some(
+            "Searches the watched servers by itself with your account for what came in since the last check. Discord doesn't allow automated use of an account and can punish it",
+         ),
          select(
             &[
                (NEVER, "Never, live messages only"),
@@ -139,12 +149,18 @@ fn first_rows(broken: &[String]) -> Vec<Spec> {
          SCOPE,
          "Servers",
          Some("Where your keywords are looked for. Direct messages never count"),
-         select(&[(PICKED, "Only the servers picked below"), (EVERYWHERE, "Every server")], PICKED),
+         select(
+            &[
+               (PICKED, "Only the servers picked below"),
+               (EVERYWHERE, "Every server"),
+            ],
+            PICKED,
+         ),
       ),
    ]
 }
 
-fn server_rows(servers: &HashMap<u64, String>) -> Vec<Spec> {
+fn server_rows(servers: &HashMap<u64, String>) -> Vec<OptionRow> {
    let mut sorted = servers
       .iter()
       .map(|(id, name)| (name.to_lowercase(), *id, name))
@@ -156,30 +172,38 @@ fn server_rows(servers: &HashMap<u64, String>) -> Vec<Spec> {
       .collect()
 }
 
-fn match_rows(matches: &[Match]) -> Vec<Spec> {
+fn match_rows(matches: &[Match]) -> Vec<OptionRow> {
    let (title, help) = if matches.is_empty() {
-      ("Matches".to_owned(), "Nothing found yet. The latest matches show up here")
+      (
+         "Matches".to_owned(),
+         "Nothing found yet. The latest matches show up here",
+      )
    } else {
       (
          format!("Matches ({})", matches.len()),
          "The latest matches, newest first. Click one to open the message, or press here to clear them all",
       )
    };
-   let mut rows = vec![spec(HISTORY, &title, Some(help), Kind::Button(None))];
+   let mut rows = vec![spec(HISTORY, &title, Some(help), Control::Button(None))];
    rows.extend(matches.iter().enumerate().map(|(index, found)| {
       spec(
          &format!("{MATCH}{index}"),
          &format!("\u{201c}{}\u{201d} in {}", found.text, found.place),
-         Some(&format!("{}: {} ({})", found.author, found.snippet, in_utc(found.at))),
-         Kind::Button(None),
+         Some(&format!(
+            "{}: {} ({})",
+            found.author,
+            found.snippet,
+            in_utc(found.at)
+         )),
+         Control::Button(None),
       )
    }));
    rows
 }
 
 pub fn show(servers: &HashMap<u64, String>, matches: &[Match]) {
-   if matches!(get(KEYWORDS), Value::None) {
-      define(&first_rows(&[]));
+   if matches!(options::read(KEYWORDS), Value::Nothing) {
+      options::show(&first_rows(&[]));
    }
    let broken = Keywords::read(&text_of(KEYWORDS)).broken;
    let mut rows = first_rows(&broken);
@@ -187,5 +211,5 @@ pub fn show(servers: &HashMap<u64, String>, matches: &[Match]) {
       rows.extend(server_rows(servers));
    }
    rows.extend(match_rows(matches));
-   define(&rows);
+   options::show(&rows);
 }

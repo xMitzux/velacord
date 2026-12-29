@@ -7,6 +7,7 @@ use std::{
    fs,
    io,
    ops::Range,
+   os::unix::fs::FileExt as _,
    ptr,
    slice,
 };
@@ -16,6 +17,7 @@ use libc::{
    dl_phdr_info,
 };
 
+use super::still;
 use crate::{
    Error,
    image::{
@@ -23,7 +25,7 @@ use crate::{
       Format,
       FunctionTable,
       Image,
-      Segment,
+      MappedPart,
       Unwind,
    },
 };
@@ -46,7 +48,7 @@ impl Image<'static> {
 unsafe fn read_headers(library: &dl_phdr_info, is_program: bool) -> Image<'static> {
    let named = (!library.dlpi_name.is_null()).then(|| unsafe { CStr::from_ptr(library.dlpi_name) });
    let mut path = named.unwrap_or_default().to_string_lossy().into_owned();
-   if path.is_empty() && is_program {
+   if is_program && matches!(path.as_str(), "" | "/proc/self/exe") {
       path = fs::read_link("/proc/self/exe").unwrap_or_default().to_string_lossy().into_owned();
    }
 
@@ -60,10 +62,10 @@ unsafe fn read_headers(library: &dl_phdr_info, is_program: bool) -> Image<'stati
       let bytes = || unsafe { slice::from_raw_parts(addr as *const u8, header.p_memsz as usize) };
       let allows = |flag: u32| header.p_flags & flag != 0;
       match header.p_type {
-         libc::PT_LOAD if allows(libc::PF_R) => image.segments.push(Segment {
+         libc::PT_LOAD if allows(libc::PF_R) => image.segments.push(MappedPart {
             addr,
             bytes: Cow::Borrowed(bytes()),
-            executable: allows(libc::PF_X),
+            holds_code: allows(libc::PF_X),
             writable: allows(libc::PF_W),
          }),
          libc::PT_NOTE => image.build_id = image.build_id.or_else(|| BuildId::from_notes(bytes())),
@@ -115,6 +117,12 @@ impl Writable {
    }
 }
 
+impl Writable {
+   pub fn with_others_still(&self, steps: &[(usize, usize)], write: impl FnOnce()) -> io::Result<()> {
+      still::with_others_still(steps, write)
+   }
+}
+
 impl Drop for Writable {
    fn drop(&mut self) {
       for &(page, allowed) in &self.pages {
@@ -137,10 +145,18 @@ pub unsafe fn write_new_code(at: usize, code: &[u8]) {
 
 #[cfg(target_arch = "aarch64")]
 pub fn code_changed(at: usize, len: usize) {
-   unsafe extern "C" {
-      fn __clear_cache(from: usize, to: usize);
-   }
-   unsafe { __clear_cache(at, at + len) };
+   use std::arch::asm;
+
+   let sizes: usize;
+   unsafe { asm!("mrs {}, ctr_el0", out(reg) sizes) };
+   let lines = |shift: usize| {
+      let line = 4 << (sizes >> shift & 15);
+      (at - at % line..at + len).step_by(line)
+   };
+   lines(16).for_each(|line| unsafe { asm!("dc cvau, {}", in(reg) line) });
+   unsafe { asm!("dsb ish") };
+   lines(0).for_each(|line| unsafe { asm!("ic ivau, {}", in(reg) line) });
+   unsafe { asm!("dsb ish", "isb") };
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -152,9 +168,20 @@ pub fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
    let to = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: len };
    let from = libc::iovec { iov_base: addr as *mut c_void, iov_len: len };
    let read = unsafe { libc::process_vm_readv(libc::getpid(), &raw const to, 1, &raw const from, 1, 0) };
+   let locked_out = || matches!(io::Error::last_os_error().raw_os_error(), Some(libc::ENOSYS | libc::EPERM));
+   if read < 0 && locked_out() {
+      return read_through_file(addr, len);
+   }
    let read = usize::try_from(read).ok().filter(|read| *read > 0)?;
    unsafe { bytes.set_len(read) };
    Some(bytes)
+}
+
+fn read_through_file(addr: usize, len: usize) -> Option<Vec<u8>> {
+   let mut bytes = vec![0; len];
+   let read = fs::File::open("/proc/self/mem").ok()?.read_at(&mut bytes, addr as u64).ok()?;
+   bytes.truncate(read);
+   (read > 0).then_some(bytes)
 }
 
 #[cfg(test)]
@@ -166,5 +193,13 @@ mod tests {
       let line = "7f0010000000-7f0010002000 r-xp 00001000 08:01 42   /usr/lib/libc.so";
       let mapping = mapping(line).unwrap();
       assert_eq!((mapping.pages, mapping.allowed), (0x7F00_1000_0000..0x7F00_1000_2000, libc::PROT_READ | libc::PROT_EXEC));
+   }
+
+   #[test]
+   fn the_memory_file_reads_the_same() {
+      let word = 0x1122_3344_u32;
+      let at = (&raw const word).addr();
+      assert_eq!(read_through_file(at, 4), Some(word.to_ne_bytes().to_vec()));
+      assert_eq!(read_through_file(0x10, 4), None);
    }
 }

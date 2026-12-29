@@ -3,8 +3,8 @@ use std::ops::RangeInclusive;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
    },
    pick::Pick,
@@ -30,13 +30,13 @@ pub use self::{
    },
 };
 
-pub const HEADER_MAP_SIZE: usize = 0x60;
+pub const HEADERS_SIZE: usize = 0x60;
 pub const BODY_SIZE: usize = 0x38;
 pub const STRING_SIZE: usize = 0x18;
-pub const BUFFERED_RESULT_SIZE: usize = 0x80;
-pub const STREAMED_RESULT_SIZE: usize = 0x1C8;
-pub const STREAMED_BODY: usize = 0x178;
-pub const STREAMED_HEADERS: usize = STREAMED_BODY - HEADER_MAP_SIZE;
+pub const WHOLE_RESULT_SIZE: usize = 0x80;
+pub const PIECES_RESULT_SIZE: usize = 0x1C8;
+pub const PIECES_BODY: usize = 0x178;
+pub const PIECES_HEADERS: usize = PIECES_BODY - HEADERS_SIZE;
 
 const METHOD: usize = 24;
 const FUTURE: RangeInclusive<usize> = 0x100..=0x4000;
@@ -63,16 +63,16 @@ impl BodyLayout {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RequestExtras {
-   pub redirect: usize,
-   pub timeouts: usize,
-   pub ids:      usize,
-   pub route:    usize,
-   pub label:    usize,
-   pub flags:    usize,
+pub struct RequestOptions {
+   pub redirect:  usize,
+   pub limits_at: usize,
+   pub flags:     usize,
+   pub label:     usize,
+   pub route:     usize,
+   pub ids:       usize,
 }
 
-impl RequestExtras {
+impl RequestOptions {
    pub fn of(request: RequestLayout) -> Found<Self> {
       const REDIRECT: usize = 0x18;
       const TIMEOUTS: usize = 0x30;
@@ -86,11 +86,11 @@ impl RequestExtras {
          end += size;
          at
       };
-      take(HEADER_MAP_SIZE);
+      take(HEADERS_SIZE);
       let redirect = take(REDIRECT);
       let body = take(BODY_SIZE);
       let url = take(STRING_SIZE);
-      let timeouts = take(TIMEOUTS);
+      let limits_at = take(TIMEOUTS);
       let method = take(STRING_SIZE);
       let [ids, route, label, flags] = [IDS, ROUTE, LABEL, FLAGS].map(take);
       let known = RequestLayout {
@@ -107,7 +107,7 @@ impl RequestExtras {
       }
       Ok(Self {
          redirect,
-         timeouts,
+         limits_at,
          ids,
          route,
          label,
@@ -143,11 +143,8 @@ pub struct HostHeap {
    pub free:  Option<usize>,
 }
 
-pub fn http_transport(ix: &Index<'_>) -> Found<HttpTransport> {
+pub fn http_transport(ix: &CodeMap<'_>) -> Found<HttpTransport> {
    const TRANSPORT: RangeInclusive<usize> = 1..=0x2000;
-   if ix.image.pointer_width != 8 {
-      return Err("the image is not 64-bit".to_owned());
-   }
    let users = ix.text_users(b"a host file body needs the host's transport");
    let sends = users.iter().map(|func| {
       let slots = vtable_slots(ix, func.start, TRANSPORT);
@@ -183,7 +180,7 @@ pub fn http_transport(ix: &Index<'_>) -> Found<HttpTransport> {
 }
 
 pub(crate) fn vtable_slots(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    method: usize,
    sizes: RangeInclusive<usize>,
 ) -> Vec<usize> {
@@ -204,7 +201,7 @@ struct SendFuture {
    boxed_by: usize,
 }
 
-fn send_future(ix: &Index<'_>, send: &Func<'_>) -> Found<SendFuture> {
+fn send_future(ix: &CodeMap<'_>, send: &Func<'_>) -> Found<SendFuture> {
    const BOXER: usize = 0x80;
    const ALIGN: usize = 8;
    let futures = |func: &Func<'_>| {
@@ -242,7 +239,7 @@ mod tests {
    #[test]
    fn the_rest_of_a_request_lies_around_its_known_fields() {
       let of_size = |size| {
-         RequestExtras::of(RequestLayout {
+         RequestOptions::of(RequestLayout {
             bytes:  size,
             body:   BodyLayout {
                at:    0x78,
@@ -252,15 +249,15 @@ mod tests {
             method: 0xF8,
          })
       };
-      let RequestExtras {
+      let RequestOptions {
          redirect,
-         timeouts,
+         limits_at,
          ids,
          route,
          label,
          flags,
       } = of_size(0x168).unwrap();
-      assert_eq!([redirect, timeouts, ids], [0x60, 0xC8, 0x110]);
+      assert_eq!([redirect, limits_at, ids], [0x60, 0xC8, 0x110]);
       assert_eq!([route, label, flags], [0x128, 0x138, 0x160]);
       assert!(of_size(0x170).is_err());
    }

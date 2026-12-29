@@ -7,14 +7,14 @@ use std::{
 #[cfg(arm64_desktop)]
 pub use crate::patch::{
    Observer,
-   Regs,
+   HeldRegs,
    observe,
 };
 use crate::{
    image::{
       Format,
       Image,
-      Segment,
+      MappedPart,
    },
    parallel,
    sorted,
@@ -43,14 +43,14 @@ pub enum Insn {
    Cset { rd: Reg, cond: u8 },
    Csinc { rd: Reg, rn: Reg, rm: Reg, cond: u8, wide: bool },
    LdAdd { rs: Reg, rt: Reg, rn: Reg, size: usize },
-   Load { rt: Reg, rn: Reg, offset: usize, size: usize },
+   Load { rt: Reg, rn: Reg, disp: usize, size: usize },
    LoadReg { rt: Reg, rn: Reg, rm: Reg, size: usize },
    MovK { rd: Reg, imm: u16, shift: u8, wide: bool },
    MovN { rd: Reg, imm: u64, wide: bool },
    MovReg { rd: Reg, rm: Reg, wide: bool },
    MovZ { rd: Reg, imm: u64, wide: bool },
    Ret,
-   Store { rt: Reg, rn: Reg, offset: usize, size: usize },
+   Store { rt: Reg, rn: Reg, disp: usize, size: usize },
    Tbz { rt: Reg, bit: u8, nonzero: bool, target: usize },
    Writeback { rt: Reg, rn: Reg, imm: isize, load: bool },
    Other(u32),
@@ -93,11 +93,11 @@ impl Word {
       let (rd, rn, wide) = (self.reg(0), self.reg(5), self.wide());
       let kind = self.bits(29, 2);
       if self.bits(24, 5) == 0b10000 {
-         let offset = self.signed(5, 19) << 2 | kind as isize;
+         let disp = self.signed(5, 19) << 2 | kind as isize;
          return Some(if wide {
-            Insn::Adrp { rd, page: (pc >> 12 << 12).wrapping_add_signed(offset << 12) }
+            Insn::Adrp { rd, page: (pc >> 12 << 12).wrapping_add_signed(disp << 12) }
          } else {
-            Insn::Adr { rd, target: pc.wrapping_add_signed(offset) }
+            Insn::Adr { rd, target: pc.wrapping_add_signed(disp) }
          });
       }
       match (self.bits(23, 6), kind) {
@@ -161,10 +161,10 @@ impl Word {
          return None;
       }
       if self.bit(24) {
-         let offset = self.bits(10, 12) as usize * size;
+         let disp = self.bits(10, 12) as usize * size;
          return match self.bits(22, 2) {
-            0 if !vector => Some(Insn::Store { rt, rn, offset, size }),
-            1 if !vector => Some(Insn::Load { rt, rn, offset, size }),
+            0 if !vector => Some(Insn::Store { rt, rn, disp, size }),
+            1 if !vector => Some(Insn::Load { rt, rn, disp, size }),
             _ => None,
          };
       }
@@ -209,7 +209,7 @@ pub fn decode(word: u32, pc: usize) -> Insn {
    known.unwrap_or(Insn::Other(word))
 }
 
-pub fn decode_all(code: &[u8], pc: usize) -> impl Iterator<Item = (usize, Insn)> + '_ {
+pub fn decode_each(code: &[u8], pc: usize) -> impl Iterator<Item = (usize, Insn)> + '_ {
    let places = (pc..).step_by(WORD);
    places.zip(code.as_chunks::<WORD>().0).map(|(at, word)| (at, decode(u32::from_le_bytes(*word), at)))
 }
@@ -282,8 +282,8 @@ impl fmt::Display for Insn {
             let [rs, rt] = [rs, rt].map(|register| number(register, size == 8));
             write!(out, "ldadd{} {rs}, {rt}, [{}]", suffix(size), place(rn))
          },
-         Self::Load { rt, rn, offset, size } => {
-            write!(out, "ldr{} {}, [{}, #{offset:#x}]", suffix(size), number(rt, size == 8), place(rn))
+         Self::Load { rt, rn, disp, size } => {
+            write!(out, "ldr{} {}, [{}, #{disp:#x}]", suffix(size), number(rt, size == 8), place(rn))
          },
          Self::LoadReg { rt, rn, rm, size } => {
             let (rt, rm) = (number(rt, size == 8), number(rm, true));
@@ -294,8 +294,8 @@ impl fmt::Display for Insn {
          Self::MovReg { rd, rm, wide } => write!(out, "mov {}, {}", number(rd, wide), number(rm, wide)),
          Self::MovZ { rd, imm, wide } => write!(out, "mov {}, #{imm:#x}", number(rd, wide)),
          Self::Ret => out.write_str("ret"),
-         Self::Store { rt, rn, offset, size } => {
-            write!(out, "str{} {}, [{}, #{offset:#x}]", suffix(size), number(rt, size == 8), place(rn))
+         Self::Store { rt, rn, disp, size } => {
+            write!(out, "str{} {}, [{}, #{disp:#x}]", suffix(size), number(rt, size == 8), place(rn))
          },
          Self::Tbz { rt, bit, target, .. } => write!(out, "tb{n}z {}, #{bit}, {target:#x}", plain(rt)),
          Self::Writeback { rt, rn, imm, load } => {
@@ -308,19 +308,19 @@ impl fmt::Display for Insn {
 
 #[must_use]
 pub fn disasm(code: &[u8], pc: usize, count: usize) -> Vec<(usize, String)> {
-   decode_all(code, pc).take(count).map(|(at, insn)| (at, insn.to_string())).collect()
+   decode_each(code, pc).take(count).map(|(at, insn)| (at, insn.to_string())).collect()
 }
 
 #[must_use]
 pub fn function(image: &Image<'_>, addr: usize) -> Option<(usize, Vec<(usize, Insn)>)> {
    let (start, end) = image.function_bounds(addr)?;
    let code = image.read(start, end - start)?;
-   Some((start, decode_all(code, start).collect()))
+   Some((start, decode_each(code, start).collect()))
 }
 
 #[must_use]
 pub fn thunk_target(image: &Image<'_>, thunk: usize) -> Option<usize> {
-   let mut insns = decode_all(image.read(thunk, 3 * WORD)?, thunk).map(|(_, insn)| insn);
+   let mut insns = decode_each(image.read(thunk, 3 * WORD)?, thunk).map(|(_, insn)| insn);
    let (Insn::Adrp { rd: reg @ (16 | 17), page }, Insn::AddImm { rd, rn, imm }, Insn::Br { rn: to }) =
       (insns.next()?, insns.next()?, insns.next()?)
    else {
@@ -343,7 +343,7 @@ fn behind(image: &Image<'_>, callee: usize) -> Option<usize> {
 }
 
 struct Piece<'s> {
-   segment: &'s Segment<'s>,
+   segment: &'s MappedPart<'s>,
    bytes:   Range<usize>,
 }
 
@@ -353,10 +353,10 @@ fn references(image: &Image<'_>, piece: &Piece<'_>, mut found: impl FnMut(usize,
    let mut pages = [(0, 0); 32];
    let from = piece.bytes.start.saturating_sub(REACH);
    let first = piece.segment.addr + piece.bytes.start;
-   for (at, insn) in decode_all(&piece.segment.bytes[from..piece.bytes.end], piece.segment.addr + from) {
-      let on_page = |register: Reg, offset: usize| {
+   for (at, insn) in decode_each(&piece.segment.bytes[from..piece.bytes.end], piece.segment.addr + from) {
+      let on_page = |register: Reg, disp: usize| {
          let (until, page): (usize, usize) = pages[usize::from(register)];
-         (at <= until).then(|| page.wrapping_add(offset))
+         (at <= until).then(|| page.wrapping_add(disp))
       };
       let (target, goes_there) = match insn {
          Insn::Adrp { rd, page } => {
@@ -364,7 +364,7 @@ fn references(image: &Image<'_>, piece: &Piece<'_>, mut found: impl FnMut(usize,
             continue;
          },
          Insn::AddImm { rn, imm, .. } => (on_page(rn, imm), false),
-         Insn::Load { rn, offset, .. } | Insn::Store { rn, offset, .. } => (on_page(rn, offset), false),
+         Insn::Load { rn, disp, .. } | Insn::Store { rn, disp, .. } => (on_page(rn, disp), false),
          Insn::Adr { target, .. } => (Some(target), false),
          Insn::B { target } | Insn::Bl { target } => (Some(target), true),
          _ => continue,
@@ -382,7 +382,7 @@ fn references(image: &Image<'_>, piece: &Piece<'_>, mut found: impl FnMut(usize,
 fn all_references(image: &Image<'_>, base: usize) -> Vec<u64> {
    const PIECE: usize = 8 << 20;
 
-   let end = image.segments.iter().map(Segment::end).max().unwrap_or(base);
+   let end = image.segments.iter().map(MappedPart::end).max().unwrap_or(base);
    let mut pieces = Vec::new();
    for segment in image.code() {
       let len = segment.bytes.len();
@@ -466,7 +466,7 @@ mod tests {
       let mut image = Image::new("", format);
       let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
       let bytes = Cow::Owned(bytes);
-      image.segments.push(Segment { addr: 0x1000, bytes, executable: true, writable: false });
+      image.segments.push(MappedPart { addr: 0x1000, bytes, holds_code: true, writable: false });
       image
    }
 

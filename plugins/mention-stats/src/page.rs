@@ -1,14 +1,15 @@
-use crate::{
-   kit,
-   velacord::plugin::ui::{
-      ButtonStyle,
-      Choice,
-      Mounted,
+use velacord_sdk::{
+   build,
+   menus::Choice,
+   screen::{
+      self,
+      Shown,
+   },
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      choose,
-      open_page,
    },
 };
 
@@ -17,17 +18,17 @@ pub const BLUE: u32 = 0x5B_8DEF;
 pub const GOLD: u32 = 0xF6_C453;
 
 pub struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    body:     Node,
    content:  Option<Node>,
 }
 
 impl Page {
    pub fn open(title: &str, root_tag: u32) -> Option<Self> {
-      let root = kit::column(root_tag, Space::Md)?;
-      let body = kit::scroll()?;
-      root.insert(&body, None);
-      let mounted = open_page(title, &root).ok()?;
+      let root = build::column(root_tag, Gap::Medium)?;
+      let body = build::scroll()?;
+      root.put(&body, None);
+      let mounted = screen::open_page(title, &root).ok()?;
       Some(Self {
          _mounted: mounted,
          body,
@@ -37,42 +38,48 @@ impl Page {
 
    pub fn fill(&mut self, fresh: Node) {
       if let Some(old) = self.content.take() {
-         self.body.remove(&old);
+         self.body.take(&old);
       }
-      self.body.insert(&fresh, None);
+      self.body.put(&fresh, None);
       self.content = Some(fresh);
    }
 }
 
 pub fn muted(parent: &Node, value: &str) {
-   kit::add(parent, kit::text(value, TextStyle::Muted));
+   build::add(parent, build::text(value, Lettering::Quiet));
 }
 
 pub fn body(parent: &Node, value: &str) {
-   kit::add(parent, kit::text(value, TextStyle::Body));
+   build::add(parent, build::text(value, Lettering::Normal));
 }
 
 pub fn entry(parent: &Node, label: &str, detail: &str) {
-   let Some(line) = kit::column(0, Space::Xs) else {
+   let Some(line) = build::column(0, Gap::Tiny) else {
       return;
    };
-   kit::add(&line, kit::text(label, TextStyle::Label));
-   kit::add(&line, kit::text(detail, TextStyle::Muted));
-   parent.insert(&line, None);
+   build::add(&line, build::text(label, Lettering::Label));
+   build::add(&line, build::text(detail, Lettering::Quiet));
+   parent.put(&line, None);
 }
 
 pub fn tiles(parent: &Node, list: &[(&str, String, Option<String>, Option<u32>)]) {
-   let Some(grid) = kit::row(0, Space::Sm) else {
+   let Some(grid) = build::row(0, Gap::Small) else {
       return;
    };
    for (label, value, hint, accent) in list {
-      kit::add(&grid, kit::stat(label, value, hint.as_deref(), *accent));
+      build::add(&grid, build::stat(label, value, hint.as_deref(), *accent));
    }
-   parent.insert(&grid, None);
+   parent.put(&grid, None);
 }
 
-pub fn listing(parent: &Node, title: &str, accent: Option<u32>, empty: &str, items: &[(String, String)]) {
-   let Some(card) = kit::card(Some(title), accent) else {
+pub fn listing(
+   parent: &Node,
+   title: &str,
+   accent: Option<u32>,
+   empty: &str,
+   items: &[(String, String)],
+) {
+   let Some(card) = build::card(Some(title), accent) else {
       return;
    };
    if items.is_empty() {
@@ -80,44 +87,44 @@ pub fn listing(parent: &Node, title: &str, accent: Option<u32>, empty: &str, ite
    }
    for (index, (label, detail)) in items.iter().enumerate() {
       if index > 0 {
-         kit::add(&card, kit::divider());
+         build::add(&card, build::line());
       }
       entry(&card, label, detail);
    }
-   parent.insert(&card, None);
+   parent.put(&card, None);
 }
 
-pub fn actions(parent: &Node, list: &[(u32, &str, ButtonStyle)]) {
-   let Some(line) = kit::row(0, Space::Sm) else {
+pub fn actions(parent: &Node, list: &[(u32, &str, ButtonLook)]) {
+   let Some(line) = build::row(0, Gap::Small) else {
       return;
    };
    for &(tag, label, style) in list {
-      kit::add(&line, kit::button(tag, label, style));
+      build::add(&line, build::button(tag, label, style));
    }
-   parent.insert(&line, None);
+   parent.put(&line, None);
 }
 
 pub fn count_or_dash(count: u64) -> String {
-   if count == 0 { "\u{2014}".to_owned() } else { count.to_string() }
+   if count == 0 {
+      "\u{2014}".to_owned()
+   } else {
+      count.to_string()
+   }
 }
 
 pub async fn confirm(title: &str, message: &str, yes: &str) -> bool {
-   let picked = choose(
-      Some(title.to_owned()),
-      Some(message.to_owned()),
-      vec![
-         Choice {
-            label:  yes.to_owned(),
-            icon:   None,
-            danger: true,
-         },
-         Choice {
-            label:  "Cancel".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-      ],
-   )
+   let picked = screen::ask(Some(title.to_owned()), Some(message.to_owned()), vec![
+      Choice {
+         label:  yes.to_owned(),
+         icon:   None,
+         danger: true,
+      },
+      Choice {
+         label:  "Cancel".to_owned(),
+         icon:   None,
+         danger: false,
+      },
+   ])
    .await;
    picked == Some(0)
 }

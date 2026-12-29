@@ -13,20 +13,20 @@ use super::{
 };
 use crate::{
    Found,
-   index::Index,
+   index::CodeMap,
 };
 
-#[cfg(desktop_locators)] mod desktop;
-#[cfg(desktop_locators)] mod details;
+mod desktop;
+mod details;
 
-#[cfg(desktop_locators)] pub use self::desktop::LOCATORS;
+pub use self::desktop::LOCATORS;
 
 pub struct Locator {
    pub name: &'static str,
-   pub run:  for<'ix> fn(&'ix Index<'ix>) -> Found<String>,
+   pub run:  for<'ix> fn(&'ix CodeMap<'ix>) -> Found<String>,
 }
 
-const fn find(name: &'static str, run: for<'ix> fn(&'ix Index<'ix>) -> Found<String>) -> Locator {
+const fn find(name: &'static str, run: for<'ix> fn(&'ix CodeMap<'ix>) -> Found<String>) -> Locator {
    Locator { name, run }
 }
 
@@ -48,20 +48,9 @@ const SUBMENU: Locator = find("menu submenu", |ix| shown(menu::submenu(ix)));
 const STAFF_FLAG: Locator = find("staff flag", |ix| Ok(staff::staff(ix)?.to_string()));
 const EMOJI_CHECK: Locator = find("emoji check", |ix| {
    let check = emoji_check(ix)?;
-   let place = format!("{:#x}, intention +{:#x}", check.func, check.intention);
+   let place = format!("{:#x}, intention +{:#x}", check.func, check.wants);
    Ok(match (check.context, check.args) {
       (1, 2) => place,
       (context, args) => format!("{place}, context arg {context}, {args} args"),
    })
 });
-
-#[cfg(not(desktop_locators))]
-pub const LOCATORS: &[Locator] = &[
-   ACCESS_GATE,
-   MEDIA_FETCH,
-   SPOTIFY_PAUSE,
-   SPOTIFY_IDLE,
-   SUBMENU,
-   STAFF_FLAG,
-   EMOJI_CHECK,
-];

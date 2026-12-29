@@ -1,28 +1,19 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
+use velacord_sdk::{
+   app,
    commands::{
-      Choice,
-      ChoiceValue,
+      self,
+      Call,
       Command,
-      CommandOption,
-      CommandShape,
-      Invocation,
-      OptionKind,
-      OptionValue,
-      Outcome,
-      declare_command,
+      Field,
+      Form,
+      Given,
+      Literal,
+      Offered,
+      Takes,
    },
-   log::{
-      Level,
-      write,
-   },
-   types::Place,
-   ui::{
-      copy,
-      insert_composer,
-      toast,
-   },
+   screen,
 };
 
 const LONGEST_INPUT: usize = 40;
@@ -92,7 +83,10 @@ thread_local! {
 
 fn glyph(letter: char) -> Option<&'static [&'static str; ROWS]> {
    let upper = letter.to_ascii_uppercase();
-   GLYPHS.iter().find(|(known, _)| *known == upper).map(|(_, rows)| rows)
+   GLYPHS
+      .iter()
+      .find(|(known, _)| *known == upper)
+      .map(|(_, rows)| rows)
 }
 
 fn line_width(look: Look) -> usize {
@@ -113,7 +107,11 @@ fn lines_of(text: &str, look: Look) -> Vec<String> {
    let mut width = 0;
    for word in text.split_whitespace() {
       let word_width: usize = word.chars().map(glyph_width).sum();
-      let gap = if current.is_empty() { 0 } else { glyph_width(' ') };
+      let gap = if current.is_empty() {
+         0
+      } else {
+         glyph_width(' ')
+      };
       if !current.is_empty() && width + gap + word_width > most {
          lines.push(std::mem::take(&mut current));
          width = 0;
@@ -153,13 +151,20 @@ fn draw(line: &str, look: Look) -> Vec<String> {
                out.push_str(if cell == '#' { full } else { empty });
             }
          }
-         if look == Look::Emoji { out } else { out.trim_end().to_owned() }
+         if look == Look::Emoji {
+            out
+         } else {
+            out.trim_end().to_owned()
+         }
       })
       .collect()
 }
 
 fn banner(text: &str, look: Look) -> Option<String> {
-   if !text.chars().any(|letter| letter != ' ' && glyph(letter).is_some()) {
+   if !text
+      .chars()
+      .any(|letter| letter != ' ' && glyph(letter).is_some())
+   {
       return None;
    }
    let lines = lines_of(text, look);
@@ -176,36 +181,36 @@ fn banner(text: &str, look: Look) -> Option<String> {
    })
 }
 
-fn text_of(invocation: &Invocation, name: &str) -> Option<String> {
-   invocation.arguments.iter().find_map(|argument| {
-      match &argument.value {
-         OptionValue::Text(text) if argument.name == name => Some(text.clone()),
+fn text_of(invocation: &Call, name: &str) -> Option<String> {
+   invocation.given.iter().find_map(|argument| {
+      match &argument.1 {
+         Given::Text(text) if argument.0 == name => Some(text.clone()),
          _ => None,
       }
    })
 }
 
-fn shape() -> CommandShape {
-   CommandShape::Options(vec![
-      CommandOption {
+fn shape() -> Form {
+   Form::Fields(vec![
+      Field {
          name: "text".to_owned(),
-         description: "A short word or two, letters and numbers work best".to_owned(),
-         kind: OptionKind::Text,
-         required: true,
-         max_length: Some(LONGEST_INPUT as u32),
+         about: "A short word or two, letters and numbers work best".to_owned(),
+         takes: Takes::Text,
+         needed: true,
+         longest: Some(LONGEST_INPUT as u32),
          ..Default::default()
       },
-      CommandOption {
+      Field {
          name: "look".to_owned(),
-         description: "What the big letters are made of".to_owned(),
-         kind: OptionKind::Text,
-         required: false,
-         choices: LOOKS
+         about: "What the big letters are made of".to_owned(),
+         takes: Takes::Text,
+         needed: false,
+         offers: LOOKS
             .iter()
             .map(|(_, value, label)| {
-               Choice {
+               Offered {
                   name:  (*label).to_owned(),
-                  value: ChoiceValue::Text((*value).to_owned()),
+                  value: Literal::Text((*value).to_owned()),
                }
             })
             .collect(),
@@ -217,42 +222,51 @@ fn shape() -> CommandShape {
 struct AsciiBanner;
 
 #[velacord_sdk::plugin(
-   grants: [],
    description: "Adds /banner, which writes a short word in huge letters made of blocks or emoji squares",
    version: "1.0.0",
    author: "Velacord",
 )]
 impl Plugin for AsciiBanner {
-   async fn init() -> Result<(), String> {
-      let command = declare_command(0, "banner", "Write a word in huge letters", None, &shape())
-         .map_err(|err| format!("no /banner: {err:?}"))?;
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
+         0u32,
+         "banner",
+         "Write a word in huge letters",
+         None,
+         &shape(),
+      )
+      .map_err(|err| format!("no /banner: {err:?}"))?;
       COMMAND.set(Some(command));
       Ok(())
    }
 
-   async fn invoked(_tag: u32, invocation: Invocation, _place: Place) -> Outcome {
-      let text: String = text_of(&invocation, "text").unwrap_or_default().chars().take(LONGEST_INPUT).collect();
+   async fn run(_tag: u32, invocation: Call) -> commands::Answer {
+      let text: String = text_of(&invocation, "text")
+         .unwrap_or_default()
+         .chars()
+         .take(LONGEST_INPUT)
+         .collect();
       let picked = text_of(&invocation, "look").unwrap_or_default();
       let look = LOOKS
          .iter()
          .find(|(_, value, _)| *value == picked)
          .map_or(Look::Blocks, |(look, _, _)| *look);
       let Some(result) = banner(&text, look) else {
-         toast("Type a word with letters or numbers");
-         return Outcome::None;
+         screen::toast("Type a word with letters or numbers");
+         return commands::Answer::Nothing;
       };
       if result.chars().count() > LONGEST_MESSAGE {
-         toast("That's too long for one message. Try fewer letters");
-         return Outcome::None;
+         screen::toast("That's too long for one message. Try fewer letters");
+         return commands::Answer::Nothing;
       }
-      match insert_composer(&result) {
-         Ok(()) => toast("Your banner is in the message box"),
+      match screen::write(&result) {
+         Ok(()) => screen::toast("Your banner is in the message box"),
          Err(err) => {
-            write(Level::Info, &format!("ascii-banner: insert: {}", err.name()));
-            copy(&result);
-            toast("Banner copied");
+            app::note(&format!("ascii-banner: insert: {}", err.name()));
+            screen::copy(&result);
+            screen::toast("Banner copied");
          },
       }
-      Outcome::None
+      commands::Answer::Nothing
    }
 }

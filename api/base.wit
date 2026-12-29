@@ -1,0 +1,81 @@
+package velacord:api@1.0.0;
+
+interface base {
+   type id = u64;
+   type color = u32;
+   type tint = u32;
+
+   variant icon {
+      named(string),
+      drawn(string),
+      linked(string),
+   }
+
+   record spot {
+      guild: option<id>,
+      channel: option<id>,
+   }
+
+   variant verdict {
+      keep,
+      drop,
+      swap(string),
+   }
+
+   enum trouble {
+      other-system,
+      other-build,
+      not-ready,
+      offline,
+      not-allowed,
+      invalid,
+      too-big,
+      too-late,
+      too-soon,
+      busy,
+      gone,
+      failed,
+   }
+}
+
+interface app {
+   use base.{id};
+
+   enum os { windows, macos, linux }
+   enum level { error, warn, info, debug }
+   enum slow-part { starting, sending }
+
+   record slow-moment {
+      plugin: string,
+      part: slow-part,
+      took-ms: u32,
+      at: u64,
+   }
+
+   me: func() -> option<id>;
+   clock: func() -> u64;
+   utc-offset: func(at: u64) -> option<s32>;
+   log: func(level: level, line: string);
+   sleep: async func(ms: u32);
+   later: func(tag: u32, about: id);
+   system: func() -> os;
+   version: func() -> string;
+   slow-moments: func() -> list<slow-moment>;
+}
+
+interface plugin {
+   use base.{id};
+
+   start: async func() -> result<_, string>;
+   later: async func(tag: u32, about: id);
+}
+
+interface on-stop {
+   stop: async func();
+}
+
+interface on-account {
+   use base.{id};
+
+   account: async func(me: id);
+}

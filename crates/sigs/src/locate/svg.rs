@@ -1,8 +1,8 @@
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Op,
       flow,
    },
@@ -23,7 +23,7 @@ pub struct SvgBuilders {
    pub style:   usize,
 }
 
-pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
+pub fn svg_builders(ix: &CodeMap<'_>) -> Found<SvgBuilders> {
    let mut draws = ix
       .text_uses(BUNDLED_SVG)
       .filter_map(|site| Some((ix.function(site)?, site)))
@@ -42,7 +42,7 @@ pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
    }
 }
 
-fn builders_around(ix: &Index<'_>, func: &Func<'_>, drawn: usize) -> Found<SvgBuilders> {
+fn builders_around(ix: &CodeMap<'_>, func: &Func<'_>, drawn: usize) -> Found<SvgBuilders> {
    const SETTERS: usize = 6;
    let calls = func.steps();
    let calls = calls
@@ -79,7 +79,7 @@ fn builders_around(ix: &Index<'_>, func: &Func<'_>, drawn: usize) -> Found<SvgBu
    })
 }
 
-fn style_box(ix: &Index<'_>, setter: usize) -> Option<usize> {
+fn style_box(ix: &CodeMap<'_>, setter: usize) -> Option<usize> {
    let own = [ix.isa.arg(0)?, ix.isa.arg(1)?];
    let head = ix.func(setter).ok()?.head(HEAD);
    let fields = head.iter().filter_map(|step| step.op.load());
@@ -89,7 +89,7 @@ fn style_box(ix: &Index<'_>, setter: usize) -> Option<usize> {
       .find(|field| (0x100..0x800).contains(field))
 }
 
-fn boxed_by(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+fn boxed_by(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<usize> {
    let mut steps = func.flat_steps();
    if let Some(ret) = steps.iter().position(|step| step.op == Op::Ret) {
       steps.truncate(ret);
@@ -101,7 +101,7 @@ fn boxed_by(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
    last
 }
 
-pub fn asset_load(ix: &Index<'_>) -> Found<usize> {
+pub fn asset_load(ix: &CodeMap<'_>) -> Found<usize> {
    let mut first = ix
       .text(BUNDLED_SVG)
       .into_iter()
@@ -123,7 +123,7 @@ pub fn asset_load(ix: &Index<'_>) -> Found<usize> {
       .map(|func| func.start)
 }
 
-fn record_path<'ix>(ix: &'ix Index<'_>, slot: usize) -> Option<&'ix [u8]> {
+fn record_path<'ix>(ix: &'ix CodeMap<'_>, slot: usize) -> Option<&'ix [u8]> {
    const ASSETS: usize = 100_000;
    let [ptr, len, index] = [0, 8, 16].map(|at| ix.image.read_usize(slot.checked_add(at)?));
    let len = len.filter(|len| (3..=200).contains(len))?;
@@ -131,7 +131,7 @@ fn record_path<'ix>(ix: &'ix Index<'_>, slot: usize) -> Option<&'ix [u8]> {
    (index? < ASSETS && path.iter().all(u8::is_ascii_graphic)).then_some(path)
 }
 
-pub fn emoji_sheet_url(ix: &Index<'_>) -> Found<usize> {
+pub fn emoji_sheet_url(ix: &CodeMap<'_>) -> Found<usize> {
    let names = ix.text(b"spritesheet-emoji-").into_iter();
    let sites = names.flat_map(|name| ix.each_load(name.saturating_sub(1)..name + 1));
    let lookup = ix

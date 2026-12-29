@@ -24,7 +24,7 @@ use crate::{
    headers,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -50,7 +50,7 @@ pub use self::{
 
 pub const MIN_SNOWFLAKE: u64 = 1 << 40;
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    #[cfg(x86_desktop)]
    rows_cache::install(image, ix);
    let member = located::get("rows::member_row", || rows::member_row(ix));

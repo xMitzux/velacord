@@ -18,10 +18,10 @@ use crate::{
    tray,
 };
 
-const SHIFT: usize = 1 << 17;
-const CONTROL: usize = 1 << 18;
-const OPTION: usize = 1 << 19;
 const COMMAND: usize = 1 << 20;
+const OPTION: usize = 1 << 19;
+const CONTROL: usize = 1 << 18;
+const SHIFT: usize = 1 << 17;
 
 const F1: u16 = 122;
 const LETTERS: [u8; 47] = *b"ASDFHGZXCV BQWERYT123465 97 80 OU IP LJ K    NM";

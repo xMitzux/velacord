@@ -1,10 +1,10 @@
 use phoenix_sigs::{
    Found,
    locate::commands::{
-      BuiltinChoices,
-      BuiltinCode,
-      BuiltinRun,
-      BuiltinTable,
+      CommandChoices,
+      CommandCode,
+      CommandRunner,
+      CommandTable,
       OptionLayout,
       entry,
    },
@@ -16,11 +16,11 @@ pub const TEXT: usize = 3 * WORD;
 pub const ACTION: usize = 5 * WORD;
 
 pub fn check(
-   table: &BuiltinTable,
-   code: &BuiltinCode,
-   run: &BuiltinRun,
+   table: &CommandTable,
+   code: &CommandCode,
+   run: &CommandRunner,
    layout: Option<&OptionLayout>,
-   choices: Option<&BuiltinChoices>,
+   choices: Option<&CommandChoices>,
 ) -> Found<()> {
    if !code.command.size.is_multiple_of(WORD) || code.command.id_at + TEXT > code.command.size {
       return Err(format!(
@@ -59,7 +59,7 @@ pub fn check(
    }
 }
 
-const fn holds_choices(choices: &BuiltinChoices) -> bool {
+const fn holds_choices(choices: &CommandChoices) -> bool {
    choices.option.choices_at + TEXT <= choices.option.size
       && choices.choice.value_at + TEXT <= choices.choice.size
       && 7 * WORD <= choices.choice.size
@@ -105,8 +105,8 @@ pub mod tests {
       out_x8: false,
    };
 
-   pub const fn choices() -> BuiltinChoices {
-      BuiltinChoices {
+   pub const fn choices() -> CommandChoices {
+      CommandChoices {
          pushes: Vec::new(),
          list:   ListLayout {
             indirect: false,
@@ -142,7 +142,7 @@ pub mod tests {
       }
    }
 
-   const TABLE: BuiltinTable = BuiltinTable {
+   const TABLE: CommandTable = CommandTable {
       rows:   Rows {
          start:  0,
          count:  17,
@@ -156,7 +156,7 @@ pub mod tests {
       names:  Vec::new(),
       copies: Vec::new(),
    };
-   const CODE: BuiltinCode = BuiltinCode {
+   const CODE: CommandCode = CommandCode {
       collect: NOWHERE,
       convert: Converter {
          call:        NOWHERE,
@@ -172,7 +172,7 @@ pub mod tests {
          id_at: 0x190,
       },
    };
-   const RUN: BuiltinRun = BuiltinRun {
+   const RUN: CommandRunner = CommandRunner {
       execute: NOWHERE,
       runner:  NOWHERE,
       clear:   Clear::Direct(0),
@@ -192,14 +192,14 @@ pub mod tests {
    #[test]
    fn a_command_has_to_hold_its_id() {
       for code in [
-         BuiltinCode {
+         CommandCode {
             command: CommandRecord {
                id_at: 0x230,
                ..CODE.command
             },
             ..CODE
          },
-         BuiltinCode {
+         CommandCode {
             command: CommandRecord {
                size: 0x23C,
                ..CODE.command
@@ -214,14 +214,14 @@ pub mod tests {
    #[test]
    fn a_table_entry_has_to_hold_its_fields() {
       for table in [
-         BuiltinTable {
+         CommandTable {
             rows: Rows {
                stride: 0x40,
                ..TABLE.rows
             },
             ..TABLE
          },
-         BuiltinTable {
+         CommandTable {
             field: EntryFields {
                name_at: 0x58,
                ..TABLE.field
@@ -236,7 +236,7 @@ pub mod tests {
    #[test]
    fn a_tagged_result_needs_one_more_word() {
       let run = |result_size, ok_tag| {
-         BuiltinRun {
+         CommandRunner {
             result: ResultShape {
                size: result_size,
                ok_tag,
@@ -259,21 +259,21 @@ pub mod tests {
       };
       assert!(check(&TABLE, &CODE, &RUN, Some(&wide), Some(&choices())).is_err());
       for wrong in [
-         BuiltinChoices {
+         CommandChoices {
             option: OptionRecord {
                choices_at: 0x118,
                ..choices().option
             },
             ..choices()
          },
-         BuiltinChoices {
+         CommandChoices {
             choice: ChoiceRecord {
                value_at: 0x50,
                ..choices().choice
             },
             ..choices()
          },
-         BuiltinChoices {
+         CommandChoices {
             choice: ChoiceRecord {
                size:     0x30,
                value_at: 0,

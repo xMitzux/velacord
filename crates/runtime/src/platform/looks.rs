@@ -10,13 +10,13 @@ pub enum Look {
    Layout(Vec<ScreenPiece>),
    ServerBar(ServerBar),
    ThemeCss(String),
-   ThemeFile(String),
+   ThemeCard(String),
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum Face {
    Discord,
-   Imported,
+   ReadTheme,
    System,
 }
 

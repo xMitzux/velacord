@@ -3,9 +3,9 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Funcs,
-      Index,
+      FuncList,
       Isa,
       Op,
       Reg,
@@ -14,7 +14,7 @@ use crate::{
       Value,
       flow,
    },
-   layout::SCRATCH_CAP,
+   layout::SCRATCH_BYTES,
    locate::{
       hookable,
       stack_arity,
@@ -54,7 +54,7 @@ pub struct TargetMenus {
    pub guild:   Found<TargetMenu>,
 }
 
-pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
+pub fn target_menus(ix: &CodeMap<'_>, item_size: usize) -> Found<TargetMenus> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("target context menus are x86-64 only".to_owned());
    }
@@ -69,9 +69,9 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
       b"COPY_ID_CHANNEL",
    ]);
    let guild = menu("server", &[
-      b"GUILD_SERVER_LOCKDOWN_CONTEXT_MENU_LOCK",
-      b"MOVE_TO_MENU",
       b"REPORT_SERVER_NO_NAME",
+      b"MOVE_TO_MENU",
+      b"GUILD_SERVER_LOCKDOWN_CONTEXT_MENU_LOCK",
    ]);
    match (user, channel, guild) {
       (Err(user), Err(channel), Err(guild)) => Err([user, channel, guild].join("; ")),
@@ -85,7 +85,7 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
    }
 }
 
-fn target_menu(ix: &Index<'_>, build: Func<'_>, item_size: usize) -> Found<TargetMenu> {
+fn target_menu(ix: &CodeMap<'_>, build: Func<'_>, item_size: usize) -> Found<TargetMenu> {
    check_entry(ix, &build)?;
    let plain = |build: &Func<'_>| {
       Ok::<_, String>(TargetMenu {
@@ -103,9 +103,9 @@ fn target_menu(ix: &Index<'_>, build: Func<'_>, item_size: usize) -> Found<Targe
    })
 }
 
-fn builder<'ix>(ix: &'ix Index<'ix>, ids: &[&[u8]]) -> Found<Func<'ix>> {
+fn builder<'ix>(ix: &'ix CodeMap<'ix>, ids: &[&[u8]]) -> Found<Func<'ix>> {
    let named = ids.iter().map(|id| ix.text_users(id)).collect::<Vec<_>>();
-   let all = named.iter().flat_map(Funcs::iter).copied();
+   let all = named.iter().flat_map(FuncList::iter).copied();
    let all = all.collect::<Vec<_>>();
    let names_all = |func: &Func<'_>| named.iter().all(|users| users.starts_with(func.start));
    let mut found = ix
@@ -118,10 +118,10 @@ fn builder<'ix>(ix: &'ix Index<'ix>, ids: &[&[u8]]) -> Found<Func<'ix>> {
 }
 
 fn through_helpers<'ix>(
-   ix: &'ix Index<'ix>,
-   named: &[Funcs<'ix>],
+   ix: &'ix CodeMap<'ix>,
+   named: &[FuncList<'ix>],
    all: &[Func<'ix>],
-) -> Funcs<'ix> {
+) -> FuncList<'ix> {
    let callers = all.iter().flat_map(|func| func.callers().starts());
    let near = ix.funcs(all.iter().map(|func| func.start).chain(callers));
    let reaches_all = near.filter(|func| {
@@ -139,12 +139,12 @@ fn through_helpers<'ix>(
    })
 }
 
-fn few_args(ix: &Index<'_>, func: &Func<'_>) -> bool {
+fn few_args(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
    const MOST: usize = 8;
    stack_arity(ix, func).is_none_or(|args| args <= MOST)
 }
 
-fn check_entry(ix: &Index<'_>, build: &Func<'_>) -> Found<()> {
+fn check_entry(ix: &CodeMap<'_>, build: &Func<'_>) -> Found<()> {
    let id = ix.isa.takes_after_slot(0)?;
    hookable(ix, build.start)?;
    if !few_args(ix, build) {
@@ -165,7 +165,7 @@ fn check_entry(ix: &Index<'_>, build: &Func<'_>) -> Found<()> {
    Ok(())
 }
 
-fn wrapper<'ix>(ix: &'ix Index<'ix>, build: &Func<'ix>) -> Found<Func<'ix>> {
+fn wrapper<'ix>(ix: &'ix CodeMap<'ix>, build: &Func<'ix>) -> Found<Func<'ix>> {
    let id = ix.isa.takes_after_slot(0)?;
    let outer = build.callers().one("menu wrapper")?;
    let steps = outer.flat_steps();
@@ -178,7 +178,7 @@ fn wrapper<'ix>(ix: &'ix Index<'ix>, build: &Func<'ix>) -> Found<Func<'ix>> {
    Ok(outer)
 }
 
-fn rows_step(ix: &Index<'_>, build: &Func<'_>, item_size: usize) -> Found<usize> {
+fn rows_step(ix: &CodeMap<'_>, build: &Func<'_>, item_size: usize) -> Found<usize> {
    const LEN: isize = 0x10;
    const WHAT: &str = "step over the menu's rows";
    let vec = ix.isa.takes_after_slot(0)?;
@@ -190,11 +190,11 @@ fn rows_step(ix: &Index<'_>, build: &Func<'_>, item_size: usize) -> Found<usize>
       let head = func.head(HEAD);
       let reads_len = |step: &Step| {
          let load = step.op.loads_word().map(|(_, from)| from);
-         load.is_some_and(|from| (from.base, from.offset) == (vec, LEN))
+         load.is_some_and(|from| (from.base, from.disp) == (vec, LEN))
       };
       let strides = |step: &Step| {
          match step.op {
-            Op::Offset { offset, .. } => Ok(item_size) == usize::try_from(offset),
+            Op::Offset { disp, .. } => Ok(item_size) == usize::try_from(disp),
             Op::Imm { value, .. } => value == size,
             _ => false,
          }
@@ -217,7 +217,7 @@ fn rows_step(ix: &Index<'_>, build: &Func<'_>, item_size: usize) -> Found<usize>
    inner.filter(|&callee| walks(callee)).agreed(WHAT)
 }
 
-fn item_menu(ix: &Index<'_>, build: &Func<'_>) -> Found<TargetMenu> {
+fn item_menu(ix: &CodeMap<'_>, build: &Func<'_>) -> Found<TargetMenu> {
    const ROWS: usize = 8;
    const SMALLEST: usize = 0x100;
    const TEXT: usize = 16;
@@ -230,7 +230,7 @@ fn item_menu(ix: &Index<'_>, build: &Func<'_>) -> Found<TargetMenu> {
       let head = ix.func(push)?.head(HEAD);
       let numbers = head.iter().filter_map(|step| step.op.constant());
       let mut sizes = numbers.filter_map(|(_, value)| usize::try_from(value).ok());
-      let size = sizes.find(|size| (SMALLEST..=SCRATCH_CAP).contains(size));
+      let size = sizes.find(|size| (SMALLEST..=SCRATCH_BYTES).contains(size));
       (push, size.ok_or("the push of rows copies no item")?)
    };
    let rows = rows_step(ix, build, size)?;
@@ -256,7 +256,7 @@ fn item_menu(ix: &Index<'_>, build: &Func<'_>) -> Found<TargetMenu> {
    })
 }
 
-pub(in crate::locate) fn item_new(ix: &Index<'_>, steps: &[Step], id: &[u8]) -> Found<usize> {
+pub(in crate::locate) fn item_new(ix: &CodeMap<'_>, steps: &[Step], id: &[u8]) -> Found<usize> {
    let (text, len) = (ix.isa.takes_after_slot(0)?, ix.isa.takes_after_slot(1)?);
    let mut passed = (None, None);
    let mut makers = Vec::new();
@@ -284,7 +284,7 @@ pub(in crate::locate) fn item_new(ix: &Index<'_>, steps: &[Step], id: &[u8]) -> 
    makers.into_iter().agreed("constructor of the menu row")
 }
 
-fn id_arg(ix: &Index<'_>, build: &Func<'_>) -> Option<usize> {
+fn id_arg(ix: &CodeMap<'_>, build: &Func<'_>) -> Option<usize> {
    const ARGS: [usize; 3] = [0, 1, 2];
    let body = Body::new(ix, build.head(HEAD));
    let mut live = ARGS.map(|index| ix.isa.slot_arg(index));
@@ -309,7 +309,7 @@ fn id_arg(ix: &Index<'_>, build: &Func<'_>) -> Option<usize> {
    None
 }
 
-pub(in crate::locate) fn item_select(ix: &Index<'_>, build: &Func<'_>) -> Found<(usize, u64)> {
+pub(in crate::locate) fn item_select(ix: &CodeMap<'_>, build: &Func<'_>) -> Found<(usize, u64)> {
    const CALL: usize = 5 * 8;
    const LARGEST: usize = 0x100;
    let out = ix.isa.returns_through()?;
@@ -327,13 +327,13 @@ pub(in crate::locate) fn item_select(ix: &Index<'_>, build: &Func<'_>) -> Found<
    handlers.agreed("click handler of the menu")
 }
 
-fn action_tag(ix: &Index<'_>, handler: &Func<'_>, out: Reg) -> Option<u64> {
+fn action_tag(ix: &CodeMap<'_>, handler: &Func<'_>, out: Reg) -> Option<u64> {
    const VTABLE: isize = 16;
    let head = handler.head(HEAD);
    let holds = RegSet::along(ix.isa, &head, out);
    let words = head.iter().zip(holds).filter_map(|(step, holds)| {
       let (value, into) = ix.stored(step)?;
-      (into.size == 8 && holds.has(into.base)).then_some((value, into.offset))
+      (into.size == 8 && holds.has(into.base)).then_some((value, into.disp))
    });
    let words = words.collect::<Vec<_>>();
    let tag = words.iter().rev().find_map(|word| {

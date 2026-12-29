@@ -36,22 +36,22 @@ use crate::{
       Make1,
       Make2,
       Make3,
-      RawAnyElement,
       RawButton,
       RawDiv,
+      RawElement,
       Scratch,
-      SharedString,
+      TextRef,
       callable,
       gpui_px,
       intern_str,
    },
    located::{
-      LazyIndex,
+      LazyMap,
       SCALE_FADE,
    },
 };
 
-type RawWindow = Scratch<{ layout::SCRATCH_CAP }>;
+type RawWindow = Scratch<{ layout::SCRATCH_BYTES }>;
 type RawScale = Scratch<{ layout::SCALE_FADE_CAP }>;
 
 pub struct Windows(Modal);
@@ -83,12 +83,12 @@ impl Windows {
       RawDiv::built(|out| unsafe { name(out, &raw mut div, id.as_ptr(), id.len()) })
    }
 
-   pub fn build(&self, dialog: Dialog<'_>, on_close: Handler) -> RawAnyElement {
+   pub fn build(&self, dialog: Dialog<'_>, on_close: Handler) -> RawElement {
       let Self(found) = self;
-      let new: Make1<RawWindow, *const SharedString> = function_at(found.window.make);
+      let new: Make1<RawWindow, *const TextRef> = function_at(found.window.make);
       let hold: Make2<RawWindow, *mut RawWindow, *mut RawDiv> = function_at(found.window.hold);
       let add: Make2<RawWindow, *mut RawWindow, *mut RawButton> = function_at(found.window.add);
-      let finish: Make1<RawAnyElement, *mut RawWindow> = function_at(found.window.finish);
+      let finish: Make1<RawElement, *mut RawWindow> = function_at(found.window.finish);
       let Dialog {
          title,
          subtitle,
@@ -96,18 +96,18 @@ impl Windows {
          mut body,
          footer,
       } = dialog;
-      let title = SharedString::from_str(title);
+      let title = TextRef::from_str(title);
       let mut window = RawWindow::built(|out| unsafe { new(out, &raw const title) });
       window.put(found.places.scale, size.scale());
       if let Some(subtitle) = subtitle {
-         window.put(found.places.subtitle, SharedString::from_str(subtitle));
+         window.put(found.places.subtitle, TextRef::from_str(subtitle));
       }
       window.put(found.places.closed, on_close);
       let window = RawWindow::built(|out| unsafe { hold(out, &raw mut window, &raw mut body) });
       let mut window = footer.into_iter().fold(window, |mut window, mut button| {
          RawWindow::built(|out| unsafe { add(out, &raw mut window, &raw mut button) })
       });
-      RawAnyElement::built(|out| unsafe { finish(out, &raw mut window) })
+      RawElement::built(|out| unsafe { finish(out, &raw mut window) })
    }
 }
 
@@ -115,7 +115,7 @@ pub fn scales() -> bool {
    SCALE.get().is_some()
 }
 
-pub fn scaled(window: RawAnyElement, progress: f32, number: u64) -> RawAnyElement {
+pub fn scaled(window: RawElement, progress: f32, number: u64) -> RawElement {
    const START: f32 = 0.90;
    const NO_LABEL: u8 = 0xFF;
    const ON: u8 = 1;
@@ -139,16 +139,16 @@ pub fn scaled(window: RawAnyElement, progress: f32, number: u64) -> RawAnyElemen
    raw.put(at.id_at + id.key, number);
    raw.put(
       at.id_at + name,
-      SharedString::from_static("velacord-modal-scale"),
+      TextRef::from_static("velacord-modal-scale"),
    );
    let caller = found
       .caller
       .map_or(ptr::null(), ptr::with_exposed_provenance::<u8>);
-   let finish: Make2<RawAnyElement, *mut RawScale, *const u8> = function_at(found.finish);
-   RawAnyElement::built(|out| unsafe { finish(out, &raw mut raw, caller) })
+   let finish: Make2<RawElement, *mut RawScale, *const u8> = function_at(found.finish);
+   RawElement::built(|out| unsafe { finish(out, &raw mut raw, caller) })
 }
 
-pub fn find_scale(ix: &LazyIndex<'_>) {
+pub fn find_scale(ix: &LazyMap<'_>) {
    if X86_CODE {
       return;
    }

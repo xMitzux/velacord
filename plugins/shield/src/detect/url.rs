@@ -37,7 +37,9 @@ impl Url {
       let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
       let authority = rest.get(..end)?;
       let tail = rest.get(end..)?;
-      let host_port = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+      let host_port = authority
+         .rsplit_once('@')
+         .map_or(authority, |(_, host)| host);
       let host = if host_port.starts_with('[') {
          let close = host_port.find(']')?;
          let host = host_port.get(..=close)?;
@@ -92,7 +94,9 @@ pub fn form_decode(text: &str) -> String {
    let mut parts = text.split('%');
    let mut out = parts.next().map(plain).unwrap_or_default();
    for part in parts {
-      let escaped = part.get(..2).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+      let escaped = part
+         .get(..2)
+         .and_then(|hex| u8::from_str_radix(hex, 16).ok());
       if let Some(byte) = escaped {
          out.push(byte);
          out.extend(plain(&part[2..]));

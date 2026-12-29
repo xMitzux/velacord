@@ -52,7 +52,7 @@ impl Place {
 
    const fn shows(self) -> &'static [(Decoration, Side)] {
       match self {
-         Self::Members => &[(Decoration::MemberName, Side::Start)],
+         Self::Members => &[(Decoration::NameSpot, Side::Start)],
          Self::Headers => {
             &[
                (Decoration::AuthorName, Side::Start),
@@ -70,9 +70,9 @@ impl Place {
 
    pub const fn decorations(self) -> &'static Decorations {
       match self {
-         Self::Members => &MEMBERS,
-         Self::Headers => &HEADERS,
          Self::Channels => &CHANNELS,
+         Self::Headers => &HEADERS,
+         Self::Members => &MEMBERS,
       }
    }
 
@@ -274,7 +274,7 @@ mod tests {
 
    #[test]
    fn every_list_knows_its_decorations() {
-      assert_eq!(Place::of(Decoration::MemberName), Some(Place::Members));
+      assert_eq!(Place::of(Decoration::NameSpot), Some(Place::Members));
       assert_eq!(Place::of(Decoration::AuthorRole), Some(Place::Headers));
       assert_eq!(Place::of(Decoration::ChannelStart), Some(Place::Channels));
       assert_eq!(Place::of(Decoration::ChannelEnd), Some(Place::Channels));

@@ -3,42 +3,29 @@ use std::cell::{
    RefCell,
 };
 
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   Tree,
+   app,
    commands::{
+      self,
       Branch,
+      Call,
       Command,
-      CommandOption,
-      CommandShape,
-      Invocation,
-      OptionKind,
-      OptionValue,
-      Outcome,
-      Subcommand,
-      declare_command,
+      Field,
+      Form,
+      Given,
+      Step,
+      Takes,
    },
-   discord,
-   discord_write::{
-      Write,
-      WriteMethod,
-      send,
+   menus::Choice,
+   rest::{
+      self,
+      Method,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   types::Place,
-   ui::{
-      Choice,
-      choose,
-      notify,
-      toast,
+   screen::{
+      self,
+      Note,
    },
 };
 
@@ -50,20 +37,20 @@ const PROGRESS_EVERY: u32 = 25;
 const SEARCH_GAP_MS: u32 = 1_500;
 const MOST_TRIES: u32 = 5;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "pauseSeconds",
       title = "Pause between deletes (seconds)",
-      description = "Longer pauses are slower but safer. At least 0.5",
-      default = 1.5
+      about = "Longer pauses are slower but safer. At least 0.5",
+      usual = 1.5
    )]
    pause_seconds: f64,
-   #[setting(
+   #[option(
       key = "skipPinned",
       title = "Keep pinned messages",
-      description = "Pinned messages of yours are left alone",
-      default = true
+      about = "Pinned messages of yours are left alone",
+      usual = true
    )]
    skip_pinned:   bool,
 }
@@ -98,7 +85,11 @@ fn with_options<T>(read: impl FnOnce(&Options) -> T) -> T {
 
 fn pause_ms() -> u32 {
    let seconds = with_options(|options| options.pause_seconds);
-   let seconds = if seconds.is_finite() { seconds.clamp(0.5, 60.0) } else { 1.5 };
+   let seconds = if seconds.is_finite() {
+      seconds.clamp(0.5, 60.0)
+   } else {
+      1.5
+   };
    (seconds * 1000.0).round() as u32
 }
 
@@ -106,9 +97,12 @@ fn snowflake_at(ms: u64) -> u64 {
    ms.saturating_sub(DISCORD_EPOCH) << 22
 }
 
-fn id_of(value: Option<Value>) -> Option<u64> {
+fn id_of(value: Option<Tree>) -> Option<u64> {
    let value = value?;
-   value.text().and_then(|text| text.parse().ok()).or_else(|| value.unsigned())
+   value
+      .as_text()
+      .and_then(|text| text.parse().ok())
+      .or_else(|| value.as_id())
 }
 
 fn encode(text: &str) -> String {
@@ -129,11 +123,11 @@ struct Found {
    pinned:  bool,
 }
 
-fn found_from(message: &Value) -> Option<Found> {
+fn found_from(message: &Tree) -> Option<Found> {
    Some(Found {
-      id:      id_of(message.get("id"))?,
-      content: message.get("content").and_then(|text| text.text()).unwrap_or_default(),
-      pinned:  message.get("pinned").and_then(|flag| flag.boolean()).unwrap_or(false),
+      id:      id_of(message.at("id"))?,
+      content: message.text("content").unwrap_or_default(),
+      pinned:  message.truth("pinned").unwrap_or(false),
    })
 }
 
@@ -148,17 +142,26 @@ fn wanted(job: &Job, found: &Found, author: Option<u64>) -> bool {
       return false;
    }
    match &job.contains {
-      Some(needle) => found.content.to_lowercase().contains(&needle.to_lowercase()),
+      Some(needle) => {
+         found
+            .content
+            .to_lowercase()
+            .contains(&needle.to_lowercase())
+      },
       None => true,
    }
 }
 
 fn retry_ms(body: &str) -> u32 {
-   let seconds = Value::parse(body)
-      .and_then(|body| body.get("retry_after"))
-      .and_then(|value| value.number())
+   let seconds = Tree::parse(body)
+      .and_then(|body| body.at("retry_after"))
+      .and_then(|value| value.as_number())
       .unwrap_or(2.0);
-   let seconds = if seconds.is_finite() { seconds.clamp(0.5, 120.0) } else { 2.0 };
+   let seconds = if seconds.is_finite() {
+      seconds.clamp(0.5, 120.0)
+   } else {
+      2.0
+   };
    (seconds * 1000.0).round() as u32 + 250
 }
 
@@ -175,7 +178,12 @@ async fn search_page(job: &Job, below: Option<u64>) -> Page {
             job.me, job.channel
          )
       },
-      None => format!("/channels/{}/messages/search?author_id={}", job.channel, job.me),
+      None => {
+         format!(
+            "/channels/{}/messages/search?author_id={}",
+            job.channel, job.me
+         )
+      },
    };
    if let Some(below) = below.or(job.before) {
       path.push_str(&format!("&max_id={below}"));
@@ -184,22 +192,22 @@ async fn search_page(job: &Job, below: Option<u64>) -> Page {
       path.push_str(&format!("&content={}", encode(needle)));
    }
    for _ in 0..MOST_TRIES {
-      let Ok(response) = discord::get(path.clone()).await else {
+      let Ok(response) = rest::get(path.clone()).await else {
          return Page::Unavailable;
       };
       match response.status {
          200 => {
-            let Some(body) = Value::parse(&response.body) else {
+            let Some(body) = response.body.tree() else {
                return Page::Unavailable;
             };
             let hits = body
-               .get("messages")
-               .map(|list| list.items())
-               .unwrap_or_default()
+               .list("messages")
                .into_iter()
                .filter_map(|hit| hit.items().into_iter().next())
                .filter_map(|message| {
-                  let author = message.get("author").and_then(|author| id_of(author.get("id")));
+                  let author = message
+                     .at("author")
+                     .and_then(|author| id_of(author.at("id")));
                   let found = found_from(&message)?;
                   Some((found, author))
                })
@@ -208,7 +216,7 @@ async fn search_page(job: &Job, below: Option<u64>) -> Page {
                .collect();
             return Page::Hits(hits);
          },
-         202 | 429 => sleep(retry_ms(&response.body)).await,
+         202 | 429 => app::sleep(retry_ms(&response.body.text())).await,
          _ => return Page::Unavailable,
       }
    }
@@ -221,22 +229,27 @@ async fn history_page(job: &Job, before: Option<u64>) -> Option<(Vec<Found>, Opt
       path.push_str(&format!("&before={before}"));
    }
    for _ in 0..MOST_TRIES {
-      let response = discord::get(path.clone()).await.ok()?;
+      let response = rest::get(path.clone()).await.ok()?;
       match response.status {
          200 => {
-            let list = Value::parse(&response.body)?.items();
-            let oldest = list.iter().filter_map(|message| id_of(message.get("id"))).min();
+            let list = response.body.tree()?.items();
+            let oldest = list
+               .iter()
+               .filter_map(|message| id_of(message.at("id")))
+               .min();
             let hits = list
                .iter()
                .filter_map(|message| {
-                  let author = message.get("author").and_then(|author| id_of(author.get("id")));
+                  let author = message
+                     .at("author")
+                     .and_then(|author| id_of(author.at("id")));
                   let found = found_from(message)?;
                   wanted(job, &found, author).then_some(found)
                })
                .collect();
             return Some((hits, oldest));
          },
-         429 => sleep(retry_ms(&response.body)).await,
+         429 => app::sleep(retry_ms(&response.body.text())).await,
          _ => return None,
       }
    }
@@ -252,18 +265,14 @@ enum Deleted {
 async fn delete(channel: u64, id: u64) -> Deleted {
    let path = format!("/channels/{channel}/messages/{id}");
    for _ in 0..MOST_TRIES {
-      let sent = send(Write {
-         method: WriteMethod::Delete,
-         path:   path.clone(),
-         body:   None,
-      });
+      let sent = rest::send(Method::Delete, path.clone(), None);
       let problem = match sent.await {
          Ok(answer) => {
             match answer.status {
                200..300 => return Deleted::Yes,
                404 => return Deleted::Gone,
                429 => {
-                  sleep(retry_ms(&answer.body)).await;
+                  app::sleep(retry_ms(&answer.body.text())).await;
                   continue;
                },
                status => format!("answered HTTP {status}"),
@@ -271,7 +280,7 @@ async fn delete(channel: u64, id: u64) -> Deleted {
          },
          Err(err) => format!("failed: {err:?}"),
       };
-      write(Level::Warn, &format!("message-cleaner: delete {problem}"));
+      app::warn(&format!("message-cleaner: delete {problem}"));
       break;
    }
    Deleted::Failed
@@ -297,13 +306,16 @@ async fn delete_all(job: &Job, found: Vec<Found>, tally: &mut Tally) {
          Deleted::Yes => {
             tally.deleted += 1;
             if tally.deleted % PROGRESS_EVERY == 0 && tally.deleted < job.count {
-               toast(&format!("Deleted {} of up to {} messages", tally.deleted, job.count));
+               screen::toast(&format!(
+                  "Deleted {} of up to {} messages",
+                  tally.deleted, job.count
+               ));
             }
          },
          Deleted::Gone => {},
          Deleted::Failed => tally.failed += 1,
       }
-      sleep(pause_ms()).await;
+      app::sleep(pause_ms()).await;
    }
 }
 
@@ -326,7 +338,7 @@ async fn run(job: Job) {
             }
             below = hits.iter().map(|hit| hit.id).min();
             delete_all(&job, hits, &mut tally).await;
-            sleep(SEARCH_GAP_MS).await;
+            app::sleep(SEARCH_GAP_MS).await;
          },
          Page::Unavailable => break,
       }
@@ -359,52 +371,58 @@ async fn run(job: Job) {
       failed => format!(" {failed} messages could not be deleted."),
    };
    if stopped {
-      notify("Cleanup stopped", Some(&format!("Deleted {count} of yours before stopping.{failed}")), false);
+      screen::notify(&Note::new(
+         "Cleanup stopped",
+         &format!("Deleted {count} of yours before stopping.{failed}"),
+      ));
    } else if tally.deleted == 0 && tally.failed == 0 {
-      toast("Found no messages of yours to delete here");
+      screen::toast("Found no messages of yours to delete here");
    } else {
-      notify("Cleanup finished", Some(&format!("Deleted {count} of yours in this chat.{failed}")), false);
+      screen::notify(&Note::new(
+         "Cleanup finished",
+         &format!("Deleted {count} of yours in this chat.{failed}"),
+      ));
    }
 }
 
-fn shape() -> CommandShape {
-   CommandShape::Subcommands(vec![
-      Branch::Subcommand(Subcommand {
-         name:        "start".to_owned(),
-         description: "Deletes your own messages in this chat, newest first".to_owned(),
-         options:     vec![
-            CommandOption {
+fn shape() -> Form {
+   Form::Branches(vec![
+      Branch::Step(Step {
+         name:   "start".to_owned(),
+         about:  "Deletes your own messages in this chat, newest first".to_owned(),
+         fields: vec![
+            Field {
                name: "count".to_owned(),
-               description: "How many of your messages to delete, up to 500".to_owned(),
-               kind: OptionKind::Integer,
-               required: true,
-               min_value: Some(1.0),
-               max_value: Some(500.0),
+               about: "How many of your messages to delete, up to 500".to_owned(),
+               takes: Takes::Whole,
+               needed: true,
+               least: Some(1.0),
+               most: Some(500.0),
                ..Default::default()
             },
-            CommandOption {
+            Field {
                name: "older-than-days".to_owned(),
-               description: "Only messages older than this many days".to_owned(),
-               kind: OptionKind::Integer,
-               required: false,
-               min_value: Some(0.0),
-               max_value: Some(10_000.0),
+               about: "Only messages older than this many days".to_owned(),
+               takes: Takes::Whole,
+               needed: false,
+               least: Some(0.0),
+               most: Some(10_000.0),
                ..Default::default()
             },
-            CommandOption {
+            Field {
                name: "contains".to_owned(),
-               description: "Only messages that contain this text".to_owned(),
-               kind: OptionKind::Text,
-               required: false,
-               max_length: Some(200),
+               about: "Only messages that contain this text".to_owned(),
+               takes: Takes::Text,
+               needed: false,
+               longest: Some(200),
                ..Default::default()
             },
          ],
       }),
-      Branch::Subcommand(Subcommand {
-         name:        "stop".to_owned(),
-         description: "Stops a cleanup that is running".to_owned(),
-         options:     Vec::new(),
+      Branch::Step(Step {
+         name:   "stop".to_owned(),
+         about:  "Stops a cleanup that is running".to_owned(),
+         fields: Vec::new(),
       }),
    ])
 }
@@ -417,32 +435,36 @@ fn choice(label: &str, danger: bool) -> Choice {
    }
 }
 
-async fn start(invocation: Invocation, place: Place) -> Outcome {
+async fn start(invocation: Call, place: Spot) -> commands::Answer {
    if RUNNING.get() {
-      toast("A cleanup is already running. Use /cleanup stop to end it");
-      return Outcome::None;
+      screen::toast("A cleanup is already running. Use /cleanup stop to end it");
+      return commands::Answer::Nothing;
    }
    let Some(channel) = place.channel else {
-      toast("Open a chat first");
-      return Outcome::None;
+      screen::toast("Open a chat first");
+      return commands::Answer::Nothing;
    };
-   let Some(me) = current_user() else {
-      toast("Your account isn't ready yet. Try again in a moment");
-      return Outcome::None;
+   let Some(me) = app::me() else {
+      screen::toast("Your account isn't ready yet. Try again in a moment");
+      return commands::Answer::Nothing;
    };
    let mut count = 0i64;
    let mut days = None;
    let mut contains = None;
-   for argument in invocation.arguments {
-      match (argument.name.as_str(), argument.value) {
-         ("count", OptionValue::Integer(value)) => count = value,
-         ("older-than-days", OptionValue::Integer(value)) => days = Some(value.max(0) as u64),
-         ("contains", OptionValue::Text(text)) if !text.trim().is_empty() => contains = Some(text.trim().to_owned()),
+   for argument in invocation.given {
+      match (argument.0.as_str(), argument.1) {
+         ("count", Given::Whole(value)) => count = value,
+         ("older-than-days", Given::Whole(value)) => days = Some(value.max(0) as u64),
+         ("contains", Given::Text(text)) if !text.trim().is_empty() => {
+            contains = Some(text.trim().to_owned())
+         },
          _ => {},
       }
    }
    let count = count.clamp(1, MOST) as u32;
-   let before = days.filter(|days| *days > 0).map(|days| snowflake_at(now().saturating_sub(days * DAY_MS)));
+   let before = days
+      .filter(|days| *days > 0)
+      .map(|days| snowflake_at(app::clock().saturating_sub(days * DAY_MS)));
    let mut details = Vec::new();
    if let Some(days) = days.filter(|days| *days > 0) {
       details.push(format!("older than {days} days"));
@@ -455,7 +477,7 @@ async fn start(invocation: Invocation, place: Place) -> Outcome {
    } else {
       format!(", only those {}", details.join(" and "))
    };
-   let picked = choose(
+   let picked = screen::ask(
       Some(format!("Delete up to {count} of your messages here?")),
       Some(format!(
          "Your own messages in this chat are deleted one by one, newest first{filter}. This can't be undone."
@@ -464,8 +486,8 @@ async fn start(invocation: Invocation, place: Place) -> Outcome {
    )
    .await;
    if picked != Some(0) {
-      toast("Cleanup canceled");
-      return Outcome::None;
+      screen::toast("Cleanup canceled");
+      return commands::Answer::Nothing;
    }
    PENDING.set(Some(Job {
       channel,
@@ -477,17 +499,16 @@ async fn start(invocation: Invocation, place: Place) -> Outcome {
    }));
    RUNNING.set(true);
    STOPPING.set(false);
-   defer(Hook::Run.into(), channel);
-   toast("Cleaning up: looking for your messages");
-   Outcome::None
+   app::later(Hook::Run, channel);
+   screen::toast("Cleaning up: looking for your messages");
+   commands::Answer::Nothing
 }
 
 struct MessageCleaner;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   settings: Options,
-   grants: [discord_write],
+   options: Options,
    description: "Deletes your own messages in a chat in bulk with /cleanup, with a count, an age and a text filter",
    warning: "Permanently deletes your own messages in the chat where you run /cleanup. Deleted messages can't be brought back",
    version: "1.0.2",
@@ -495,9 +516,9 @@ struct MessageCleaner;
    enabled: false,
 )]
 impl Plugin for MessageCleaner {
-   async fn init() -> Result<(), String> {
-      let command = declare_command(
-         Hook::Cleanup.into(),
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
+         Hook::Cleanup,
          "cleanup",
          "Deletes your own messages in this chat in bulk",
          None,
@@ -508,20 +529,21 @@ impl Plugin for MessageCleaner {
       Ok(())
    }
 
-   async fn invoked(_tag: Hook, invocation: Invocation, place: Place) -> Outcome {
+   async fn run(_tag: Hook, invocation: Call) -> commands::Answer {
+      let place = invocation.spot;
       if invocation.path.iter().any(|part| part == "stop") {
          if RUNNING.get() {
             STOPPING.set(true);
-            toast("Stopping the cleanup");
+            screen::toast("Stopping the cleanup");
          } else {
-            toast("No cleanup is running");
+            screen::toast("No cleanup is running");
          }
-         return Outcome::None;
+         return commands::Answer::Nothing;
       }
       start(invocation, place).await
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       if tag != Hook::Run {
          return;
       }
@@ -532,8 +554,8 @@ impl Plugin for MessageCleaner {
       run(job).await;
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       OPTIONS.set(Some(options));
-      toast("Saved");
+      screen::toast("Saved");
    }
 }

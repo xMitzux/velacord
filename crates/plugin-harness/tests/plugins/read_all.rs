@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use phoenix_runtime::MountSlot;
+use phoenix_runtime::ButtonSpot;
 use plugin_harness::{
    App,
    with_plugin,
@@ -11,7 +11,7 @@ const SERVERS: &str = "GET /users/@me/guilds";
 const BULK: &str = "POST /read-states/ack-bulk";
 
 fn press(app: &App) -> Vec<String> {
-   app.button(MountSlot::ServerList).press();
+   app.button(ButtonSpot::ServerList).press();
    app.wait(Duration::from_secs(12));
    app.toasts()
 }

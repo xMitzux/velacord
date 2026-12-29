@@ -1,32 +1,25 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   commands::{
-      Command,
-      CommandOption,
-      CommandShape,
-      Invocation,
-      OptionKind,
-      OptionValue,
-      Outcome,
-      declare_command,
-   },
-   discord::get,
-   host::{
-      local_offset,
-      now,
-   },
-   json::Value,
-   log::{
+use velacord_sdk::{
+   app::{
+      self,
       Level,
-      write,
    },
-   stores::{
+   commands::{
+      self,
+      Call,
+      Command,
+      Field,
+      Form,
+      Given,
+      Takes,
+   },
+   past::{
+      self,
       Cell,
-      sql,
    },
-   types::Place,
-   ui::toast,
+   rest,
+   screen,
 };
 
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
@@ -68,7 +61,10 @@ fn digits(text: &str) -> Option<u64> {
 fn parse(input: &str) -> Option<Parsed> {
    let input = input.trim();
    if let Some(path) = input.split("/channels/").nth(1) {
-      let parts: Vec<&str> = path.split(['/', '?', '#']).filter(|part| !part.is_empty()).collect();
+      let parts: Vec<&str> = path
+         .split(['/', '?', '#'])
+         .filter(|part| !part.is_empty())
+         .collect();
       let guild = parts.first().and_then(|part| digits(part));
       let channel = parts.get(1).and_then(|part| digits(part));
       let message = parts.get(2).and_then(|part| digits(part));
@@ -94,7 +90,10 @@ fn parse(input: &str) -> Option<Parsed> {
    }
    let (body, hint) = if let Some(inner) = input.strip_prefix("<@&") {
       (inner, Some("role"))
-   } else if let Some(inner) = input.strip_prefix("<@!").or_else(|| input.strip_prefix("<@")) {
+   } else if let Some(inner) = input
+      .strip_prefix("<@!")
+      .or_else(|| input.strip_prefix("<@"))
+   {
       (inner, Some("user"))
    } else if let Some(inner) = input.strip_prefix("<#") {
       (inner, Some("channel"))
@@ -142,7 +141,7 @@ fn civil(days: i64) -> (i64, usize, i64) {
 }
 
 fn local_stamp(at: u64) -> String {
-   let local = i64::try_from(at).unwrap_or(0) + i64::from(local_offset(at).unwrap_or(0)) * 1000;
+   let local = i64::try_from(at).unwrap_or(0) + i64::from(app::utc_offset(at).unwrap_or(0)) * 1000;
    let day_ms = i64::try_from(DAY_MS).unwrap_or(1);
    let (year, month, day) = civil(local.div_euclid(day_ms));
    let in_day = local.rem_euclid(day_ms);
@@ -156,11 +155,15 @@ fn local_stamp(at: u64) -> String {
 }
 
 fn plural(count: u64, word: &str) -> String {
-   if count == 1 { format!("1 {word}") } else { format!("{count} {word}s") }
+   if count == 1 {
+      format!("1 {word}")
+   } else {
+      format!("{count} {word}s")
+   }
 }
 
 fn age(at: u64) -> String {
-   let current = now();
+   let current = app::clock();
    if at > current {
       return "in the future, so this isn't a real ID yet".to_owned();
    }
@@ -168,7 +171,11 @@ fn age(at: u64) -> String {
    match days {
       0 => {
          let hours = (current - at) / 3_600_000;
-         if hours == 0 { "less than an hour ago".to_owned() } else { format!("{} ago", plural(hours, "hour")) }
+         if hours == 0 {
+            "less than an hour ago".to_owned()
+         } else {
+            format!("{} ago", plural(hours, "hour"))
+         }
       },
       1..=60 => format!("{} ago", plural(days, "day")),
       61..=730 => format!("about {} ago", plural(days / 30, "month")),
@@ -178,7 +185,11 @@ fn age(at: u64) -> String {
          if months == 0 {
             format!("about {} ago", plural(years, "year"))
          } else {
-            format!("about {} and {} ago", plural(years, "year"), plural(months, "month"))
+            format!(
+               "about {} and {} ago",
+               plural(years, "year"),
+               plural(months, "month")
+            )
          }
       },
    }
@@ -187,19 +198,19 @@ fn age(at: u64) -> String {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
-      Cell::Real(number) => Some(number.to_string()),
-      Cell::Null => None,
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
+      Cell::Number(number) => Some(number.to_string()),
+      Cell::Nothing => None,
    }
    .filter(|text| !text.is_empty())
 }
 
 async fn first_row(query: &str, args: Vec<String>) -> Option<Vec<Cell>> {
-   match sql(query.to_owned(), args).await {
+   match past::ask(query.to_owned(), args).await {
       Ok(found) => found.rows.into_iter().next(),
       Err(err) => {
-         write(Level::Debug, &format!("snowflake-info: cache: {err}"));
+         app::log(Level::Debug, &format!("snowflake-info: cache: {err}"));
          None
       },
    }
@@ -229,14 +240,14 @@ async fn cached_user(id: u64) -> Option<(String, bool)> {
 }
 
 async fn fetched_user(id: u64) -> Option<(String, bool)> {
-   let response = get(format!("/users/{id}")).await.ok()?;
+   let response = rest::get(format!("/users/{id}")).await.ok()?;
    if response.status != 200 {
       return None;
    }
-   let user = Value::parse(&response.body)?;
-   let username = user.get("username").and_then(|name| name.text())?;
-   let shown = user.get("global_name").and_then(|name| name.text()).filter(|name| !name.is_empty());
-   let bot = user.get("bot").and_then(|bot| bot.boolean()).unwrap_or(false);
+   let user = response.body.tree()?;
+   let username = user.text("username")?;
+   let shown = user.text("global_name").filter(|name| !name.is_empty());
+   let bot = user.truth("bot").unwrap_or(false);
    let name = match shown {
       Some(shown) if shown != username => format!("{shown} (@{username})"),
       _ => format!("@{username}"),
@@ -260,8 +271,11 @@ async fn channel_name(id: u64) -> Option<(String, Option<u64>)> {
       vec![format!("%:{}", padded(id))],
    )
    .await?;
-   let guild = cell_text(row.get(1)).and_then(|key| key.parse::<u64>().ok()).filter(|guild| *guild != 0);
-   let name = cell_text(row.first()).map_or_else(|| "a direct message".to_owned(), |name| format!("#{name}"));
+   let guild = cell_text(row.get(1))
+      .and_then(|key| key.parse::<u64>().ok())
+      .filter(|guild| *guild != 0);
+   let name = cell_text(row.first())
+      .map_or_else(|| "a direct message".to_owned(), |name| format!("#{name}"));
    Some((name, guild))
 }
 
@@ -273,7 +287,11 @@ async fn cached_message(id: u64) -> Option<(Option<u64>, String)> {
    )
    .await?;
    let author = cell_text(row.first()).and_then(|author| author.parse().ok());
-   let content: String = cell_text(row.get(1)).unwrap_or_default().chars().take(120).collect();
+   let content: String = cell_text(row.get(1))
+      .unwrap_or_default()
+      .chars()
+      .take(120)
+      .collect();
    Some((author, content))
 }
 
@@ -284,12 +302,19 @@ async fn cached_emoji(id: u64) -> Option<String> {
    )
    .await?;
    let guild = cell_text(row.first())?.parse::<u64>().ok()?;
-   Some(server_name(guild).await.unwrap_or_else(|| "a server you are in".to_owned()))
+   Some(
+      server_name(guild)
+         .await
+         .unwrap_or_else(|| "a server you are in".to_owned()),
+   )
 }
 
 fn user_line(name: &str, bot: bool, made: u64) -> Vec<String> {
-   let mut lines = vec![format!("It is {}: **{name}**", if bot { "a bot" } else { "an account" })];
-   if !bot && now().saturating_sub(made) < NEW_ACCOUNT_DAYS * DAY_MS {
+   let mut lines = vec![format!(
+      "It is {}: **{name}**",
+      if bot { "a bot" } else { "an account" }
+   )];
+   if !bot && app::clock().saturating_sub(made) < NEW_ACCOUNT_DAYS * DAY_MS {
       lines.push("Careful: this account is less than a month old.".to_owned());
    }
    lines
@@ -357,32 +382,37 @@ async fn describe(parsed: &Parsed) -> Vec<String> {
    }
    match parsed.hint {
       Some("role") => return vec!["It is a role.".to_owned()],
-      Some("emoji") => return vec!["It is a custom emoji from a server you are not in.".to_owned()],
+      Some("emoji") => {
+         return vec!["It is a custom emoji from a server you are not in.".to_owned()];
+      },
       Some("channel") => return vec!["It is a channel you can't see.".to_owned()],
       _ => {},
    }
    if let Some((name, bot)) = fetched_user(id).await {
       return user_line(&name, bot, made);
    }
-   vec!["Nothing on this device knows this ID. It may be a message, role or server you can't see.".to_owned()]
+   vec![
+      "Nothing on this device knows this ID. It may be a message, role or server you can't see."
+         .to_owned(),
+   ]
 }
 
-fn option_text(invocation: &Invocation, name: &str) -> Option<String> {
-   invocation.arguments.iter().find_map(|argument| {
-      match &argument.value {
-         OptionValue::Text(text) if argument.name == name => Some(text.clone()),
+fn option_text(invocation: &Call, name: &str) -> Option<String> {
+   invocation.given.iter().find_map(|argument| {
+      match &argument.1 {
+         Given::Text(text) if argument.0 == name => Some(text.clone()),
          _ => None,
       }
    })
 }
 
-fn shape() -> CommandShape {
-   CommandShape::Options(vec![CommandOption {
+fn shape() -> Form {
+   Form::Fields(vec![Field {
       name: "id".to_owned(),
-      description: "An ID, a mention or a message link".to_owned(),
-      kind: OptionKind::Text,
-      required: true,
-      max_length: Some(200),
+      about: "An ID, a mention or a message link".to_owned(),
+      takes: Takes::Text,
+      needed: true,
+      longest: Some(200),
       ..Default::default()
    }])
 }
@@ -390,28 +420,33 @@ fn shape() -> CommandShape {
 struct SnowflakeInfo;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read],
    description: "Tells you when any Discord ID, mention or message link was created and what it belongs to with /snowflake, and warns about very new accounts",
    version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for SnowflakeInfo {
-   async fn init() -> Result<(), String> {
-      let command = declare_command(0, "snowflake", "Look up when an ID was created and what it is", None, &shape())
-         .map_err(|err| format!("no /snowflake: {err:?}"))?;
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
+         0u32,
+         "snowflake",
+         "Look up when an ID was created and what it is",
+         None,
+         &shape(),
+      )
+      .map_err(|err| format!("no /snowflake: {err:?}"))?;
       COMMAND.set(Some(command));
       Ok(())
    }
 
-   async fn invoked(_tag: u32, invocation: Invocation, _place: Place) -> Outcome {
+   async fn run(_tag: u32, invocation: Call) -> commands::Answer {
       let typed = option_text(&invocation, "id").unwrap_or_default();
       let Some(parsed) = parse(&typed) else {
-         toast("That doesn't look like a Discord ID, mention or message link");
-         return Outcome::None;
+         screen::toast("That doesn't look like a Discord ID, mention or message link");
+         return commands::Answer::Nothing;
       };
       if parsed.id < (1 << 22) {
-         toast("That number is too small to be a Discord ID");
-         return Outcome::None;
+         screen::toast("That number is too small to be a Discord ID");
+         return commands::Answer::Nothing;
       }
       let made = created(parsed.id);
       let mut lines = vec![
@@ -425,6 +460,6 @@ impl Plugin for SnowflakeInfo {
          (parsed.id >> 12) & 0x1F,
          parsed.id & 0xFFF
       ));
-      Outcome::Reply(lines.join("\n"))
+      commands::Answer::Reply(lines.join("\n"))
    }
 }

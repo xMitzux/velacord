@@ -3,81 +3,81 @@ use std::{
    collections::BTreeSet,
 };
 
-use exports::velacord::plugin::ui_handler::Event as UiEvent;
-use velacord::plugin::{
-   entities::Message,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Trouble,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
    lists::{
-      Rules,
-      SideList,
-      rules_for,
+      self,
+      RuleSet,
+      Which,
    },
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   stores::sql,
-   types::{
-      Icon,
+   marks::{
+      self,
+      Drawing,
+      Marker,
       Place,
    },
-   ui::{
-      Action,
-      Button,
-      ButtonStyle,
+   menus::{
+      self,
       Choice,
-      Component,
-      Decorator,
-      MessageAction,
-      Mounted,
-      Node,
-      Rendered,
-      UiError,
-      add_message_action,
-      decorate,
-      mount,
+      Entry,
+      Menu,
+      Row,
    },
-};
-use velacord_sdk::{
-   Decoration,
-   Event,
-   Slot,
+   past,
+   screen::{
+      self,
+      Shown,
+      Slot,
+   },
+   store,
+   view::{
+      self,
+      Button,
+      ButtonLook,
+      Node,
+      Part,
+   },
 };
 
 const BUTTONS: [Slot; 6] = [
-   Slot::ComposerActions,
-   Slot::AccountActions,
-   Slot::HeaderActions,
    Slot::ServerList,
+   Slot::HeaderActions,
+   Slot::ComposerActions,
    Slot::GifPicker,
+   Slot::AccountActions,
    Slot::SettingsPage,
 ];
-const DECORATIONS: [Decoration; 13] = [
-   Decoration::MessageContent,
-   Decoration::MessageContentMarkup,
-   Decoration::MessageContentAbove,
-   Decoration::MessageHeader,
-   Decoration::MessageText,
-   Decoration::MemberName,
-   Decoration::AuthorName,
-   Decoration::AuthorRole,
-   Decoration::ChannelStart,
-   Decoration::ChannelEnd,
-   Decoration::ServerTooltip,
-   Decoration::MentionName,
-   Decoration::ReactionFaces,
+const DECORATIONS: [Place; 13] = [
+   Place::MessageContent,
+   Place::MessageContentMarkup,
+   Place::MessageContentAbove,
+   Place::MessageHeader,
+   Place::MessageText,
+   Place::MemberName,
+   Place::AuthorName,
+   Place::AuthorRole,
+   Place::ChannelStart,
+   Place::ChannelEnd,
+   Place::ServerTooltip,
+   Place::MentionName,
+   Place::ReactionFaces,
 ];
-const SIDE_LISTS: [(&str, SideList); 4] = [
-   ("servers", SideList::Servers),
-   ("direct-messages", SideList::DirectMessages),
-   ("channels", SideList::Channels),
-   ("members", SideList::Members),
+const SIDE_LISTS: [(&str, Which); 4] = [
+   ("servers", Which::Servers),
+   ("direct-messages", Which::Chats),
+   ("channels", Which::Channels),
+   ("members", Which::Members),
 ];
 const CACHE_TABLES: [&str; 3] = ["messages", "channels", "guilds"];
 const MENU_ROW: u32 = 1;
@@ -92,11 +92,11 @@ const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24
 #[derive(Default)]
 struct Probe {
    said:         BTreeSet<String>,
-   buttons:      Vec<(Node, Mounted)>,
-   decorators:   Vec<Decorator>,
-   rules:        Vec<Rules>,
-   menu:         Option<Action>,
-   subscription: Option<Subscription>,
+   buttons:      Vec<(Node, Shown)>,
+   decorators:   Vec<Marker>,
+   rules:        Vec<RuleSet>,
+   menu:         Option<Entry>,
+   subscription: Option<Listener>,
 }
 
 thread_local! {
@@ -106,7 +106,7 @@ thread_local! {
 fn say(line: &str) {
    let new = PROBE.with_borrow_mut(|probe| probe.said.insert(line.to_owned()));
    if new {
-      write(Level::Info, &format!("canary: {line}"));
+      app::note(&format!("canary: {line}"));
    }
 }
 
@@ -131,75 +131,71 @@ fn place_at<T: Copy>(places: &[T], first: u32, tag: u32) -> Option<T> {
    tagged(places, first).find_map(|(known, place)| (known == tag).then_some(place))
 }
 
-fn hang_button(tag: u32, slot: Slot) -> Result<(Node, Mounted), UiError> {
-   let button = Node::create(
+fn hang_button(tag: u32, slot: Slot) -> Result<(Node, Shown), Trouble> {
+   let button = Node::new(
       tag,
-      &Component::Button(Button {
+      &Part::Button(Button {
          label:    format!("Canary: {}", slot.name()),
-         icon:     Some(Icon::Svg(ICON.to_owned())),
-         style:    ButtonStyle::Icon,
+         icon:     Some(Icon::Drawn(ICON.to_owned())),
+         look:     ButtonLook::Symbol,
          active:   false,
          disabled: false,
       }),
    )?;
-   let mounted = mount(slot.name(), &button)?;
+   let mounted = screen::place(slot, &button)?;
    Ok((button, mounted))
 }
 
-fn try_buttons() -> Vec<(Node, Mounted)> {
+fn try_buttons() -> Vec<(Node, Shown)> {
    tagged(&BUTTONS, FIRST_BUTTON)
       .filter_map(|(tag, slot)| report(&format!("button {}", slot.name()), hang_button(tag, slot)))
       .collect()
 }
 
-fn try_decorations() -> Vec<Decorator> {
+fn try_decorations() -> Vec<Marker> {
    tagged(&DECORATIONS, FIRST_DECORATION)
       .filter_map(|(tag, decoration)| {
          report(
             &format!("decoration {}", decoration.name()),
-            decorate(tag, decoration.name(), 0),
+            marks::add(tag, decoration, 0),
          )
       })
       .collect()
 }
 
-fn try_side_lists() -> Vec<Rules> {
+fn try_side_lists() -> Vec<RuleSet> {
    SIDE_LISTS
       .into_iter()
-      .filter_map(|(name, list)| report(&format!("side list {name}"), rules_for(list)))
+      .filter_map(|(name, list)| report(&format!("side list {name}"), lists::rules(list)))
       .collect()
 }
 
-fn try_menu() -> Option<Action> {
-   let row = MessageAction {
-      row:         Choice {
+fn try_menu() -> Option<Entry> {
+   let row = Row {
+      face:       Choice {
          label:  "Canary".to_owned(),
-         icon:   Some(Icon::Svg(ICON.to_owned())),
+         icon:   Some(Icon::Drawn(ICON.to_owned())),
          danger: false,
       },
-      priority:    0,
-      conditional: false,
-      children:    Vec::new(),
+      order:      0,
+      asks_first: false,
+      children:   Vec::new(),
    };
-   report(MENU_PLACE, add_message_action(MENU_ROW, &row))
+   report(MENU_PLACE, menus::add(MENU_ROW, Menu::Message, &row))
 }
 
-fn try_gateway() -> Option<Subscription> {
-   let everything = Filter {
-      channel: None,
-      guild:   None,
-      author:  None,
-   };
+fn try_gateway() -> Option<Listener> {
+   let everything = Only::ALL;
    report(
       "gateway",
-      subscribe(NEW_MESSAGES, Event::MessageCreate.name(), everything),
+      events::listen(NEW_MESSAGES, Event::MessageCreate, everything),
    )
 }
 
 fn store_and_read_back() -> Result<(), String> {
-   storage::set(STORAGE_KEY, STORAGE_VALUE)?;
-   let read = storage::get(STORAGE_KEY);
-   storage::delete(STORAGE_KEY);
+   store::write(STORAGE_KEY, STORAGE_VALUE)?;
+   let read = store::read(STORAGE_KEY);
+   store::forget(STORAGE_KEY);
    if read.as_deref() == Some(STORAGE_VALUE) {
       Ok(())
    } else {
@@ -209,7 +205,7 @@ fn store_and_read_back() -> Result<(), String> {
 
 async fn try_cache() {
    for table in CACHE_TABLES {
-      let answer = sql(format!("SELECT k FROM {table} LIMIT 1"), Vec::new()).await;
+      let answer = past::ask(format!("SELECT k FROM {table} LIMIT 1"), Vec::new()).await;
       report(&format!("cache {table}"), answer);
    }
 }
@@ -217,14 +213,13 @@ async fn try_cache() {
 struct Canary;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Asks for everything plugins need from Discord and writes to the log what works. Only for our own tests",
    version: "0.1.1",
    author: "Velacord",
    unlisted: true,
 )]
 impl Plugin for Canary {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let buttons = try_buttons();
       let decorators = try_decorations();
       let rules = try_side_lists();
@@ -242,24 +237,24 @@ impl Plugin for Canary {
       Ok(())
    }
 
-   fn render(tag: u32, _id: u64) -> Option<Rendered> {
+   fn draw(tag: u32, _id: u64) -> Option<Drawing> {
       if let Some(decoration) = place_at(&DECORATIONS, FIRST_DECORATION, tag) {
          say(&format!("drew decoration {}", decoration.name()));
       }
       None
    }
 
-   async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
-      if let (UiEvent::Press, Some(slot)) = (event, place_at(&BUTTONS, FIRST_BUTTON, tag)) {
+   async fn touched(tag: u32, event: view::Touch, _place: Spot) {
+      if let (view::Touch::Pressed, Some(slot)) = (event, place_at(&BUTTONS, FIRST_BUTTON, tag)) {
          say(&format!("pressed button {}", slot.name()));
       }
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, _message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, _message: &Message) {
       say(&format!("pressed {MENU_PLACE}"));
    }
 
-   async fn gateway_event(_tag: u32, _payload: &Payload) {
+   async fn heard(_tag: u32, _payload: &Heard) {
       say("heard gateway");
    }
 }

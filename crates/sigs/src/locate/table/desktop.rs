@@ -17,7 +17,7 @@ use super::{
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Isa,
    },
    locate::{
@@ -34,6 +34,7 @@ use crate::{
       composer,
       counts,
       dismiss_stack,
+      fade_times,
       favorite_media,
       forward,
       gateway,
@@ -51,10 +52,10 @@ use crate::{
       mention_color,
       menu,
       message,
-      message_fade,
       modal,
       own_buttons,
       own_drawing,
+      picker_frame,
       post_bar,
       profile_card,
       profile_roles,
@@ -94,32 +95,32 @@ fn only(fits: bool, otherwise: &str, run: impl FnOnce() -> Found<String>) -> Fou
    }
 }
 
-const fn is_x86(ix: &Index<'_>) -> bool {
+const fn is_x86(ix: &CodeMap<'_>) -> bool {
    matches!(ix.isa, Isa::X86_64 { .. })
 }
 
-fn is(ix: &Index<'_>, format: Format) -> bool {
+fn is(ix: &CodeMap<'_>, format: Format) -> bool {
    ix.image.format == format
 }
 
-fn on_x86(ix: &Index<'_>, run: impl FnOnce() -> Found<String>) -> Found<String> {
+fn on_x86(ix: &CodeMap<'_>, run: impl FnOnce() -> Found<String>) -> Found<String> {
    only(is_x86(ix), "x86-64 only", run)
 }
 
 fn on_linux_x86(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    otherwise: &str,
    run: impl FnOnce() -> Found<String>,
 ) -> Found<String> {
    only(is_x86(ix) && is(ix, Format::Elf), otherwise, run)
 }
 
-fn not_yet_on_arm(ix: &Index<'_>, run: impl FnOnce() -> Found<String>) -> Found<String> {
+fn not_yet_on_arm(ix: &CodeMap<'_>, run: impl FnOnce() -> Found<String>) -> Found<String> {
    only(is_x86(ix), "arm64 not supported yet", run)
 }
 
 fn where_redrawn(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    on_mac: bool,
    run: impl FnOnce() -> Found<String>,
 ) -> Found<String> {
@@ -193,8 +194,13 @@ pub const LOCATORS: &[Locator] = &[
    find("asset loader", |ix| hex(svg::asset_load(ix))),
    find("emoji sheet lookup", |ix| hex(svg::emoji_sheet_url(ix))),
    find("gif picker", |ix| shown(gif_picker::gif_picker(ix))),
+   find("picker frame", |ix| {
+      let found = picker_frame::picker_frame(ix)?;
+      details::entries(ix, [found.render, found.trap])?;
+      shown(Ok(found))
+   }),
    find("gif send", |ix| hookable(ix, gif_picker::gif_send(ix)?)),
-   find("voice join", details::voice_join),
+   find("voice join", details::join_calls),
    find("stay after forward", |ix| {
       shown(forward::stay_after_forward(ix))
    }),
@@ -204,9 +210,9 @@ pub const LOCATORS: &[Locator] = &[
    find("quick reaction take", |ix| {
       hex(reactions::quick_reaction_take(ix))
    }),
-   find("reaction polls", details::reaction_polls),
-   find("burst entry", details::burst_entry),
-   find("call buttons", |ix| shown(calls::call_buttons(ix))),
+   find("reaction polls", details::reaction_checks),
+   find("burst entry", details::super_entry),
+   find("call buttons", |ix| shown(calls::call_bar(ix))),
    find("sticker send", |ix| {
       hookable(ix, sticker::sticker_send(ix)?)
    }),
@@ -285,13 +291,13 @@ pub const LOCATORS: &[Locator] = &[
       not_yet_on_arm(ix, || shown(scroll::scroll_handle(ix)))
    }),
    find("wheel line height", |ix| {
-      only(is(ix, Format::Elf), wheel::LINUX_ONLY, || {
-         only(is_x86(ix), wheel::X86_ONLY, || shown(wheel::wheel(ix)))
+      only(is(ix, Format::Elf), wheel::ONLY_LINUX, || {
+         only(is_x86(ix), wheel::ONLY_INTEL, || shown(wheel::wheel(ix)))
       })
    }),
    find("window decorations", details::window_decorations),
    find("message fade", |ix| {
-      not_yet_on_arm(ix, || shown(message_fade::message_fade(ix)))
+      not_yet_on_arm(ix, || shown(fade_times::fade_times(ix)))
    }),
    find("post bar", |ix| {
       not_yet_on_arm(ix, || shown(post_bar::post_bar(ix)))
@@ -344,9 +350,9 @@ pub const LOCATORS: &[Locator] = &[
    find("settings title", details::settings_title),
    find("settings page changed", |ix| {
       let page = settings::settings_section(ix)?.page_at;
-      hookable(ix, settings::settings_page_changed(ix, page)?)
+      hookable(ix, settings::page_switched(ix, page)?)
    }),
-   find("settings page select", details::settings_page_select),
+   find("settings page select", details::page_select),
    find("settings layer", |ix| hex(settings::settings_layer(ix))),
    find("animation frame", |ix| hex(modal::animation_frame(ix))),
    find("GPUI view notify", |ix| {
@@ -365,12 +371,6 @@ pub const LOCATORS: &[Locator] = &[
    }),
    find("mana theme", details::mana_theme),
    find("scene draw", details::scene_draw),
-   find("window frames", |ix| {
-      let fits = is_x86(ix) && !is(ix, Format::MachO);
-      only(fits, "Windows and Linux x86-64 only", || {
-         details::window_frames(ix)
-      })
-   }),
    find("optimistic delete", details::optimistic_delete),
    find("pending delete", details::pending_delete),
    find("views", |ix| not_yet_on_arm(ix, || details::views(ix))),
@@ -401,7 +401,7 @@ pub const LOCATORS: &[Locator] = &[
    find("list row", |ix| shown(rows::list_row(ix))),
    find("role menu", |ix| shown(role_menu::role_menu(ix))),
    find("dispatch observers", |ix| {
-      shown(gateway::dispatch_observers(ix))
+      shown(gateway::dispatch_watch(ix))
    }),
    find("gateway sink", |ix| shown(gateway::send(ix))),
    find("plugin requests", details::plugin_requests),
@@ -461,7 +461,7 @@ pub const LOCATORS: &[Locator] = &[
          details::with_entry(ix, autocomplete::autocomplete(ix)?, |found| found.build)
       })
    }),
-   find("avatar viewer", details::avatar_viewer),
+   find("avatar viewer", details::picture_viewer),
    find("dm list rows", details::dm_list_rows),
    find("server list entry", |ix| hookable(ix, rail::item(ix)?)),
    find("server list entries", |ix| {
@@ -495,7 +495,7 @@ pub const LOCATORS: &[Locator] = &[
    }),
    find("text end", |ix| shown(text_end::text_end(ix))),
    find("body layout", details::body_layout),
-   find("channel sidebar", details::channel_sidebar),
+   find("channel sidebar", details::channel_column),
    find("channel row", details::channel_row),
    find("channel line", details::channel_line),
    find("channel buttons", |ix| {

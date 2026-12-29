@@ -31,7 +31,7 @@ use crate::{
    double_click,
    gpui::{
       self,
-      RawAnyElement,
+      RawElement,
    },
    switches::locked,
 };
@@ -94,7 +94,7 @@ unsafe fn seen_app(row: &MessageRow, arguments: &[usize]) -> *mut c_void {
    app
 }
 
-fn decorate(row: &MessageRow, drawn: *mut RawAnyElement, message: u64, app: *mut c_void) {
+fn decorate(row: &MessageRow, drawn: *mut RawElement, message: u64, app: *mut c_void) {
    if message == 0 || !row.makes_element {
       return;
    }
@@ -111,7 +111,7 @@ fn decorate(row: &MessageRow, drawn: *mut RawAnyElement, message: u64, app: *mut
    }
 }
 
-fn add_items(drawn: *mut RawAnyElement, message: u64, app: *mut c_void) {
+fn add_items(drawn: *mut RawElement, message: u64, app: *mut c_void) {
    let items = known::for_row(message);
    let tint = last(&items, |item| item.tint);
    #[cfg(x86_desktop)]
@@ -128,13 +128,13 @@ fn add_items(drawn: *mut RawAnyElement, message: u64, app: *mut c_void) {
    if tint.is_some() || !header.is_empty() || !lines.is_empty() {
       guarded(|| {
          gpui::with_app(app, || {
-            gpui::wrap_with_accessories(drawn, &header, message, &lines, tint)
+            gpui::wrap_with_accessories(drawn, message, (&header, &lines), tint)
          })
       });
    }
 }
 
-fn leave_out(drawn: *mut RawAnyElement) {
+fn leave_out(drawn: *mut RawElement) {
    const DISPLAY_NONE: u8 = 3;
 
    let Some(mut unseen) = gpui::raw_div() else {
@@ -150,7 +150,7 @@ fn leave_out(drawn: *mut RawAnyElement) {
 }
 
 #[cfg(x86_desktop)]
-fn blur(drawn: *mut RawAnyElement) {
+fn blur(drawn: *mut RawElement) {
    const BLUR_PX: f32 = 10.0;
 
    unsafe {
@@ -160,7 +160,7 @@ fn blur(drawn: *mut RawAnyElement) {
 }
 
 #[cfg(not(x86_desktop))]
-const fn blur(_: *mut RawAnyElement) {}
+const fn blur(_: *mut RawElement) {}
 
 #[cfg(not(arm64_desktop))]
 mod x86 {
@@ -176,13 +176,13 @@ mod x86 {
    use crate::{
       detour::Original,
       double_click::pane,
-      gpui::RawAnyElement,
+      gpui::RawElement,
       host::word_at,
       rows,
    };
 
    type Render = unsafe extern "C" fn(
-      out: *mut RawAnyElement,
+      out: *mut RawElement,
       row: *const u8,
       a2: usize,
       a3: usize,
@@ -194,7 +194,7 @@ mod x86 {
       s5: usize,
       s6: usize,
       #[cfg(not(windows))] f0: f32,
-   ) -> *mut RawAnyElement;
+   ) -> *mut RawElement;
 
    static RENDER: Original<Render> = Original::new();
 
@@ -229,7 +229,7 @@ mod x86 {
    }
 
    unsafe extern "C" fn render(
-      out: *mut RawAnyElement,
+      out: *mut RawElement,
       row: *const u8,
       a2: usize,
       a3: usize,
@@ -241,7 +241,7 @@ mod x86 {
       s5: usize,
       s6: usize,
       #[cfg(not(windows))] f0: f32,
-   ) -> *mut RawAnyElement {
+   ) -> *mut RawElement {
       let at = ROW.wait();
       let arguments = [out.addr(), row.addr(), a2, a3, s0, s1, s2, s3, s4, s5, s6];
       let app = unsafe { seen_app(at, &arguments) };
@@ -286,7 +286,7 @@ mod arm64 {
    use crate::{
       detour::Original,
       double_click::pane,
-      gpui::RawAnyElement,
+      gpui::RawElement,
       headers::arm64::clear_last_name_node,
       host::word_at,
       rows,
@@ -311,7 +311,7 @@ mod arm64 {
       s1: usize,
       s2: usize,
       s3: usize,
-   ) -> RawAnyElement;
+   ) -> RawElement;
 
    static RENDER: Original<Render> = Original::new();
 
@@ -359,7 +359,7 @@ mod arm64 {
       s1: usize,
       s2: usize,
       s3: usize,
-   ) -> RawAnyElement {
+   ) -> RawElement {
       let at = ROW.wait();
       let arguments = [row.addr(), a1, a2, a3, a4, a5, a6, a7, s0, s1, s2, s3];
       let app = unsafe { seen_app(at, &arguments) };

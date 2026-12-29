@@ -39,7 +39,10 @@ impl Lines {
    }
 
    pub fn next_channel(&mut self, user: u64) -> Option<u64> {
-      let at = self.waiting.iter().position(|(_, waiting)| *waiting == user)?;
+      let at = self
+         .waiting
+         .iter()
+         .position(|(_, waiting)| *waiting == user)?;
       let key = self.waiting.remove(at);
       self.loading.push(key);
       Some(key.0)
@@ -50,7 +53,11 @@ impl Lines {
       let old = self.known.remove(&key).map(|line| line.text);
       let changed = text.is_some() && text != old;
       while self.known.len() >= MOST {
-         let oldest = self.known.iter().min_by_key(|(_, line)| line.at).map(|(key, _)| *key);
+         let oldest = self
+            .known
+            .iter()
+            .min_by_key(|(_, line)| line.at)
+            .map(|(key, _)| *key);
          let Some(oldest) = oldest else {
             break;
          };
@@ -74,7 +81,10 @@ mod tests {
    fn a_line_is_loaded_once_and_again_when_it_is_old() {
       let mut lines = Lines::default();
       assert!(lines.wants(HERE, 1000) && !lines.wants(HERE, 1000));
-      assert_eq!((lines.next_channel(50), lines.next_channel(51)), (Some(1), None));
+      assert_eq!(
+         (lines.next_channel(50), lines.next_channel(51)),
+         (Some(1), None)
+      );
       assert!(lines.next_channel(50).is_none() && !lines.wants(HERE, 1500));
       assert!(lines.finish(HERE, Some("Mod".to_owned()), 2000));
       assert_eq!(lines.next_channel(50), None);
@@ -100,7 +110,10 @@ mod tests {
    fn a_switch_of_the_channel_loses_nobody() {
       let mut lines = Lines::default();
       assert!(lines.wants((1, 50), 0) && lines.wants((2, 50), 0));
-      assert_eq!((lines.next_channel(50), lines.next_channel(50)), (Some(1), Some(2)));
+      assert_eq!(
+         (lines.next_channel(50), lines.next_channel(50)),
+         (Some(1), Some(2))
+      );
       lines.finish((1, 50), None, 0);
       lines.finish((2, 50), None, 0);
       assert!(lines.wants((1, 50), FRESH_MS) && lines.wants((2, 50), FRESH_MS));

@@ -15,10 +15,18 @@ use crate::voice_buffer::capture::{
    method,
 };
 
-static MUSIC: Guid = Guid(0x4BD8_D571, 0x6D19, 0x48D3, [0xBE, 0x97, 0x42, 0x22, 0x20, 0x08, 0x0E, 0x43]);
-static PICKER: Guid = Guid(0xDC1C_5A9C, 0xE88A, 0x4DDE, [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7]);
-static PICKER_CALLS: Guid = Guid(0xD57C_7288, 0xD4AD, 0x4768, [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60]);
-static ITEM_CALLS: Guid = Guid(0x4382_6D1E, 0xE718, 0x42EE, [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE]);
+static MUSIC: Guid = Guid(0x4BD8_D571, 0x6D19, 0x48D3, [
+   0xBE, 0x97, 0x42, 0x22, 0x20, 0x08, 0x0E, 0x43,
+]);
+static PICKER: Guid = Guid(0xDC1C_5A9C, 0xE88A, 0x4DDE, [
+   0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7,
+]);
+static PICKER_CALLS: Guid = Guid(0xD57C_7288, 0xD4AD, 0x4768, [
+   0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60,
+]);
+static ITEM_CALLS: Guid = Guid(0x4382_6D1E, 0xE718, 0x42EE, [
+   0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE,
+]);
 const ONE_THREAD: u32 = 2;
 const IN_PROCESS: u32 = 1;
 const SHOW: usize = 3;
@@ -55,11 +63,11 @@ unsafe extern "system" {
    fn CoUninitialize();
    fn CoTaskMemFree(memory: *mut c_void);
    fn CoCreateInstance(
-      class: *const Guid,
-      outer: *mut c_void,
-      context: u32,
-      interface: *const Guid,
-      object: *mut Raw,
+      kind: *const Guid,
+      whole: *mut c_void,
+      runs_in: u32,
+      wanted: *const Guid,
+      made: *mut Raw,
    ) -> i32;
 }
 
@@ -67,7 +75,9 @@ unsafe fn taken(path: *mut u16) -> Option<PathBuf> {
    if path.is_null() {
       return None;
    }
-   let len = (0..MOST).take_while(|&at| unsafe { *path.add(at) } != 0).count();
+   let len = (0..MOST)
+      .take_while(|&at| unsafe { *path.add(at) } != 0)
+      .count();
    let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(path, len) });
    unsafe { CoTaskMemFree(path.cast()) };
    (!text.is_empty()).then(|| PathBuf::from(text))
@@ -148,7 +158,12 @@ fn item_at(folder: &Path) -> Result<Com, String> {
    let path = wide(&folder.display().to_string());
    let mut item: Raw = null_mut();
    let code = unsafe {
-      SHCreateItemFromParsingName(path.as_ptr(), null_mut(), &raw const ITEM_CALLS, &raw mut item)
+      SHCreateItemFromParsingName(
+         path.as_ptr(),
+         null_mut(),
+         &raw const ITEM_CALLS,
+         &raw mut item,
+      )
    };
    Com::new(code, item, "the current folder")
 }
@@ -169,7 +184,9 @@ fn ask(owner: isize) -> Result<Option<PathBuf>, String> {
       )
    };
    let window = Com::new(code, window, "the folder window")?;
-   let call = |index: usize, value: usize| unsafe { method::<Plain>(window.raw(), index)(window.raw(), value) };
+   let call = |index: usize, value: usize| unsafe {
+      method::<Plain>(window.raw(), index)(window.raw(), value)
+   };
    let code = call(SET_OPTIONS, FOLDERS_ON_DISK as usize);
    if code < 0 {
       return Err(format!("the folder window's options: {code:#x}"));
@@ -189,7 +206,8 @@ fn ask(owner: isize) -> Result<Option<PathBuf>, String> {
    let code = unsafe { method::<Found>(window.raw(), GET_RESULT)(window.raw(), &raw mut item) };
    let item = Com::new(code, item, "the picked folder")?;
    let mut path = null_mut::<u16>();
-   let code = unsafe { method::<Name>(item.raw(), DISPLAY_NAME)(item.raw(), FILE_PATH, &raw mut path) };
+   let code =
+      unsafe { method::<Name>(item.raw(), DISPLAY_NAME)(item.raw(), FILE_PATH, &raw mut path) };
    unsafe { taken(path) }
       .filter(|folder| code >= 0 && folder.is_dir())
       .map(Some)

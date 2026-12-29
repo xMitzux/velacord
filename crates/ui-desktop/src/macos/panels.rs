@@ -13,7 +13,7 @@ use crate::Pick;
 const CHOSEN: isize = 1;
 
 pub fn pick(pick: &Pick, save_as: Option<&str>) -> Option<PathBuf> {
-   let (title, endings) = (pick.title, pick.extensions);
+   let (title, endings) = (pick.title, pick.suffixes);
    let name = save_as.map(str::to_owned);
    objc::from_main(move || unsafe { ask(title, endings, name.as_deref()) })?
 }

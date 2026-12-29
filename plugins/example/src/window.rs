@@ -1,20 +1,35 @@
 use std::cell::RefCell;
 
+use velacord_sdk::{
+   Trouble,
+   screen::{
+      self,
+      Dialog,
+      DialogSize,
+      Shown,
+   },
+   view::{
+      Align,
+      Button,
+      ButtonLook,
+      Gap,
+      Input,
+      InputLook,
+      Node,
+      Part,
+      Stack,
+      Touch,
+   },
+};
+
 use crate::{
    Hook,
-   exports::velacord::plugin::ui_handler::Event,
    notes,
-   velacord::plugin::ui::{
-      self,
-      Component,
-      Node,
-      UiError,
-   },
 };
 
 struct Window {
    message:  u64,
-   _mounted: ui::Mounted,
+   _mounted: Shown,
    _nodes:   [Node; 2],
 }
 
@@ -23,41 +38,44 @@ thread_local! {
    static DRAFT: RefCell<String> = RefCell::default();
 }
 
-fn button(hook: Hook, label: &str, style: ui::ButtonStyle) -> Result<Node, UiError> {
-   let look = ui::Button {
-      label: label.to_owned(),
-      icon: None,
-      style,
-      active: false,
+fn button(hook: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
+   let look = Button {
+      label:    label.to_owned(),
+      icon:     None,
+      look:     style,
+      active:   false,
       disabled: false,
    };
-   Node::create(hook.into(), &Component::Button(look))
+   Node::new(hook.into(), &Part::Button(look))
 }
 
-pub fn open(message: u64) -> Result<(), UiError> {
+pub fn open(message: u64) -> Result<(), Trouble> {
    let draft = notes::on(message).unwrap_or_default();
-   let stack = ui::Stack {
-      gap:   ui::Space::Sm,
-      align: ui::Align::Stretch,
-      wrap:  false,
+   let stack = Stack {
+      gap:   Gap::Small,
+      align: Align::Stretch,
+      wraps: false,
    };
-   let field = ui::Input {
-      initial:     draft.clone(),
-      placeholder: "What do you want to remember?".to_owned(),
-      style:       ui::InputStyle::Plain,
-      multiline:   false,
+   let field = Input {
+      text:       draft.clone(),
+      hint:       "What do you want to remember?".to_owned(),
+      look:       InputLook::Normal,
+      many_lines: false,
    };
-   let body = Node::create(Hook::Window.into(), &Component::Column(stack))?;
-   body.insert(&Node::create(Hook::Draft.into(), &Component::Input(field))?, None);
-   let buttons = Node::create(Hook::Window.into(), &Component::Row(stack))?;
-   buttons.insert(&button(Hook::Remove, "Remove note", ui::ButtonStyle::Secondary)?, None);
-   buttons.insert(&button(Hook::Save, "Save note", ui::ButtonStyle::Primary)?, None);
-   let dialog = ui::Dialog {
+   let body = Node::new(Hook::Window.into(), &Part::Column(stack))?;
+   body.put(&Node::new(Hook::Draft.into(), &Part::Input(field))?, None);
+   let buttons = Node::new(Hook::Window.into(), &Part::Row(stack))?;
+   buttons.put(
+      &button(Hook::Remove, "Remove note", ButtonLook::Second)?,
+      None,
+   );
+   buttons.put(&button(Hook::Save, "Save note", ButtonLook::Main)?, None);
+   let dialog = Dialog {
       title:    "Your note".to_owned(),
       subtitle: Some("Only you can see it".to_owned()),
-      size:     ui::DialogSize::Small,
+      size:     DialogSize::Small,
    };
-   let mounted = ui::open_dialog(&dialog, &body, Some(&buttons))?;
+   let mounted = screen::open_dialog(&dialog, &body, Some(&buttons))?;
    DRAFT.set(draft);
    WINDOW.set(Some(Window {
       message,
@@ -71,17 +89,17 @@ pub fn close() {
    WINDOW.set(None);
 }
 
-pub fn react(hook: Hook, event: Event) {
+pub fn react(hook: Hook, event: Touch) {
    let text = match (hook, event) {
-      (Hook::Draft, Event::Input(text)) => return DRAFT.set(text),
-      (Hook::Save, Event::Press) => DRAFT.with_borrow(String::clone),
-      (Hook::Remove, Event::Press) => String::new(),
-      (_, Event::Dismissed) => return close(),
+      (Hook::Draft, Touch::Typed(text)) => return DRAFT.set(text),
+      (Hook::Save, Touch::Pressed) => DRAFT.with_borrow(String::clone),
+      (Hook::Remove, Touch::Pressed) => String::new(),
+      (_, Touch::Closed) => return close(),
       _ => return,
    };
    let message = WINDOW.with_borrow(|window| window.as_ref().map(|window| window.message));
    match message.map(|message| notes::write(message, &text)) {
-      Some(Err(problem)) => ui::toast(&problem),
+      Some(Err(problem)) => screen::toast(&problem),
       _ => close(),
    }
 }

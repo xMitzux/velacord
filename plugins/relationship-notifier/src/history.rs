@@ -1,17 +1,9 @@
-use crate::{
-   FromJson,
-   ToJson,
-   lists::Kind,
-   velacord::plugin::{
-      host::local_offset,
-      json::Value,
-      log::{
-         Level,
-         write,
-      },
-      storage,
-   },
+use velacord_sdk::{
+   app,
+   store,
 };
+
+use crate::lists::Kind;
 
 const HISTORY: &str = "history:";
 const MOST_ENTRIES: usize = 50;
@@ -22,12 +14,12 @@ const MONTHS: [&str; 12] = [
 
 #[derive(velacord_sdk::FromJson, velacord_sdk::ToJson)]
 pub struct Note {
-   #[json(default)]
+   #[json(usual)]
    pub at:      u64,
-   #[json(default)]
+   #[json(usual)]
    pub kind:    String,
    pub name:    String,
-   #[json(default)]
+   #[json(usual)]
    pub offline: bool,
 }
 
@@ -72,32 +64,34 @@ impl Note {
          "Request" => "Friend request",
          other => other,
       };
-      let offset = local_offset(self.at).map_or(0, i64::from);
-      let noticed = if self.offline { ", noticed at start" } else { "" };
-      format!("{kind} \u{b7} {}{noticed}. Press to copy the name", stamp(self.at, offset))
+      let offset = app::utc_offset(self.at).map_or(0, i64::from);
+      let noticed = if self.offline {
+         ", noticed at start"
+      } else {
+         ""
+      };
+      format!(
+         "{kind} \u{b7} {}{noticed}. Press to copy the name",
+         stamp(self.at, offset)
+      )
    }
 }
 
 pub fn load(me: u64) -> Vec<Note> {
-   storage::get(&format!("{HISTORY}{me}"))
-      .and_then(|saved| Vec::<Note>::from_json(Value::parse(&saved)?))
-      .unwrap_or_default()
+   store::load(&format!("{HISTORY}{me}")).unwrap_or_default()
 }
 
 pub fn add(me: u64, note: Note) {
    let mut notes = load(me);
    notes.insert(0, note);
    notes.truncate(MOST_ENTRIES);
-   if let Err(err) = storage::set(&format!("{HISTORY}{me}"), &notes.to_json()) {
-      write(
-         Level::Warn,
-         &format!("the history can't be saved: {}", err.name()),
-      );
+   if let Err(err) = store::save(&format!("{HISTORY}{me}"), &notes) {
+      app::warn(&format!("the history can't be saved: {}", err.name()));
    }
 }
 
 pub fn clear(me: u64) {
-   storage::delete(&format!("{HISTORY}{me}"));
+   store::forget(&format!("{HISTORY}{me}"));
 }
 
 #[cfg(test)]

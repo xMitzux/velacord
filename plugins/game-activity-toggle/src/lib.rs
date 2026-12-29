@@ -3,47 +3,37 @@ use std::cell::{
    RefCell,
 };
 
-use exports::velacord::plugin::{
-   gateway_send_handler::Verdict,
-   ui_handler::Event as UiEvent,
-};
-use velacord::plugin::{
-   gateway_send::{
-      SendHook,
-      intercept,
-      resend_presence,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Align,
-      Button,
-      ButtonStyle,
-      Checkbox,
-      Component,
+use velacord_sdk::{
+   Icon,
+   Spot,
+   Tree,
+   Trouble,
+   Verdict,
+   app,
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      Mounted,
-      Node,
-      Space,
-      Stack,
-      UiError,
-      mount,
-      open_dialog,
-      toast,
+      Shown,
+      Slot,
    },
-};
-use velacord_sdk::{
-   SendOp,
-   Slot,
+   store,
+   view::{
+      self,
+      Align,
+      Button,
+      ButtonLook,
+      Check,
+      Gap,
+      Node,
+      Part,
+      Stack,
+   },
+   wire::{
+      self,
+      Op,
+      State,
+   },
 };
 
 const HIDDEN_KEY: &str = "hidden";
@@ -104,8 +94,8 @@ impl Kind {
       }
    }
 
-   fn of(activity: &Value) -> Self {
-      match activity.get("type").and_then(|kind| kind.unsigned()) {
+   fn of(activity: &Tree) -> Self {
+      match activity.id("type") {
          None | Some(0 | 5) => Self::Games,
          Some(1) => Self::Streams,
          Some(2) => Self::Music,
@@ -133,13 +123,13 @@ enum Hook {
 
 struct Held {
    node:     Node,
-   _mounted: Mounted,
-   _hook:    SendHook,
+   _mounted: Shown,
+   _hook:    wire::Watch,
 }
 
 struct Menu {
    switch:   Node,
-   _mounted: Mounted,
+   _mounted: Shown,
 }
 
 thread_local! {
@@ -154,86 +144,103 @@ fn stays_visible(kind: Kind) -> bool {
 }
 
 fn crossing(width: u8) -> String {
-   format!(r##"<path d="M21 3 3 21" stroke="#000" stroke-width="{width}" stroke-linecap="round"/>"##)
+   format!(
+      r##"<path d="M21 3 3 21" stroke="#000" stroke-width="{width}" stroke-linecap="round"/>"##
+   )
 }
 
 fn console_icon(crossed: bool) -> String {
-   let (gap, bar) = if crossed { (crossing(5), crossing(2)) } else { Default::default() };
+   let (gap, bar) = if crossed {
+      (crossing(5), crossing(2))
+   } else {
+      Default::default()
+   };
    format!(
       r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><mask id="parts"><rect width="24" height="24" fill="#fff"/>{CONSOLE_PARTS}{gap}</mask></defs><path mask="url(#parts)" d="{CONSOLE}"/>{bar}</svg>"##
    )
 }
 
-fn panel_button(hidden: bool) -> Component {
-   let label = if hidden { "Activities: hidden from others" } else { "Activities: shown" };
-   Component::Button(Button {
-      label: label.to_owned(),
-      icon: Some(Icon::Svg(console_icon(hidden))),
-      style: ButtonStyle::Icon,
-      active: hidden,
+fn panel_button(hidden: bool) -> Part {
+   let label = if hidden {
+      "Activities: hidden from others"
+   } else {
+      "Activities: shown"
+   };
+   Part::Button(Button {
+      label:    label.to_owned(),
+      icon:     Some(Icon::Drawn(console_icon(hidden))),
+      look:     ButtonLook::Symbol,
+      active:   hidden,
       disabled: false,
    })
 }
 
-fn menu_button(label: &str, style: ButtonStyle) -> Component {
-   Component::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      style,
-      active: false,
+fn menu_button(label: &str, style: ButtonLook) -> Part {
+   Part::Button(Button {
+      label:    label.to_owned(),
+      icon:     None,
+      look:     style,
+      active:   false,
       disabled: false,
    })
 }
 
-fn switch_button(hidden: bool) -> Component {
+fn switch_button(hidden: bool) -> Part {
    menu_button(
       if hidden { "Show again" } else { "Hide now" },
-      ButtonStyle::Primary,
+      ButtonLook::Main,
    )
 }
 
 fn without_hidden(d: &str) -> Option<String> {
-   let presence = Value::parse(d)?;
-   let all = presence.get("activities")?.items();
+   let presence = Tree::parse(d)?;
+   let all = presence.at("activities")?.items();
    let kept = all
       .iter()
       .filter(|activity| stays_visible(Kind::of(activity)))
-      .map(Value::to_text)
+      .map(|it| it.json(false))
       .collect::<Vec<_>>();
    if kept.len() == all.len() {
       return None;
    }
    presence
-      .set("activities", &format!("[{}]", kept.join(",")))
-      .then(|| presence.to_text())
+      .change("activities", &format!("[{}]", kept.join(",")))
+      .then(|| presence.json(false))
 }
 
 fn send_again() -> bool {
-   match resend_presence() {
+   match wire::repeat(State::Presence) {
       Ok(()) => true,
       Err(err) => {
-         write(Level::Info, &format!("game-activity-toggle: presence not sent again: {}", err.name()));
+         app::note(&format!(
+            "game-activity-toggle: presence not sent again: {}",
+            err.name()
+         ));
          false
       },
    }
 }
 
 fn save(key: &str, json: &str) {
-   if let Err(err) = storage::set(key, json) {
-      write(Level::Warn, &format!("game-activity-toggle: {key} not saved: {}", err.name()));
+   if let Err(err) = store::write(key, json) {
+      app::warn(&format!(
+         "game-activity-toggle: {key} not saved: {}",
+         err.name()
+      ));
    }
 }
 
 fn saved_kinds() -> Vec<Kind> {
-   let Some(names) = storage::get(SHOWN_KINDS_KEY)
-      .and_then(|text| Value::parse(&text))
-      .map(|list| list.items())
-   else {
+   let Some(names) = store::load::<Tree>(SHOWN_KINDS_KEY).map(|list| list.items()) else {
       return vec![Kind::CustomStatus];
    };
    Kind::ALL
       .into_iter()
-      .filter(|kind| names.iter().any(|name| name.text().as_deref() == Some(kind.key())))
+      .filter(|kind| {
+         names
+            .iter()
+            .any(|name| name.as_text().as_deref() == Some(kind.key()))
+      })
       .collect()
 }
 
@@ -256,10 +263,21 @@ fn pick(kind: Kind, hide: bool) {
 
 fn redraw() {
    let hidden = HIDDEN.get();
-   let panel = HELD.with_borrow(|held| held.as_ref().map(|held| held.node.update(&panel_button(hidden))));
-   let menu = MENU.with_borrow(|menu| menu.as_ref().map(|menu| menu.switch.update(&switch_button(hidden))));
+   let panel = HELD.with_borrow(|held| {
+      held
+         .as_ref()
+         .map(|held| held.node.change(&panel_button(hidden)))
+   });
+   let menu = MENU.with_borrow(|menu| {
+      menu
+         .as_ref()
+         .map(|menu| menu.switch.change(&switch_button(hidden)))
+   });
    for err in [panel, menu].into_iter().flatten().filter_map(Result::err) {
-      write(Level::Warn, &format!("game-activity-toggle: button not updated: {}", err.name()));
+      app::warn(&format!(
+         "game-activity-toggle: button not updated: {}",
+         err.name()
+      ));
    }
 }
 
@@ -268,7 +286,7 @@ fn switch() {
    HIDDEN.set(hidden);
    save(HIDDEN_KEY, if hidden { "true" } else { "false" });
    redraw();
-   toast(match (hidden, send_again()) {
+   screen::toast(match (hidden, send_again()) {
       (true, true) => "Hidden. Others no longer see what you picked",
       (true, false) => "Hidden. It disappears for others the next time your status changes",
       (false, true) => "Others see your activities again",
@@ -276,35 +294,41 @@ fn switch() {
    });
 }
 
-fn build_menu() -> Result<Menu, UiError> {
-   let root = Node::create(
+fn build_menu() -> Result<Menu, Trouble> {
+   let root = Node::new(
       Hook::Menu.into(),
-      &Component::Column(Stack {
-         gap:   Space::Md,
+      &Part::Column(Stack {
+         gap:   Gap::Medium,
          align: Align::Stretch,
-         wrap:  false,
+         wraps: false,
       }),
    )?;
    for kind in Kind::ALL {
-      let check = Node::create_checkbox(kind.hook().into(), &Checkbox {
-         label:   kind.label().to_owned(),
-         checked: !stays_visible(kind),
-      })?;
-      root.insert(&check, None);
+      let check = Node::new(
+         kind.hook().into(),
+         &Part::Checkbox(Check {
+            label: kind.label().to_owned(),
+            on:    !stays_visible(kind),
+         }),
+      )?;
+      root.put(&check, None);
    }
-   let footer = Node::create(
+   let footer = Node::new(
       0,
-      &Component::Row(Stack {
-         gap:   Space::Sm,
-         align: Align::Center,
-         wrap:  false,
+      &Part::Row(Stack {
+         gap:   Gap::Small,
+         align: Align::Middle,
+         wraps: false,
       }),
    )?;
-   let close = Node::create(Hook::Close.into(), &menu_button("Close", ButtonStyle::Secondary))?;
-   footer.insert(&close, None);
-   let switch = Node::create(Hook::Switch.into(), &switch_button(HIDDEN.get()))?;
-   footer.insert(&switch, None);
-   let mounted = open_dialog(
+   let close = Node::new(
+      Hook::Close.into(),
+      &menu_button("Close", ButtonLook::Second),
+   )?;
+   footer.put(&close, None);
+   let switch = Node::new(Hook::Switch.into(), &switch_button(HIDDEN.get()))?;
+   footer.put(&switch, None);
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    "Hide activities".to_owned(),
          subtitle: Some("Pick what others should not see. You still see it yourself".to_owned()),
@@ -324,8 +348,11 @@ fn open_menu() {
    match build_menu() {
       Ok(menu) => MENU.set(Some(menu)),
       Err(err) => {
-         write(Level::Warn, &format!("game-activity-toggle: menu not opened: {}", err.name()));
-         toast("Could not open the menu. Try again in a moment");
+         app::warn(&format!(
+            "game-activity-toggle: menu not opened: {}",
+            err.name()
+         ));
+         screen::toast("Could not open the menu. Try again in a moment");
       },
    }
 }
@@ -333,7 +360,6 @@ fn open_menu() {
 struct GameActivityToggle;
 
 #[velacord_sdk::plugin(
-   grants: [gateway_send],
    description: "Adds a small console button to your panel that hides what you do from others: games, Spotify, videos, streams or your custom status. You pick which",
    warning: "Only hides what Discord on this PC shows. Your phone or console can still show a game. Remembers on this PC what you picked and if it is hidden",
    version: "1.1.3",
@@ -343,13 +369,13 @@ struct GameActivityToggle;
    tags: Hook,
 )]
 impl Plugin for GameActivityToggle {
-   async fn init() -> Result<(), String> {
-      let hidden = storage::get(HIDDEN_KEY).as_deref() == Some("true");
+   async fn start() -> Result<(), String> {
+      let hidden = store::read(HIDDEN_KEY).as_deref() == Some("true");
       HIDDEN.set(hidden);
       SHOWN_KINDS.set(saved_kinds());
-      let hook = intercept(Hook::PresenceSend.into(), SendOp::PresenceUpdate.op())?;
-      let node = Node::create(Hook::Press.into(), &panel_button(hidden))?;
-      let mounted = mount(Slot::AccountActions.name(), &node)?;
+      let hook = wire::follow(Hook::PresenceSend, Op::Presence)?;
+      let node = Node::new(Hook::Press.into(), &panel_button(hidden))?;
+      let mounted = screen::place(Slot::AccountActions, &node)?;
       HELD.set(Some(Held {
          node,
          _mounted: mounted,
@@ -361,22 +387,22 @@ impl Plugin for GameActivityToggle {
       Ok(())
    }
 
-   fn gateway_send(tag: Hook, op: u32, d: String) -> Verdict {
-      if tag != Hook::PresenceSend || op != SendOp::PresenceUpdate.op() || !HIDDEN.get() {
+   fn leaving(tag: Hook, op: u32, d: String) -> Verdict {
+      if tag != Hook::PresenceSend || op != Op::Presence.number() || !HIDDEN.get() {
          return Verdict::Keep;
       }
-      without_hidden(&d).map_or(Verdict::Keep, Verdict::Replace)
+      without_hidden(&d).map_or(Verdict::Keep, Verdict::Swap)
    }
 
-   async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
+   async fn touched(tag: Hook, event: view::Touch, _place: Spot) {
       match (tag, event) {
-         (Hook::Press, UiEvent::Press) => open_menu(),
-         (Hook::Switch, UiEvent::Press) => {
+         (Hook::Press, view::Touch::Pressed) => open_menu(),
+         (Hook::Switch, view::Touch::Pressed) => {
             switch();
             MENU.set(None);
          },
-         (Hook::Close, UiEvent::Press) | (Hook::Menu, UiEvent::Dismissed) => MENU.set(None),
-         (tag, UiEvent::Toggled(hide)) => {
+         (Hook::Close, view::Touch::Pressed) | (Hook::Menu, view::Touch::Closed) => MENU.set(None),
+         (tag, view::Touch::Switched(hide)) => {
             if let Some(kind) = Kind::ALL.into_iter().find(|kind| kind.hook() == tag) {
                pick(kind, hide);
             }
@@ -385,7 +411,7 @@ impl Plugin for GameActivityToggle {
       }
    }
 
-   async fn stopping() {
+   async fn stop() {
       if HIDDEN.replace(false) {
          send_again();
       }

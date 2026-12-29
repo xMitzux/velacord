@@ -6,15 +6,15 @@ use std::{
    },
 };
 
-use crate::velacord::plugin::{
-   json::Value,
-   log::{
+use velacord_sdk::{
+   Tree,
+   app::{
+      self,
       Level,
-      write,
    },
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
 };
 
@@ -38,26 +38,30 @@ thread_local! {
 pub fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
-      Cell::Real(number) => Some(number.to_string()),
-      Cell::Null => None,
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
+      Cell::Number(number) => Some(number.to_string()),
+      Cell::Nothing => None,
    }
    .filter(|text| !text.is_empty())
 }
 
 pub async fn rows(query: &str, args: Vec<String>) -> Vec<Vec<Cell>> {
-   match sql(query.to_owned(), args).await {
+   match past::ask(query.to_owned(), args).await {
       Ok(found) => found.rows,
       Err(err) => {
-         write(Level::Debug, &format!("reading the cache: {err}"));
+         app::log(Level::Debug, &format!("reading the cache: {err}"));
          Vec::new()
       },
    }
 }
 
 pub async fn first_row(query: &str, args: Vec<String>) -> Vec<Cell> {
-   rows(query, args).await.into_iter().next().unwrap_or_default()
+   rows(query, args)
+      .await
+      .into_iter()
+      .next()
+      .unwrap_or_default()
 }
 
 fn remember<T>(map: &mut HashMap<u64, T>, id: u64, value: T) {
@@ -74,10 +78,11 @@ pub fn learn_user(user: u64, name: &str) {
    USERS.with_borrow_mut(|users| remember(users, user, name.to_owned()));
 }
 
-pub fn name_in(user: &Value) -> Option<String> {
+pub fn name_in(user: &Tree) -> Option<String> {
    ["global_name", "username"].into_iter().find_map(|key| {
-      user.get(key)
-         .and_then(|name| name.text())
+      user
+         .field(key)
+         .and_then(|name| name.as_text())
          .map(|name| name.trim().to_owned())
          .filter(|name| !name.is_empty())
    })
@@ -124,21 +129,25 @@ pub async fn place_label(channel: u64, guild: Option<u64>) -> String {
    let info = channel_info(channel).await;
    let guild = guild.or(info.guild);
    match (info.name, guild) {
-      (Some(name), Some(guild)) => match server_name(guild).await {
-         Some(server) => format!("{name} \u{b7} {server}"),
-         None => name,
+      (Some(name), Some(guild)) => {
+         match server_name(guild).await {
+            Some(server) => format!("{name} \u{b7} {server}"),
+            None => name,
+         }
       },
       (Some(name), None) => name,
-      (None, Some(guild)) => match server_name(guild).await {
-         Some(server) => format!("a channel in {server}"),
-         None => "a channel".to_owned(),
+      (None, Some(guild)) => {
+         match server_name(guild).await {
+            Some(server) => format!("a channel in {server}"),
+            None => "a channel".to_owned(),
+         }
       },
       (None, None) => "a private call".to_owned(),
    }
 }
 
 pub async fn friends() -> Option<HashSet<u64>> {
-   let found = sql(
+   let found = past::ask(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.type') FROM relationships".to_owned(),
       Vec::new(),
    )
@@ -146,7 +155,7 @@ pub async fn friends() -> Option<HashSet<u64>> {
    let found = match found {
       Ok(found) => found,
       Err(err) => {
-         write(Level::Info, &format!("reading friends: {err}"));
+         app::note(&format!("reading friends: {err}"));
          return None;
       },
    };
@@ -154,7 +163,9 @@ pub async fn friends() -> Option<HashSet<u64>> {
       found
          .rows
          .iter()
-         .filter(|row| cell_text(row.get(1)).and_then(|kind| kind.parse::<i64>().ok()) == Some(FRIEND))
+         .filter(|row| {
+            cell_text(row.get(1)).and_then(|kind| kind.parse::<i64>().ok()) == Some(FRIEND)
+         })
          .filter_map(|row| cell_text(row.first())?.parse::<u64>().ok())
          .collect(),
    )
@@ -167,24 +178,28 @@ pub async fn my_roles(guild: u64, me: u64) -> HashSet<u64> {
    )
    .await;
    cell_text(row.first())
-      .and_then(|text| Value::parse(&text))
-      .map(|roles| roles.items().iter().filter_map(Value::unsigned).collect())
+      .and_then(|text| Tree::parse(&text))
+      .map(|roles| roles.items().iter().filter_map(Tree::as_id).collect())
       .unwrap_or_default()
 }
 
-pub fn id(json: &Value, key: &str) -> Option<u64> {
-   json.get(key)?.unsigned()
+pub fn id(json: &Tree, key: &str) -> Option<u64> {
+   json.field(key)?.as_id()
 }
 
-pub fn text(json: &Value, key: &str) -> Option<String> {
-   json.get(key)?
-      .text()
+pub fn text(json: &Tree, key: &str) -> Option<String> {
+   json
+      .field(key)?
+      .as_text()
       .map(|text| text.trim().to_owned())
       .filter(|text| !text.is_empty())
 }
 
-pub fn truthy(json: &Value, key: &str) -> bool {
-   json.get(key).and_then(|value| value.boolean()).unwrap_or(false)
+pub fn truthy(json: &Tree, key: &str) -> bool {
+   json
+      .field(key)
+      .and_then(|value| value.as_truth())
+      .unwrap_or(false)
 }
 
 pub fn plural(count: u64, one: &str, many: &str) -> String {

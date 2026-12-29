@@ -5,8 +5,8 @@ use phoenix_hook::arm64::Insn;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Native,
       Op,
       Reg,
@@ -22,14 +22,14 @@ const FIRST_FRAME_RATES: [u8; 3] = [60, 30, 15];
 const PERK_FLAGS: [u64; 2] = [0x00A0_0000, 0x4000_0000];
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub enum HdGate {
+pub enum HdCheck {
    Check(usize),
    Feature(usize),
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct StreamQuality {
-   pub hd:          HdGate,
+pub struct QualityGates {
+   pub hd:          HdCheck,
    pub perks:       usize,
    pub stream_mid:  u8,
    pub stream_high: u8,
@@ -41,13 +41,13 @@ struct Tier {
    high:  u8,
 }
 
-pub fn stream_quality(ix: &Index<'_>) -> Found<StreamQuality> {
+pub fn stream_quality(ix: &CodeMap<'_>) -> Found<QualityGates> {
    let users = quality_table_users(ix);
    let tier = users
       .iter()
       .filter_map(|&at| tier_check(ix, ix.func(at).ok()?))
       .single("stream quality check")?;
-   Ok(StreamQuality {
+   Ok(QualityGates {
       hd:          hd_gate(ix)?,
       perks:       perks_builder(ix, &users, tier.check)?,
       stream_mid:  tier.mid,
@@ -66,7 +66,7 @@ pub(super) fn has_imms(func: Func<'_>, imms: &[u64]) -> bool {
       .all(|imm| set.clone().any(|value| value == *imm))
 }
 
-fn hd_gate(ix: &Index<'_>) -> Found<HdGate> {
+fn hd_gate(ix: &CodeMap<'_>) -> Found<HdCheck> {
    const FIRST_CALLS: usize = 3;
    const DEPTH: usize = 4;
    let banner = ix
@@ -91,14 +91,14 @@ fn hd_gate(ix: &Index<'_>) -> Found<HdGate> {
          .collect::<Vec<_>>();
       if !checks.is_empty() {
          let check = checks.into_iter().single("stream HD check")?;
-         return Ok(HdGate::Check(check.start));
+         return Ok(HdCheck::Check(check.start));
       }
       let asks = funcs()
          .filter_map(|func| asks_for_high(&func, feature))
          .settled();
       if !asks.is_empty() {
          let ask = asks.into_iter().single("stream feature check")?;
-         return Ok(HdGate::Feature(ask));
+         return Ok(HdCheck::Feature(ask));
       }
    }
    Err(format!(
@@ -119,7 +119,7 @@ fn offsets_feature(func: &Func<'_>, arg: Reg) -> bool {
    for step in func.steps() {
       match step.op {
          Op::Call(_) if passes_feature => return true,
-         Op::Offset { reg, offset, .. } if reg == arg => passes_feature = offset == mid.into(),
+         Op::Offset { reg, disp, .. } if reg == arg => passes_feature = disp == mid.into(),
          Op::Imm { reg, value } if value == u64::from(mid) => holds_mid = Some(reg),
          _ => {
             if let Native::Arm64(Insn::Csinc { rd, rn, rm, .. }) = step.native
@@ -146,7 +146,7 @@ fn asks_for_high(func: &Func<'_>, arg: Reg) -> Option<usize> {
    })
 }
 
-fn quality_table_users(ix: &Index<'_>) -> Vec<usize> {
+fn quality_table_users(ix: &CodeMap<'_>) -> Vec<usize> {
    let mut head = [0; QUALITY_ROW * FIRST_FRAME_RATES.len()];
    for (row, rate) in head.chunks_mut(QUALITY_ROW).zip(FIRST_FRAME_RATES) {
       (row[4], row[8], row[11]) = (rate, 0xFF, 1);
@@ -156,33 +156,33 @@ fn quality_table_users(ix: &Index<'_>) -> Vec<usize> {
    ix.funcs(sites.map(|(site, _)| site)).starts()
 }
 
-fn tier_check(ix: &Index<'_>, func: Func<'_>) -> Option<Tier> {
+fn tier_check(ix: &CodeMap<'_>, func: Func<'_>) -> Option<Tier> {
    const HEAD: usize = 12;
    let perks = ix.isa.arg(0)?;
    let mut flags = Vec::<u8>::new();
    for step in func.head(HEAD) {
       let (Op::Load {
          base,
-         offset,
+         disp,
          size: 1,
          ..
       }
       | Op::CmpMem {
          base,
-         offset,
+         disp,
          size: 1,
          ..
       }
       | Op::TestMem {
          base,
-         offset,
+         disp,
          size: 1,
          ..
       }) = step.op
       else {
          continue;
       };
-      let flag = u8::try_from(offset)
+      let flag = u8::try_from(disp)
          .ok()
          .filter(|flag| base == perks && !flags.contains(flag));
       flags.extend(flag);
@@ -197,7 +197,7 @@ fn tier_check(ix: &Index<'_>, func: Func<'_>) -> Option<Tier> {
    })
 }
 
-fn perks_builder(ix: &Index<'_>, users: &[usize], check: usize) -> Found<usize> {
+fn perks_builder(ix: &CodeMap<'_>, users: &[usize], check: usize) -> Found<usize> {
    let askers = ix.funcs(
       ix.call_sites(check)
          .into_iter()

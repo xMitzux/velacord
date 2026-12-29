@@ -40,11 +40,7 @@ use self::actions::{
 
 const RELEASE: &str = env!("CARGO_PKG_VERSION");
 
-pub fn render_velacord_page(
-   place: *mut RawAnyElement,
-   window: *mut c_void,
-   app: *mut c_void,
-) -> bool {
+pub fn render_velacord_page(place: *mut RawElement, window: *mut c_void, app: *mut c_void) -> bool {
    let Some(kit) = toolkit::toolkit() else {
       return false;
    };

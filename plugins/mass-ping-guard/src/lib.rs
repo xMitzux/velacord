@@ -1,24 +1,13 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::messages_handler::Verdict;
-use velacord::plugin::{
-   host::{
-      defer,
-      now,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
-   messages::{
-      SendHook,
-      hook_send,
-   },
-   types::Place,
-   ui::{
-      insert_composer,
-      toast,
+use velacord_sdk::{
+   Spot,
+   Verdict,
+   app,
+   screen,
+   typing::{
+      self,
+      Moment,
    },
 };
 
@@ -26,34 +15,34 @@ const CONFIRM_MS: u64 = 60_000;
 const RESTORE_DELAY_MS: u32 = 300;
 const RESTORE: u32 = 1;
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "everyone",
       title = "@everyone and @here",
-      description = "Ask before a message pings the whole server or everyone online",
-      default = true
+      about = "Ask before a message pings the whole server or everyone online",
+      usual = true
    )]
    everyone: bool,
-   #[setting(
+   #[option(
       key = "roles",
       title = "Role pings",
-      description = "Ask before a message pings a role",
-      default = true
+      about = "Ask before a message pings a role",
+      usual = true
    )]
    roles:    bool,
-   #[setting(
+   #[option(
       key = "people",
       title = "Many people at once",
-      description = "Ask when a message pings at least this many people, 0 turns it off",
-      default = 5.0
+      about = "Ask when a message pings at least this many people, 0 turns it off",
+      usual = 5.0
    )]
    people:   f64,
-   #[setting(
+   #[option(
       key = "dms",
       title = "Also in group chats",
-      description = "Check group chats too, not only servers",
-      default = false
+      about = "Check group chats too, not only servers",
+      usual = false
    )]
    dms:      bool,
 }
@@ -74,7 +63,7 @@ struct Held {
 
 thread_local! {
    static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<SendHook>> = const { RefCell::new(None) };
+   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
    static RESTORING: RefCell<Option<String>> = const { RefCell::new(None) };
 }
@@ -164,9 +153,9 @@ fn reason(pings: &Pings, options: &Options) -> Option<String> {
 
 fn confirmed(text: &str, channel: Option<u64>, at: u64) -> bool {
    HELD.with_borrow_mut(|held| {
-      let again = held
-         .as_ref()
-         .is_some_and(|held| held.text == text && held.channel == channel && at.saturating_sub(held.at) <= CONFIRM_MS);
+      let again = held.as_ref().is_some_and(|held| {
+         held.text == text && held.channel == channel && at.saturating_sub(held.at) <= CONFIRM_MS
+      });
       if again {
          *held = None;
       }
@@ -178,20 +167,19 @@ struct MassPingGuard;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [messages],
-   settings: Options,
+   options: Options,
    description: "Asks once more before you send a message that pings @everyone, @here, a role or many people",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for MassPingGuard {
-   async fn init() -> Result<(), String> {
-      HOOK.set(Some(hook_send(0)));
+   async fn start() -> Result<(), String> {
+      HOOK.set(Some(typing::follow(0u32, Moment::Send)?));
       Ok(())
    }
 
-   fn send(_tag: u32, text: String, place: Place) -> Verdict {
+   fn before_send(_tag: u32, text: String, place: Spot) -> Verdict {
       let options = options();
       if place.guild.is_none() && !options.dms {
          return Verdict::Keep;
@@ -199,7 +187,7 @@ impl Plugin for MassPingGuard {
       let Some(why) = reason(&count(&text), &options) else {
          return Verdict::Keep;
       };
-      let at = now();
+      let at = app::clock();
       if confirmed(&text, place.channel, at) {
          return Verdict::Keep;
       }
@@ -209,26 +197,31 @@ impl Plugin for MassPingGuard {
          at,
       }));
       RESTORING.set(Some(text));
-      defer(RESTORE, 0);
-      toast(&format!("Not sent yet: this {why}. Press Enter again to send it anyway"));
+      app::later(RESTORE, 0);
+      screen::toast(&format!(
+         "Not sent yet: this {why}. Press Enter again to send it anyway"
+      ));
       Verdict::Drop
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag != RESTORE {
          return;
       }
-      sleep(RESTORE_DELAY_MS).await;
+      app::sleep(RESTORE_DELAY_MS).await;
       let Some(text) = RESTORING.take() else {
          return;
       };
-      if let Err(err) = insert_composer(&text) {
-         write(Level::Warn, &format!("mass-ping-guard: putting the text back: {}", err.name()));
-         toast("Your message was held back. Type it again to send it anyway");
+      if let Err(err) = screen::write(&text) {
+         app::warn(&format!(
+            "mass-ping-guard: putting the text back: {}",
+            err.name()
+         ));
+         screen::toast("Your message was held back. Type it again to send it anyway");
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       OPTIONS.set(Some(options));
    }
 }

@@ -59,17 +59,15 @@ impl Cell {
 }
 
 pub struct Rows {
-   pub columns: Vec<String>,
    pub rows:    Vec<Vec<Cell>>,
+   pub columns: Vec<String>,
 }
 
 impl Rows {
    #[must_use]
    pub fn first(&self, column: &str) -> Option<&Cell> {
-      let mut named = self.columns.iter().zip(self.rows.first()?);
-      named
-         .find(|(name, _)| *name == column)
-         .map(|(_, cell)| cell)
+      let at = self.columns.iter().position(|name| name == column)?;
+      self.rows.first()?.get(at)
    }
 }
 

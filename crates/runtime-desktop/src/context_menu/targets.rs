@@ -33,12 +33,12 @@ use crate::{
    },
    host::Parts,
    located::{
-      LazyIndex,
+      LazyMap,
       TARGET_MENUS,
    },
 };
 
-type BuildFn =
+type BuildMenuFn =
    unsafe extern "C" fn(*mut c_void, u64, usize, usize, u64, u64, u64, u64) -> *mut c_void;
 type RowsFn =
    unsafe extern "C" fn(*mut c_void, *mut Parts, usize, usize, u64, u64, u64, u64) -> *mut c_void;
@@ -46,15 +46,15 @@ type RowsFn =
 struct Hooked {
    name:   &'static str,
    menu:   MenuTarget,
-   build:  Original<BuildFn>,
+   build:  Original<BuildMenuFn>,
    place:  OnceLock<(usize, usize)>,
    rows:   Original<RowsFn>,
    plain:  OnceLock<ItemMenu>,
-   detour: (BuildFn, RowsFn),
+   detour: (BuildMenuFn, RowsFn),
 }
 
 impl Hooked {
-   const fn new(name: &'static str, menu: MenuTarget, detour: (BuildFn, RowsFn)) -> Self {
+   const fn new(name: &'static str, menu: MenuTarget, detour: (BuildMenuFn, RowsFn)) -> Self {
       Self {
          name,
          menu,
@@ -90,7 +90,7 @@ pub(super) fn is_hooked(menu: MenuTarget) -> bool {
       .any(|hooked| hooked.menu == menu && hooked.build.is_hooked())
 }
 
-pub(super) fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub(super) fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = match TARGET_MENUS.get(ix) {
       Ok(found) => found,
       Err(err) => {

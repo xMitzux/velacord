@@ -17,16 +17,16 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
-   ChoiceSpec,
-   IconSpec,
+   Denied,
+   IconChoice,
    PickedEmoji,
    PickedSticker,
-   UiRefusal,
+   RowLook,
    WasmEmojiAction,
    WasmStickerAction,
 };
 use phoenix_sigs::{
-   layout::SCRATCH_CAP,
+   layout::SCRATCH_BYTES,
    locate::{
       emoji_menu::{
          EmojiShape,
@@ -39,15 +39,16 @@ use serde_json::Value as Json;
 
 use crate::{
    context_menu,
+   discord::memory::VecParts,
    gif_menu,
    gpui::{
       self,
-      RcFnVtbl,
+      ClosureTable,
       Scratch,
    },
 };
 
-type BuildFn = unsafe extern "C" fn(*mut u8, *const u8, *const u8, usize, usize) -> *mut u8;
+type BuildMenuFn = unsafe extern "C" fn(*mut u8, *const u8, *const u8, usize, usize) -> *mut u8;
 type ShapeFn = unsafe extern "C" fn(*mut u8, *const u8, usize, usize, usize, usize) -> *mut u8;
 type RowsFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
 type PickedFn = unsafe extern "C" fn(*const u8, *const u8, *mut c_void, usize);
@@ -80,7 +81,7 @@ struct Click {
    emoji:  Arc<PickedEmoji>,
 }
 
-static BUILD: OnceLock<BuildFn> = OnceLock::new();
+static BUILD: OnceLock<BuildMenuFn> = OnceLock::new();
 static SHAPE: OnceLock<EmojiShape> = OnceLock::new();
 static SHAPE_ORIG: OnceLock<ShapeFn> = OnceLock::new();
 static PENDING: Mutex<Option<PickedEmoji>> = Mutex::new(None);
@@ -93,12 +94,12 @@ static STICKER_PICKED_ORIG: OnceLock<PickedFn> = OnceLock::new();
 static SHOWN_EMOJI: Mutex<Option<PickedEmoji>> = Mutex::new(None);
 static SHOWN_STICKER: Mutex<Option<PickedSticker>> = Mutex::new(None);
 
-static CLICK_VTBL: RcFnVtbl = RcFnVtbl {
-   drop_in_place: drop_click as *const c_void,
+static CLICK_VTBL: ClosureTable = ClosureTable {
+   drop_in_place: free_click as *const c_void,
    size:          size_of::<u64>(),
    align:         align_of::<u64>(),
-   call_once:     pressed as *const c_void,
-   call_mut:      pressed as *const c_void,
+   run_once:      pressed as *const c_void,
+   run_again:     pressed as *const c_void,
    call:          pressed as *const c_void,
    extra:         ptr::null(),
 };
@@ -139,14 +140,14 @@ impl Rows {
          .and_then(|rows| rows.get(slot).map(|row| row.action))
    }
 
-   fn add(&self, action: u64, row: &ChoiceSpec) -> Result<(), UiRefusal> {
+   fn add(&self, action: u64, row: &RowLook) -> Result<(), Denied> {
       let icon = match &row.icon {
-         Some(IconSpec::Mana(name)) => Some(name.clone()),
-         Some(IconSpec::Svg(_) | IconSpec::Url(_)) | None => None,
+         Some(IconChoice::Mana(name)) => Some(name.clone()),
+         Some(IconChoice::Svg(_) | IconChoice::Url(_)) | None => None,
       };
       let mut rows = self.rows.write().unwrap_or_else(PoisonError::into_inner);
       if rows.len() >= MAX_ROWS {
-         return Err(UiRefusal::Failed);
+         return Err(Denied::Failed);
       }
       self.active.store(true, Ordering::Release);
       rows.push(Row {
@@ -165,7 +166,7 @@ impl Rows {
    }
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    if !crate::X86_CODE {
       return;
    }
@@ -183,7 +184,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       },
    };
    let Some(orig) = (unsafe {
-      crate::hook::<BuildFn>(
+      crate::hook::<BuildMenuFn>(
          image,
          found.build,
          build as *const () as usize,
@@ -196,7 +197,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    log::info!("emoji menu: hooked {found:x?}");
 }
 
-fn install_shape(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+fn install_shape(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    let found = match crate::located::EMOJI_SHAPE.get(ix) {
       Ok(found) => found,
       Err(err) => {
@@ -219,7 +220,7 @@ fn install_shape(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    log::info!("emoji menu: hooked {found:x?}");
 }
 
-fn install_picker(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+fn install_picker(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    let (found, items) = match crate::located::PICKER_MENU
       .get(ix)
       .and_then(|found| Ok((found, server_items(ix)?)))
@@ -230,7 +231,7 @@ fn install_picker(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
-   if items.bytes > SCRATCH_CAP || found.icon + 2 > items.bytes {
+   if items.bytes > SCRATCH_BYTES || found.icon + 2 > items.bytes {
       log::warn!("emoji menu: picker item is {:#x} bytes", items.bytes);
       return;
    }
@@ -279,7 +280,7 @@ fn install_picker(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    log::info!("emoji menu: hooked the picker {found:x?}");
 }
 
-fn server_items(ix: &crate::located::LazyIndex<'_>) -> phoenix_sigs::Found<ItemMenu> {
+fn server_items(ix: &crate::located::LazyMap<'_>) -> phoenix_sigs::Found<ItemMenu> {
    crate::located::TARGET_MENUS
       .get(ix)?
       .guild?
@@ -287,10 +288,10 @@ fn server_items(ix: &crate::located::LazyIndex<'_>) -> phoenix_sigs::Found<ItemM
       .ok_or_else(|| "the server menu has no item rows".to_owned())
 }
 
-pub fn added(action: &WasmEmojiAction) -> Result<(), UiRefusal> {
+pub fn added(action: &WasmEmojiAction) -> Result<(), Denied> {
    let shown = BUILD.get().is_some() || ROWS_ORIG.get().is_some();
    if SHAPE_ORIG.get().is_none() || !shown || !gpui::located() {
-      return Err(UiRefusal::NotFoundInThisBuild);
+      return Err(Denied::NotFoundInThisBuild);
    }
    EMOJI_ROWS.add(action.id, &action.row)
 }
@@ -299,9 +300,9 @@ pub fn removed(action: u64) {
    EMOJI_ROWS.remove(action);
 }
 
-pub fn sticker_added(action: &WasmStickerAction) -> Result<(), UiRefusal> {
+pub fn sticker_added(action: &WasmStickerAction) -> Result<(), Denied> {
    if ROWS_ORIG.get().is_none() || STICKER_PICKED_ORIG.get().is_none() || !gpui::located() {
-      return Err(UiRefusal::NotFoundInThisBuild);
+      return Err(Denied::NotFoundInThisBuild);
    }
    STICKER_ROWS.add(action.id, &action.row)
 }
@@ -426,7 +427,7 @@ fn append_picker(picker: &Picker, out: *mut u8, rows: &Rows, prefix: &str) {
    for (slot, row) in rows.all().iter().enumerate() {
       let id = format!("{prefix}{slot}");
       let mut label: Text = [0; 3];
-      let mut item = Scratch::<SCRATCH_CAP>::zeroed();
+      let mut item = Scratch::<SCRATCH_BYTES>::zeroed();
       unsafe {
          (picker.text)(&raw mut label, row.label.as_ptr(), row.label.len());
          (picker.new)(item.as_mut_ptr(), id.as_ptr(), id.len(), &raw const label);
@@ -548,32 +549,25 @@ unsafe fn picked_slot(id: *const u8, prefix: &str) -> Option<usize> {
 }
 
 unsafe fn text_at(field: *const u8) -> Option<String> {
-   let (capacity, data, len) = unsafe {
-      (
-         field.cast::<usize>().read_unaligned(),
-         field.add(8).cast::<*const u8>().read_unaligned(),
-         field.add(16).cast::<usize>().read_unaligned(),
-      )
-   };
-   if capacity > isize::MAX as usize || data.is_null() || len > capacity || len > MAX_TEXT {
-      return None;
-   }
-   let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-   std::str::from_utf8(bytes).ok().map(str::to_owned)
+   let text = unsafe { field.cast::<VecParts>().read_unaligned() };
+   let is_readable =
+      text.cap <= isize::MAX as usize && text.len <= text.cap.min(MAX_TEXT) && !text.ptr.is_null();
+   let bytes = is_readable.then(|| unsafe { std::slice::from_raw_parts(text.ptr, text.len) });
+   String::from_utf8(bytes?.to_vec()).ok()
 }
 
-unsafe extern "C" fn drop_click(data: *mut *mut Click) {
-   drop(unsafe { Box::from_raw(data.read()) });
+unsafe extern "C" fn free_click(kept: *mut *mut Click) {
+   drop(unsafe { Box::from_raw(kept.read()) });
 }
 
 unsafe extern "C" fn pressed(
-   data: *const *const Click,
-   _event: *const c_void,
+   kept: *const *const Click,
+   _: *const c_void,
    window: *mut c_void,
    app: *mut c_void,
 ) {
-   let click = unsafe { &*data.read() };
-   let (action, emoji) = (click.action, (*click.emoji).clone());
+   let Click { action, emoji } = unsafe { &*kept.read() };
+   let (action, emoji) = (*action, (**emoji).clone());
    #[cfg(any(x86_desktop, target_os = "macos"))]
    let closed = unsafe { crate::gpui_shortcuts::press(window, app, b"e") };
    #[cfg(not(any(x86_desktop, target_os = "macos")))]

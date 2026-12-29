@@ -1,6 +1,8 @@
+use velacord_sdk::{
+   ToJson as _,
+   build,
+};
 mod clock;
-mod kit;
-
 use std::{
    cell::{
       Cell as Flag,
@@ -12,50 +14,37 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Spot,
+   Tree,
+   app,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
+   options::{
+      self,
+      Control,
+      OptionRow,
+      Switch,
    },
-   json::Value,
-   log::{
-      Level,
-      write,
+   screen::{
+      self,
+      Shown,
    },
-   settings::{
-      Kind,
-      Spec,
-      SwitchSpec,
-      Value as SettingValue,
-      define,
-      get,
-   },
-   storage,
-   types::Place,
-   ui::{
-      ButtonStyle,
-      Choice,
-      Component,
-      Image,
-      Mounted,
+   store,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      choose,
-      open_page,
-      toast,
+      Part,
+      Picture,
+      Touch,
    },
 };
-use velacord_sdk::Event as GatewayEvent;
 
 const STATS_KEY: &str = "stats";
 const COUNT_OTHERS: &str = "countOthers";
@@ -119,7 +108,7 @@ struct Emoji {
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    body:     Node,
    content:  Option<Node>,
 }
@@ -130,55 +119,51 @@ thread_local! {
    static SAVING: Flag<bool> = const { Flag::new(false) };
    static SEEN: RefCell<VecDeque<String>> = RefCell::default();
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Subscription>> = RefCell::default();
+   static HOOKS: RefCell<Vec<Listener>> = RefCell::default();
 }
 
 fn define_settings() {
-   define(&[
-      Spec {
+   options::show(&[
+      OptionRow {
          key:         COUNT_OTHERS.to_owned(),
          title:       "Also count emojis others use".to_owned(),
-         description: Some(
+         about: Some(
             "Count emojis in messages and reactions from other people in your servers and DMs too. \
              They show up under Popular around you"
                .to_owned(),
          ),
-         kind:        Kind::Switch(SwitchSpec {
-            default: false,
+         control:        Control::Switch(Switch {
+            on: false,
             holds:   None,
          }),
       },
-      Spec {
+      OptionRow {
          key:         "open".to_owned(),
          title:       "Open emoji stats".to_owned(),
-         description: Some("See your favorite emojis and reactions.".to_owned()),
-         kind:        Kind::Button(None),
+         about: Some("See your favorite emojis and reactions.".to_owned()),
+         control:        Control::Button(None),
       },
-      Spec {
+      OptionRow {
          key:         "wipe".to_owned(),
          title:       "Delete all emoji stats".to_owned(),
-         description: Some("Start counting from zero. You are asked first.".to_owned()),
-         kind:        Kind::Button(None),
+         about: Some("Start counting from zero. You are asked first.".to_owned()),
+         control:        Control::Button(None),
       },
    ]);
 }
 
 fn load_others() -> bool {
-   match get(COUNT_OTHERS) {
-      SettingValue::Switch(on) => on,
+   match options::read(COUNT_OTHERS) {
+      options::Value::Switch(on) => on,
       _ => false,
    }
 }
 
 fn with_stats<R>(work: impl FnOnce(&mut Stats) -> R) -> R {
    STATS.with_borrow_mut(|stats| {
-      let stats = stats.get_or_insert_with(|| {
-         storage::get(STATS_KEY)
-            .and_then(|text| Stats::parse(&text))
-            .unwrap_or_default()
-      });
+      let stats = stats.get_or_insert_with(|| store::load::<Stats>(STATS_KEY).unwrap_or_default());
       if stats.since == 0 {
-         stats.since = now();
+         stats.since = app::clock();
       }
       work(stats)
    })
@@ -186,12 +171,12 @@ fn with_stats<R>(work: impl FnOnce(&mut Stats) -> R) -> R {
 
 fn save_soon() {
    if !SAVING.replace(true) {
-      defer(HOOK_SAVE, 0);
+      app::later(HOOK_SAVE, 0);
    }
 }
 
 async fn save_later() {
-   sleep(SAVE_DELAY_MS).await;
+   app::sleep(SAVE_DELAY_MS).await;
    SAVING.set(false);
    save_now();
    refresh_page();
@@ -199,7 +184,7 @@ async fn save_later() {
 
 fn save_now() {
    let json = with_stats(|stats| {
-      let today = clock::day(now());
+      let today = clock::day(app::clock());
       for list in [&mut stats.used, &mut stats.reactions, &mut stats.around] {
          for tally in list.iter_mut() {
             tally.days.retain(|entry| entry.day > today - MONTH_DAYS);
@@ -209,14 +194,14 @@ fn save_now() {
       }
       stats.to_json()
    });
-   if let Err(err) = storage::set(STATS_KEY, &json) {
-      write(Level::Warn, &format!("saving emoji stats: {}", err.name()));
-      toast("Couldn't save emoji stats");
+   if let Err(err) = store::write(STATS_KEY, &json) {
+      app::warn(&format!("saving emoji stats: {}", err.name()));
+      screen::toast("Couldn't save emoji stats");
    }
 }
 
 fn recent(tally: &Tally) -> u64 {
-   recent_on(tally, clock::day(now()))
+   recent_on(tally, clock::day(app::clock()))
 }
 
 fn recent_on(tally: &Tally, today: i64) -> u64 {
@@ -340,8 +325,8 @@ const fn emoji_by_default(code: u32) -> bool {
 const fn emoji_with_selector(code: u32) -> bool {
    matches!(
       code,
-      0x00A9 | 0x00AE | 0x203C | 0x2049 | 0x2122 | 0x2139 | 0x2194..=0x2BFF | 0x3030 | 0x303D
-         | 0x3297 | 0x3299
+      0x00A9 | 0x00AE | 0x203C | 0x2049 | 0x2122 | 0x2139 | 0x2194
+         ..=0x2BFF | 0x3030 | 0x303D | 0x3297 | 0x3299
    )
 }
 
@@ -385,7 +370,9 @@ fn unicode_emojis(text: &str) -> Vec<String> {
          continue;
       }
       let selected = next == Some('\u{FE0F}');
-      if !(emoji_by_default(code) || (selected && emoji_with_selector(code))) || next == Some('\u{FE0E}') {
+      if !(emoji_by_default(code) || (selected && emoji_with_selector(code)))
+         || next == Some('\u{FE0E}')
+      {
          at += 1;
          continue;
       }
@@ -442,7 +429,9 @@ fn custom_emojis(text: &str) -> Vec<Emoji> {
          continue;
       };
       let name_ok = (2..=32).contains(&name.len())
-         && name.chars().all(|letter| letter.is_ascii_alphanumeric() || letter == '_');
+         && name
+            .chars()
+            .all(|letter| letter.is_ascii_alphanumeric() || letter == '_');
       let Some(id) = id.parse::<u64>().ok().filter(|_| name_ok) else {
          continue;
       };
@@ -470,13 +459,10 @@ fn emojis_in(text: &str) -> Vec<Emoji> {
    all
 }
 
-fn reaction_emoji(json: &Value) -> Option<Emoji> {
-   let emoji = json.get("emoji")?;
-   let name = emoji
-      .get("name")
-      .and_then(|name| name.text())
-      .unwrap_or_default();
-   match emoji.get("id").and_then(|id| id.unsigned()) {
+fn reaction_emoji(json: &Tree) -> Option<Emoji> {
+   let emoji = json.at("emoji")?;
+   let name = emoji.text("name").unwrap_or_default();
+   match emoji.id("id") {
       Some(id) => {
          Some(Emoji {
             key: format!("c:{id}"),
@@ -486,10 +472,7 @@ fn reaction_emoji(json: &Value) -> Option<Emoji> {
                name
             },
             id,
-            animated: emoji
-               .get("animated")
-               .and_then(|flag| flag.boolean())
-               .unwrap_or(false),
+            animated: emoji.truth("animated").unwrap_or(false),
          })
       },
       None => {
@@ -546,7 +529,7 @@ fn record(board: Board, emojis: &[Emoji]) {
    if emojis.is_empty() {
       return;
    }
-   let today = clock::day(now());
+   let today = clock::day(app::clock());
    with_stats(|stats| {
       for emoji in emojis {
          match board {
@@ -571,27 +554,27 @@ fn record(board: Board, emojis: &[Emoji]) {
    save_soon();
 }
 
-fn on_message(json: &Value) {
-   let Some(me) = current_user() else {
+fn on_message(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
-   let Some(author) = json.get("author") else {
+   let Some(author) = json.at("author") else {
       return;
    };
-   let Some(author_id) = author.get("id").and_then(|id| id.unsigned()) else {
+   let Some(author_id) = author.id("id") else {
       return;
    };
    let mine = author_id == me;
-   if !mine && (!OTHERS.get() || author.get("bot").and_then(|bot| bot.boolean()) == Some(true)) {
+   if !mine && (!OTHERS.get() || author.truth("bot") == Some(true)) {
       return;
    }
-   let Some(content) = json.get("content").and_then(|content| content.text()) else {
+   let Some(content) = json.text("content") else {
       return;
    };
    if content.is_empty() {
       return;
    }
-   let Some(id) = json.get("id").and_then(|id| id.unsigned()) else {
+   let Some(id) = json.id("id") else {
       return;
    };
    if !first_seen(format!("m{id}")) {
@@ -601,11 +584,11 @@ fn on_message(json: &Value) {
    record(if mine { Board::Used } else { Board::Around }, &emojis);
 }
 
-fn on_reaction(json: &Value) {
-   let Some(me) = current_user() else {
+fn on_reaction(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
-   let Some(user) = json.get("user_id").and_then(|id| id.unsigned()) else {
+   let Some(user) = json.id("user_id") else {
       return;
    };
    let mine = user == me;
@@ -615,10 +598,7 @@ fn on_reaction(json: &Value) {
    let Some(emoji) = reaction_emoji(json) else {
       return;
    };
-   let message = json
-      .get("message_id")
-      .and_then(|id| id.unsigned())
-      .unwrap_or(0);
+   let message = json.id("message_id").unwrap_or(0);
    if !first_seen(format!("r{message}:{user}:{}", emoji.key)) {
       return;
    }
@@ -643,9 +623,9 @@ fn label_of(tally: &Tally) -> String {
 fn glyph_node(tally: &Tally) -> Option<Node> {
    if tally.id != 0 {
       let ending = if tally.animated { "gif" } else { "png" };
-      let image = Node::create(
+      let image = Node::new(
          0,
-         &Component::Image(Image {
+         &Part::Picture(Picture {
             url:    format!(
                "https://cdn.discordapp.com/emojis/{}.{ending}?size=48",
                tally.id
@@ -659,7 +639,7 @@ fn glyph_node(tally: &Tally) -> Option<Node> {
          return image;
       }
    }
-   kit::text(&tally.name, TextStyle::Heading)
+   build::text(&tally.name, Lettering::Title)
 }
 
 fn times(count: u64) -> String {
@@ -672,46 +652,46 @@ fn times(count: u64) -> String {
 
 fn ranked(list: &[Tally]) -> Vec<Tally> {
    let mut sorted = list.to_vec();
-   sort_by_recent(&mut sorted, clock::day(now()));
+   sort_by_recent(&mut sorted, clock::day(app::clock()));
    sorted.truncate(SHOWN);
    sorted
 }
 
 fn board_card(title: &str, accent: u32, list: &[Tally], empty: &str) -> Option<Node> {
-   let card = kit::card(Some(title), Some(accent))?;
+   let card = build::card(Some(title), Some(accent))?;
    let top = ranked(list);
    if top.is_empty() {
-      kit::add(&card, kit::text(empty, TextStyle::Muted));
+      build::add(&card, build::text(empty, Lettering::Quiet));
       return Some(card);
    }
    for (place, tally) in (1u32..).zip(&top) {
-      let line = kit::row(0, Space::Sm)?;
-      kit::add(&line, kit::text(&format!("{place}."), TextStyle::Muted));
-      kit::add(&line, glyph_node(tally));
-      let words = kit::column(0, Space::Xs)?;
+      let line = build::row(0, Gap::Small)?;
+      build::add(&line, build::text(&format!("{place}."), Lettering::Quiet));
+      build::add(&line, glyph_node(tally));
+      let words = build::column(0, Gap::Tiny)?;
       if tally.id != 0 {
-         kit::add(&words, kit::text(&label_of(tally), TextStyle::Label));
+         build::add(&words, build::text(&label_of(tally), Lettering::Label));
       }
-      kit::add(
+      build::add(
          &words,
-         kit::text(
+         build::text(
             &format!(
                "{} \u{b7} {} in the last 30 days",
                times(tally.total),
                recent(tally)
             ),
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
-      line.insert(&words, None);
-      card.insert(&line, None);
+      line.put(&words, None);
+      card.put(&line, None);
    }
    Some(card)
 }
 
 fn content_node() -> Option<Node> {
    let stats = with_stats(|stats| stats.clone());
-   let column = kit::column(0, Space::Md)?;
+   let column = build::column(0, Gap::Medium)?;
    let different = stats
       .used
       .iter()
@@ -719,32 +699,40 @@ fn content_node() -> Option<Node> {
       .map(|tally| tally.key.clone())
       .collect::<HashSet<_>>()
       .len();
-   let today = clock::day(now());
-   let used_month = stats.used.iter().map(|tally| recent_on(tally, today)).sum::<u64>();
-   let reactions_month = stats.reactions.iter().map(|tally| recent_on(tally, today)).sum::<u64>();
+   let today = clock::day(app::clock());
+   let used_month = stats
+      .used
+      .iter()
+      .map(|tally| recent_on(tally, today))
+      .sum::<u64>();
+   let reactions_month = stats
+      .reactions
+      .iter()
+      .map(|tally| recent_on(tally, today))
+      .sum::<u64>();
    let favorite = ranked(&stats.used).into_iter().next();
-   let tiles = kit::row(0, Space::Sm)?;
-   kit::add(
+   let tiles = build::row(0, Gap::Small)?;
+   build::add(
       &tiles,
-      kit::stat(
+      build::stat(
          "Emojis used",
          &stats.used_total.to_string(),
          Some(&format!("{used_month} in the last 30 days")),
          Some(AMBER),
       ),
    );
-   kit::add(
+   build::add(
       &tiles,
-      kit::stat(
+      build::stat(
          "Different emojis",
          &different.to_string(),
          Some("in your messages and reactions"),
          Some(VIOLET),
       ),
    );
-   kit::add(
+   build::add(
       &tiles,
-      kit::stat(
+      build::stat(
          "Favorite",
          &favorite
             .as_ref()
@@ -756,27 +744,27 @@ fn content_node() -> Option<Node> {
          Some(GREEN),
       ),
    );
-   kit::add(
+   build::add(
       &tiles,
-      kit::stat(
+      build::stat(
          "Reactions given",
          &stats.reactions_total.to_string(),
          Some(&format!("{reactions_month} in the last 30 days")),
          Some(BLUE),
       ),
    );
-   column.insert(&tiles, None);
-   kit::add(
+   column.put(&tiles, None);
+   build::add(
       &column,
-      kit::text(
+      build::text(
          &format!(
             "Counting since {}. Only counts while Discord is open, and only what this device sees.",
             clock::date(stats.since)
          ),
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
-   kit::add(
+   build::add(
       &column,
       board_card(
          "Your top emojis",
@@ -785,7 +773,7 @@ fn content_node() -> Option<Node> {
          "Nothing counted yet. Send a message with an emoji and it shows up here.",
       ),
    );
-   kit::add(
+   build::add(
       &column,
       board_card(
          "Top reactions",
@@ -799,14 +787,14 @@ fn content_node() -> Option<Node> {
    } else {
       "Turn on Also count emojis others use in the plugin settings to fill this in."
    };
-   kit::add(
+   build::add(
       &column,
       board_card("Popular around you", GREEN, &stats.around, around_empty),
    );
-   kit::add(&column, kit::divider());
-   kit::add(
+   build::add(&column, build::line());
+   build::add(
       &column,
-      kit::button(WIPE, "Delete all emoji stats", ButtonStyle::Danger),
+      build::button(WIPE, "Delete all emoji stats", ButtonLook::Danger),
    );
    Some(column)
 }
@@ -820,9 +808,9 @@ fn refresh_page() {
          return;
       };
       if let Some(old) = page.content.take() {
-         page.body.remove(&old);
+         page.body.take(&old);
       }
-      page.body.insert(&fresh, None);
+      page.body.put(&fresh, None);
       page.content = Some(fresh);
    });
 }
@@ -830,10 +818,10 @@ fn refresh_page() {
 fn open_stats() {
    PAGE.set(None);
    let opened = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      let body = kit::scroll()?;
-      root.insert(&body, None);
-      let mounted = open_page("Emoji stats", &root).ok()?;
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      let body = build::scroll()?;
+      root.put(&body, None);
+      let mounted = screen::open_page("Emoji stats", &root).ok()?;
       Some(Page {
          _mounted: mounted,
          body,
@@ -845,74 +833,58 @@ fn open_stats() {
          PAGE.set(Some(page));
          refresh_page();
       },
-      None => toast("Couldn't open emoji stats"),
+      None => screen::toast("Couldn't open emoji stats"),
    }
 }
 
 async fn wipe_all() {
-   let picked = choose(
+   let picked = screen::ask(
       Some("Delete all emoji stats?".to_owned()),
       Some("This deletes every emoji and reaction count.".to_owned()),
-      vec![
-         Choice {
-            label:  "Delete".to_owned(),
-            icon:   None,
-            danger: true,
-         },
-         Choice {
-            label:  "Cancel".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-      ],
+      screen::risky_or_cancel("Delete"),
    )
    .await;
    if picked != Some(0) {
-      toast("Nothing was deleted");
+      screen::toast("Nothing was deleted");
       return;
    }
    STATS.set(Some(Stats {
-      since: now(),
+      since: app::clock(),
       ..Stats::default()
    }));
    save_now();
    refresh_page();
-   toast("All emoji stats deleted");
+   screen::toast("All emoji stats deleted");
 }
 
 struct EmojiStats;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Counts the emojis you use in messages and reactions and shows your favorites",
    version: "1.0.3",
    author: "Velacord",
    warning: "Counts your emojis on this PC. It keeps no messages",
 )]
 impl Plugin for EmojiStats {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       define_settings();
       OTHERS.set(load_others());
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let mut hooks = vec![subscribe(
+      let all = Only::ALL;
+      let mut hooks = vec![events::listen(
          HOOK_MESSAGE,
-         GatewayEvent::MessageCreate.name(),
+         events::Event::MessageCreate,
          all,
       )?];
-      match subscribe(HOOK_REACTION, "MESSAGE_REACTION_ADD", all) {
+      match events::listen(HOOK_REACTION, "MESSAGE_REACTION_ADD", all) {
          Ok(subscription) => hooks.push(subscription),
-         Err(err) => write(Level::Info, &format!("reactions are not counted: {err:?}")),
+         Err(err) => app::note(&format!("reactions are not counted: {err:?}")),
       }
       HOOKS.set(hooks);
       Ok(())
    }
 
-   async fn gateway_event(tag: u32, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: u32, payload: &Heard) {
+      let json = payload;
       match tag {
          HOOK_MESSAGE => on_message(&json),
          HOOK_REACTION => on_reaction(&json),
@@ -920,26 +892,26 @@ impl Plugin for EmojiStats {
       }
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag == HOOK_SAVE {
          save_later().await;
       }
    }
 
-   async fn setting_changed(key: String, _value: SettingValue) {
+   async fn changed(key: String, _value: options::Value) {
       if key == COUNT_OTHERS {
          let on = load_others();
          OTHERS.set(on);
          refresh_page();
          if on {
-            toast("Emojis from other people now count under Popular around you");
+            screen::toast("Emojis from other people now count under Popular around you");
          } else {
-            toast("Only your own emojis count now");
+            screen::toast("Only your own emojis count now");
          }
       }
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       match key.as_str() {
          "open" => open_stats(),
          "wipe" => wipe_all().await,
@@ -947,10 +919,10 @@ impl Plugin for EmojiStats {
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (WIPE, Event::Press) => wipe_all().await,
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (WIPE, Touch::Pressed) => wipe_all().await,
          _ => {},
       }
    }

@@ -1,74 +1,48 @@
-use wasmtime::component::Resource;
-
 use super::{
    Guest,
-   bindings::velacord::plugin::ui::{
-      self,
-      HostCompletions,
-      UiError,
-   },
+   bindings::velacord::api::chat,
    next_id,
-   ui::{
+   trouble::{
+      Trouble,
       platform,
-      refusal,
    },
 };
 use crate::{
    Completion,
-   WasmCompletions,
+   WasmHints,
 };
 
 const MOST_ROWS: usize = 1024;
 const LONGEST_NAME: usize = 256;
 const LONGEST_INSERT: usize = 2048;
 
-pub struct Completions(u64);
-
-impl Drop for Completions {
-   fn drop(&mut self) {
-      if let Some(platform) = crate::platform() {
-         platform.completions_removed(self.0);
-      }
-   }
-}
-
-fn checked(rows: Vec<ui::Completion>) -> Result<Vec<Completion>, UiError> {
+fn checked(rows: Vec<chat::Completion>) -> Result<Vec<Completion>, Trouble> {
    if !(1..=MOST_ROWS).contains(&rows.len()) {
-      return Err(UiError::Refused);
+      return Err(Trouble::NotAllowed);
    }
-   let rows = rows.into_iter().map(|ui::Completion { name, insert }| {
-      let fits = (1..=LONGEST_NAME).contains(&name.len()) && insert.len() <= LONGEST_INSERT;
+   let rows = rows.into_iter().map(|chat::Completion { name, writes }| {
+      let fits = (1..=LONGEST_NAME).contains(&name.len()) && writes.len() <= LONGEST_INSERT;
       fits
-         .then_some(Completion { name, insert })
-         .ok_or(UiError::Refused)
+         .then_some(Completion {
+            name,
+            insert: writes,
+         })
+         .ok_or(Trouble::NotAllowed)
    });
    rows.collect()
 }
 
 impl Guest {
-   pub(super) fn complete(
-      &mut self,
-      rows: Vec<ui::Completion>,
-   ) -> Result<Resource<Completions>, UiError> {
+   pub(super) fn offer_completions(&self, rows: Vec<chat::Completion>) -> Result<u64, Trouble> {
       let platform = platform()?;
-      let offered = WasmCompletions {
+      let offered = WasmHints {
          id:     next_id(),
          plugin: self.plugin.name.clone(),
          rows:   checked(rows)?,
       };
       let id = offered.id;
-      platform.completions_added(offered).map_err(refusal)?;
-      self
-         .table
-         .push(Completions(id))
-         .map_err(|_| UiError::Failed)
-   }
-}
-
-impl HostCompletions for Guest {
-   fn drop(&mut self, completions: Resource<Completions>) -> wasmtime::Result<()> {
-      self.table.delete(completions)?;
-      Ok(())
+      platform.hints_added(offered)?;
+      Ok(id)
    }
 }
 
@@ -76,10 +50,10 @@ impl HostCompletions for Guest {
 mod tests {
    use super::*;
 
-   fn row(name: usize, insert: usize) -> ui::Completion {
-      ui::Completion {
+   fn row(name: usize, writes: usize) -> chat::Completion {
+      chat::Completion {
          name:   "n".repeat(name),
-         insert: "i".repeat(insert),
+         writes: "w".repeat(writes),
       }
    }
 

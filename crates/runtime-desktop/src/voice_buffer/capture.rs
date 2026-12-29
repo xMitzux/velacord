@@ -29,13 +29,25 @@ pub struct Guid(pub u32, pub u16, pub u16, pub [u8; 8]);
 
 pub type Raw = *mut *const usize;
 
-static AUDIO_CLIENT: Guid = Guid(0x1CB9_AD4C, 0xDBFA, 0x4C32, [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2]);
-static CAPTURE_CLIENT: Guid = Guid(0xC8AD_BD64, 0xE71E, 0x48A0, [0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17]);
-static DEVICE_LIST: Guid = Guid(0xBCDE_0395, 0xE52F, 0x467C, [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E]);
-static DEVICE_LIST_CALLS: Guid = Guid(0xA956_64D2, 0x9614, 0x4F35, [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6]);
+static AUDIO_CLIENT: Guid = Guid(0x1CB9_AD4C, 0xDBFA, 0x4C32, [
+   0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2,
+]);
+static CAPTURE_CLIENT: Guid = Guid(0xC8AD_BD64, 0xE71E, 0x48A0, [
+   0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17,
+]);
+static DEVICE_LIST: Guid = Guid(0xBCDE_0395, 0xE52F, 0x467C, [
+   0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E,
+]);
+static DEVICE_LIST_CALLS: Guid = Guid(0xA956_64D2, 0x9614, 0x4F35, [
+   0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6,
+]);
 const UNKNOWN: Guid = Guid(0, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
-const AGILE: Guid = Guid(0x94EA_2B94, 0xE9CC, 0x49E0, [0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90]);
-const ACTIVATED: Guid = Guid(0x41D9_49AB, 0x9862, 0x444A, [0x80, 0xF6, 0xC2, 0x61, 0x33, 0x4D, 0xA5, 0xEB]);
+const AGILE: Guid = Guid(0x94EA_2B94, 0xE9CC, 0x49E0, [
+   0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90,
+]);
+const ACTIVATED: Guid = Guid(0x41D9_49AB, 0x9862, 0x444A, [
+   0x80, 0xF6, 0xC2, 0x61, 0x33, 0x4D, 0xA5, 0xEB,
+]);
 
 const NO_INTERFACE: i32 = 0x8000_4002_u32.cast_signed();
 const MULTITHREADED: u32 = 0;
@@ -57,11 +69,11 @@ unsafe extern "system" {
    fn CoInitializeEx(reserved: *mut c_void, mode: u32) -> i32;
    fn CoUninitialize();
    fn CoCreateInstance(
-      class: *const Guid,
-      outer: *mut c_void,
-      context: u32,
-      interface: *const Guid,
-      object: *mut Raw,
+      kind: *const Guid,
+      whole: *mut c_void,
+      runs_in: u32,
+      wanted: *const Guid,
+      made: *mut Raw,
    ) -> i32;
 }
 
@@ -223,7 +235,12 @@ fn discord_sound() -> Result<Com, String> {
    if library.is_null() {
       return Err("mmdevapi is missing".to_owned());
    }
-   let activate = unsafe { GetProcAddress(library.cast(), c"ActivateAudioInterfaceAsync".as_ptr().cast()) };
+   let activate = unsafe {
+      GetProcAddress(
+         library.cast(),
+         c"ActivateAudioInterfaceAsync".as_ptr().cast(),
+      )
+   };
    if activate.is_null() {
       return Err("this Windows can't record one program".to_owned());
    }
@@ -255,7 +272,11 @@ fn discord_sound() -> Result<Com, String> {
          &raw mut operation,
       )
    };
-   let waited = if code >= 0 { told.recv_timeout(ACTIVATION_WAIT).is_ok() } else { false };
+   let waited = if code >= 0 {
+      told.recv_timeout(ACTIVATION_WAIT).is_ok()
+   } else {
+      false
+   };
    unsafe { handler_release(handler) };
    let operation = Com::new(code, operation, "asking for Discord's sound")?;
    if !waited {
@@ -270,7 +291,11 @@ fn discord_sound() -> Result<Com, String> {
          &raw mut client,
       )
    };
-   Com::new(if code < 0 { code } else { answer }, client, "Discord's sound")
+   Com::new(
+      if code < 0 { code } else { answer },
+      client,
+      "Discord's sound",
+   )
 }
 
 fn microphone(chosen: Option<&str>) -> Result<Com, String> {
@@ -285,34 +310,32 @@ fn microphone(chosen: Option<&str>) -> Result<Com, String> {
       )
    };
    let devices = Com::new(code, devices, "the list of microphones")?;
-   let device = chosen
-      .and_then(|id| {
-         let mut device: Raw = null_mut();
-         let id = wide(id);
-         let code = unsafe {
-            method::<unsafe extern "system" fn(Raw, *const u16, *mut Raw) -> i32>(devices.0, 5)(
-               devices.0,
-               id.as_ptr(),
-               &raw mut device,
-            )
-         };
-         Com::new(code, device, "the chosen microphone").ok()
-      })
-      .map_or_else(
-         || {
+   let device =
+      chosen
+         .and_then(|id| {
             let mut device: Raw = null_mut();
-            let code = unsafe {
-               method::<unsafe extern "system" fn(Raw, u32, u32, *mut Raw) -> i32>(devices.0, 4)(
-                  devices.0,
-                  MICROPHONES,
-                  COMMUNICATION,
-                  &raw mut device,
-               )
-            };
-            Com::new(code, device, "the default microphone")
-         },
-         Ok,
-      )?;
+            let id = wide(id);
+            let code =
+               unsafe {
+                  method::<unsafe extern "system" fn(Raw, *const u16, *mut Raw) -> i32>(
+                     devices.0, 5,
+                  )(devices.0, id.as_ptr(), &raw mut device)
+               };
+            Com::new(code, device, "the chosen microphone").ok()
+         })
+         .map_or_else(
+            || {
+               let mut device: Raw = null_mut();
+               let code =
+                  unsafe {
+                     method::<unsafe extern "system" fn(Raw, u32, u32, *mut Raw) -> i32>(
+                        devices.0, 4,
+                     )(devices.0, MICROPHONES, COMMUNICATION, &raw mut device)
+                  };
+               Com::new(code, device, "the default microphone")
+            },
+            Ok,
+         )?;
    let mut client: Raw = null_mut();
    let code = unsafe {
       method::<unsafe extern "system" fn(Raw, *const Guid, u32, *const c_void, *mut Raw) -> i32>(
@@ -412,8 +435,7 @@ impl Stream {
             return Ok(());
          }
          if flags & SILENT == 0 && !data.is_null() {
-            let samples =
-               unsafe { std::slice::from_raw_parts(data, frames as usize * CHANNELS) };
+            let samples = unsafe { std::slice::from_raw_parts(data, frames as usize * CHANNELS) };
             each(Packet {
                samples,
                ticks: (flags & STAMP_WRONG == 0).then_some(ticks),
@@ -434,8 +456,9 @@ impl Stream {
 
 impl Drop for Stream {
    fn drop(&mut self) {
-      let code =
-         unsafe { method::<unsafe extern "system" fn(Raw) -> i32>(self.client.0, 11)(self.client.0) };
+      let code = unsafe {
+         method::<unsafe extern "system" fn(Raw) -> i32>(self.client.0, 11)(self.client.0)
+      };
       if code < 0 {
          log::info!("voice buffer: stopping a recording: {code:#x}");
       }
@@ -475,9 +498,16 @@ mod tests {
          std::thread::sleep(Duration::from_millis(20));
          stream
             .drain(|packet| {
-               assert!(packet.ticks.is_none_or(|ticks| ticks.abs_diff(now_ticks()) < 20_000_000));
+               assert!(
+                  packet
+                     .ticks
+                     .is_none_or(|ticks| ticks.abs_diff(now_ticks()) < 20_000_000)
+               );
                frames += packet.samples.len() / CHANNELS;
-               loudest = packet.samples.iter().fold(loudest, |most, &sample| most.max(sample.saturating_abs()));
+               loudest = packet
+                  .samples
+                  .iter()
+                  .fold(loudest, |most, &sample| most.max(sample.saturating_abs()));
             })
             .unwrap();
       }
@@ -496,7 +526,10 @@ mod tests {
          })
          .collect::<Vec<_>>();
       let file = wav(&tone);
-      assert_ne!(unsafe { PlaySoundW(file.as_ptr(), 0, FROM_MEMORY | DONT_WAIT) }, 0);
+      assert_ne!(
+         unsafe { PlaySoundW(file.as_ptr(), 0, FROM_MEMORY | DONT_WAIT) },
+         0
+      );
       let (frames, loudest) = heard(&Source::Discord, Duration::from_millis(1500));
       println!("before {before}, frames {frames}, loudest {loudest}");
       assert!(before <= 2);

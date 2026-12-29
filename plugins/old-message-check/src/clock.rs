@@ -1,7 +1,4 @@
-use crate::velacord::plugin::host::{
-   local_offset,
-   now,
-};
+use velacord_sdk::app;
 
 pub const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const DAY_MS: i64 = 86_400_000;
@@ -25,7 +22,7 @@ pub const fn snowflake_ms(id: u64) -> u64 {
 }
 
 fn shifted(at: u64) -> i64 {
-   let offset = local_offset(at).unwrap_or(0);
+   let offset = app::utc_offset(at).unwrap_or(0);
    i64::try_from(at)
       .unwrap_or(i64::MAX)
       .saturating_add(i64::from(offset) * 1000)
@@ -75,7 +72,7 @@ pub fn full(at: u64) -> String {
 }
 
 pub fn short(at: u64) -> String {
-   if day_number(at) == day_number(now()) {
+   if day_number(at) == day_number(app::clock()) {
       format!("Today, {}", time(at))
    } else {
       full(at)

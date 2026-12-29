@@ -1,19 +1,13 @@
-use velacord::plugin::{
-   discord::{
-      RequestError,
-      get,
+use velacord_sdk::{
+   FromJson as _,
+   Trouble,
+   app,
+   rest,
+   screen::{
+      self,
+      Note,
    },
-   host::{
-      current_user,
-      defer,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   ui::notify,
+   store,
 };
 
 const SEEN: &str = "connections:";
@@ -26,27 +20,27 @@ const DEFAULT_INTERVAL_MIN: f64 = 30.0;
 const MAX_COOLDOWN_S: f64 = 6.0 * 3_600.0;
 const MAX_CONNECTIONS: usize = 200;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "interval",
       title = "Check every (minutes)",
-      description = "How often to look at the accounts linked to your Discord, from 10 to 240",
-      default = 30.0
+      about = "How often to look at the accounts linked to your Discord, from 10 to 240",
+      usual = 30.0
    )]
    interval: f64,
-   #[setting(
+   #[option(
       key = "removed",
       title = "Removed connections",
-      description = "Also tell you when a linked account disappears",
-      default = true
+      about = "Also tell you when a linked account disappears",
+      usual = true
    )]
    removed:  bool,
 }
 
 #[derive(velacord_sdk::FromJson)]
 struct Connection {
-   #[json(rename = "type")]
+   #[json(name = "type")]
    kind: String,
    id:   String,
    name: Option<String>,
@@ -119,16 +113,24 @@ fn service(kind: &str) -> String {
    reason = "between ten minutes and six hours"
 )]
 fn next_check_ms(minutes: f64, retry_after: f64) -> u32 {
-   let minutes = if minutes.is_finite() { minutes } else { DEFAULT_INTERVAL_MIN };
+   let minutes = if minutes.is_finite() {
+      minutes
+   } else {
+      DEFAULT_INTERVAL_MIN
+   };
    let planned = minutes.clamp(MIN_INTERVAL_MIN, MAX_INTERVAL_MIN) * 60.0;
-   let asked = if retry_after.is_finite() { retry_after.min(MAX_COOLDOWN_S) } else { 0.0 };
+   let asked = if retry_after.is_finite() {
+      retry_after.min(MAX_COOLDOWN_S)
+   } else {
+      0.0
+   };
    (planned.max(asked) * 1_000.0).ceil() as u32
 }
 
 async fn sleep_for(mut remaining: u32) {
    while remaining > 0 {
       let step = remaining.min(SLEEP_SLICE_MS);
-      sleep(step).await;
+      app::sleep(step).await;
       remaining -= step;
    }
 }
@@ -142,35 +144,41 @@ fn label(known: &Known) -> String {
 }
 
 fn failed(why: &str) -> Missed {
-   write(Level::Warn, &format!("connection-watch: {why}"));
+   app::warn(&format!("connection-watch: {why}"));
    Missed::Failed
 }
 
 async fn fetch() -> Result<Vec<Connection>, Missed> {
-   let response = get("/users/@me/connections".to_owned()).await.map_err(|err| {
-      match err {
-         RequestError::NoSessionYet => Missed::NotReady,
-         err => failed(&format!("listing connections: {err:?}")),
-      }
-   })?;
+   let response = rest::get("/users/@me/connections".to_owned())
+      .await
+      .map_err(|err| {
+         match err {
+            Trouble::NotReady => Missed::NotReady,
+            err => failed(&format!("listing connections: {err:?}")),
+         }
+      })?;
    match response.status {
-      200 => Vec::<Connection>::parse(&response.body).ok_or_else(|| failed("unexpected answer")),
+      200 => {
+         Vec::<Connection>::parse(&response.body.text()).ok_or_else(|| failed("unexpected answer"))
+      },
       429 => {
-         let limit = RateLimit::parse(&response.body);
-         Err(Missed::RateLimited(limit.map_or(0.0, |limit| limit.retry_after)))
+         let limit = response.read::<RateLimit>();
+         Err(Missed::RateLimited(
+            limit.map_or(0.0, |limit| limit.retry_after),
+         ))
       },
       status => Err(failed(&format!("listing connections: HTTP {status}"))),
    }
 }
 
 async fn check() -> Result<(), Missed> {
-   let me = current_user().ok_or(Missed::NotReady)?;
+   let me = app::me().ok_or(Missed::NotReady)?;
    let connections = fetch().await?;
-   if current_user() != Some(me) {
+   if app::me() != Some(me) {
       return Err(Missed::NotReady);
    }
    let key = format!("{SEEN}{me}");
-   let stored = storage::get(&key).and_then(|text| Seen::parse(&text));
+   let stored = store::load::<Seen>(&key);
    let current = connections
       .into_iter()
       .map(|connection| {
@@ -194,30 +202,26 @@ async fn check() -> Result<(), Missed> {
          .filter(|before| !current.iter().any(|now| same(before, now)))
          .collect::<Vec<_>>();
       for connection in added {
-         notify(
-            "A new account was linked to your Discord",
-            Some(&format!(
+         screen::notify(
+            &Note::new("A new account was linked to your Discord", &format!(
                "{}. If you didn't link it, remove it in Settings, Connections and change your password.",
                label(connection)
-            )),
-            true,
-         );
+            )).stay());
       }
       if Options::load().removed {
          for connection in gone {
-            notify(
+            screen::notify(&Note::new(
                "A linked account was removed from your Discord",
-               Some(&format!(
+               &format!(
                   "{} is no longer connected. If you didn't remove it, check your account security.",
                   label(connection)
-               )),
-               false,
-            );
+               ),
+            ));
          }
       }
    }
-   if let Err(err) = storage::set(&key, &Seen { linked: current }.to_json()) {
-      write(Level::Warn, &format!("connection-watch: saving: {err:?}"));
+   if let Err(err) = store::save(&key, &Seen { linked: current }) {
+      app::warn(&format!("connection-watch: saving: {err:?}"));
    }
    Ok(())
 }
@@ -225,25 +229,24 @@ async fn check() -> Result<(), Missed> {
 struct ConnectionWatch;
 
 #[velacord_sdk::plugin(
-   grants: [discord_read],
-   settings: Options,
+   options: Options,
    description: "Tells you when an account like Steam or Twitch gets linked to or removed from your Discord",
    warning: "Saves the names of your linked accounts on this PC to notice changes",
    version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for ConnectionWatch {
-   async fn init() -> Result<(), String> {
-      defer(0, 0);
+   async fn start() -> Result<(), String> {
+      app::later(0u32, 0);
       Ok(())
    }
 
-   async fn deferred(_tag: u32, _id: u64) {
-      sleep(FIRST_CHECK_MS).await;
+   async fn later(_tag: u32, _id: u64) {
+      app::sleep(FIRST_CHECK_MS).await;
       loop {
          let retry_after = match check().await {
             Err(Missed::NotReady) => {
-               sleep(NOT_READY_RETRY_MS).await;
+               app::sleep(NOT_READY_RETRY_MS).await;
                continue;
             },
             Err(Missed::RateLimited(seconds)) => seconds,

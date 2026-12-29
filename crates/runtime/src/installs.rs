@@ -10,22 +10,21 @@ use std::{
 
 use crate::{
    BadLink,
-   ChoiceSpec,
    Error,
    NotAPlugin,
+   RowLook,
    State,
    atomic_file,
    component_reach,
    fetch,
    installer::{
       self,
+      Exchanged,
       Installed,
       Link,
-      Replaced,
    },
    io_error,
    manage::plugins_changed,
-   native,
    needs_restart,
    permissions::Permissions,
    platform,
@@ -100,10 +99,7 @@ fn agreed(name: &str, from: &str, asked: &Permissions) -> Result<(), Error> {
       "Install it only if you trust where it comes from.",
    ]
    .join("\n\n");
-   let answers = [
-      ChoiceSpec::new("Install", true),
-      ChoiceSpec::new("Cancel", false),
-   ];
+   let answers = [RowLook::new("Install", true), RowLook::new("Cancel", false)];
    let title = format!("Install {name}?");
    let picked = platform().map(|platform| platform.choose(Some(&title), Some(&message), &answers));
    log::info!(
@@ -131,13 +127,12 @@ pub(crate) fn add_verified(
    code: Vec<u8>,
    repo: Option<&str>,
 ) -> Result<Installed, Error> {
-   native::forget(&name);
    let before = plugin(&name);
    let version = wasm::version_of(&seal::open(code.clone()));
    save_wasm(&name, code)?;
    repos::record(&name, repo);
    needs_restart(&name);
-   let replaced = Replaced::of(before.as_ref(), version);
+   let replaced = Exchanged::of(before.as_ref(), version);
    Ok(Installed { name, replaced })
 }
 
@@ -163,10 +158,10 @@ pub fn save_wasm(name: &str, code: Vec<u8>) -> Result<(), Error> {
 pub(crate) fn put_wasm(_: &FileLock, name: &str, code: Vec<u8>) -> Result<(), Error> {
    let (state, host) = (running()?, components()?);
    let folder = state.plugins_dir();
-   let checked = host
-      .check(name, &seal::open(code.clone()))
-      .map_err(Error::Wasm)?;
    let choices = wasm::choices(&state.choices_path(), name).map_err(Error::Wasm)?;
+   let checked = host
+      .check(name, &seal::open(code.clone()), &choices)
+      .map_err(Error::Wasm)?;
 
    let file = folder.join(format!("{name}.wasm"));
    atomic_file::replace(&file, &code).map_err(io_error(&file))?;
@@ -178,7 +173,7 @@ pub(crate) fn put_wasm(_: &FileLock, name: &str, code: Vec<u8>) -> Result<(), Er
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Uninstalled {
    Removed,
-   RestoredBundled,
+   BackToBundled,
 }
 
 pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
@@ -192,7 +187,6 @@ fn remove(name: &str) -> Result<Uninstalled, Error> {
    let _busy = file_lock();
    let state = running()?;
    update::discard_staged(&state.home, name)?;
-   native::forget(name);
 
    let folder = state.plugins_dir();
    let gone = |file: &Path| -> Result<(), Error> {
@@ -209,9 +203,9 @@ fn remove(name: &str) -> Result<Uninstalled, Error> {
       return Ok(Uninstalled::Removed);
    };
    let restored = wasm::choices(&state.choices_path(), name)
-      .and_then(|choices| host.load(name, shipped.to_vec(), choices));
+      .and_then(|choices| host.load(name, choices, shipped.to_vec()));
    restored.map_err(Error::Wasm)?;
-   Ok(Uninstalled::RestoredBundled)
+   Ok(Uninstalled::BackToBundled)
 }
 
 #[cfg(test)]

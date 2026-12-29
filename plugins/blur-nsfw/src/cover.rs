@@ -37,7 +37,9 @@ fn labelled(text: &str, address: &Range<usize>) -> Option<Range<usize>> {
 fn links_in(text: &str) -> Vec<Link> {
    let mut links: Vec<Link> = Vec::new();
    for (start, _) in text.match_indices("http") {
-      let has_scheme = SCHEMES.iter().any(|scheme| text[start..].starts_with(scheme));
+      let has_scheme = SCHEMES
+         .iter()
+         .any(|scheme| text[start..].starts_with(scheme));
       let is_new = links.last().is_none_or(|last| last.shown.end <= start);
       let shows_no_preview = text[..start].ends_with('<');
       if !has_scheme || !is_new || shows_no_preview {
@@ -61,10 +63,16 @@ pub struct Covered {
 
 pub fn cover_links(text: &str, previews: &[String]) -> Option<Covered> {
    let links = links_in(text);
-   let is_known = |link: &Link| previews.iter().any(|preview| *preview == text[link.address.clone()]);
-   let all_known = previews
-      .iter()
-      .all(|preview| links.iter().any(|link| *preview == text[link.address.clone()]));
+   let is_known = |link: &Link| {
+      previews
+         .iter()
+         .any(|preview| *preview == text[link.address.clone()])
+   };
+   let all_known = previews.iter().all(|preview| {
+      links
+         .iter()
+         .any(|link| *preview == text[link.address.clone()])
+   });
    let mut out = String::with_capacity(text.len() + 8);
    let mut parts = Vec::new();
    let mut copied = 0;

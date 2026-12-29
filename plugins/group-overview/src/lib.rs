@@ -1,33 +1,30 @@
-mod kit;
 mod shared;
-
 use std::{
    cell::RefCell,
    collections::HashSet,
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      Outcome,
-      register,
+      Form,
    },
-   host::current_user,
-   log::{
-      Level,
-      write,
+   screen::{
+      self,
+      Shown,
    },
-   navigation::open_channel,
-   types::Place,
-   ui::{
-      ButtonStyle,
-      Mounted,
+   travel,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      open_page,
-      toast,
+      Touch,
    },
 };
 
@@ -66,7 +63,7 @@ struct Group {
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    _root:    Node,
    targets:  Vec<(u64, String)>,
 }
@@ -99,7 +96,11 @@ async fn group_name(given: Option<String>, others: &[u64]) -> String {
    }
    let mut names = Vec::new();
    for &person in others.iter().take(NAMES_IN_TITLE) {
-      names.push(user_name(person).await.unwrap_or_else(|| "someone".to_owned()));
+      names.push(
+         user_name(person)
+            .await
+            .unwrap_or_else(|| "someone".to_owned()),
+      );
    }
    if names.is_empty() {
       return "Empty group".to_owned();
@@ -122,9 +123,10 @@ async fn my_groups(me: u64) -> Vec<Group> {
    .await;
    let mut groups = Vec::new();
    for row in &found {
-      let Some(id) = cell_text(row.first())
-         .and_then(|key| key.split_once(':').and_then(|(_, id)| id.parse::<u64>().ok()))
-      else {
+      let Some(id) = cell_text(row.first()).and_then(|key| {
+         key.split_once(':')
+            .and_then(|(_, id)| id.parse::<u64>().ok())
+      }) else {
          continue;
       };
       let mut others = [row.get(4), row.get(5)]
@@ -146,7 +148,10 @@ async fn my_groups(me: u64) -> Vec<Group> {
          members: others.len() + 1,
          owner,
          owned: owner == Some(me),
-         strangers: others.iter().filter(|person| !friends.contains(person)).count(),
+         strangers: others
+            .iter()
+            .filter(|person| !friends.contains(person))
+            .count(),
          last,
       });
    }
@@ -157,50 +162,66 @@ async fn my_groups(me: u64) -> Vec<Group> {
 async fn group_node(group: &Group, index: u32) -> Option<Node> {
    let starter = match (group.owned, group.owner) {
       (true, _) | (false, None) => None,
-      (false, Some(owner)) => Some(user_name(owner).await.unwrap_or_else(|| format!("User {owner}"))),
+      (false, Some(owner)) => {
+         Some(
+            user_name(owner)
+               .await
+               .unwrap_or_else(|| format!("User {owner}")),
+         )
+      },
    };
-   let entry = kit::column(0, Space::Xs)?;
-   let head = kit::row(0, Space::Sm)?;
-   kit::add(&head, kit::text(&group.name, TextStyle::Label));
+   let entry = build::column(0, Gap::Tiny)?;
+   let head = build::row(0, Gap::Small)?;
+   build::add(&head, build::text(&group.name, Lettering::Label));
    if group.owned {
-      kit::add(&head, kit::badge("You own this group", YELLOW));
+      build::add(&head, build::badge("You own this group", YELLOW));
    }
    if group.strangers > 0 {
-      kit::add(
+      build::add(
          &head,
-         kit::badge(
-            &format!("{} not your friends", plural(group.strangers, "member", "members")),
+         build::badge(
+            &format!(
+               "{} not your friends",
+               plural(group.strangers, "member", "members")
+            ),
             RED,
          ),
       );
    }
-   entry.insert(&head, None);
+   entry.put(&head, None);
    let mut facts = vec![plural(group.members, "member", "members")];
    if let Some(starter) = starter {
       facts.push(format!("owned by {starter}"));
    }
    facts.push(format!("created {}", created_on(group.id)));
-   kit::add(&entry, kit::text(&facts.join(" · "), TextStyle::Body));
-   kit::add(
+   build::add(&entry, build::text(&facts.join(" · "), Lettering::Normal));
+   build::add(
       &entry,
-      kit::text(&format!("Last activity {}", date(group.last)), TextStyle::Muted),
+      build::text(
+         &format!("Last activity {}", date(group.last)),
+         Lettering::Quiet,
+      ),
    );
-   kit::add(
+   build::add(
       &entry,
-      kit::button(ROWS + index, &format!("Open {}", group.name), ButtonStyle::Secondary),
+      build::button(
+         ROWS + index,
+         &format!("Open {}", group.name),
+         ButtonLook::Second,
+      ),
    );
-   kit::add(&entry, kit::divider());
+   build::add(&entry, build::line());
    Some(entry)
 }
 
 async fn open_overview() {
-   let Some(me) = current_user() else {
-      toast("Discord is still starting. Try again in a moment.");
+   let Some(me) = app::me() else {
+      screen::toast("Discord is still starting. Try again in a moment.");
       return;
    };
    let groups = my_groups(me).await;
    if groups.is_empty() {
-      toast("You aren't in any group chats");
+      screen::toast("You aren't in any group chats");
       return;
    }
    let mut rows_built = Vec::new();
@@ -209,50 +230,60 @@ async fn open_overview() {
    }
    PAGE.set(None);
    let opened = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      let card = kit::card(Some("Your group chats"), Some(VIOLET))?;
-      let grid = kit::row(0, Space::Sm)?;
-      kit::add(&grid, kit::stat("Groups", &groups.len().to_string(), None, None));
-      kit::add(
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      let card = build::card(Some("Your group chats"), Some(VIOLET))?;
+      let grid = build::row(0, Gap::Small)?;
+      build::add(
          &grid,
-         kit::stat(
+         build::stat("Groups", &groups.len().to_string(), None, None),
+      );
+      build::add(
+         &grid,
+         build::stat(
             "Groups you own",
-            &groups.iter().filter(|group| group.owned).count().to_string(),
+            &groups
+               .iter()
+               .filter(|group| group.owned)
+               .count()
+               .to_string(),
             None,
             None,
          ),
       );
       let with_strangers = groups.iter().filter(|group| group.strangers > 0).count();
-      kit::add(
+      build::add(
          &grid,
-         kit::stat(
+         build::stat(
             "Groups with strangers",
             &with_strangers.to_string(),
             Some("People who aren't your friends"),
             if with_strangers > 0 { Some(RED) } else { None },
          ),
       );
-      card.insert(&grid, None);
-      root.insert(&card, None);
-      kit::add(
+      card.put(&grid, None);
+      root.put(&card, None);
+      build::add(
          &root,
-         kit::tinted(
+         build::colored(
             "Friends are counted from the friend list Discord has loaded on this device.",
-            TextStyle::Muted,
+            Lettering::Quiet,
             GREY,
          ),
       );
-      let holder = kit::scroll()?;
-      let list = kit::column(0, Space::Sm)?;
+      let holder = build::scroll()?;
+      let list = build::column(0, Gap::Small)?;
       for built in rows_built {
-         kit::add(&list, built);
+         build::add(&list, built);
       }
       if groups.len() > LIST_CAP {
-         kit::add(&list, kit::text(&more_line(groups.len() - LIST_CAP), TextStyle::Muted));
+         build::add(
+            &list,
+            build::text(&more_line(groups.len() - LIST_CAP), Lettering::Quiet),
+         );
       }
-      holder.insert(&list, None);
-      root.insert(&holder, None);
-      let mounted = open_page("Your group chats", &root).ok()?;
+      holder.put(&list, None);
+      root.put(&holder, None);
+      let mounted = screen::open_page("Your group chats", &root).ok()?;
       Some(Page {
          _mounted: mounted,
          _root:    root,
@@ -265,35 +296,40 @@ async fn open_overview() {
    })();
    match opened {
       Some(page) => PAGE.set(Some(page)),
-      None => toast("Couldn't open your group chats"),
+      None => screen::toast("Couldn't open your group chats"),
    }
 }
 
 struct GroupOverview;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, navigation],
    description: "Adds a /groups command that lists your group chats with who owns them and how many members aren't your friends",
    version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for GroupOverview {
-   async fn init() -> Result<(), String> {
-      let command = register(COMMAND, "groups", "Show an overview of your group chats", None)
-         .map_err(|err| format!("no /groups: {}", err.name()))?;
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
+         COMMAND,
+         "groups",
+         "Show an overview of your group chats",
+         None,
+         &Form::Words,
+      )
+      .map_err(|err| format!("no /groups: {}", err.name()))?;
       REGISTERED.set(Some(command));
       Ok(())
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open_overview().await;
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (tag, Event::Press) if tag >= ROWS => {
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (tag, Touch::Pressed) if tag >= ROWS => {
             let target = PAGE.with_borrow(|page| {
                page
                   .as_ref()?
@@ -304,11 +340,11 @@ impl Plugin for GroupOverview {
             let Some((id, name)) = target else {
                return;
             };
-            match open_channel(None, id) {
-               Ok(()) => toast(&format!("Opening {name}")),
+            match travel::to_channel(None, id) {
+               Ok(()) => screen::toast(&format!("Opening {name}")),
                Err(err) => {
-                  write(Level::Warn, &format!("group-overview: open {id}: {err:?}"));
-                  toast("Couldn't open that group chat");
+                  app::warn(&format!("group-overview: open {id}: {err:?}"));
+                  screen::toast("Couldn't open that group chat");
                },
             }
          },

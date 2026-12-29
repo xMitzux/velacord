@@ -2,36 +2,33 @@ use wasmtime::component::Resource;
 
 use super::{
    Guest,
-   bindings::{
-      exports::velacord::plugin::ui_handler::Event as UiEvent,
-      velacord::plugin::{
-         types::Icon,
-         ui::{
-            HostProfileTab,
-            UiError,
-         },
-      },
+   bindings::velacord::api::{
+      base::Icon,
+      screen::HostTab,
+      view::Touch,
    },
    calls::{
       Registry,
-      tell_ui,
+      touched,
    },
    next_id,
-   ui::{
-      Mounted,
-      Node,
-      picture,
+   trouble::{
+      Trouble,
       platform,
-      refusal,
+   },
+   ui::{
+      Node,
+      Shown,
+      picture,
    },
 };
-use crate::WasmTab;
+use crate::PluginTab;
 
 static TABS: Registry<()> = Registry::new();
 
-pub struct ProfileTab(WasmTab);
+pub struct Tab(PluginTab);
 
-impl Drop for ProfileTab {
+impl Drop for Tab {
    fn drop(&mut self) {
       if TABS.remove(self.0.id).is_some()
          && let Some(platform) = crate::platform()
@@ -47,9 +44,9 @@ impl Guest {
       tag: u32,
       title: String,
       priority: i32,
-   ) -> Result<Resource<ProfileTab>, UiError> {
+   ) -> Result<Resource<Tab>, Trouble> {
       let platform = platform()?;
-      let tab = WasmTab {
+      let tab = PluginTab {
          id: next_id(),
          plugin: self.plugin.name.clone(),
          title,
@@ -59,43 +56,41 @@ impl Guest {
       TABS.add(tab.id, self.target(tag), ());
       if let Err(refused) = platform.tab_added(&tab) {
          TABS.remove(tab.id);
-         return Err(refusal(refused));
+         return Err(refused.into());
       }
-      self
-         .table
-         .push(ProfileTab(tab))
-         .map_err(|_| UiError::Failed)
+      self.keep(Tab(tab))
    }
 }
 
-impl HostProfileTab for Guest {
+impl HostTab for Guest {
    fn show(
       &mut self,
-      tab: Resource<ProfileTab>,
-      user: u64,
+      tab: Resource<Tab>,
+      person: u64,
       root: Resource<Node>,
-   ) -> Result<Resource<Mounted>, UiError> {
-      let tab = self.table.get(&tab).map_err(|_| UiError::Failed)?.0.clone();
-      self.show_page(tab.title.clone(), &root, Some((&tab, user)))
+   ) -> Result<Resource<Shown>, Trouble> {
+      let tab = self.table.get(&tab).map_err(|_| Trouble::Failed)?.0.clone();
+      self.put_page(tab.title.clone(), &root, Some((&tab, person)))
    }
 
-   fn set_icon(&mut self, tab: Resource<ProfileTab>, icon: Icon) -> Result<(), UiError> {
+   fn icon(&mut self, tab: Resource<Tab>, icon: Icon) -> Result<(), Trouble> {
       let platform = platform()?;
       self.may_show(picture(&icon))?;
-      let ProfileTab(tab) = self.table.get_mut(&tab).map_err(|_| UiError::Failed)?;
+      let Tab(tab) = self.table.get_mut(&tab).map_err(|_| Trouble::Failed)?;
       tab.icon = Some(icon.into());
       platform.tab_removed(tab);
-      platform.tab_added(tab).map_err(refusal)
+      platform.tab_added(tab)?;
+      Ok(())
    }
 
-   fn drop(&mut self, tab: Resource<ProfileTab>) -> wasmtime::Result<()> {
+   fn drop(&mut self, tab: Resource<Tab>) -> wasmtime::Result<()> {
       self.table.delete(tab)?;
       Ok(())
    }
 }
 
-pub fn opened(tab: u64, user: u64) {
+pub fn opened(tab: u64, person: u64) {
    if let Some((session, tag)) = TABS.reach(tab) {
-      tell_ui(&session, tag, UiEvent::Opened(user));
+      touched(&session, tag, Touch::Opened(person));
    }
 }

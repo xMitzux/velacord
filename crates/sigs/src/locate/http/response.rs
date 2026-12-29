@@ -4,16 +4,16 @@ use std::collections::{
 };
 
 use super::{
-   BUFFERED_RESULT_SIZE,
+   PIECES_BODY,
+   PIECES_RESULT_SIZE,
    ResponseLayout,
-   STREAMED_BODY,
-   STREAMED_RESULT_SIZE,
+   WHOLE_RESULT_SIZE,
 };
 use crate::{
    Found,
    index::{
       Body,
-      Index,
+      CodeMap,
       Line,
       Op,
       Reg,
@@ -51,7 +51,7 @@ pub(super) struct Followed {
 }
 
 impl Followed {
-   pub(super) fn new(ix: &Index<'_>, steps: Vec<Step>, reg: Reg) -> Self {
+   pub(super) fn new(ix: &CodeMap<'_>, steps: Vec<Step>, reg: Reg) -> Self {
       let given = [(reg, 0)];
       let mut body = Body::given(ix, steps, &given);
       let reloads = reloads(ix, &body);
@@ -68,17 +68,17 @@ impl Followed {
 
    pub(super) fn offset(&self, value: Val) -> Option<isize> {
       match value {
-         Val::Spilled { slot, bias } => self.parked.get(&slot).map(|at| at + bias),
+         Val::Parked { slot, shift_by } => self.parked.get(&slot).map(|at| at + shift_by),
          _ => value.given(),
       }
    }
 }
 
-fn writes(ix: &Index<'_>, body: &Body, into: impl Fn(Val) -> Option<isize>) -> Vec<Written> {
+fn writes(ix: &CodeMap<'_>, body: &Body, into: impl Fn(Val) -> Option<isize>) -> Vec<Written> {
    let mut writes = Vec::new();
    for line in body.lines() {
-      let mut add = |to: Val, offset: isize, len: usize, value: Val| {
-         let at = into(to).map(|to| to + offset);
+      let mut add = |to: Val, disp: isize, len: usize, value: Val| {
+         let at = into(to).map(|to| to + disp);
          writes.extend(at.map(|at| Written { at, len, value }));
       };
       if let Some(copy) = line.copies(ix) {
@@ -86,17 +86,17 @@ fn writes(ix: &Index<'_>, body: &Body, into: impl Fn(Val) -> Option<isize>) -> V
       }
       for (value, place) in line.op().stores() {
          let to = line.reg(place.base);
-         add(to, place.offset, usize::from(place.size), line.value(value));
+         add(to, place.disp, usize::from(place.size), line.value(value));
       }
       for lane in ix.lanes(line.step).into_iter().filter(|lane| lane.writes) {
          let (to, place) = (line.reg(lane.place.base), lane.place);
-         add(to, place.offset, usize::from(place.size), Val::Unknown);
+         add(to, place.disp, usize::from(place.size), Val::Unknown);
       }
    }
    writes
 }
 
-fn parked(ix: &Index<'_>, body: &Body) -> HashMap<isize, isize> {
+fn parked(ix: &CodeMap<'_>, body: &Body) -> HashMap<isize, isize> {
    let writes = writes(ix, body, Val::stack);
    let mut parked = HashMap::new();
    for write in writes.iter().filter(|write| write.len == WORD) {
@@ -111,10 +111,10 @@ fn parked(ix: &Index<'_>, body: &Body) -> HashMap<isize, isize> {
    parked
 }
 
-fn reloads(ix: &Index<'_>, body: &Body) -> Vec<(usize, Op)> {
+fn reloads(ix: &CodeMap<'_>, body: &Body) -> Vec<(usize, Op)> {
    let targets = body.steps.iter().filter_map(|step| {
       match step.op {
-         Op::Branch(target) | Op::Jump(target) => Some(target),
+         Op::Fork(target) | Op::Jump(target) => Some(target),
          _ => None,
       }
    });
@@ -150,19 +150,19 @@ fn reloads(ix: &Index<'_>, body: &Body) -> Vec<(usize, Op)> {
    reloads
 }
 
-fn pointer(ix: &Index<'_>, line: Line<'_>, at: isize) -> Option<impl Fn(Reg) -> Op> {
+fn pointer(ix: &CodeMap<'_>, line: Line<'_>, at: isize) -> Option<impl Fn(Reg) -> Op> {
    let base = ix.isa.sp();
    match (Val::from_given(at), line.reg(base)) {
       (Val::Stack(given), Val::Stack(top)) => {
-         let offset = given - top;
-         Some(move |reg| Op::Offset { reg, base, offset })
+         let disp = given - top;
+         Some(move |reg| Op::Offset { reg, base, disp })
       },
       _ => None,
    }
 }
 
-pub(super) fn response_layout(ix: &Index<'_>, steps: Vec<Step>) -> Found<ResponseLayout> {
-   const STATUSES: usize = STREAMED_BODY + 0x28;
+pub(super) fn response_layout(ix: &CodeMap<'_>, steps: Vec<Step>) -> Found<ResponseLayout> {
+   const STATUSES: usize = PIECES_BODY + 0x28;
    let result = Followed::new(ix, steps, ix.isa.returns_through()?);
    let writes = writes(ix, &result.body, |value| result.offset(value));
    let writes = writes.iter().filter_map(|write| {
@@ -172,17 +172,17 @@ pub(super) fn response_layout(ix: &Index<'_>, steps: Vec<Step>) -> Found<Respons
    let writes = writes.collect::<Vec<_>>();
    let size = writes.iter().map(|(at, len, _)| at + len).max();
    let size = size.ok_or("poll stores nothing through its result slot")?;
-   if size <= BUFFERED_RESULT_SIZE {
+   if size <= WHOLE_RESULT_SIZE {
       return Ok(ResponseLayout::Buffered);
    }
    let word = |index: usize| {
-      let at = STREAMED_BODY + index * WORD;
+      let at = PIECES_BODY + index * WORD;
       let mut words = writes.iter().filter(|(_, len, _)| *len == WORD);
       words.find_map(|&(to, _, value)| (to == at).then_some(value))
    };
    let [data, state, vtable] = [0, 1, 2].map(word);
    let is_stream = matches!(vtable, Some(Val::Addr(vtable)) if is_stream(ix, vtable));
-   if data.is_none() || state.is_none() || !is_stream || size > STREAMED_RESULT_SIZE {
+   if data.is_none() || state.is_none() || !is_stream || size > PIECES_RESULT_SIZE {
       return Err(format!(
          "poll writes {size:#x} bytes, with {data:x?}, {state:x?}, {vtable:x?} as the stream"
       ));
@@ -197,7 +197,7 @@ pub(super) fn response_layout(ix: &Index<'_>, steps: Vec<Step>) -> Found<Respons
    Ok(ResponseLayout::Streamed { status })
 }
 
-fn is_stream(ix: &Index<'_>, at: usize) -> bool {
+fn is_stream(ix: &CodeMap<'_>, at: usize) -> bool {
    const LARGEST: usize = 0x1000;
    let [next, hint] = [24, 32].map(|slot| at.checked_add(slot).and_then(|slot| ix.code_at(slot)));
    let Some(((vtable, next), _)) = ix.vtable(at).zip(next).zip(hint) else {

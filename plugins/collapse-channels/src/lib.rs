@@ -1,75 +1,68 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   tweaks::{
-      Held,
-      take,
-   },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Button,
-      ButtonStyle,
-      Component,
-      Mounted,
-      Node,
-      Shortcut,
-      UiError,
-      add_shortcut,
-      mount,
-      toast,
-   },
-};
 use velacord_sdk::{
-   Slot,
-   Tweak,
+   Icon,
+   Spot,
+   Trouble,
+   app,
+   screen::{
+      self,
+      Keys,
+      Shown,
+      Slot,
+   },
+   store,
+   tweaks::{
+      self,
+      Kept,
+      Tweak,
+   },
+   view::{
+      Button,
+      ButtonLook,
+      Node,
+      Part,
+      Touch,
+   },
 };
 
 const SAVED: &str = "collapsed";
 const TOGGLE: u32 = 1;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "button",
       title = "Button in the channel header",
-      description = "A button next to the member list button that hides or shows the channel list",
-      default = true
+      about = "A button next to the member list button that hides or shows the channel list",
+      usual = true
    )]
    button:   bool,
-   #[setting(
+   #[option(
       key = "shortcut",
       title = "Toggle with Ctrl+Shift+B",
-      description = "The keys hide or show the channel list while the Discord window is in front",
-      default = true
+      about = "The keys hide or show the channel list while the Discord window is in front",
+      usual = true
    )]
    shortcut: bool,
-   #[setting(
+   #[option(
       key = "remember",
       title = "Stay collapsed after a restart",
-      description = "Discord opens with the channel list the way you left it",
-      default = true
+      about = "Discord opens with the channel list the way you left it",
+      usual = true
    )]
    remember: bool,
 }
 
 struct HeaderButton {
    node:     Node,
-   _mounted: Mounted,
+   _mounted: Shown,
 }
 
 impl HeaderButton {
-   fn place(collapsed: bool) -> Result<Self, UiError> {
-      let node = Node::create(TOGGLE, &face(collapsed))?;
-      let mounted = mount(Slot::HeaderActions.name(), &node)?;
+   fn place(collapsed: bool) -> Result<Self, Trouble> {
+      let node = Node::new(TOGGLE, &face(collapsed))?;
+      let mounted = screen::place(Slot::HeaderActions, &node)?;
       Ok(Self {
          node,
          _mounted: mounted,
@@ -79,58 +72,58 @@ impl HeaderButton {
 
 #[derive(Default)]
 struct State {
-   collapsed: Option<Held>,
+   collapsed: Option<Kept>,
    button:    Option<HeaderButton>,
-   keys:      Option<Mounted>,
+   keys:      Option<Shown>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-fn face(collapsed: bool) -> Component {
+fn face(collapsed: bool) -> Part {
    let (label, icon) = if collapsed {
       ("Show Channel List", "ChannelListPlus")
    } else {
       ("Hide Channel List", "ChannelListMinus")
    };
-   Component::Button(Button {
+   Part::Button(Button {
       label:    label.to_owned(),
-      icon:     Some(Icon::Mana(icon.to_owned())),
-      style:    ButtonStyle::Icon,
+      icon:     Some(Icon::Named(icon.to_owned())),
+      look:     ButtonLook::Symbol,
       active:   collapsed,
       disabled: false,
    })
 }
 
-fn warn(what: &str, err: UiError) {
-   write(Level::Warn, &format!("{what}: {}", err.name()));
+fn warn(what: &str, err: Trouble) {
+   app::warn(&format!("{what}: {}", err.name()));
 }
 
 fn save(remember: bool) {
    if !remember {
-      storage::delete(SAVED);
+      store::forget(SAVED);
       return;
    }
    let collapsed = STATE.with_borrow(|state| state.collapsed.is_some());
-   if let Err(err) = storage::set(SAVED, if collapsed { "true" } else { "false" }) {
-      write(
-         Level::Warn,
-         &format!("the channel list's state can't be saved: {}", err.name()),
-      );
+   if let Err(err) = store::write(SAVED, if collapsed { "true" } else { "false" }) {
+      app::warn(&format!(
+         "the channel list's state can't be saved: {}",
+         err.name()
+      ));
    }
 }
 
-fn collapse(on: bool) -> Result<(), UiError> {
+fn collapse(on: bool) -> Result<(), Trouble> {
    let held = if on {
-      Some(take(Tweak::CollapseChannels.name())?)
+      Some(tweaks::take(Tweak::CollapseChannels)?)
    } else {
       None
    };
    STATE.with_borrow_mut(|state| {
       state.collapsed = held;
       if let Some(button) = &state.button
-         && let Err(err) = button.node.update(&face(on))
+         && let Err(err) = button.node.change(&face(on))
       {
          warn("the header button can't change", err);
       }
@@ -151,7 +144,7 @@ fn place_controls(options: &Options) {
       if !options.shortcut {
          state.keys = None;
       } else if state.keys.is_none() {
-         let keys = add_shortcut(TOGGLE, &Shortcut {
+         let keys = screen::shortcut(TOGGLE, &Keys {
             key:   "b".to_owned(),
             ctrl:  true,
             shift: true,
@@ -169,17 +162,16 @@ struct CollapseChannels;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   settings: Options,
-   grants: [],
+   options: Options,
    description: "Folds the channel list away so only the server icons stay, with a button in the header or Ctrl+Shift+B",
    version: "0.2.4",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for CollapseChannels {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let options = Options::load();
-      let was_collapsed = storage::get(SAVED).is_some_and(|saved| saved.trim() == "true");
+      let was_collapsed = store::read(SAVED).is_some_and(|saved| saved.trim() == "true");
       if options.remember
          && was_collapsed
          && let Err(err) = collapse(true)
@@ -190,20 +182,20 @@ impl Plugin for CollapseChannels {
       Ok(())
    }
 
-   async fn ui_event(_tag: u32, event: Event, _place: Place) {
-      if !matches!(event, Event::Press) {
+   async fn touched(_tag: u32, event: Touch, _place: Spot) {
+      if !matches!(event, Touch::Pressed) {
          return;
       }
       let on = STATE.with_borrow(|state| state.collapsed.is_none());
       if let Err(err) = collapse(on) {
          warn("the channel list can't be hidden", err);
-         toast("The channel list can't be hidden in this Discord version");
+         screen::toast("The channel list can't be hidden in this Discord version");
          return;
       }
       save(Options::load().remember);
    }
 
-   async fn setting_changed(key: OptionsKey, options: Options) {
+   async fn changed(key: OptionsKey, options: Options) {
       if key == OptionsKey::Remember {
          save(options.remember);
       } else {

@@ -1,3 +1,4 @@
+use velacord_sdk::FromJson as _;
 mod clock;
 mod devices;
 
@@ -6,29 +7,20 @@ use std::{
    collections::HashSet,
 };
 
-use velacord::plugin::{
-   discord::{
-      RequestError,
-      get,
+use velacord_sdk::{
+   app,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   rest,
+   screen::{
+      self,
+      Note,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   ui::notify,
+   store,
 };
 
 use crate::devices::Device;
@@ -55,13 +47,13 @@ const TITLE: &str = "A new device signed in to your account";
 const ADVICE: &str =
    "If this wasn't you, log it out in Settings, Devices and change your password.";
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "interval",
       title = "Check every (minutes)",
-      description = "The time between two looks at your signed-in devices, 5 to 60 minutes",
-      default = 20.0
+      about = "The time between two looks at your signed-in devices, 5 to 60 minutes",
+      usual = 20.0
    )]
    interval: f64,
 }
@@ -79,7 +71,7 @@ impl Options {
 
 #[derive(velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Seen {
-   #[json(default)]
+   #[json(usual)]
    ids:   Vec<String>,
    kinds: Option<Vec<String>>,
 }
@@ -91,7 +83,7 @@ struct State {
    checking:  bool,
    clients:   HashSet<String>,
    announced: HashSet<String>,
-   listeners: Vec<Subscription>,
+   listeners: Vec<Listener>,
 }
 
 thread_local! {
@@ -99,7 +91,7 @@ thread_local! {
 }
 
 fn seen_by(account: u64) -> Option<Seen> {
-   Seen::parse(&storage::get(&format!("{SEEN}{account}"))?)
+   Seen::parse(&store::read(&format!("{SEEN}{account}"))?)
 }
 
 fn known_kinds(seen: &Seen, devices: &[Device]) -> Vec<String> {
@@ -121,9 +113,9 @@ fn compare(account: u64, devices: &[Device]) {
       .unwrap_or_default();
    let mut strangers = Vec::new();
    for device in devices {
-      let usual = before.as_ref().is_none_or(|seen| {
-         seen.ids.contains(&device.id) || kinds.contains(&device.kind())
-      });
+      let usual = before
+         .as_ref()
+         .is_none_or(|seen| seen.ids.contains(&device.id) || kinds.contains(&device.kind()));
       if !usual {
          strangers.push(device);
       }
@@ -139,16 +131,13 @@ fn compare(account: u64, devices: &[Device]) {
       ids:   devices.iter().map(|device| device.id.clone()).collect(),
       kinds: Some(kinds),
    };
-   if let Err(err) = storage::set(&format!("{SEEN}{account}"), &seen.to_json()) {
-      write(
-         Level::Warn,
-         &format!("the known devices can't be saved: {}", err.name()),
-      );
+   if let Err(err) = store::save(&format!("{SEEN}{account}"), &seen) {
+      app::warn(&format!("the known devices can't be saved: {}", err.name()));
    }
    for device in strangers {
       if STATE.with_borrow_mut(|state| state.announced.insert(device.id.clone())) {
-         let body = format!("{}. {ADVICE}", device.describe(now()));
-         notify(TITLE, Some(&body), true);
+         let body = format!("{}. {ADVICE}", device.describe(app::clock()));
+         screen::notify(&Note::new(TITLE, &body).stay());
       }
    }
 }
@@ -158,28 +147,31 @@ enum Trouble {
    Failed(String),
 }
 
-impl From<RequestError> for Trouble {
-   fn from(err: RequestError) -> Self {
+impl From<velacord_sdk::Trouble> for Trouble {
+   fn from(err: velacord_sdk::Trouble) -> Self {
       match err {
-         RequestError::NoSessionYet => Self::NotReady,
-         RequestError::BadPath | RequestError::Network => Self::Failed(err.name().to_owned()),
+         velacord_sdk::Trouble::NotReady => Self::NotReady,
+         _ => Self::Failed(err.name().to_owned()),
       }
    }
 }
 
 async fn look() -> Result<(), Trouble> {
    let failed = |reason: &str| Trouble::Failed(reason.to_owned());
-   let account = current_user().ok_or(Trouble::NotReady)?;
-   let response = get(SESSIONS.to_owned()).await?;
+   let account = app::me().ok_or(Trouble::NotReady)?;
+   let response = rest::get(SESSIONS.to_owned()).await?;
    if response.status != 200 {
-      return Err(failed(&format!("Discord answered with status {}", response.status)));
+      return Err(failed(&format!(
+         "Discord answered with status {}",
+         response.status
+      )));
    }
-   let devices =
-      devices::read(&response.body).ok_or_else(|| failed("Discord's answer can't be read"))?;
+   let devices = devices::read(&response.body.text())
+      .ok_or_else(|| failed("Discord's answer can't be read"))?;
    if devices.is_empty() {
       return Err(failed("Discord sent an empty list"));
    }
-   if current_user() != Some(account) {
+   if app::me() != Some(account) {
       return Err(Trouble::NotReady);
    }
    compare(account, &devices);
@@ -193,7 +185,7 @@ async fn check() -> Result<(), Trouble> {
    let looked = look().await;
    STATE.with_borrow_mut(|state| state.checking = false);
    if let Err(Trouble::Failed(reason)) = &looked {
-      write(Level::Warn, &format!("the devices weren't checked: {reason}"));
+      app::warn(&format!("the devices weren't checked: {reason}"));
    }
    looked
 }
@@ -203,7 +195,7 @@ fn restart_timer() {
       state.round += 1;
       state.round
    });
-   defer(TIMER, round);
+   app::later(TIMER, round);
 }
 
 fn check_soon() {
@@ -211,7 +203,7 @@ fn check_soon() {
       state.request += 1;
       state.request
    });
-   defer(SOON, request);
+   app::later(SOON, request);
 }
 
 async fn keep_checking(round: u64) {
@@ -220,22 +212,19 @@ async fn keep_checking(round: u64) {
          Err(Trouble::NotReady) => NOT_READY_MS,
          Ok(()) | Err(Trouble::Failed(_)) => Options::load().pause_ms(),
       };
-      sleep(pause).await;
+      app::sleep(pause).await;
    }
 }
 
-fn new_client(payload: &Payload) -> bool {
+fn new_client(payload: &Heard) -> bool {
    let clients = payload
-      .json()
       .items()
       .iter()
-      .filter_map(|client| client.get("session_id")?.text())
+      .filter_map(|client| client.text("session_id"))
       .collect::<HashSet<String>>();
    STATE.with_borrow_mut(|state| {
       let first_look = state.clients.is_empty();
-      let new = clients
-         .iter()
-         .any(|client| !state.clients.contains(client));
+      let new = clients.iter().any(|client| !state.clients.contains(client));
       state.clients.extend(clients);
       new && !first_look
    })
@@ -244,25 +233,20 @@ fn new_client(payload: &Payload) -> bool {
 struct SessionNotifier;
 
 #[velacord_sdk::plugin(
-   grants: [discord_read, gateway],
-   settings: Options,
+   options: Options,
    description: "Tells you when your account is used on a kind of device it was never signed in on before",
    warning: "Asks Discord for your signed-in devices every 20 minutes by default and right away when Discord reports a new session, only for the account you have open. Saves their session IDs and the device kinds, without places, on this PC",
    version: "1.3.3",
    author: "Velacord",
 )]
 impl Plugin for SessionNotifier {
-   async fn init() -> Result<(), String> {
-      let everywhere = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let everywhere = Only::ALL;
       let mut listeners = Vec::new();
       for (tag, event) in [(CLIENTS, CLIENTS_CHANGED), (LOGIN, LOGIN_CHANGED)] {
-         match subscribe(tag, event, everywhere) {
+         match events::listen(tag, event, everywhere) {
             Ok(listener) => listeners.push(listener),
-            Err(err) => write(Level::Info, &format!("no {event} here: {}", err.name())),
+            Err(err) => app::note(&format!("no {event} here: {}", err.name())),
          }
       }
       STATE.with_borrow_mut(|state| state.listeners = listeners);
@@ -270,30 +254,30 @@ impl Plugin for SessionNotifier {
       Ok(())
    }
 
-   async fn deferred(tag: u32, id: u64) {
+   async fn later(tag: u32, id: u64) {
       if tag == TIMER {
          keep_checking(id).await;
          return;
       }
-      sleep(SETTLE_MS).await;
+      app::sleep(SETTLE_MS).await;
       if STATE.with_borrow(|state| state.request == id)
          && let Err(Trouble::NotReady) = check().await
       {
-         write(Level::Info, "Discord isn't ready, the next look at the devices comes later");
+         app::note("Discord isn't ready, the next look at the devices comes later");
       }
    }
 
-   async fn gateway_event(tag: u32, payload: &Payload) {
+   async fn heard(tag: u32, payload: &Heard) {
       if tag == LOGIN || new_client(payload) {
          check_soon();
       }
    }
 
-   async fn account_switched(_user: u64) {
+   async fn account(_user: u64) {
       check_soon();
    }
 
-   async fn setting_changed(_key: OptionsKey, _options: Options) {
+   async fn changed(_key: OptionsKey, _options: Options) {
       restart_timer();
    }
 }

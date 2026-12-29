@@ -28,7 +28,7 @@ pub use self::{
       set_flag,
    },
 };
-use crate::MountSlot;
+use crate::ButtonSpot;
 
 pub type Reply = (&'static str, &'static str, Vec<u8>);
 
@@ -46,18 +46,18 @@ const JSON: &str = "application/json; charset=utf-8";
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Done<'a> {
-   Cleared,
    Started,
-   Staff(bool),
-   Installed(&'a str),
-   Uninstalled(&'a str),
-   Restored(&'a str),
-   Reloaded(&'a str),
    Enabled(&'a str),
+   Reloaded(&'a str),
    Disabled(&'a str),
-   Saved(&'a str),
+   Installed(&'a str),
+   Restored(&'a str),
+   Uninstalled(&'a str),
    Pressed(&'a str),
-   Button(MountSlot),
+   Button(ButtonSpot),
+   Saved(&'a str),
+   Cleared,
+   Staff(bool),
 }
 
 pub fn ok_json(value: &impl Serialize) -> Reply {

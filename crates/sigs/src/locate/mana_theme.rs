@@ -4,8 +4,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Native,
       Op,
       Step,
@@ -22,8 +22,8 @@ mod scene;
 mod shaders;
 
 pub use self::scene::{
-   SceneDraw,
    SceneLayers,
+   ScenePaint,
    scene_draw,
 };
 
@@ -88,7 +88,7 @@ pub struct ManaTheme {
    pub layout: ManaThemeLayout,
 }
 
-pub fn mana_theme(ix: &Index<'_>) -> Found<ManaTheme> {
+pub fn mana_theme(ix: &CodeMap<'_>) -> Found<ManaTheme> {
    let readers = ix.text_users(b"mana_gpui::theme::ManaTheme");
    let starts = readers.starts();
    readers
@@ -98,7 +98,7 @@ pub fn mana_theme(ix: &Index<'_>) -> Found<ManaTheme> {
       })
 }
 
-fn read_by(ix: &Index<'_>, global: &Func<'_>, readers: &[usize]) -> Found<ManaTheme> {
+fn read_by(ix: &CodeMap<'_>, global: &Func<'_>, readers: &[usize]) -> Found<ManaTheme> {
    let setter = type_ids(ix, global).into_iter().flat_map(|id| {
       match id {
          TypeId::At(slot) => ix.funcs(ix.uses(slot)),
@@ -161,7 +161,7 @@ enum TypeId {
    Half(u64),
 }
 
-fn type_ids(ix: &Index<'_>, global: &Func<'_>) -> Vec<TypeId> {
+fn type_ids(ix: &CodeMap<'_>, global: &Func<'_>) -> Vec<TypeId> {
    const HEAD: usize = 32;
    let head = global.head(HEAD);
    let ids = head.iter().enumerate().filter_map(|(at, step)| {
@@ -189,7 +189,7 @@ fn is_completed(steps: &[Step]) -> bool {
    let ends = |op: Op| {
       matches!(
          op,
-         Op::Load { .. } | Op::CmpMem { .. } | Op::Branch(_) | Op::Call(_)
+         Op::Load { .. } | Op::CmpMem { .. } | Op::Fork(_) | Op::Call(_)
       )
    };
    let mut next = rest.iter().take_while(|step| !ends(step.op));
@@ -204,7 +204,7 @@ struct Setter {
    size: usize,
 }
 
-fn boxes_theme(ix: &Index<'_>, func: &Func<'_>) -> Option<Setter> {
+fn boxes_theme(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<Setter> {
    const HEAD: usize = 20;
    const NOTIFY: u64 = 3;
    const ALIGN: usize = 8;
@@ -246,7 +246,7 @@ fn boxes_theme(ix: &Index<'_>, func: &Func<'_>) -> Option<Setter> {
 }
 
 struct Sync<'a> {
-   ix:         &'a Index<'a>,
+   ix:         &'a CodeMap<'a>,
    readers:    &'a [usize],
    set_global: usize,
    setters:    Vec<Vec<usize>>,

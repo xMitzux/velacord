@@ -18,9 +18,9 @@ use phoenix_hook::image::Image;
 use crate::{
    gpui::{
       self,
-      RawAnyElement,
+      ClosureTable,
       RawDiv,
-      RcFnVtbl,
+      RawElement,
       W_FULL,
       argb_to_hsla,
       gpui_px,
@@ -59,17 +59,17 @@ static LAST: Mutex<Vec<Hitbox>> = Mutex::new(Vec::new());
 const MOST_POOLED: usize = 6_000;
 static REGIONS: Mutex<Option<Vec<[f32; 4]>>> = Mutex::new(None);
 
-static SHIELD_VTBL: RcFnVtbl = RcFnVtbl {
-   drop_in_place: noop_drop as *const c_void,
+static SHIELD_VTBL: ClosureTable = ClosureTable {
+   drop_in_place: keep_data as *const c_void,
    size:          0,
    align:         1,
-   call_once:     shield_press as *const c_void,
-   call_mut:      shield_press as *const c_void,
+   run_once:      shield_press as *const c_void,
+   run_again:     shield_press as *const c_void,
    call:          shield_press as *const c_void,
    extra:         ptr::null(),
 };
 
-const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
+const unsafe extern "C" fn keep_data(_data: *mut u8) {}
 
 pub fn install(image: &Image<'static>, insert_hitbox: usize) {
    if ORIG.get().is_some() || insert_hitbox == 0 {
@@ -298,15 +298,15 @@ fn placed(rect: [f32; 4]) -> Option<RawDiv> {
 }
 
 #[cfg(x86_desktop)]
-fn frosted(rect: [f32; 4]) -> Option<RawAnyElement> {
+fn frosted(rect: [f32; 4]) -> Option<RawElement> {
    let mut div = placed(rect)?;
    gpui::style_div(&mut div, |s| s.lengths(&s.at.border.corners, gpui_px(4.0)));
-   let mut any = MaybeUninit::<RawAnyElement>::uninit();
+   let mut any = MaybeUninit::<RawElement>::uninit();
    gpui::write_any(div, any.as_mut_ptr());
    crate::blur::backdrop_any(unsafe { any.assume_init() }, BLUR_PX).ok()
 }
 
-fn blurred(rect: [f32; 4]) -> Option<RawAnyElement> {
+fn blurred(rect: [f32; 4]) -> Option<RawElement> {
    #[cfg(x86_desktop)]
    if let Some(done) = frosted(rect) {
       return Some(done);
@@ -316,7 +316,7 @@ fn blurred(rect: [f32; 4]) -> Option<RawAnyElement> {
       s.lengths(&s.at.border.corners, gpui_px(4.0));
       s.solid_background([0.0, 0.0, 0.1, 0.92]);
    });
-   let mut any = MaybeUninit::<RawAnyElement>::uninit();
+   let mut any = MaybeUninit::<RawElement>::uninit();
    gpui::write_any(cover, any.as_mut_ptr());
    Some(unsafe { any.assume_init() })
 }

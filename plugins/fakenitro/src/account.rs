@@ -1,34 +1,26 @@
 use std::cell::RefCell;
 
+use velacord_sdk::{
+   Tree,
+   app,
+   data::Kind,
+   events::{
+      self,
+      Event,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   rest,
+};
+
 use super::{
    Hook,
    library,
    profile,
    show,
-   velacord::plugin::{
-      discord::get,
-      host::{
-         current_user,
-         defer,
-         running_on,
-      },
-      json::{
-         Kind,
-         Value,
-      },
-      log::{
-         Level,
-         write,
-      },
-      rewrite::enqueue,
-      stores::{
-         Cell,
-         sql,
-      },
-      types::Platform,
-   },
 };
-use velacord_sdk::Event;
 
 pub const NITRO: u64 = 2;
 const NO_NITRO: u64 = 0;
@@ -37,17 +29,10 @@ const SAVED_MYSELF: &str = "SELECT CAST(v AS TEXT) FROM meta WHERE k = 'me' LIMI
 const PERK_BITS: [u32; 2] = [17, 27];
 const BIGGEST_NUMBER: u64 = (1 << 53) - 1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Paid {
-   user: u64,
-   tier: u64,
-}
-
 #[derive(Default)]
 struct Account {
    user:      Option<u64>,
    tier:      Option<u64>,
-   paid:      Option<Paid>,
    plain:     Option<(u64, String)>,
    asking:    bool,
    ask_again: bool,
@@ -64,29 +49,14 @@ impl Account {
       }
       if self.is_new(user) {
          self.tier = None;
-         self.paid = self.paid.filter(|paid| paid.user == user);
          self.plain = self.plain.take().filter(|(owner, _)| *owner == user);
       }
       self.user = Some(user);
    }
 
-   fn paid_by(&self, user: u64) -> Option<u64> {
-      self.paid.filter(|paid| paid.user == user).map(|paid| paid.tier)
-   }
-
    fn learn(&mut self, user: u64, told: Option<u64>) {
       self.become_user(user);
-      self.tier = Some(
-         self
-            .paid_by(user)
-            .or(told)
-            .or(self.tier)
-            .unwrap_or(NO_NITRO),
-      );
-   }
-
-   fn real_tier(&self, mobile: bool) -> Option<u64> {
-      if mobile { self.paid_by(self.user?) } else { self.tier }
+      self.tier = told.or(self.tier).or(Some(NO_NITRO));
    }
 
    fn start_asking(&mut self, always: bool) -> bool {
@@ -111,12 +81,8 @@ thread_local! {
    static ACCOUNT: RefCell<Account> = RefCell::new(Account::default());
 }
 
-pub fn is_mobile() -> bool {
-   matches!(running_on(), Platform::Android | Platform::Ios)
-}
-
 pub fn user() -> Option<u64> {
-   ACCOUNT.with_borrow(|account| account.user).or_else(current_user)
+   ACCOUNT.with_borrow(|account| account.user).or_else(app::me)
 }
 
 pub fn has_nitro() -> bool {
@@ -127,12 +93,12 @@ pub fn has_full_nitro() -> bool {
    ACCOUNT.with_borrow(|account| account.tier == Some(NITRO))
 }
 
-fn number_in(value: &Value, key: &str) -> Option<u64> {
-   value.get(key)?.unsigned()
+fn number_in(value: &Tree, key: &str) -> Option<u64> {
+   value.field(key)?.as_id()
 }
 
 fn is_in_front(user: u64) -> bool {
-   current_user().is_none_or(|front| front == user)
+   app::me().is_none_or(|front| front == user)
 }
 
 fn meet(user: u64) -> bool {
@@ -144,7 +110,7 @@ fn meet(user: u64) -> bool {
    new
 }
 
-pub fn seen(person: &Value) {
+pub fn seen(person: &Tree) {
    let Some(user) = number_in(person, "id").filter(|user| is_in_front(*user)) else {
       return;
    };
@@ -153,35 +119,31 @@ pub fn seen(person: &Value) {
    ACCOUNT.with_borrow_mut(|account| account.learn(user, told));
 }
 
-fn keep_plain(person: &Value, user: u64) {
-   if person.get("perks").is_some() {
-      let copy = person.to_text();
+fn keep_plain(person: &Tree, user: u64) {
+   if person.at("perks").is_some() {
+      let copy = person.json(false);
       ACCOUNT.with_borrow_mut(|account| account.plain = Some((user, copy)));
    }
 }
 
-pub fn before_change(person: &Value) {
+pub fn before_change(person: &Tree) {
    let Some(user) = number_in(person, "id").filter(|user| is_in_front(*user)) else {
       return;
    };
-   if is_mobile() {
-      let tier = number_in(person, "premium_type").unwrap_or(NO_NITRO);
-      ACCOUNT.with_borrow_mut(|account| account.paid = Some(Paid { user, tier }));
-   }
    keep_plain(person, user);
 }
 
-async fn saved_person() -> Option<Value> {
-   let rows = sql(SAVED_MYSELF.to_owned(), Vec::new())
+async fn saved_person() -> Option<Tree> {
+   let rows = past::ask(SAVED_MYSELF.to_owned(), Vec::new())
       .await
-      .inspect_err(|err| write(Level::Warn, &format!("reading your account from Discord's cache: {err}")))
+      .inspect_err(|err| app::warn(&format!("reading your account from Discord's cache: {err}")))
       .ok()?;
    let text = match rows.rows.first()?.first()? {
       Cell::Text(text) => text.clone(),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok()?,
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok()?,
       _ => return None,
    };
-   Value::parse(&text)
+   Tree::parse(&text)
 }
 
 pub async fn read_tier() {
@@ -195,40 +157,29 @@ pub async fn read_tier() {
       return;
    };
    meet(user);
-   let mobile = is_mobile();
-   let sure = ACCOUNT.with_borrow_mut(|account| {
-      account.become_user(user);
-      if mobile && let Some(tier) = told.filter(|tier| *tier != NITRO) {
-         account.paid = Some(Paid { user, tier });
-      }
-      let sure = !mobile || account.paid_by(user).is_some();
-      if sure {
-         account.learn(user, told);
-      }
-      sure
-   });
+   ACCOUNT.with_borrow_mut(|account| account.learn(user, told));
    if ACCOUNT.with_borrow(|account| account.plain.is_none()) {
       keep_plain(person, user);
-   }
-   if !sure {
-      fetch_me(true).await;
    }
 }
 
 async fn ask() {
-   let answer = match get(MYSELF.to_owned()).await {
-      Ok(response) if (200..300).contains(&response.status) => Value::parse(&response.body),
+   let answer = match rest::get(MYSELF.to_owned()).await {
+      Ok(response) if (200..300).contains(&response.status) => response.body.tree(),
       Ok(response) => {
-         write(Level::Warn, &format!("asking for your account: Discord answered {}", response.status));
+         app::warn(&format!(
+            "asking for your account: Discord answered {}",
+            response.status
+         ));
          return;
       },
       Err(err) => {
-         write(Level::Warn, &format!("asking for your account: {}", err.name()));
+         app::warn(&format!("asking for your account: {}", err.name()));
          return;
       },
    };
    let Some(person) = answer else {
-      write(Level::Warn, "asking for your account: the answer can't be read");
+      app::warn("asking for your account: the answer can't be read");
       return;
    };
    let Some(user) = number_in(&person, "id").filter(|user| is_in_front(*user)) else {
@@ -236,10 +187,8 @@ async fn ask() {
    };
    meet(user);
    let tier = number_in(&person, "premium_type").unwrap_or(NO_NITRO);
-   let mobile = is_mobile();
    ACCOUNT.with_borrow_mut(|account| {
       account.become_user(user);
-      account.paid = mobile.then_some(Paid { user, tier });
       account.tier = Some(tier);
    });
 }
@@ -272,64 +221,48 @@ fn with_perks(bits: u64) -> u64 {
 }
 
 fn without_perks(bits: u64) -> u64 {
-   PERK_BITS.iter().fold(bits, |bits, perk| bits & !(1 << perk))
+   PERK_BITS
+      .iter()
+      .fold(bits, |bits, perk| bits & !(1 << perk))
 }
 
-fn change_perks(person: &Value, change: fn(u64) -> u64) {
-   let Some(perks) = person.get("perks") else {
+fn change_perks(person: &Tree, change: fn(u64) -> u64) {
+   let Some(perks) = person.at("perks") else {
       return;
    };
    let Some(list) = perks
-      .get("active_perks_bitmask")
-      .filter(|list| list.kind() == Kind::Array)
+      .at("active_perks_bitmask")
+      .filter(|list| list.sort() == Kind::List)
    else {
       return;
    };
    let items = list.items();
-   let first = items.first().and_then(Value::unsigned).unwrap_or(0);
+   let first = items.first().and_then(Tree::as_id).unwrap_or(0);
    let changed = change(first);
    if changed != first {
       let numbers = std::iter::once(changed.to_string())
-         .chain(items.iter().skip(1).map(Value::to_text))
+         .chain(items.iter().skip(1).map(|it| it.json(false)))
          .collect::<Vec<_>>();
-      if !perks.set("active_perks_bitmask", &format!("[{}]", numbers.join(","))) {
-         write(Level::Warn, "changing the perks of your account did not work");
+      if !perks.change("active_perks_bitmask", &format!("[{}]", numbers.join(","))) {
+         app::warn("changing the perks of your account did not work");
       }
    }
 }
 
-fn unlock_perks(person: &Value) {
+pub fn unlock(person: &Tree) {
    change_perks(person, with_perks);
-   let Some(settings) = person.get("perks").and_then(|perks| perks.get("config_by_perk")) else {
+   let Some(settings) = person
+      .at("perks")
+      .and_then(|perks| perks.at("config_by_perk"))
+   else {
       return;
    };
    for perk in PERK_BITS {
-      settings.remove(&perk.to_string());
+      settings.leave_out(&perk.to_string());
    }
 }
 
-fn set_tier(person: &Value, tier: u64) {
-   person.set("premium_type", &tier.to_string());
-   if tier == NO_NITRO {
-      person.remove("premium_tier");
-   } else {
-      person.set("premium_tier", &tier.to_string());
-   }
-}
-
-pub fn unlock(person: &Value) {
-   if is_mobile() {
-      set_tier(person, NITRO);
-   }
-   unlock_perks(person);
-}
-
-fn lock_again(person: &Value, real: Option<u64>) {
-   if is_mobile()
-      && let Some(tier) = real
-   {
-      set_tier(person, tier);
-   }
+fn lock_again(person: &Tree, real: Option<u64>) {
    if real == Some(NO_NITRO) {
       change_perks(person, without_perks);
    }
@@ -342,16 +275,15 @@ pub async fn sync_own(appearance: bool, extras: bool) {
       }
       read_tier().await;
    }
-   let mobile = is_mobile();
    let known = ACCOUNT.with_borrow(|account| {
       let (_, copy) = account.plain.as_ref()?;
-      Some((copy.clone(), account.real_tier(mobile)))
+      Some((copy.clone(), account.tier))
    });
    let Some((copy, real)) = known else {
       return;
    };
-   let Some(person) = Value::parse(&copy) else {
-      write(Level::Warn, "syncing your account: the copy of it can't be read");
+   let Some(person) = Tree::parse(&copy) else {
+      app::warn("syncing your account: the copy of it can't be read");
       return;
    };
    if appearance {
@@ -362,13 +294,13 @@ pub async fn sync_own(appearance: bool, extras: bool) {
    if extras {
       profile::dress_own_fully(&person).await;
    }
-   if let Err(err) = enqueue(Event::UserUpdate.name(), &person.to_text()) {
-      write(Level::Warn, &format!("syncing your account: {}", err.name()));
+   if let Err(err) = events::feed(Event::UserUpdate, &person.json(false)) {
+      app::warn(&format!("syncing your account: {}", err.name()));
    }
 }
 
 pub fn sync_soon() {
-   defer(Hook::Perks.into(), 0);
+   app::later(Hook::Perks, 0);
 }
 
 #[cfg(test)]
@@ -389,16 +321,13 @@ mod tests {
    }
 
    #[test]
-   fn the_paid_tier_wins_over_the_shown_one() {
-      let mut account = Account {
-         paid: Some(Paid { user: ME, tier: 0 }),
-         ..Account::default()
-      };
+   fn a_told_tier_replaces_the_known_one() {
+      let mut account = Account::default();
       account.learn(ME, Some(2));
-      assert_eq!((account.tier, account.real_tier(true)), (Some(0), Some(0)));
+      account.learn(ME, Some(0));
+      assert_eq!(account.tier, Some(0));
       account.learn(OTHER, Some(2));
-      assert_eq!((account.tier, account.paid, account.real_tier(true)), (Some(2), None, None));
-      assert_eq!(account.real_tier(false), Some(2));
+      assert_eq!((account.user, account.tier), (Some(OTHER), Some(2)));
    }
 
    #[test]

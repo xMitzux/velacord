@@ -53,7 +53,10 @@ mod tests {
    #[test]
    fn stamps_turn_into_milliseconds() {
       assert_eq!(unix_ms("1970-01-02T00:00:01Z"), Some(86_401_000));
-      assert_eq!(unix_ms("2000-03-01T00:00:00.250000+00:00"), Some(951_868_800_000));
+      assert_eq!(
+         unix_ms("2000-03-01T00:00:00.250000+00:00"),
+         Some(951_868_800_000)
+      );
       assert_eq!(unix_ms("2000-03-01T00:00:00"), Some(951_868_800_000));
       assert_eq!(unix_ms("2000-03-01T00:00:00+05:00"), None);
       assert_eq!(unix_ms("yesterday"), None);

@@ -1,28 +1,25 @@
 [package]
-name        = "phoenix-loader"
+name = "phoenix-loader"
 description = "The library Discord loads. It starts Velacord inside Discord"
-
-edition = { workspace = true }
-license = { workspace = true }
-version = { workspace = true }
+version.workspace = true
+license.workspace = true
+edition.workspace = true
 
 [lib]
-name       = "phoenix"
-crate-type = [ "cdylib" ]
+name = "phoenix"
+crate-type = ["cdylib"]
 
 [dependencies]
-phoenix-runtime         = { workspace = true }
-phoenix-runtime-desktop = { workspace = true }
-
-log        = { workspace = true }
-serde_json = { workspace = true }
+phoenix-runtime.workspace = true
+phoenix-runtime-desktop.workspace = true
+log.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-phoenix-sigs = { workspace = true }
-
-base64  = { workspace = true }
-libc    = { workspace = true }
-misstep = { workspace = true }
+misstep.workspace = true
+phoenix-sigs.workspace = true
+base64.workspace = true
+libc.workspace = true
 
 [lints]
 workspace = true

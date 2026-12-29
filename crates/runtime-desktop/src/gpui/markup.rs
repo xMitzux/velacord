@@ -22,9 +22,9 @@ use super::{
    },
    pictures::image_sized,
    raw::{
+      ClosureTable,
       RawDiv,
-      RcFnVtbl,
-      SharedString,
+      TextRef,
       argb_to_hsla,
       gpui_px,
    },
@@ -43,7 +43,7 @@ use crate::{
    markup::{
       self,
       Palette,
-      Prepared,
+      ReadyText,
    },
    modal,
 };
@@ -134,7 +134,7 @@ impl Look {
          }
       }
       if marked(Marks::CODE) {
-         s.shared_string(s.at.text.family, SharedString::from_static(MONOSPACE));
+         s.shared_string(s.at.text.family, TextRef::from_static(MONOSPACE));
       }
    }
 }
@@ -147,13 +147,13 @@ struct Spoiler {
 
 struct Painter<'a> {
    ui:       &'a Ui,
-   prepared: &'a Prepared,
+   prepared: &'a ReadyText,
    palette:  Palette,
    message:  u64,
    color:    Hsla,
 }
 
-pub(super) fn draw(ui: &Ui, prepared: &Prepared, message: u64, color: Option<u32>) -> RawDiv {
+pub(super) fn draw(ui: &Ui, prepared: &ReadyText, message: u64, color: Option<u32>) -> RawDiv {
    let palette = markup::palette();
    let painter = Painter {
       ui,
@@ -358,7 +358,7 @@ impl Painter<'_> {
    }
 
    fn spoiler(&self, piece: RawDiv, Spoiler { key, open }: Spoiler) -> RawDiv {
-      static PRESS: RcFnVtbl = RcFnVtbl::zst(reveal as *const c_void);
+      static PRESS: ClosureTable = ClosureTable::zst(reveal as *const c_void);
       let mut piece = piece.styled(|s| {
          s.solid_background(if open {
             self.palette.spoiler_revealed
@@ -396,12 +396,12 @@ unsafe fn reveal(
    key: *const u8,
    _event: *mut u8,
    phase: u8,
-   hitbox: *const c_void,
+   hit_area: *const c_void,
    window: *const c_void,
    _app: *mut u8,
 ) {
    guarded(|| {
-      if phase == modal::PHASE_BUBBLE && modal::hovered(hitbox, window) {
+      if phase == modal::PHASE_BUBBLE && modal::hovered(hit_area, window) {
          markup::reveal(key.addr() as u64);
          accessories::redraw();
       }

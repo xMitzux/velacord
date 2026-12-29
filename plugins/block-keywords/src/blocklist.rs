@@ -1,20 +1,19 @@
-use crate::{
-   Options,
-   velacord::plugin::{
-      json::Value,
-      regex::{
-         Pattern,
-         PatternFlags,
-      },
+use velacord_sdk::{
+   Tree,
+   pattern::{
+      Matcher,
+      Mode,
    },
 };
+
+use crate::Options;
 
 const EMBED_TEXTS: [&str; 2] = ["title", "description"];
 const FIELD_TEXTS: [&str; 2] = ["name", "value"];
 
 enum Entry {
    Word(String),
-   Regex(Pattern),
+   Regex(Matcher),
 }
 
 #[derive(Default)]
@@ -44,21 +43,21 @@ impl Blocklist {
       self.entries.is_empty()
    }
 
-   pub fn hides(&self, message: &Value) -> bool {
+   pub fn hides(&self, message: &Tree) -> bool {
       if self.is_empty() {
          return false;
       }
       let mut texts = Vec::new();
       self.collect_texts(message, &mut texts);
       for snapshot in list(message, "message_snapshots") {
-         if let Some(forwarded) = snapshot.get("message") {
+         if let Some(forwarded) = snapshot.at("message") {
             self.collect_texts(&forwarded, &mut texts);
          }
       }
       texts.iter().any(|text| self.matches(text))
    }
 
-   fn collect_texts(&self, message: &Value, texts: &mut Vec<String>) {
+   fn collect_texts(&self, message: &Tree, texts: &mut Vec<String>) {
       push_texts(message, &["content"], texts);
       if !self.check_embeds {
          return;
@@ -80,7 +79,7 @@ impl Blocklist {
       self.entries.iter().any(|entry| {
          match entry {
             Entry::Word(word) => has_word(&compared, word),
-            Entry::Regex(pattern) => !pattern.find(text).is_empty(),
+            Entry::Regex(pattern) => !pattern.hits(text).is_empty(),
          }
       })
    }
@@ -104,9 +103,9 @@ fn words(options: &Options) -> Vec<Entry> {
 
 fn patterns(options: &Options, broken: &mut Vec<(usize, String)>) -> Vec<Entry> {
    let flags = if options.case_sensitive {
-      PatternFlags::empty()
+      Mode::empty()
    } else {
-      PatternFlags::IGNORE_CASE
+      Mode::ANY_CASE
    };
    let mut entries = Vec::new();
    for (index, line) in options.blocked_words.lines().enumerate() {
@@ -114,7 +113,7 @@ fn patterns(options: &Options, broken: &mut Vec<(usize, String)>) -> Vec<Entry> 
       if source.is_empty() {
          continue;
       }
-      match Pattern::parse(source, flags) {
+      match Matcher::new(source, flags) {
          Ok(pattern) => entries.push(Entry::Regex(pattern)),
          Err(reason) => broken.push((index + 1, reason)),
       }
@@ -122,14 +121,17 @@ fn patterns(options: &Options, broken: &mut Vec<(usize, String)>) -> Vec<Entry> 
    entries
 }
 
-fn list(object: &Value, key: &str) -> Vec<Value> {
-   object.get(key).map(|found| found.items()).unwrap_or_default()
+fn list(object: &Tree, key: &str) -> Vec<Tree> {
+   object
+      .field(key)
+      .map(|found| found.items())
+      .unwrap_or_default()
 }
 
-fn push_texts(object: &Value, keys: &[&str], texts: &mut Vec<String>) {
+fn push_texts(object: &Tree, keys: &[&str], texts: &mut Vec<String>) {
    let found = keys
       .iter()
-      .filter_map(|key| object.get(key)?.text())
+      .filter_map(|key| object.field(key)?.as_text())
       .filter(|text| !text.is_empty());
    texts.extend(found);
 }

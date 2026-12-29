@@ -1,3 +1,7 @@
+use crate::words::Code;
+#[cfg(test)]
+use crate::words::NOP;
+
 type Reg = u32;
 
 const FRAME: Reg = 29;
@@ -5,7 +9,6 @@ const RETURN: Reg = 30;
 const STACK: Reg = 31;
 const SCRATCH: Reg = 16;
 const RESULT: Reg = 8;
-const NOP: u32 = 0xD503_201F;
 
 const STORE_PAIR: u32 = 0xA900_0000;
 const LOAD_PAIR: u32 = 0xA940_0000;
@@ -16,18 +19,7 @@ const POP_PAIR: u32 = 0xA8C0_0000;
 const LOAD: u32 = 0xF940_0000;
 const STORE: u32 = 0xF900_0000;
 
-#[derive(Default)]
-struct Code {
-   words:   Vec<u32>,
-   numbers: Vec<(usize, usize)>,
-}
-
 impl Code {
-   fn word(&mut self, word: u32) -> &mut Self {
-      self.words.push(word);
-      self
-   }
-
    fn mov(&mut self, to: Reg, from: Reg) -> &mut Self {
       self.word(0xAA00_03E0 | from << 16 | to)
    }
@@ -50,35 +42,16 @@ impl Code {
       self.word(kind | at << 15 | registers[1] << 10 | STACK << 5 | registers[0])
    }
 
-   fn number(&mut self, register: Reg, number: usize) -> &mut Self {
-      self.numbers.push((self.words.len(), number));
-      self.word(0x5800_0000 | register)
-   }
-
    fn call(&mut self, target: usize) -> &mut Self {
-      self.number(SCRATCH, target).word(0xD63F_0000 | SCRATCH << 5)
+      self.number(SCRATCH, target).call_to(SCRATCH)
    }
 
    fn jump(&mut self) -> &mut Self {
-      self.word(0xD61F_0000 | SCRATCH << 5)
+      self.jump_to(SCRATCH)
    }
 
    fn ret(&mut self) -> &mut Self {
       self.word(0xD65F_0000 | RETURN << 5)
-   }
-
-   fn finish(&mut self) -> Vec<u8> {
-      while !self.words.len().is_multiple_of(2) {
-         self.word(NOP);
-      }
-      let mut pool = self.words.len();
-      for (at, _) in &self.numbers {
-         self.words[*at] |= ((pool - at) as u32) << 5;
-         pool += 2;
-      }
-      let code = self.words.iter().flat_map(|word| word.to_le_bytes());
-      let numbers = self.numbers.iter().flat_map(|(_, number)| (*number as u64).to_le_bytes());
-      code.chain(numbers).collect()
    }
 }
 

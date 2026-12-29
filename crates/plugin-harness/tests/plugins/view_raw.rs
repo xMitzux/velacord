@@ -16,13 +16,10 @@ fn raw<'app>(app: &'app App, text: &str) -> Page<'app> {
 fn opens_a_page_with_the_raw_text() {
    with_plugin(|app| {
       let page = raw(app, "**hi**");
+      let buttons = ["Copy raw message", "Copy raw JSON", "Copy message ID"];
+      assert_eq!(page.buttons(), buttons);
       assert_eq!(page.title(), "View Raw · someone");
       assert!(page.texts().contains(&"**hi**"));
-      assert_eq!(page.buttons(), [
-         "Copy raw message",
-         "Copy raw JSON",
-         "Copy message ID"
-      ]);
    });
 }
 

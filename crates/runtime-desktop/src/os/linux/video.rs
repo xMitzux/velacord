@@ -31,11 +31,11 @@ use crate::{
    host::text_at,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    skip_the_scaler(image, ix);
    allow_the_plain_decoder(image, ix);
    offer_system_frames();
@@ -43,26 +43,23 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    play_while_loading(image, ix);
 }
 
-fn skip_the_scaler(image: &Image<'static>, ix: &LazyIndex<'_>) {
-   let skip = located::get("locate::video::va_scaler", || video::va_scaler(ix));
-   let skip = match skip {
-      Ok(skip) => skip,
-      Err(err) => {
-         log::warn!("desktop video: {err}, clips keep vapostproc");
-         return;
-      },
+fn skip_the_scaler(image: &Image<'static>, ix: &LazyMap<'_>) {
+   let found = located::get("locate::video::va_scaler", || video::va_scaler(ix));
+   let found = found.inspect_err(|why| log::warn!("desktop video: {why}, clips keep vapostproc"));
+   let Ok(skip) = found else {
+      return;
    };
-   match unsafe { image.write_code(skip.site, &skip.patched[..skip.len]) } {
-      Ok(()) => log::info!("desktop video: skipping vapostproc @ {:#x}", skip.site),
-      Err(err) => log::warn!("desktop video: {err}"),
+   let written = unsafe { image.write_code(skip.site, &skip.patched[..skip.len]) };
+   if let Err(why) = written {
+      log::warn!("desktop video: {why}");
+   } else {
+      log::info!("desktop video: skipping vapostproc @ {:#x}", skip.site);
    }
 }
 
 #[cfg(target_arch = "x86_64")]
-fn play_while_loading(image: &Image<'static>, ix: &LazyIndex<'_>) {
-   let place = located::get("locate::http_source_check", || {
-      video::http_source_check(ix)
-   });
+fn play_while_loading(image: &Image<'static>, ix: &LazyMap<'_>) {
+   let place = located::get("locate::http_source_check", || video::http_source_check(ix));
    let place = match place {
       Ok(place) => place,
       Err(err) => {
@@ -131,7 +128,7 @@ type IsListed = unsafe extern "C" fn(*const [Name; 2], usize, usize) -> bool;
 static IS_LISTED: Original<IsListed> = Original::new();
 static REFUSED: OnceLock<usize> = OnceLock::new();
 
-fn allow_the_plain_decoder(image: &Image<'static>, ix: &LazyIndex<'_>) {
+fn allow_the_plain_decoder(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = located::get("locate::video_fallbacks", || video::video_fallbacks(ix));
    let found = match found {
       Ok(found) => found,
@@ -182,16 +179,13 @@ fn with_system_memory(caps: &CStr) -> Option<Vec<u8>> {
    const SYSTEM: &[u8] = b";video/x-raw,format=(string){NV12,I420}\0";
 
    let caps = caps.to_bytes();
-   caps
-      .starts_with(ZERO_COPY)
-      .then(|| [caps, SYSTEM].concat())
+   caps.starts_with(ZERO_COPY).then(|| [caps, SYSTEM].concat())
 }
 
 unsafe extern "C" fn on_caps_of(text: *const c_char) -> *mut c_void {
    let caps_of: CapsOf = function_at(CAPS_OF.load(Ordering::Acquire).expose_provenance());
    let caps = NonNull::new(text.cast_mut());
-   let longer =
-      caps.and_then(|caps| with_system_memory(unsafe { CStr::from_ptr(caps.as_ptr()) }));
+   let longer = caps.and_then(|caps| with_system_memory(unsafe { CStr::from_ptr(caps.as_ptr()) }));
    let text = longer
       .as_ref()
       .map_or(text, |longer| longer.as_ptr().cast());

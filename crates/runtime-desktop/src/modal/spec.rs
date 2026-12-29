@@ -4,37 +4,37 @@ use std::sync::Arc;
 use phoenix_runtime::PageKind;
 use phoenix_runtime::{
    DialogSize,
-   PageEvent,
    PageNode,
+   PageTouch,
 };
 
-use crate::gpui::BtnVariant;
+use crate::gpui::ButtonKind;
 
 pub type OnPress = Arc<dyn Fn() + Send + Sync>;
 pub type OnTurn = Arc<dyn Fn(bool) + Send + Sync>;
 pub type OnText = Arc<dyn Fn(String) + Send + Sync>;
-pub type OnEvent = Arc<dyn Fn(PageEvent) + Send + Sync>;
+pub type OnEvent = Arc<dyn Fn(PageTouch) + Send + Sync>;
 
 #[derive(Clone)]
-pub struct PageModalSpec {
+pub struct PageDialogSpec {
    pub title:    String,
-   pub sections: Vec<ModalSection>,
+   pub sections: Vec<DialogSection>,
 }
 
 #[derive(Clone)]
-pub struct ModalButton {
+pub struct DialogButton {
    pub label:    String,
    pub primary:  bool,
    pub danger:   bool,
    pub on_press: OnPress,
 }
 
-impl ModalButton {
-   pub(super) const fn variant(&self) -> BtnVariant {
+impl DialogButton {
+   pub(super) const fn variant(&self) -> ButtonKind {
       match (self.danger, self.primary) {
-         (true, _) => BtnVariant::Critical,
-         (false, true) => BtnVariant::Primary,
-         (false, false) => BtnVariant::Secondary,
+         (true, _) => ButtonKind::Critical,
+         (false, true) => ButtonKind::Primary,
+         (false, false) => ButtonKind::Secondary,
       }
    }
 }
@@ -44,11 +44,11 @@ pub struct ModalRow {
    pub avatar:  Option<String>,
    pub title:   String,
    pub detail:  Option<String>,
-   pub buttons: Vec<ModalButton>,
+   pub buttons: Vec<DialogButton>,
 }
 
 #[derive(Clone)]
-pub enum ModalSection {
+pub enum DialogSection {
    Tree {
       root:     PageNode,
       page:     u64,
@@ -58,9 +58,9 @@ pub enum ModalSection {
       size:     DialogSize,
       subtitle: Option<String>,
    },
-   Footer(Vec<ModalButton>),
+   Footer(Vec<DialogButton>),
    Buttons {
-      buttons: Vec<ModalButton>,
+      buttons: Vec<DialogButton>,
       title:   Option<String>,
    },
    Text {
@@ -113,16 +113,16 @@ pub enum ModalSection {
    AddField {
       id:          String,
       placeholder: &'static str,
-      add:         ModalButton,
+      add:         DialogButton,
       on_change:   OnText,
    },
 }
 
-impl PageModalSpec {
-   pub(super) fn footer(&self) -> impl Iterator<Item = &ModalButton> {
+impl PageDialogSpec {
+   pub(super) fn footer(&self) -> impl Iterator<Item = &DialogButton> {
       let footers = self.sections.iter().filter_map(|section| {
          match section {
-            ModalSection::Footer(buttons) => Some(buttons),
+            DialogSection::Footer(buttons) => Some(buttons),
             _ => None,
          }
       });
@@ -133,7 +133,7 @@ impl PageModalSpec {
    pub(super) fn holds_many_lines(&self) -> bool {
       let mut nodes: Vec<&PageNode> = Vec::new();
       for section in &self.sections {
-         if let ModalSection::Tree { root, .. } = section {
+         if let DialogSection::Tree { root, .. } = section {
             nodes.push(root);
          }
       }
@@ -152,7 +152,7 @@ impl PageModalSpec {
    pub(super) fn dialog(&self) -> Option<(DialogSize, Option<&str>)> {
       self.sections.iter().find_map(|section| {
          match section {
-            ModalSection::Dialog { size, subtitle } => Some((*size, subtitle.as_deref())),
+            DialogSection::Dialog { size, subtitle } => Some((*size, subtitle.as_deref())),
             _ => None,
          }
       })

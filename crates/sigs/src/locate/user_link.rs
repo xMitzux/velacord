@@ -1,8 +1,8 @@
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Native,
       Op,
@@ -18,7 +18,7 @@ const TEST_AL: [u8; 2] = [0x84, 0xC0];
 const OR_AL_1: [u8; 2] = [0x0C, 0x01];
 const ARM_NOP: u32 = 0xD503_201F;
 
-pub fn open_unloaded_users(ix: &Index<'_>) -> Found<CodePatch> {
+pub fn open_unloaded_users(ix: &CodeMap<'_>) -> Found<CodePatch> {
    let is_user = Op::Imm {
       reg:   ix.isa.takes(1)?,
       value: 1,
@@ -38,14 +38,12 @@ pub fn open_unloaded_users(ix: &Index<'_>) -> Found<CodePatch> {
       .filter_map(|func| loaded_check(ix, &func))
       .agreed("unloaded user check")?;
    match ix.isa {
-      #[cfg(desktop_locators)]
       Isa::X86_64 { .. } => CodePatch::at(ix, site, &OR_AL_1),
       Isa::Aarch64 => CodePatch::at(ix, site, &ARM_NOP.to_le_bytes()),
-      Isa::Thumb2 => Err("no desktop build runs Thumb-2".to_owned()),
    }
 }
 
-fn loaded_check(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+fn loaded_check(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<usize> {
    let steps = func.steps();
    let after_calls = steps
       .windows(3)
@@ -56,11 +54,9 @@ fn loaded_check(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
       .map(|(test, _)| test.at)
 }
 
-fn skips_when_false(ix: &Index<'_>, test: &Step, branch: &Step) -> bool {
+fn skips_when_false(ix: &CodeMap<'_>, test: &Step, branch: &Step) -> bool {
    match ix.isa {
       Isa::Aarch64 => test.skips_on_zero(0),
-      Isa::Thumb2 => false,
-      #[cfg(desktop_locators)]
       Isa::X86_64 { .. } => {
          ix.bytes(test.at) == Some(TEST_AL)
             && matches!(branch.native, Native::X86(iced_x86::Mnemonic::Je))

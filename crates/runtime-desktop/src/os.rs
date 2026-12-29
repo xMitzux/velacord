@@ -4,12 +4,10 @@
 
 pub use phoenix_hook::x86::read_memory;
 
-#[cfg(all(target_os = "linux", x86_desktop))] pub use self::linux::frame_again;
 #[cfg(target_os = "linux")]
 pub use self::linux::{
    force_redraw,
    install,
-   request_frames,
    system,
    tap_modifiers,
 };
@@ -17,6 +15,7 @@ pub use self::linux::{
 pub use self::macos::{
    force_redraw,
    image_base,
+   import_table,
    install,
    system,
    tap_modifiers,
@@ -31,11 +30,6 @@ pub use self::windows::{
    system,
    tap_modifiers,
 };
-
-#[cfg(not(target_os = "linux"))]
-pub fn request_frames() {
-   force_redraw(0);
-}
 
 #[cfg(not(windows))]
 pub const fn hung() -> bool {

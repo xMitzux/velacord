@@ -3,33 +3,71 @@ mod window;
 
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   commands,
-   entities::Message,
-   gateway,
-   types,
-   ui,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   commands::{
+      self,
+      Call,
+      Command,
+      Field,
+      Form,
+      Given,
+      Takes,
+   },
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+   },
+   menus::{
+      self,
+      Choice,
+      Entry,
+      Menu,
+      Row,
+   },
+   screen,
+   view::Touch,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 #[repr(u32)]
 enum Tint {
-   #[choice(value = "yellow", label = "Yellow")]
+   #[offer(value = "yellow", label = "Yellow")]
    Yellow = 0xFFF0_B232,
-   #[choice(value = "green", label = "Green")]
-   Green = 0xFF43_B581,
+   #[offer(value = "green", label = "Green")]
+   Green  = 0xFF43_B581,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(key = "showText", title = "Show the note, not only its label", default = true)]
+   #[option(
+      key = "showText",
+      title = "Show the note, not only its label",
+      usual = true
+   )]
    show_text: bool,
-   #[setting(key = "label", title = "Label in front of every note", default = "Note:")]
+   #[option(key = "label", title = "Label in front of every note", usual = "Note:")]
    label:     String,
-   #[setting(key = "length", title = "Letters to show", description = "From 10 to 150", default = 60.0)]
+   #[option(
+      key = "length",
+      title = "Letters to show",
+      about = "From 10 to 150",
+      usual = 60.0
+   )]
    length:    f64,
-   #[setting(key = "tint", title = "Color of the notes", default = Tint::Yellow)]
+   #[option(key = "tint", title = "Color of the notes", usual = Tint::Yellow)]
    tint:      Tint,
 }
 
@@ -45,7 +83,7 @@ enum Hook {
    Remove,
 }
 
-type Parts = (ui::Decorator, ui::Action, gateway::Subscription, commands::Command);
+type Parts = (Marker, Entry, Listener, Command);
 
 thread_local! {
    static PARTS: RefCell<Option<Parts>> = const { RefCell::new(None) };
@@ -54,7 +92,7 @@ thread_local! {
 fn redraw(message: Option<u64>) {
    PARTS.with_borrow(|parts| {
       if let Some((note_line, ..)) = parts {
-         note_line.invalidate(message);
+         note_line.refresh(message);
       }
    });
 }
@@ -62,8 +100,7 @@ fn redraw(message: Option<u64>) {
 struct Example;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "A small plugin to learn from: write notes on messages and find them again with /mynotes",
    version: "0.4.2",
@@ -73,83 +110,96 @@ struct Example;
    unlisted: true,
 )]
 impl Plugin for Example {
-   async fn init() -> Result<(), String> {
-      let menu_row = ui::MessageAction {
-         row:         ui::Choice {
+   async fn start() -> Result<(), String> {
+      let menu_row = Row {
+         face:       Choice {
             label:  "Write a note".to_owned(),
-            icon:   Some(types::Icon::Mana("Pencil".to_owned())),
+            icon:   Some(Icon::Named("Pencil".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: false,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: false,
+         children:   Vec::new(),
       };
-      let search = commands::CommandShape::Options(vec![commands::CommandOption {
+      let search = Form::Fields(vec![Field {
          name: "search".to_owned(),
-         description: "Only notes with this word in them".to_owned(),
-         kind: commands::OptionKind::Text,
+         about: "Only notes with this word in them".to_owned(),
+         takes: Takes::Text,
          ..Default::default()
       }]);
-      let everywhere = gateway::Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let everywhere = Only::ALL;
       PARTS.set(Some((
-         ui::decorate(Hook::NoteLine.into(), velacord_sdk::Decoration::MessageContent.name(), 0)?,
-         ui::add_message_action(Hook::MenuRow.into(), &menu_row)?,
-         gateway::subscribe(Hook::MessageDeleted.into(), velacord_sdk::Event::MessageDelete.name(), everywhere)?,
-         commands::declare_command(Hook::ListCommand.into(), "mynotes", "Shows your notes", None, &search)
-            .map_err(|err| format!("/mynotes could not be added: {err:?}"))?,
+         marks::add(Hook::NoteLine, Place::MessageContent, 0)?,
+         menus::add(Hook::MenuRow, Menu::Message, &menu_row)?,
+         events::listen(Hook::MessageDeleted, Event::MessageDelete, everywhere)?,
+         commands::add(
+            Hook::ListCommand,
+            "mynotes",
+            "Shows your notes",
+            None,
+            &search,
+         )
+         .map_err(|err| format!("/mynotes could not be added: {err:?}"))?,
       )));
       Ok(())
    }
 
-   fn render(_tag: Hook, message: u64) -> Option<ui::Rendered> {
+   fn draw(_tag: Hook, message: u64) -> Option<Drawing> {
       let note = notes::on(message)?;
       let options = Options::load();
-      let most = if options.show_text { options.length.clamp(10.0, 150.0) as usize } else { 0 };
+      let most = if options.show_text {
+         options.length.clamp(10.0, 150.0) as usize
+      } else {
+         0
+      };
       let start = note.chars().take(most).collect::<String>();
-      Some(ui::Rendered {
-         pieces: vec![ui::Piece {
-            text:  format!("{} {start}", options.label),
-            color: Some(options.tint as u32),
-            icons: Vec::new(),
+      Some(Drawing {
+         pieces: vec![Piece {
+            text:    format!("{} {start}", options.label),
+            color:   Some(options.tint as u32),
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
-      if !matches!(message.id().map(window::open), Some(Ok(()))) {
-         ui::toast("The note can't be opened here");
+   async fn message_chosen(_tag: Hook, _child: Option<u32>, message: &Message) {
+      if !matches!(message.id("id").map(window::open), Some(Ok(()))) {
+         screen::toast("The note can't be opened here");
       }
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: types::Place) {
+   async fn touched(tag: Hook, event: Touch, _place: Spot) {
       window::react(tag, event);
    }
 
-   async fn invoked(_tag: Hook, call: commands::Invocation, _place: types::Place) -> commands::Outcome {
-      let word = match call.arguments.first().map(|argument| &argument.value) {
-         Some(commands::OptionValue::Text(word)) => word.as_str(),
+   async fn run(_tag: Hook, call: Call) -> commands::Answer {
+      let word = match call.given.first().map(|argument| &argument.1) {
+         Some(Given::Text(word)) => word.as_str(),
          _ => "",
       };
-      commands::Outcome::Reply(notes::list(word))
+      commands::Answer::Reply(notes::list(word))
    }
 
-   async fn gateway_event(_tag: Hook, payload: &gateway::Payload) {
-      if let Some(message) = payload.id().filter(|message| notes::on(*message).is_some()) {
+   async fn heard(_tag: Hook, payload: &Heard) {
+      if let Some(message) = payload
+         .id("id")
+         .filter(|message| notes::on(*message).is_some())
+      {
          let problem = notes::write(message, "").err();
-         ui::toast(problem.as_deref().unwrap_or("A message was deleted, and your note on it too"));
+         screen::toast(
+            problem
+               .as_deref()
+               .unwrap_or("A message was deleted, and your note on it too"),
+         );
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, _options: Options) {
+   async fn changed(_key: OptionsKey, _options: Options) {
       redraw(None);
    }
 
-   async fn account_switched(_user: u64) {
+   async fn account(_user: u64) {
       window::close();
       redraw(None);
    }

@@ -4,7 +4,7 @@ use std::{
    sync::LazyLock,
 };
 
-use phoenix_sigs::locate::http::HEADER_MAP_SIZE;
+use phoenix_sigs::locate::http::HEADERS_SIZE;
 
 use super::{
    bytes::Bytes,
@@ -74,7 +74,7 @@ pub struct HeaderMap {
    mask:    u64,
 }
 
-const _: () = assert!(size_of::<Bucket>() == 0x68 && size_of::<HeaderMap>() == HEADER_MAP_SIZE);
+const _: () = assert!(size_of::<Bucket>() == 0x68 && size_of::<HeaderMap>() == HEADERS_SIZE);
 
 impl Bucket {
    unsafe fn name(&self) -> Option<String> {
@@ -286,12 +286,12 @@ mod tests {
    #[test]
    fn hashes_match_discords_own_maps() {
       for (name, hash) in [
-         ("authorization", 0x675),
-         ("x-installation-id", 0x353F),
-         ("user-agent", 0x47E3),
-         ("x-super-properties", 0x1A88),
-         ("x-discord-timezone", 0xA5F),
          ("cookie", 0x433B),
+         ("user-agent", 0x47E3),
+         ("authorization", 0x675),
+         ("x-discord-timezone", 0xA5F),
+         ("x-super-properties", 0x1A88),
+         ("x-installation-id", 0x353F),
       ] {
          assert_eq!(Header::new(name, "v", false).unwrap().hash, hash, "{name}");
       }

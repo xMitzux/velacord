@@ -9,18 +9,18 @@ use crate::{
       guarded,
    },
    gpui::{
-      SharedString,
+      TextRef,
       intern_str,
    },
    host::text_at,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    switches::locked,
 };
 
-type ResolveFn = unsafe extern "C" fn(*const u8, *mut SharedString) -> usize;
+type ResolveFn = unsafe extern "C" fn(*const u8, *mut TextRef) -> usize;
 
 #[derive(Clone, Copy)]
 struct Fonts {
@@ -65,7 +65,7 @@ pub fn is_supported() -> bool {
    RESOLVE.is_hooked()
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = located::get("locate::resolve_font", || {
       locate::resolve_font(ix).map(|func| func.start)
    });
@@ -91,30 +91,30 @@ pub fn families() -> Vec<String> {
    names
 }
 
-unsafe fn family_name(family: &SharedString) -> Option<&str> {
+unsafe fn family_name(family: &TextRef) -> Option<&str> {
    const LONGEST: usize = 256;
    let (start, len) = match family.tag {
-      SharedString::STATIC => (family.ptr, family.len),
-      SharedString::ARC => (family.ptr.wrapping_add(16), family.len),
-      short if short < SharedString::STATIC => {
+      TextRef::STATIC => (family.ptr, family.len),
+      TextRef::ARC => (family.ptr.wrapping_add(16), family.len),
+      short if short < TextRef::STATIC => {
          let first = std::ptr::from_ref(family).cast::<u8>();
          (first.wrapping_add(1), usize::from(short))
       },
       _ => return None,
    };
-   let apart = family.tag >= SharedString::STATIC;
+   let apart = family.tag >= TextRef::STATIC;
    if len > LONGEST || (apart && family.ptr.is_null()) {
       return None;
    }
    unsafe { text_at(start, len) }
 }
 
-unsafe extern "C" fn resolve(system: *const u8, family: *mut SharedString) -> usize {
+unsafe extern "C" fn resolve(system: *const u8, family: *mut TextRef) -> usize {
    guarded(|| {
       let fonts = *locked(&FONTS);
       let asked = unsafe { family.as_ref() }.and_then(|family| unsafe { family_name(family) });
       if let Some(own) = asked.and_then(|asked| fonts.instead_of(asked)) {
-         unsafe { family.write(SharedString::from_static(own)) };
+         unsafe { family.write(TextRef::from_static(own)) };
       }
    });
    unsafe { RESOLVE.function()(system, family) }
@@ -294,11 +294,11 @@ mod system {
       type AddAllFn = unsafe extern "system" fn(Raw, Raw) -> Status;
 
       const RANGES: [[u32; 2]; 6] = [
+         [0x4E00, 0x9FFF],
          [0x3000, 0x30FF],
          [0x31F0, 0x4DBF],
-         [0x4E00, 0x9FFF],
-         [0xF900, 0xFAFF],
          [0xFF00, 0xFFEF],
+         [0xF900, 0xFAFF],
          [0x2_0000, 0x3_134F],
       ];
 
@@ -430,9 +430,9 @@ mod system {
       fn CFRelease(owned: Raw);
    }
 
-   struct Names(NonNull<c_void>);
+   struct KnownNames(NonNull<c_void>);
 
-   impl Names {
+   impl KnownNames {
       fn all() -> Option<Self> {
          NonNull::new(unsafe { CTFontManagerCopyAvailableFontFamilyNames() }.cast_mut()).map(Self)
       }
@@ -455,14 +455,14 @@ mod system {
       }
    }
 
-   impl Drop for Names {
+   impl Drop for KnownNames {
       fn drop(&mut self) {
          unsafe { CFRelease(self.raw()) };
       }
    }
 
    pub(super) fn families() -> Vec<String> {
-      let Some(names) = Names::all() else {
+      let Some(names) = KnownNames::all() else {
          return Vec::new();
       };
       let count = unsafe { CFArrayGetCount(names.raw()) };
@@ -607,17 +607,17 @@ mod tests {
 
    #[test]
    fn a_family_is_read_in_every_form_it_is_stored() {
-      let fixed = SharedString::from_static("gg sans");
+      let fixed = TextRef::from_static("gg sans");
       assert_eq!(unsafe { family_name(&fixed) }, Some("gg sans"));
 
       let counted = *b"0123456789abcdefABC Ginto";
-      let mut shared = SharedString::from_static("");
-      shared.tag = SharedString::ARC;
+      let mut shared = TextRef::from_static("");
+      shared.tag = TextRef::ARC;
       shared.ptr = counted.as_ptr();
       shared.len = 9;
       assert_eq!(unsafe { family_name(&shared) }, Some("ABC Ginto"));
 
-      let mut short = SharedString::from_static("");
+      let mut short = TextRef::from_static("");
       short.tag = 2;
       let first = (&raw mut short).cast::<u8>();
       unsafe { first.add(1).cast::<[u8; 2]>().write(*b"gg") };
@@ -626,13 +626,13 @@ mod tests {
 
    #[test]
    fn an_odd_family_is_not_read() {
-      let mut odd = SharedString::from_static("gg sans");
+      let mut odd = TextRef::from_static("gg sans");
       odd.len = 257;
       assert_eq!(unsafe { family_name(&odd) }, None);
       odd.len = 7;
       odd.ptr = std::ptr::null();
       assert_eq!(unsafe { family_name(&odd) }, None);
-      odd.tag = SharedString::ARC;
+      odd.tag = TextRef::ARC;
       assert_eq!(unsafe { family_name(&odd) }, None);
       odd.tag = 0xFF;
       assert_eq!(unsafe { family_name(&odd) }, None);

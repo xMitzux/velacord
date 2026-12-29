@@ -6,48 +6,46 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   entities::Message,
-   host::defer,
-   log::{
-      Level,
-      write,
-   },
-   stores::find_message,
-   types::{
-      Icon,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Trouble,
+   app,
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
       Place,
    },
-   ui::{
-      Action,
-      Align,
-      Button,
-      ButtonStyle,
-      Card,
+   menus::{
+      self,
       Choice,
-      Component,
-      Decorator,
+      Entry,
+      Menu,
+      Row,
+   },
+   past,
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      MessageAction,
-      Mounted,
+   },
+   view::{
+      Align,
+      Button,
+      ButtonLook,
+      Card,
+      Gap,
+      Lettering,
       Node,
-      Piece,
-      Rendered,
-      Space,
+      Part,
       Stack,
-      Text,
-      TextStyle,
-      UiError,
-      add_message_action,
-      copy,
-      decorate,
-      open_dialog,
-      toast,
+      Touch,
+      Words,
    },
 };
-use velacord_sdk::Decoration;
 
 const SHORTEST: usize = 12;
 const SHORTEST_INLINE: usize = 16;
@@ -71,13 +69,13 @@ enum Hook {
 struct Shown {
    decoded:  String,
    _nodes:   Vec<Node>,
-   _mounted: Mounted,
+   _mounted: screen::Shown,
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
    static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static DECORATOR: RefCell<Option<Marker>> = const { RefCell::new(None) };
    static NOTES: RefCell<Notes> = RefCell::new(Notes::default());
 }
 
@@ -146,51 +144,70 @@ fn candidates(content: &str) -> Vec<String> {
    content
       .split(|character: char| character.is_whitespace() || "`'\"<>()[]{},;|".contains(character))
       .filter(|token| token.len() >= SHORTEST)
-      .filter(|token| token.bytes().all(|byte| sextet(byte).is_some() || byte == b'='))
+      .filter(|token| {
+         token
+            .bytes()
+            .all(|byte| sextet(byte).is_some() || byte == b'=')
+      })
       .filter_map(|token| String::from_utf8(decode(token)?).ok())
       .filter(|text| readable(text))
       .collect()
 }
 
 fn found_in(message: &Message) -> Vec<String> {
-   message.content().map(|content| candidates(&content)).unwrap_or_default()
+   message
+      .content()
+      .map(|content| candidates(&content))
+      .unwrap_or_default()
 }
 
-fn node(tag: Hook, component: &Component) -> Result<Node, UiError> {
-   Node::create(tag.into(), component)
+fn node(tag: Hook, component: &Part) -> Result<Node, Trouble> {
+   Node::new(tag.into(), component)
 }
 
-fn text(value: &str, style: TextStyle, color: Option<u32>) -> Result<Node, UiError> {
-   node(Hook::Part, &Component::Text(Text {
-      value: value.to_owned(),
-      style,
-      color,
-   }))
+fn text(value: &str, style: Lettering, color: Option<u32>) -> Result<Node, Trouble> {
+   node(
+      Hook::Part,
+      &Part::Words(Words {
+         text: value.to_owned(),
+         lettering: style,
+         color,
+      }),
+   )
 }
 
-fn button(tag: Hook, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
-   node(tag, &Component::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      style,
-      active: false,
-      disabled: false,
-   }))
+fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
+   node(
+      tag,
+      &Part::Button(Button {
+         label:    label.to_owned(),
+         icon:     None,
+         look:     style,
+         active:   false,
+         disabled: false,
+      }),
+   )
 }
 
-fn card(title: Option<String>, accent: Option<u32>) -> Result<Node, UiError> {
-   Node::create_card(Hook::Part.into(), &Card {
-      title: title.clone(),
-      accent,
-   })
+fn card(title: Option<String>, accent: Option<u32>) -> Result<Node, Trouble> {
+   Node::new(
+      Hook::Part.into(),
+      &Part::Card(Card {
+         title: title.clone(),
+         edge:  accent,
+      }),
+   )
    .or_else(|_| {
-      let fallback = node(Hook::Part, &Component::Column(Stack {
-         gap:   Space::Sm,
-         align: Align::Stretch,
-         wrap:  false,
-      }))?;
+      let fallback = node(
+         Hook::Part,
+         &Part::Column(Stack {
+            gap:   Gap::Small,
+            align: Align::Stretch,
+            wraps: false,
+         }),
+      )?;
       if let Some(title) = title {
-         fallback.insert(&text(&title, TextStyle::Heading, None)?, None);
+         fallback.put(&text(&title, Lettering::Title, None)?, None);
       }
       Ok(fallback)
    })
@@ -204,50 +221,55 @@ fn shortened(value: &str) -> String {
    format!("{cut}…")
 }
 
-fn show(decoded: Vec<String>) -> Result<(), UiError> {
-   let stack = |align| Stack {
-      gap: Space::Sm,
-      align,
-      wrap: false,
+fn show(decoded: Vec<String>) -> Result<(), Trouble> {
+   let stack = |align| {
+      Stack {
+         gap: Gap::Small,
+         align,
+         wraps: false,
+      }
    };
-   let root = node(Hook::Part, &Component::Column(Stack {
-      gap:   Space::Md,
-      align: Align::Stretch,
-      wrap:  false,
-   }))?;
+   let root = node(
+      Hook::Part,
+      &Part::Column(Stack {
+         gap:   Gap::Medium,
+         align: Align::Stretch,
+         wraps: false,
+      }),
+   )?;
    let mut nodes = Vec::new();
    let joined = decoded.join("\n\n");
    if joined.contains("://") || joined.contains("www.") {
       let warning = card(Some("Hidden link".to_owned()), Some(RED))?;
       let line = text(
          "This hides a link. Only open it if you trust the person who sent it.",
-         TextStyle::Label,
+         Lettering::Label,
          Some(RED),
       )?;
-      warning.insert(&line, None);
-      root.insert(&warning, None);
+      warning.put(&line, None);
+      root.put(&warning, None);
       nodes.extend([warning, line]);
    }
    let numbered = decoded.len() > 1;
    for (index, piece) in (1u32..).zip(&decoded) {
       let title = numbered.then(|| format!("Piece {index}"));
       let holder = card(title, Some(VIOLET))?;
-      let code = text(&shortened(piece), TextStyle::Code, None)?;
-      holder.insert(&code, None);
-      root.insert(&holder, None);
+      let code = text(&shortened(piece), Lettering::Code, None)?;
+      holder.put(&code, None);
+      root.put(&holder, None);
       nodes.extend([holder, code]);
    }
-   let footer = node(Hook::Part, &Component::Row(stack(Align::End)))?;
-   let close = button(Hook::Close, "Close", ButtonStyle::Secondary)?;
-   let copy_button = button(Hook::Copy, "Copy decoded text", ButtonStyle::Primary)?;
-   footer.insert(&close, None);
-   footer.insert(&copy_button, None);
+   let footer = node(Hook::Part, &Part::Row(stack(Align::End)))?;
+   let close = button(Hook::Close, "Close", ButtonLook::Second)?;
+   let copy_button = button(Hook::Copy, "Copy decoded text", ButtonLook::Main)?;
+   footer.put(&close, None);
+   footer.put(&copy_button, None);
    let subtitle = if decoded.len() == 1 {
       "Found 1 piece of Base64 text".to_owned()
    } else {
       format!("Found {} pieces of Base64 text", decoded.len())
    };
-   let mounted = open_dialog(
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    "Decoded text".to_owned(),
          subtitle: Some(subtitle),
@@ -283,7 +305,11 @@ fn inline_note(content: &str) -> Option<String> {
    let lines = content
       .split(|character: char| character.is_whitespace() || "`'\"<>()[]{},;|".contains(character))
       .filter(|token| token.len() >= SHORTEST_INLINE)
-      .filter(|token| token.bytes().all(|byte| sextet(byte).is_some() || byte == b'='))
+      .filter(|token| {
+         token
+            .bytes()
+            .all(|byte| sextet(byte).is_some() || byte == b'=')
+      })
       .filter_map(|token| String::from_utf8(decode(token)?).ok())
       .filter(|text| readable(text) && plain_enough(text))
       .take(MOST_INLINE)
@@ -292,7 +318,14 @@ fn inline_note(content: &str) -> Option<String> {
          if flat.chars().count() <= LONGEST_INLINE {
             flat
          } else {
-            format!("{}\u{2026}", flat.chars().take(LONGEST_INLINE).collect::<String>().trim_end())
+            format!(
+               "{}\u{2026}",
+               flat
+                  .chars()
+                  .take(LONGEST_INLINE)
+                  .collect::<String>()
+                  .trim_end()
+            )
          }
       })
       .map(|text| format!("Base64 says: {text}"))
@@ -301,7 +334,7 @@ fn inline_note(content: &str) -> Option<String> {
 }
 
 async fn look_up(id: u64) {
-   let note = find_message(id)
+   let note = past::message(id)
       .await
       .and_then(|message| inline_note(&message.content().unwrap_or_default()));
    let shown = note.is_some();
@@ -309,7 +342,7 @@ async fn look_up(id: u64) {
    if shown {
       DECORATOR.with_borrow(|decorator| {
          if let Some(decorator) = decorator {
-            decorator.invalidate(Some(id));
+            decorator.refresh(Some(id));
          }
       });
    }
@@ -319,83 +352,83 @@ struct DecodeBase64;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway],
    description: "Shows what hidden Base64 text in a message says right under it, with the full text to read or copy from the message menu",
    version: "1.2.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for DecodeBase64 {
-   async fn init() -> Result<(), String> {
-      let action = add_message_action(Hook::Row.into(), &MessageAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let action = menus::add(Hook::Row, Menu::Message, &Row {
+         face:       Choice {
             label:  "Decode Base64".to_owned(),
-            icon:   Some(Icon::Mana("AngleBrackets".to_owned())),
+            icon:   Some(Icon::Named("AngleBrackets".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       })
       .map_err(|err| err.name())?;
       ACTION.set(Some(action));
-      if let Ok(decorator) = decorate(Hook::Inline.into(), Decoration::MessageContent.name(), 0) {
+      if let Ok(decorator) = marks::add(Hook::Inline, Place::MessageContent, 0) {
          DECORATOR.set(Some(decorator));
       }
       Ok(())
    }
 
-   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+   fn draw(_tag: Hook, id: u64) -> Option<Drawing> {
       let text = NOTES.with_borrow_mut(|notes| {
          match notes.found.get(&id) {
             Some(note) => note.clone(),
             None => {
                notes.remember(id, None);
-               defer(Hook::Inline.into(), id);
+               app::later(Hook::Inline, id);
                None
             },
          }
       })?;
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
             text,
             color: Some(MUTED),
-            icons: Vec::new(),
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn deferred(_tag: Hook, id: u64) {
+   async fn later(_tag: Hook, id: u64) {
       look_up(id).await;
    }
 
-   fn action_visible(_tag: Hook, message: &Message) -> bool {
+   fn message_fits(_tag: Hook, message: &Message) -> bool {
       !found_in(message).is_empty()
    }
 
-   async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: Hook, _child: Option<u32>, message: &Message) {
       let decoded = found_in(message);
       if decoded.is_empty() {
-         toast("No Base64 text found in this message");
+         screen::toast("No Base64 text found in this message");
          return;
       }
       if let Err(err) = show(decoded) {
-         write(Level::Warn, &format!("decode-base64: {}", err.name()));
-         toast("Couldn't open the decoded text");
+         app::warn(&format!("decode-base64: {}", err.name()));
+         screen::toast("Couldn't open the decoded text");
       }
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: Place) {
+   async fn touched(tag: Hook, event: Touch, _place: Spot) {
       match (tag, event) {
-         (Hook::Copy, Event::Press) => {
-            let decoded = SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.decoded.clone()));
+         (Hook::Copy, Touch::Pressed) => {
+            let decoded =
+               SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.decoded.clone()));
             if let Some(decoded) = decoded {
-               copy(&decoded);
-               toast("Decoded text copied");
+               screen::copy(&decoded);
+               screen::toast("Decoded text copied");
             }
          },
-         (Hook::Close, Event::Press) | (_, Event::Dismissed) => {
+         (Hook::Close, Touch::Pressed) | (_, Touch::Closed) => {
             SHOWN.take();
          },
          _ => {},

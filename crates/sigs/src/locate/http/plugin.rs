@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 
 use super::{
    HttpTransport,
-   RequestExtras,
+   PIECES_BODY,
+   PIECES_HEADERS,
+   PIECES_RESULT_SIZE,
+   RequestOptions,
    ResponseLayout,
-   STREAMED_BODY,
-   STREAMED_HEADERS,
-   STREAMED_RESULT_SIZE,
    allocator::{
       callees,
       small,
@@ -17,8 +17,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Line,
       Op,
       Reg,
@@ -42,12 +42,12 @@ const GLUE: usize = 0x100;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PluginRequests {
    pub context:       TokioContext,
-   pub extras:        RequestExtras,
+   pub extras:        RequestOptions,
    pub drop_response: usize,
    pub transport:     usize,
 }
 
-pub fn plugin_requests(ix: &Index<'_>, http: &HttpTransport) -> Found<PluginRequests> {
+pub fn plugin_requests(ix: &CodeMap<'_>, http: &HttpTransport) -> Found<PluginRequests> {
    if http.response.clone()? == ResponseLayout::Buffered {
       return Err("a buffered response has no drop glue to locate".to_owned());
    }
@@ -57,7 +57,7 @@ pub fn plugin_requests(ix: &Index<'_>, http: &HttpTransport) -> Found<PluginRequ
    })?;
    let requests = PluginRequests {
       context,
-      extras: RequestExtras::of(http.request)?,
+      extras: RequestOptions::of(http.request)?,
       drop_response: response_drop(ix)?,
       transport: transport_arc(ix, http)?,
    };
@@ -65,7 +65,7 @@ pub fn plugin_requests(ix: &Index<'_>, http: &HttpTransport) -> Found<PluginRequ
    Ok(requests)
 }
 
-fn inlined_tokio_context(ix: &Index<'_>) -> Found<TokioContext> {
+fn inlined_tokio_context(ix: &CodeMap<'_>) -> Found<TokioContext> {
    const NO_RUNTIME: u64 = 2;
    let isa = ix.isa;
    let handle = isa.takes_after_slot(0)?;
@@ -116,7 +116,7 @@ fn marks_kind(line: Line<'_>) -> bool {
    at == Some(ERROR + ERROR_KIND.cast_signed())
 }
 
-fn builds_kind(ix: &Index<'_>, builder: &Func<'_>, into: Reg, tails: usize) -> bool {
+fn builds_kind(ix: &CodeMap<'_>, builder: &Func<'_>, into: Reg, tails: usize) -> bool {
    let body = Body::given(ix, builder.flat_steps(), &[(into, ERROR)]);
    let tail = body.lines().find_map(|line| {
       match line.op() {
@@ -130,7 +130,7 @@ fn builds_kind(ix: &Index<'_>, builder: &Func<'_>, into: Reg, tails: usize) -> b
       || tail.is_some_and(|tail| tails > 0 && builds_kind(ix, &tail, into, tails - 1))
 }
 
-pub fn transport_error(ix: &Index<'_>) -> Found<usize> {
+pub fn transport_error(ix: &CodeMap<'_>) -> Found<usize> {
    const STALLED: &[u8] = b"the response stalled past its idle timeout";
    const ARGS: Reg = 16;
    let len = Val::Imm(STALLED.len() as u64);
@@ -155,7 +155,7 @@ pub fn transport_error(ix: &Index<'_>) -> Found<usize> {
       .start)
 }
 
-pub fn transport_arc(ix: &Index<'_>, http: &HttpTransport) -> Found<usize> {
+pub fn transport_arc(ix: &CodeMap<'_>, http: &HttpTransport) -> Found<usize> {
    const HELPER: usize = 0x200;
    const SEND: usize = 24;
    let allocates = |func: &Func<'_>, size: Val| {
@@ -199,7 +199,7 @@ pub fn arc_inner_size(size: usize, align: usize) -> Option<usize> {
    end.checked_next_multiple_of(align.max(COUNT_ALIGN))
 }
 
-pub fn response_drop(ix: &Index<'_>) -> Found<usize> {
+pub fn response_drop(ix: &CodeMap<'_>) -> Found<usize> {
    const SOURCE: &str = "net-seam/src/response.rs";
    let panicking = ix.source(SOURCE);
    let bodies = panicking.iter().flat_map(Func::calls).settled();
@@ -216,7 +216,7 @@ pub fn response_drop(ix: &Index<'_>) -> Found<usize> {
    Ok(first)
 }
 
-fn dropped_fields(ix: &Index<'_>, glue: &Func<'_>, body: usize) -> Found<Option<Vec<usize>>> {
+fn dropped_fields(ix: &CodeMap<'_>, glue: &Func<'_>, body: usize) -> Found<Option<Vec<usize>>> {
    const FEWEST: usize = 3;
    let this = ix.isa.takes(0)?;
    if glue.size() > GLUE {
@@ -228,7 +228,7 @@ fn dropped_fields(ix: &Index<'_>, glue: &Func<'_>, body: usize) -> Found<Option<
       let target = line.op().goes_to().filter(|&target| !glue.holds(target));
       if let Some((target, at)) = target.zip(response.offset(line.reg(this))) {
          match usize::try_from(at) {
-            Ok(at) if at < STREAMED_RESULT_SIZE => drops.entry(at).or_insert(target),
+            Ok(at) if at < PIECES_RESULT_SIZE => drops.entry(at).or_insert(target),
             _ => return Ok(None),
          };
       }
@@ -236,8 +236,8 @@ fn dropped_fields(ix: &Index<'_>, glue: &Func<'_>, body: usize) -> Found<Option<
    let targets = drops.values().settled();
    let whole = drops.len() >= FEWEST
       && targets.len() == drops.len()
-      && drops.keys().next() == Some(&STREAMED_HEADERS)
-      && drops.get(&STREAMED_BODY) == Some(&body);
+      && drops.keys().next() == Some(&PIECES_HEADERS)
+      && drops.get(&PIECES_BODY) == Some(&body);
    Ok(whole.then(|| drops.into_keys().collect()))
 }
 

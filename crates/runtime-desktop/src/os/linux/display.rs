@@ -17,7 +17,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -34,7 +34,7 @@ type All = unsafe extern "C" fn(*mut Parts, *const u8);
 static PRIMARY: Original<Primary> = Original::new();
 static ALL: OnceLock<All> = OnceLock::new();
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = match located::PRIMARY_DISPLAY.get(ix) {
       Ok(found) => found,
       Err(err) => {

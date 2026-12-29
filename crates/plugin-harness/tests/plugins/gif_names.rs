@@ -1,5 +1,5 @@
 use phoenix_runtime::{
-   CommandOutcome,
+   CommandEnd,
    MenuTarget,
 };
 use plugin_harness::{
@@ -43,14 +43,14 @@ fn sends_a_named_gif_from_its_command() {
    with_plugin(|app| {
       name_it_jolly(app);
       let outcome = app.command("namedgif", "jolly");
-      assert_eq!(outcome, CommandOutcome::Send(GIF.to_owned()));
+      assert_eq!(outcome, CommandEnd::Send(GIF.to_owned()));
    });
 }
 
 #[test]
 fn says_when_no_gif_has_the_name() {
    with_plugin(|app| {
-      assert_eq!(app.command("namedgif", "jolly"), CommandOutcome::Nothing);
+      assert_eq!(app.command("namedgif", "jolly"), CommandEnd::Nothing);
       assert_eq!(app.toasts(), ["No GIF named :jolly:. /gifs lists yours"]);
    });
 }

@@ -1,26 +1,18 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   entities::{
-      Attachment,
-      Embed,
-      Media,
-      Message,
-   },
-   http::open_url,
-   log::{
-      Level,
-      write,
-   },
-   types::Icon,
-   ui::{
-      Action,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Tree,
+   app,
+   menus::{
+      self,
       Choice,
-      MessageAction,
-      add_message_action,
-      choose,
-      toast,
+      Entry,
+      Menu,
+      Row,
    },
+   screen,
 };
 
 const SEARCH: u32 = 1;
@@ -64,7 +56,7 @@ struct Picture {
 }
 
 thread_local! {
-   static ROW: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ROW: RefCell<Option<Entry>> = const { RefCell::new(None) };
 }
 
 fn choice(label: &str) -> Choice {
@@ -75,39 +67,45 @@ fn choice(label: &str) -> Choice {
    }
 }
 
-fn is_picture(file: &Attachment) -> bool {
-   if let Some(kind) = file.content_type() {
+fn is_picture(file: &Tree) -> bool {
+   if let Some(kind) = file.text("content_type") {
       return kind.starts_with("image/");
    }
    file
-      .filename()
-      .and_then(|name| name.rsplit_once('.').map(|(_, ending)| ending.to_ascii_lowercase()))
+      .text("filename")
+      .and_then(|name| {
+         name
+            .rsplit_once('.')
+            .map(|(_, ending)| ending.to_ascii_lowercase())
+      })
       .is_some_and(|ending| PICTURE_ENDINGS.contains(&ending.as_str()))
 }
 
-fn attached(file: &Attachment) -> Option<Picture> {
+fn attached(file: &Tree) -> Option<Picture> {
    if !is_picture(file) {
       return None;
    }
    Some(Picture {
-      name: file.filename().unwrap_or_else(|| "Picture".to_owned()),
-      link: file.url().or_else(|| file.proxy_url())?,
+      name: file
+         .text("filename")
+         .unwrap_or_else(|| "Picture".to_owned()),
+      link: file.text("url").or_else(|| file.text("proxy_url"))?,
    })
 }
 
-fn web_link(media: &Media) -> Option<String> {
-   [media.url(), media.proxy_url()]
+fn web_link(media: &Tree) -> Option<String> {
+   [media.text("url"), media.text("proxy_url")]
       .into_iter()
       .flatten()
       .find(|link| link.starts_with("https://") || link.starts_with("http://"))
 }
 
-fn previewed(embed: &Embed) -> Vec<Picture> {
+fn previewed(embed: &Tree) -> Vec<Picture> {
    let name = embed
-      .title()
+      .text("title")
       .filter(|title| !title.trim().is_empty())
       .unwrap_or_else(|| "Picture from a link".to_owned());
-   [embed.image(), embed.thumbnail()]
+   [embed.at("image"), embed.at("thumbnail")]
       .iter()
       .flatten()
       .filter_map(web_link)
@@ -122,10 +120,10 @@ fn previewed(embed: &Embed) -> Vec<Picture> {
 
 fn pictures_in(message: &Message) -> Vec<Picture> {
    let mut pictures: Vec<Picture> = Vec::new();
-   let forwarded = message.snapshots();
+   let forwarded = message.list("message_snapshots/*/message");
    for part in std::iter::once(message).chain(&forwarded) {
-      let files = part.attachments();
-      let embeds = part.embeds();
+      let files = part.list("attachments");
+      let embeds = part.list("embeds");
       let found = files
          .iter()
          .filter_map(attached)
@@ -156,7 +154,7 @@ async fn pick_engine(child: Option<u32>) -> Option<&'static Engine> {
       Some(index) => index,
       None => {
          let names = ENGINES.iter().map(|engine| choice(engine.name)).collect();
-         choose(Some("Search with".to_owned()), None, names).await?
+         screen::ask(Some("Search with".to_owned()), None, names).await?
       },
    };
    ENGINES.get(usize::try_from(index).ok()?)
@@ -164,8 +162,11 @@ async fn pick_engine(child: Option<u32>) -> Option<&'static Engine> {
 
 async fn pick_picture(pictures: Vec<Picture>) -> Option<Picture> {
    let index = if pictures.len() > 1 {
-      let names = pictures.iter().map(|picture| choice(&picture.name)).collect();
-      choose(Some("Which image?".to_owned()), None, names).await?
+      let names = pictures
+         .iter()
+         .map(|picture| choice(&picture.name))
+         .collect();
+      screen::ask(Some("Which image?".to_owned()), None, names).await?
    } else {
       0
    };
@@ -175,35 +176,35 @@ async fn pick_picture(pictures: Vec<Picture>) -> Option<Picture> {
 struct ReverseImageSearch;
 
 #[velacord_sdk::plugin(
-   grants: [http],
+   web: true,
    description: "Finds out where a picture comes from: pick one of six search engines in the menu of a message",
    version: "1.0.2",
    author: "Velacord",
    warning: "Opens the search engine you pick in your browser and gives it the link of the picture: Google, Yandex, Bing, TinEye, SauceNAO or IQDB",
 )]
 impl Plugin for ReverseImageSearch {
-   async fn init() -> Result<(), String> {
-      let row = add_message_action(SEARCH, &MessageAction {
-         row:         Choice {
-            icon: Some(Icon::Mana("MagnifyingGlass".to_owned())),
+   async fn start() -> Result<(), String> {
+      let row = menus::add(SEARCH, Menu::Message, &Row {
+         face:       Choice {
+            icon: Some(Icon::Named("MagnifyingGlass".to_owned())),
             ..choice("Reverse image search")
          },
-         priority:    0,
-         conditional: true,
-         children:    ENGINES.iter().map(|engine| choice(engine.name)).collect(),
+         order:      0,
+         asks_first: true,
+         children:   ENGINES.iter().map(|engine| choice(engine.name)).collect(),
       })?;
       ROW.set(Some(row));
       Ok(())
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       !pictures_in(message).is_empty()
    }
 
-   async fn message_action(_tag: u32, child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, child: Option<u32>, message: &Message) {
       let pictures = pictures_in(message);
       if pictures.is_empty() {
-         toast("This message has no picture");
+         screen::toast("This message has no picture");
          return;
       }
       let Some(engine) = pick_engine(child).await else {
@@ -212,9 +213,14 @@ impl Plugin for ReverseImageSearch {
       let Some(picture) = pick_picture(pictures).await else {
          return;
       };
-      if let Err(err) = open_url(&format!("{}{}", engine.address, escaped(&picture.link))) {
-         write(Level::Warn, &format!("reverse-image-search: {} did not open: {}", engine.name, err.name()));
-         toast(&format!("Couldn't open {} in your browser", engine.name));
+      if let Err(err) = screen::open_link(&format!("{}{}", engine.address, escaped(&picture.link)))
+      {
+         app::warn(&format!(
+            "reverse-image-search: {} did not open: {}",
+            engine.name,
+            err.name()
+         ));
+         screen::toast(&format!("Couldn't open {} in your browser", engine.name));
       }
    }
 }

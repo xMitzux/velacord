@@ -12,7 +12,7 @@ pub(crate) use self::site::Site;
 pub use self::{
    catalog::{
       Catalog,
-      Listed,
+      CatalogPlugin,
       catalog,
       fetch_catalog,
       install_item,
@@ -44,7 +44,7 @@ pub use self::{
    },
    site::{
       DiscordLoader,
-      download_loader,
+      download_core,
       download_released,
       download_verified,
    },
@@ -64,9 +64,9 @@ static MARKER: &str = concat!("phoenix-version:", env!("PHOENIX_VERSION"), ";");
 #[derive(Clone, Default)]
 pub struct Update {
    pub loader:      Option<String>,
-   pub loader_crcs: BTreeMap<String, u32>,
+   pub core_sums:   BTreeMap<String, u32>,
    pub plugins:     Vec<String>,
-   pub plugin_crcs: BTreeMap<String, u32>,
+   pub plugin_sums: BTreeMap<String, u32>,
    pub origins:     BTreeMap<String, Download>,
 }
 
@@ -76,14 +76,14 @@ impl Update {
    }
 
    fn add(&mut self, name: String, crc: u32) {
-      self.plugin_crcs.insert(name.clone(), crc);
+      self.plugin_sums.insert(name.clone(), crc);
       self.plugins.push(name);
    }
 
    fn drop_plugins(&mut self, names: &[String]) {
       let stays = |name: &String| !names.contains(name);
       self.plugins.retain(stays);
-      self.plugin_crcs.retain(|name, _| stays(name));
+      self.plugin_sums.retain(|name, _| stays(name));
       self.origins.retain(|name, _| stays(name));
    }
 

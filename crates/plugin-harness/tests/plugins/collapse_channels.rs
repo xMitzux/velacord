@@ -1,5 +1,5 @@
 use phoenix_runtime::{
-   MountSlot,
+   ButtonSpot,
    Tweak,
 };
 use plugin_harness::with_plugin;
@@ -12,7 +12,7 @@ fn collapses_the_channel_list_and_brings_it_back() {
          ("Show Channel List", vec![Tweak::CollapseChannels]),
       ];
       for (label, tweaks) in states.iter().cycle().take(3) {
-         let button = app.button(MountSlot::HeaderActions);
+         let button = app.button(ButtonSpot::HeaderActions);
          assert_eq!((button.label(), &app.tweaks()), (*label, tweaks));
          button.press();
       }

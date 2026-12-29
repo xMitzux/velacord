@@ -10,31 +10,30 @@ use std::{
       },
    },
    thread,
-   time::Duration,
 };
 
 use phoenix_runtime::{
    Align,
    DialogSize,
    PageControl,
-   PageEvent,
    PageKind,
    PageNode,
+   PageTouch,
    Platform as _,
    SelectEntry,
    Space,
    TextStyle,
 };
 use phoenix_themes::{
-   Param,
-   ParamKind,
+   Knob,
+   KnobKind,
    Picked,
    ThemeSpec,
    params::{
       parse_hex,
       to_hex,
    },
-   read_contained_theme,
+   read_theme,
 };
 use serde_json::{
    Number,
@@ -47,9 +46,9 @@ use crate::{
    mana_theme,
    modal::{
       self,
-      ModalButton,
-      ModalSection,
-      PageModalSpec,
+      DialogButton,
+      DialogSection,
+      PageDialogSpec,
    },
    switches::locked,
 };
@@ -65,7 +64,7 @@ struct Dialog {
    tree:   u64,
    file:   String,
    title:  String,
-   params: Vec<Param>,
+   params: Vec<Knob>,
    picked: Picked,
 }
 
@@ -95,8 +94,8 @@ pub(super) fn open(file: &str) {
    }
 }
 
-fn read_params(file: &str) -> Result<(String, Vec<Param>), String> {
-   let spec = read_contained_theme(&looks::themes_dir(), file)
+fn read_params(file: &str) -> Result<(String, Vec<Knob>), String> {
+   let spec = read_theme(&looks::themes_dir(), file)
       .and_then(|css| ThemeSpec::parse_file(file, &css))
       .map_err(|err| format!("Reading {file}: {err}"))?;
    let meta = spec.meta;
@@ -230,7 +229,7 @@ fn save_soon() {
 }
 
 fn save_until_quiet() {
-   const PAUSE: Duration = Duration::from_millis(150);
+   const PAUSE: std::time::Duration = std::time::Duration::from_millis(150);
    loop {
       thread::sleep(PAUSE);
       locked(&UNSAVED).asked = false;
@@ -260,11 +259,11 @@ fn save_unsaved() {
 }
 
 impl Dialog {
-   fn pick(&mut self, event: PageEvent) -> bool {
+   fn pick(&mut self, event: PageTouch) -> bool {
       let (key, value) = match event {
-         PageEvent::Typed(key, text) => (key, Value::String(text)),
-         PageEvent::Toggled(key, on) => (key, Value::Bool(on)),
-         PageEvent::Pressed(_) | PageEvent::Dismissed => return false,
+         PageTouch::Typed(key, text) => (key, Value::String(text)),
+         PageTouch::Toggled(key, on) => (key, Value::Bool(on)),
+         PageTouch::Pressed(_) | PageTouch::Dismissed => return false,
       };
       let number = (key / KEYS_PER_SETTING).checked_sub(1);
       let param = number.and_then(|number| self.params.get(number as usize));
@@ -285,7 +284,7 @@ impl Dialog {
       had_some
    }
 
-   fn spec(&self) -> PageModalSpec {
+   fn spec(&self) -> PageDialogSpec {
       let tree = self.tree;
       let settings = (1..).zip(&self.params).map(|(number, param)| {
          let value = param.value(&self.picked);
@@ -296,7 +295,7 @@ impl Dialog {
          ..stack(0, Space::Lg)
       };
       let button = |label: &str, primary, on_press| {
-         ModalButton {
+         DialogButton {
             label: label.to_owned(),
             danger: false,
             primary,
@@ -305,19 +304,19 @@ impl Dialog {
       };
       let reset = Arc::new(move || change(tree, true, Self::reset));
       let finish = Arc::new(move || done(tree));
-      PageModalSpec {
+      PageDialogSpec {
          title:    self.title.clone(),
          sections: vec![
-            ModalSection::Tree {
+            DialogSection::Tree {
                page: tree,
                root,
                on_event: Arc::new(move |event| change(tree, false, |dialog| dialog.pick(event))),
             },
-            ModalSection::Dialog {
+            DialogSection::Dialog {
                subtitle: Some("Changes show right away and stay with this theme.".to_owned()),
                size:     DialogSize::Small,
             },
-            ModalSection::Footer(vec![
+            DialogSection::Footer(vec![
                button("Reset", false, reset),
                button("Done", true, finish),
             ]),
@@ -326,15 +325,15 @@ impl Dialog {
    }
 }
 
-fn chosen(param: &Param, value: Value) -> Option<Value> {
+fn chosen(param: &Knob, value: Value) -> Option<Value> {
    let value = match (&param.kind, value) {
-      (ParamKind::Number { min, max, .. }, Value::String(text)) => {
+      (KnobKind::Number { min, max, .. }, Value::String(text)) => {
          let number = text.trim().parse().ok()?;
          let steps = min.zip(*max).and_then(|(min, max)| Steps::shown(min, max));
          let number = steps.map_or(number, |steps| steps.nearest(number));
          Value::Number(Number::from_f64(number)?)
       },
-      (ParamKind::Color { .. }, Value::String(text)) => {
+      (KnobKind::Color { .. }, Value::String(text)) => {
          let text = text.trim();
          let digits = text.strip_prefix('#').unwrap_or(text);
          if digits.len() != 6 {
@@ -505,15 +504,15 @@ fn choice(key: u32, options: &[String], value: &Value) -> PageNode {
    node(key + CONTROL_KEY, kind)
 }
 
-fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
+fn setting(key: u32, param: &Knob, value: &Value) -> PageNode {
    let control = match &param.kind {
-      ParamKind::Switch { .. } => {
+      KnobKind::Switch { .. } => {
          return node(key + CONTROL_KEY, PageKind::Toggle {
             label: param.label.clone(),
             on:    value.as_bool().unwrap_or_default(),
          });
       },
-      ParamKind::Number { default, min, max } => {
+      KnobKind::Number { default, min, max } => {
          let steps = min.zip(*max).and_then(|(min, max)| Steps::shown(min, max));
          let number = value.as_f64();
          let typed = || {
@@ -523,11 +522,11 @@ fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
          let slid = |steps: Steps| slider(key + CONTROL_KEY, steps, number.unwrap_or(steps.min));
          steps.map_or_else(typed, slid)
       },
-      ParamKind::Color { default } => {
+      KnobKind::Color { default } => {
          let hex = value.as_str().unwrap_or_default();
          color(key, hex.to_owned(), *default)
       },
-      ParamKind::Select { options } => choice(key, options, value),
+      KnobKind::Select { options } => choice(key, options, value),
    };
    let title = label(key + LABEL_KEY, param.label.clone(), TextStyle::Label);
    PageNode {
@@ -587,13 +586,13 @@ mod tests {
       }
    }
 
-   fn dialog(kind: ParamKind) -> Dialog {
+   fn dialog(kind: KnobKind) -> Dialog {
       Dialog {
          page:   1,
          tree:   2,
          file:   "one.theme.css".to_owned(),
          title:  "One".to_owned(),
-         params: vec![Param {
+         params: vec![Knob {
             name: "it".to_owned(),
             label: "It".to_owned(),
             kind,
@@ -602,20 +601,20 @@ mod tests {
       }
    }
 
-   fn typed(text: &str) -> PageEvent {
-      PageEvent::Typed(KEYS_PER_SETTING + CONTROL_KEY, text.to_owned())
+   fn typed(text: &str) -> PageTouch {
+      PageTouch::Typed(KEYS_PER_SETTING + CONTROL_KEY, text.to_owned())
    }
 
    #[test]
    fn only_a_real_change_is_kept() {
-      let mut dialog = dialog(ParamKind::Color { default: [1, 2, 3] });
+      let mut dialog = dialog(KnobKind::Color { default: [1, 2, 3] });
       assert!(!dialog.pick(typed("#12")));
       assert!(!dialog.pick(typed("#010203")));
       assert!(dialog.pick(typed(" ff8800 ")));
       assert!(!dialog.pick(typed("#ff8800")));
-      assert!(!dialog.pick(PageEvent::Typed(3 * KEYS_PER_SETTING, "#ff8800".to_owned())));
-      assert!(!dialog.pick(PageEvent::Typed(0, "#ff8800".to_owned())));
-      assert!(!dialog.pick(PageEvent::Dismissed));
+      assert!(!dialog.pick(PageTouch::Typed(3 * KEYS_PER_SETTING, "#ff8800".to_owned())));
+      assert!(!dialog.pick(PageTouch::Typed(0, "#ff8800".to_owned())));
+      assert!(!dialog.pick(PageTouch::Dismissed));
       assert_eq!(dialog.picked.len(), 1);
       assert!(dialog.reset());
       assert!(!dialog.reset());
@@ -623,7 +622,7 @@ mod tests {
 
    #[test]
    fn a_number_has_to_be_one() {
-      let mut dialog = dialog(ParamKind::Number {
+      let mut dialog = dialog(KnobKind::Number {
          default: 1.0,
          min:     None,
          max:     None,

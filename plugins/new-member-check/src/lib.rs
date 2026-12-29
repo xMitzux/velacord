@@ -1,6 +1,8 @@
+use velacord_sdk::{
+   ToJson as _,
+   build,
+};
 mod clock;
-mod kit;
-
 use std::{
    cell::{
       Cell as Flag,
@@ -12,60 +14,46 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Spot,
+   Tree,
+   app,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   settings::{
+   options::{
+      self,
+      Control,
       IdKind,
-      IdList,
-      Kind,
-      Spec,
-      SwitchSpec,
-      Value as SettingValue,
-      define,
-      define_id_lists,
-      get,
+      IdRow,
+      OptionRow,
+      Switch,
    },
-   storage,
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
-   types::Place,
-   ui::{
-      ButtonStyle,
-      Choice,
-      Mounted,
-      Node,
+   screen::{
+      self,
+      Note,
       PictureShape,
-      Select,
-      SelectEntry,
-      Space,
-      TextStyle,
-      choose,
-      copy,
-      notify_picture,
-      open_page,
-      toast,
+      Shown,
+   },
+   store,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
+      Node,
+      Offer,
+      Part,
+      Pick,
+      Touch,
    },
 };
-use velacord_sdk::Event as GatewayEvent;
 
 const LOG_KEY: &str = "joiners";
 const LOG_LIMIT: usize = 200;
@@ -130,7 +118,7 @@ struct Owned {
 }
 
 struct Page {
-   _mounted:   Mounted,
+   _mounted:   Shown,
    body:       Node,
    content:    Option<Node>,
    suspicious: bool,
@@ -144,7 +132,7 @@ thread_local! {
    static OWNED: RefCell<Option<Owned>> = const { RefCell::new(None) };
    static SAVING: Flag<bool> = const { Flag::new(false) };
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
 
 fn ids_in(text: &str) -> HashSet<u64> {
@@ -156,12 +144,12 @@ fn ids_in(text: &str) -> HashSet<u64> {
 
 fn load_options() -> Options {
    Options {
-      alert:   match get("alert") {
-         SettingValue::Switch(on) => on,
+      alert:   match options::read("alert") {
+         options::Value::Switch(on) => on,
          _ => true,
       },
-      servers: match get("servers") {
-         SettingValue::Text(text) => ids_in(&text),
+      servers: match options::read("servers") {
+         options::Value::Text(text) => ids_in(&text),
          _ => HashSet::new(),
       },
    }
@@ -172,36 +160,36 @@ fn options() -> Options {
 }
 
 fn define_settings() {
-   define(&[
-      Spec {
-         key:         "alert".to_owned(),
-         title:       "Alert me about suspicious new members".to_owned(),
-         description: Some(
+   options::show(&[
+      OptionRow {
+         key:     "alert".to_owned(),
+         title:   "Alert me about suspicious new members".to_owned(),
+         about:   Some(
             "Get an alert when someone joins with two or more warning signs, like a brand new \
              account and a name that pretends to be staff"
                .to_owned(),
          ),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
+         control: Control::Switch(Switch {
+            on:    true,
+            holds: None,
          }),
       },
-      Spec {
-         key:         "servers".to_owned(),
-         title:       "Also watch these servers".to_owned(),
-         description: Some(
+      OptionRow {
+         key:     "servers".to_owned(),
+         title:   "Also watch these servers".to_owned(),
+         about:   Some(
             "Servers you own are always watched. Add servers you moderate here".to_owned(),
          ),
-         kind:        Kind::Text(String::new()),
+         control: Control::Line(String::new()),
       },
-      Spec {
-         key:         "openLog".to_owned(),
-         title:       "Open new member log".to_owned(),
-         description: None,
-         kind:        Kind::Button(None),
+      OptionRow {
+         key:     "openLog".to_owned(),
+         title:   "Open new member log".to_owned(),
+         about:   None,
+         control: Control::Button(None),
       },
    ]);
-   define_id_lists(&[IdList {
+   options::show_ids(&[IdRow {
       key:  "servers".to_owned(),
       kind: IdKind::Servers,
    }]);
@@ -214,8 +202,8 @@ fn created_at(id: u64) -> u64 {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
    .filter(|text| !text.is_empty())
@@ -229,16 +217,16 @@ async fn owned_guilds() -> HashSet<u64> {
    let fresh = OWNED.with_borrow(|owned| {
       owned
          .as_ref()
-         .filter(|owned| now().saturating_sub(owned.at) < OWNER_REFRESH_MS)
+         .filter(|owned| app::clock().saturating_sub(owned.at) < OWNER_REFRESH_MS)
          .map(|owned| owned.guilds.clone())
    });
    if let Some(guilds) = fresh {
       return guilds;
    }
-   let Some(me) = current_user() else {
+   let Some(me) = app::me() else {
       return HashSet::new();
    };
-   let rows = match sql(
+   let rows = match past::ask(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.properties.owner_id'), \
        json_extract(CAST(v AS TEXT), '$.owner_id') FROM guilds"
          .to_owned(),
@@ -248,7 +236,7 @@ async fn owned_guilds() -> HashSet<u64> {
    {
       Ok(rows) => rows.rows,
       Err(err) => {
-         write(Level::Warn, &format!("new-member-check: reading servers: {err}"));
+         app::warn(&format!("new-member-check: reading servers: {err}"));
          Vec::new()
       },
    };
@@ -258,7 +246,7 @@ async fn owned_guilds() -> HashSet<u64> {
       .filter_map(|row| cell_id(row.first()))
       .collect::<HashSet<_>>();
    OWNED.set(Some(Owned {
-      at:     now(),
+      at:     app::clock(),
       guilds: guilds.clone(),
    }));
    guilds
@@ -269,7 +257,7 @@ async fn in_scope(guild: u64) -> bool {
 }
 
 async fn server_name(guild: u64) -> String {
-   let row = sql(
+   let row = past::ask(
       "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), \
        json_extract(CAST(v AS TEXT), '$.name') FROM guilds WHERE k = ? LIMIT 1"
          .to_owned(),
@@ -284,10 +272,10 @@ async fn server_name(guild: u64) -> String {
       .unwrap_or_else(|| "your server".to_owned())
 }
 
-fn text_of(user: &Value, key: &str) -> String {
+fn text_of(user: &Tree, key: &str) -> String {
    user
-      .get(key)
-      .and_then(|value| value.text())
+      .field(key)
+      .and_then(|value| value.as_text())
       .map(|text| text.trim().to_owned())
       .unwrap_or_default()
 }
@@ -347,18 +335,15 @@ fn flags_for(user: u64, name: &str, username: &str, avatar: &str, at: u64) -> Ve
 
 fn with_joiners<R>(work: impl FnOnce(&mut Vec<Joiner>) -> R) -> R {
    JOINERS.with_borrow_mut(|joiners| {
-      let list = joiners.get_or_insert_with(|| {
-         storage::get(LOG_KEY)
-            .and_then(|text| Vec::<Joiner>::parse(&text))
-            .unwrap_or_default()
-      });
+      let list =
+         joiners.get_or_insert_with(|| store::load::<Vec<Joiner>>(LOG_KEY).unwrap_or_default());
       work(list)
    })
 }
 
 fn save_soon() {
    if !SAVING.replace(true) {
-      defer(HOOK_SAVE, 0);
+      app::later(HOOK_SAVE, 0);
    }
 }
 
@@ -368,8 +353,8 @@ fn save_now() {
       joiners.truncate(LOG_LIMIT);
       joiners.to_json()
    });
-   if let Err(err) = storage::set(LOG_KEY, &json) {
-      write(Level::Warn, &format!("new-member-check: saving: {}", err.name()));
+   if let Err(err) = store::write(LOG_KEY, &json) {
+      app::warn(&format!("new-member-check: saving: {}", err.name()));
    }
 }
 
@@ -387,14 +372,14 @@ fn picture(joiner: &Joiner) -> String {
    }
 }
 
-async fn on_join(guild: u64, user: &Value) {
-   let Some(id) = user.get("id").and_then(|id| id.unsigned()) else {
+async fn on_join(guild: u64, user: &Tree) {
+   let Some(id) = user.id("id") else {
       return;
    };
-   if user.get("bot").and_then(|bot| bot.boolean()) == Some(true) {
+   if user.truth("bot") == Some(true) {
       return;
    }
-   let at = now();
+   let at = app::clock();
    let fresh = SEEN.with_borrow_mut(|seen| {
       seen.retain(|_, seen_at| at.saturating_sub(*seen_at) < SEEN_MS);
       seen.insert((guild, id), at).is_none()
@@ -405,7 +390,11 @@ async fn on_join(guild: u64, user: &Value) {
    let username = text_of(user, "username");
    let display = text_of(user, "global_name");
    let name = if display.is_empty() {
-      if username.is_empty() { "Someone".to_owned() } else { username.clone() }
+      if username.is_empty() {
+         "Someone".to_owned()
+      } else {
+         username.clone()
+      }
    } else {
       display
    };
@@ -422,16 +411,16 @@ async fn on_join(guild: u64, user: &Value) {
       flags,
    };
    if joiner.flags.len() >= 2 && options().alert {
-      notify_picture(
-         &format!("Suspicious new member in {}", joiner.server),
-         Some(&format!(
-            "{} just joined: {}",
-            joiner.name,
-            joiner.flags.join(", ").to_lowercase()
-         )),
-         false,
-         &picture(&joiner),
-         PictureShape::Circle,
+      screen::notify(
+         &Note::new(
+            &format!("Suspicious new member in {}", joiner.server),
+            &format!(
+               "{} just joined: {}",
+               joiner.name,
+               joiner.flags.join(", ").to_lowercase()
+            ),
+         )
+         .with(&picture(&joiner), PictureShape::Circle),
       );
    }
    with_joiners(|joiners| {
@@ -442,29 +431,29 @@ async fn on_join(guild: u64, user: &Value) {
    refresh_page();
 }
 
-async fn on_message(json: &Value) {
-   if json.get("type").and_then(|kind| kind.integer()) != Some(7) {
+async fn on_message(json: &Tree) {
+   if json.whole("type") != Some(7) {
       return;
    }
-   let Some(guild) = json.get("guild_id").and_then(|id| id.unsigned()) else {
+   let Some(guild) = json.id("guild_id") else {
       return;
    };
-   let Some(id) = json.get("id").and_then(|id| id.unsigned()) else {
+   let Some(id) = json.id("id") else {
       return;
    };
-   if now().saturating_sub(created_at(id)) > LIVE_MS {
+   if app::clock().saturating_sub(created_at(id)) > LIVE_MS {
       return;
    }
-   if let Some(author) = json.get("author") {
+   if let Some(author) = json.at("author") {
       on_join(guild, &author).await;
    }
 }
 
-async fn on_member(json: &Value) {
-   let Some(guild) = json.get("guild_id").and_then(|id| id.unsigned()) else {
+async fn on_member(json: &Tree) {
+   let Some(guild) = json.id("guild_id") else {
       return;
    };
-   if let Some(user) = json.get("user") {
+   if let Some(user) = json.at("user") {
       on_join(guild, &user).await;
    }
 }
@@ -487,76 +476,93 @@ fn member_card(joiner: &Joiner, index: u32) -> Option<Node> {
    } else {
       Some(ORANGE)
    };
-   let card = kit::card(Some(&joiner.name), accent)?;
+   let card = build::card(Some(&joiner.name), accent)?;
    let who = if joiner.username.is_empty() || joiner.username == joiner.name {
       format!("Joined {} {}", joiner.server, clock::ago(joiner.at))
    } else {
-      format!("@{} joined {} {}", joiner.username, joiner.server, clock::ago(joiner.at))
+      format!(
+         "@{} joined {} {}",
+         joiner.username,
+         joiner.server,
+         clock::ago(joiner.at)
+      )
    };
-   kit::add(&card, kit::text(&who, TextStyle::Body));
-   kit::add(
+   build::add(&card, build::text(&who, Lettering::Normal));
+   build::add(
       &card,
-      kit::text(
+      build::text(
          &format!("Account created {}", clock::date(created_at(joiner.user))),
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
    if !joiner.flags.is_empty() {
-      let badges = kit::row(0, Space::Xs)?;
+      let badges = build::row(0, Gap::Tiny)?;
       for flag in &joiner.flags {
-         kit::add(&badges, kit::badge(flag, flag_color(flag)));
+         build::add(&badges, build::badge(flag, flag_color(flag)));
       }
-      card.insert(&badges, None);
+      card.put(&badges, None);
    }
-   let buttons = kit::row(0, Space::Sm)?;
-   kit::add(&buttons, kit::button(ROWS + index, "Copy user ID", ButtonStyle::Secondary));
-   card.insert(&buttons, None);
+   let buttons = build::row(0, Gap::Small)?;
+   build::add(
+      &buttons,
+      build::button(ROWS + index, "Copy user ID", ButtonLook::Second),
+   );
+   card.put(&buttons, None);
    Some(card)
 }
 
 fn filter_node(suspicious: bool) -> Option<Node> {
-   let select = Select {
-      entries:  [("all", "All"), ("suspicious", "Suspicious")]
+   let select = Pick {
+      offers: [("all", "All"), ("suspicious", "Suspicious")]
          .iter()
          .map(|&(value, label)| {
-            SelectEntry {
+            Offer {
                value: value.to_owned(),
                label: label.to_owned(),
             }
          })
          .collect(),
-      selected: Some(if suspicious { "suspicious" } else { "all" }.to_owned()),
+      chosen: Some(if suspicious { "suspicious" } else { "all" }.to_owned()),
    };
-   Node::create_segmented(FILTER, &select)
-      .or_else(|_| Node::create_select(FILTER, &select))
+   Node::new(FILTER, &Part::Segments(select.clone()))
+      .or_else(|_| Node::new(FILTER, &Part::Dropdown(select)))
       .ok()
 }
 
 fn content_node(page: &mut Page) -> Option<Node> {
-   let column = kit::column(0, Space::Md)?;
+   let column = build::column(0, Gap::Medium)?;
    let joiners = with_joiners(|joiners| joiners.clone());
-   let today = clock::day(now());
+   let today = clock::day(app::clock());
    let of_today = joiners
       .iter()
       .filter(|joiner| clock::day(joiner.at) == today)
       .collect::<Vec<_>>();
-   let tiles = kit::row(0, Space::Sm)?;
-   kit::add(
+   let tiles = build::row(0, Gap::Small)?;
+   build::add(
       &tiles,
-      kit::stat("Joined today", &of_today.len().to_string(), Some("in watched servers"), Some(BLUE)),
+      build::stat(
+         "Joined today",
+         &of_today.len().to_string(),
+         Some("in watched servers"),
+         Some(BLUE),
+      ),
    );
-   kit::add(
+   build::add(
       &tiles,
-      kit::stat(
+      build::stat(
          "Suspicious today",
-         &of_today.iter().filter(|joiner| joiner.flags.len() >= 2).count().to_string(),
+         &of_today
+            .iter()
+            .filter(|joiner| joiner.flags.len() >= 2)
+            .count()
+            .to_string(),
          Some("two or more warning signs"),
          Some(RED),
       ),
    );
-   kit::add(
+   build::add(
       &tiles,
-      kit::stat(
+      build::stat(
          "New accounts",
          &of_today
             .iter()
@@ -567,8 +573,8 @@ fn content_node(page: &mut Page) -> Option<Node> {
          Some(ORANGE),
       ),
    );
-   column.insert(&tiles, None);
-   kit::add(&column, filter_node(page.suspicious));
+   column.put(&tiles, None);
+   build::add(&column, filter_node(page.suspicious));
    let shown = joiners
       .iter()
       .filter(|joiner| !page.suspicious || joiner.flags.len() >= 2)
@@ -582,15 +588,18 @@ fn content_node(page: &mut Page) -> Option<Node> {
          "Nobody has joined a watched server yet. Servers you own are watched, and you can add \
           more in the settings. Only joins that happen while Discord is open are counted."
       };
-      kit::add(&column, kit::text(empty, TextStyle::Muted));
+      build::add(&column, build::text(empty, Lettering::Quiet));
    }
    for (index, joiner) in (0u32..).zip(&shown) {
-      kit::add(&column, member_card(joiner, index));
+      build::add(&column, member_card(joiner, index));
    }
    if !joiners.is_empty() {
-      let footer = kit::row(0, Space::Sm)?;
-      kit::add(&footer, kit::button(CLEAR, "Clear new member log", ButtonStyle::Danger));
-      column.insert(&footer, None);
+      let footer = build::row(0, Gap::Small)?;
+      build::add(
+         &footer,
+         build::button(CLEAR, "Clear new member log", ButtonLook::Danger),
+      );
+      column.put(&footer, None);
    }
    Some(column)
 }
@@ -604,9 +613,9 @@ fn refresh_page() {
          return;
       };
       if let Some(old) = page.content.take() {
-         page.body.remove(&old);
+         page.body.take(&old);
       }
-      page.body.insert(&fresh, None);
+      page.body.put(&fresh, None);
       page.content = Some(fresh);
    });
 }
@@ -614,16 +623,16 @@ fn refresh_page() {
 fn open_log() {
    PAGE.set(None);
    let opened = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      let body = kit::scroll()?;
-      root.insert(&body, None);
-      let mounted = open_page("New member log", &root).ok()?;
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      let body = build::scroll()?;
+      root.put(&body, None);
+      let mounted = screen::open_page("New member log", &root).ok()?;
       Some(Page {
-         _mounted:   mounted,
+         _mounted: mounted,
          body,
-         content:    None,
+         content: None,
          suspicious: false,
-         shown:      Vec::new(),
+         shown: Vec::new(),
       })
    })();
    match opened {
@@ -631,42 +640,30 @@ fn open_log() {
          PAGE.set(Some(page));
          refresh_page();
       },
-      None => toast("Couldn't open the new member log"),
+      None => screen::toast("Couldn't open the new member log"),
    }
 }
 
 async fn clear_log() {
-   let picked = choose(
+   let picked = screen::ask(
       Some("Clear the new member log?".to_owned()),
       Some("This deletes the list of everyone who joined.".to_owned()),
-      vec![
-         Choice {
-            label:  "Clear".to_owned(),
-            icon:   None,
-            danger: true,
-         },
-         Choice {
-            label:  "Cancel".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-      ],
+      screen::risky_or_cancel("Clear"),
    )
    .await;
    if picked != Some(0) {
-      toast("Nothing was deleted");
+      screen::toast("Nothing was deleted");
       return;
    }
    with_joiners(Vec::clear);
    save_now();
    refresh_page();
-   toast("New member log cleared");
+   screen::toast("New member log cleared");
 }
 
 struct NewMemberCheck;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Checks everyone who joins the servers you own or pick for warning signs like a brand new account or a name that pretends to be staff",
    version: "1.0.3",
    author: "Velacord",
@@ -674,30 +671,29 @@ struct NewMemberCheck;
    enabled: false,
 )]
 impl Plugin for NewMemberCheck {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       define_settings();
       OPTIONS.set(Some(load_options()));
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let mut hooks = vec![subscribe(HOOK_MESSAGE, GatewayEvent::MessageCreate.name(), all)?];
-      match subscribe(HOOK_MEMBER, "GUILD_MEMBER_ADD", all) {
+      let all = Only::ALL;
+      let mut hooks = vec![events::listen(
+         HOOK_MESSAGE,
+         events::Event::MessageCreate,
+         all,
+      )?];
+      match events::listen(HOOK_MEMBER, "GUILD_MEMBER_ADD", all) {
          Ok(hook) => hooks.push(hook),
          Err(err) => {
-            write(
-               Level::Info,
-               &format!("new-member-check: GUILD_MEMBER_ADD is not followed: {err:?}"),
-            );
+            app::note(&format!(
+               "new-member-check: GUILD_MEMBER_ADD is not followed: {err:?}"
+            ));
          },
       }
       HOOKS.set(hooks);
       Ok(())
    }
 
-   async fn gateway_event(tag: u32, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: u32, payload: &Heard) {
+      let json = payload;
       match tag {
          HOOK_MESSAGE => on_message(&json).await,
          HOOK_MEMBER => on_member(&json).await,
@@ -705,28 +701,28 @@ impl Plugin for NewMemberCheck {
       }
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag == HOOK_SAVE {
-         sleep(SAVE_DELAY_MS).await;
+         app::sleep(SAVE_DELAY_MS).await;
          SAVING.set(false);
          save_now();
       }
    }
 
-   async fn setting_changed(_key: String, _value: SettingValue) {
+   async fn changed(_key: String, _value: options::Value) {
       OPTIONS.set(Some(load_options()));
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == "openLog" {
          open_log();
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (FILTER, Event::Input(value)) => {
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (FILTER, Touch::Typed(value)) => {
             PAGE.with_borrow_mut(|page| {
                if let Some(page) = page.as_mut() {
                   page.suspicious = value == "suspicious";
@@ -734,8 +730,8 @@ impl Plugin for NewMemberCheck {
             });
             refresh_page();
          },
-         (CLEAR, Event::Press) => clear_log().await,
-         (tag, Event::Press) if tag >= ROWS => {
+         (CLEAR, Touch::Pressed) => clear_log().await,
+         (tag, Touch::Pressed) if tag >= ROWS => {
             let user = PAGE.with_borrow(|page| {
                page
                   .as_ref()?
@@ -744,8 +740,8 @@ impl Plugin for NewMemberCheck {
                   .copied()
             });
             if let Some(user) = user {
-               copy(&user.to_string());
-               toast("Copied user ID");
+               screen::copy(&user.to_string());
+               screen::toast("Copied user ID");
             }
          },
          _ => {},

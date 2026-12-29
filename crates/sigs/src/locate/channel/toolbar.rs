@@ -4,8 +4,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Isa,
       Native,
       Op,
@@ -46,7 +46,7 @@ pub struct ToolbarButton {
    pub takes_flag: bool,
 }
 
-pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
+pub fn channel_toolbar(ix: &CodeMap<'_>) -> Found<ChannelToolbar> {
    let ids = ix.text(TOOLBAR_MEMBERS_ID).into_iter();
    let loads = ids.flat_map(|id| ix.uses(id).map(move |site| (site, id)));
    let mut missed = None;
@@ -61,7 +61,7 @@ pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
    }
 }
 
-fn toolbar_at(ix: &Index<'_>, load: usize, members_id: usize) -> Found<ChannelToolbar> {
+fn toolbar_at(ix: &CodeMap<'_>, load: usize, members_id: usize) -> Found<ChannelToolbar> {
    const CLOSURE: usize = 16;
    let toolbar = ix
       .function(load)
@@ -104,7 +104,7 @@ fn toolbar_at(ix: &Index<'_>, load: usize, members_id: usize) -> Found<ChannelTo
          "the click handler +{on_click:#x} sits past the {button_size:#x} bytes of its button"
       ));
    }
-   if button_size.max(toolbar_size) > layout::SCRATCH_CAP {
+   if button_size.max(toolbar_size) > layout::SCRATCH_BYTES {
       return Err(format!(
          "a toolbar of {toolbar_size:#x} bytes with buttons of {button_size:#x} outgrows the \
           scratch buffers"
@@ -123,7 +123,7 @@ fn toolbar_at(ix: &Index<'_>, load: usize, members_id: usize) -> Found<ChannelTo
    })
 }
 
-fn appended_size(ix: &Index<'_>, append: usize) -> Found<usize> {
+fn appended_size(ix: &CodeMap<'_>, append: usize) -> Found<usize> {
    let toolbar = ix.isa.takes_after_slot(0)?;
    let steps = ix.func(append)?.flat_steps();
    let copied = copies_from(ix, &steps, toolbar);
@@ -135,7 +135,7 @@ fn appended_size(ix: &Index<'_>, append: usize) -> Found<usize> {
    copied.into_iter().single("members toolbar append copy")
 }
 
-fn takes_flag(ix: &Index<'_>, button: usize) -> Found<bool> {
+fn takes_flag(ix: &CodeMap<'_>, button: usize) -> Found<bool> {
    const WITHOUT: usize = 5;
    const WITH: usize = 6;
    match last_param(ix, button)? {
@@ -150,7 +150,7 @@ fn takes_flag(ix: &Index<'_>, button: usize) -> Found<bool> {
    }
 }
 
-fn last_param(ix: &Index<'_>, func: usize) -> Found<usize> {
+fn last_param(ix: &CodeMap<'_>, func: usize) -> Found<usize> {
    let func = ix.func(func)?;
    let last = if let Isa::X86_64 { win64 } = ix.isa {
       last_on_stack(ix, &func, win64)?
@@ -160,7 +160,7 @@ fn last_param(ix: &Index<'_>, func: usize) -> Found<usize> {
    last.ok_or_else(|| format!("{:#x} reads no argument", func.start))
 }
 
-fn last_on_stack(ix: &Index<'_>, func: &Func<'_>, win64: bool) -> Found<Option<usize>> {
+fn last_on_stack(ix: &CodeMap<'_>, func: &Func<'_>, win64: bool) -> Found<Option<usize>> {
    use iced_x86::{
       Decoder,
       DecoderOptions,
@@ -235,7 +235,7 @@ fn last_in_register(func: &Func<'_>) -> Option<usize> {
    last
 }
 
-fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usize)> {
+fn handler_store(ix: &CodeMap<'_>, setter: usize) -> Option<(usize, usize)> {
    let button = ix.isa.slot_arg(0)?;
    let body = ix.func(setter).ok()?.flat_body();
    let held = RegSet::along(ix.isa, &body.steps, button);
@@ -247,32 +247,32 @@ fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usize)> {
          Op::Store {
             value: value @ Value::Reg(_),
             base,
-            offset,
+            disp,
             size: 8,
          } if held.has(base) => {
-            words.push(offset);
-            vtables.extend(is_vtable(value).then_some(offset - 8));
+            words.push(disp);
+            vtables.extend(is_vtable(value).then_some(disp - 8));
          },
          Op::StorePair {
             values: [_, value],
             base,
-            offset,
+            disp,
             size: 8,
          } if held.has(base) && is_vtable(Value::Reg(value)) => {
-            words.push(offset);
-            vtables.push(offset);
+            words.push(disp);
+            vtables.push(disp);
          },
          _ => {},
       }
    }
-   let on_clicks = vtables.into_iter().filter(|offset| words.contains(offset));
-   let on_clicks = on_clicks.filter_map(|offset| usize::try_from(offset).ok());
+   let on_clicks = vtables.into_iter().filter(|disp| words.contains(disp));
+   let on_clicks = on_clicks.filter_map(|disp| usize::try_from(disp).ok());
    let on_click = on_clicks.settled().into_iter().lone()?;
    let size = copies_from(ix, &body.steps, button).into_iter().lone()?;
    Some((on_click, size))
 }
 
-fn copies_from(ix: &Index<'_>, steps: &[Step], src: Reg) -> Vec<usize> {
+fn copies_from(ix: &CodeMap<'_>, steps: &[Step], src: Reg) -> Vec<usize> {
    const RSI: Reg = 6;
    let (Some(from), Some(len)) = (ix.isa.arg(1), ix.isa.arg(2)) else {
       return Vec::new();
@@ -295,7 +295,7 @@ fn copies_from(ix: &Index<'_>, steps: &[Step], src: Reg) -> Vec<usize> {
    sizes.settled()
 }
 
-pub fn inline_move(ix: &Index<'_>, steps: &[Step], src: Reg) -> Option<usize> {
+pub fn inline_move(ix: &CodeMap<'_>, steps: &[Step], src: Reg) -> Option<usize> {
    let body = &steps[..steps.iter().position(|step| step.op == Op::Ret)?];
    let from = RegSet::along(ix.isa, body, src);
    let to = RegSet::along(ix.isa, body, ix.isa.slot()?);

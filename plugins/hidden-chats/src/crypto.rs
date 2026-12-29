@@ -1,6 +1,5 @@
 use hmac_sha256::HMAC;
-
-use crate::velacord::plugin::host::sleep;
+use velacord_sdk::app;
 
 pub const PIN_ROUNDS: u32 = 150_000;
 const ROUNDS_PER_SLICE: u32 = 10_000;
@@ -9,13 +8,14 @@ const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 pub fn to_b64(bytes: &[u8]) -> String {
    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
    for chunk in bytes.chunks(3) {
-      let group = chunk
-         .iter()
-         .enumerate()
-         .fold(0u32, |acc, (at, &byte)| acc | u32::from(byte) << (16 - 8 * at));
+      let group = chunk.iter().enumerate().fold(0u32, |acc, (at, &byte)| {
+         acc | u32::from(byte) << (16 - 8 * at)
+      });
       for at in 0..4 {
          if at <= chunk.len() {
-            out.push(char::from(ALPHABET[(group >> (18 - 6 * at) & 0x3F) as usize]));
+            out.push(char::from(
+               ALPHABET[(group >> (18 - 6 * at) & 0x3F) as usize],
+            ));
          } else {
             out.push('=');
          }
@@ -65,7 +65,7 @@ pub async fn pin_hash(pin: &str, salt: &[u8]) -> String {
          }
          done += 1;
       }
-      sleep(1).await;
+      app::sleep(1).await;
    }
    to_b64(&out)
 }

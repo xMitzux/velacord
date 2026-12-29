@@ -7,43 +7,36 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   stores::{
-      Cell,
-      sql,
-   },
-   types::Icon,
-   ui::{
-      Action,
-      Choice,
-      Decorator,
-      MenuAction,
-      MenuTarget,
-      Rendered,
-      add_menu_action,
-      decorate,
-      toast,
-   },
-};
 use velacord_sdk::{
-   Decoration,
-   Event,
+   Icon,
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Place,
+   },
+   menus::{
+      self,
+      Choice,
+      Entry,
+      On,
+      Row,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   screen,
+   store,
 };
 
 const PICKED_KEY: &str = "picked";
@@ -58,17 +51,17 @@ enum Hook {
    Menu,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Shade {
-   #[choice(value = "gold", label = "Gold")]
+   #[offer(value = "gold", label = "Gold")]
    Gold,
-   #[choice(value = "blue", label = "Blue")]
+   #[offer(value = "blue", label = "Blue")]
    Blue,
-   #[choice(value = "green", label = "Green")]
+   #[offer(value = "green", label = "Green")]
    Green,
-   #[choice(value = "pink", label = "Pink")]
+   #[offer(value = "pink", label = "Pink")]
    Pink,
-   #[choice(value = "purple", label = "Purple")]
+   #[offer(value = "purple", label = "Purple")]
    Purple,
 }
 
@@ -84,21 +77,21 @@ impl Shade {
    }
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "people",
       title = "People to highlight",
-      description = "Their messages show in your highlight color. You can also right-click someone and pick Highlight messages",
-      default = "",
-      ids = "users"
+      about = "Their messages show in your highlight color. You can also right-click someone and pick Highlight messages",
+      usual = "",
+      ids = "people"
    )]
    people: String,
-   #[setting(
+   #[option(
       key = "shade",
       title = "Highlight color",
-      description = "The text color their messages get",
-      default = Shade::Gold
+      about = "The text color their messages get",
+      usual = Shade::Gold
    )]
    shade:  Shade,
 }
@@ -111,9 +104,9 @@ struct State {
    authors:   HashMap<u64, u64>,
    asked:     HashSet<u64>,
    waiting:   Vec<u64>,
-   decorator: Option<Decorator>,
-   menu:      Option<Action>,
-   hooks:     Vec<Subscription>,
+   decorator: Option<Marker>,
+   menu:      Option<Entry>,
+   hooks:     Vec<Listener>,
 }
 
 thread_local! {
@@ -128,17 +121,26 @@ fn ids_in(text: &str) -> BTreeSet<u64> {
 }
 
 fn load_picked() -> BTreeSet<u64> {
-   storage::get(PICKED_KEY)
-      .and_then(|text| Value::parse(&text))
-      .map(|list| list.items().iter().filter_map(|item| item.unsigned()).collect())
+   store::load::<Tree>(PICKED_KEY)
+      .map(|list| {
+         list
+            .items()
+            .iter()
+            .filter_map(|item| item.as_id())
+            .collect()
+      })
       .unwrap_or_default()
 }
 
 fn save_picked(picked: &BTreeSet<u64>) {
-   let list = picked.iter().map(|id| format!("\"{id}\"")).collect::<Vec<_>>().join(",");
-   if let Err(err) = storage::set(PICKED_KEY, &format!("[{list}]")) {
-      write(Level::Warn, &format!("highlight-people: saving: {err:?}"));
-      toast("Couldn't save who you highlight");
+   let list = picked
+      .iter()
+      .map(|id| format!("\"{id}\""))
+      .collect::<Vec<_>>()
+      .join(",");
+   if let Err(err) = store::write(PICKED_KEY, &format!("[{list}]")) {
+      app::warn(&format!("highlight-people: saving: {err:?}"));
+      screen::toast("Couldn't save who you highlight");
    }
 }
 
@@ -147,7 +149,7 @@ fn apply_options(options: &Options) {
       state.listed = ids_in(&options.people);
       state.color = options.shade.argb();
       if let Some(decorator) = &state.decorator {
-         decorator.invalidate(None);
+         decorator.refresh(None);
       }
    });
 }
@@ -169,15 +171,15 @@ fn remember(message: u64, author: u64) {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
 }
 
 async fn look_up(messages: Vec<u64>) {
    for message in messages {
-      let rows = sql(
+      let rows = past::ask(
          "SELECT CAST(json_extract(CAST(v AS TEXT), '$.author.id') AS TEXT) FROM messages WHERE k LIKE ? LIMIT 1"
             .to_owned(),
          vec![format!("%:{message:020}")],
@@ -195,22 +197,22 @@ async fn look_up(messages: Vec<u64>) {
          if highlighted(state, author)
             && let Some(decorator) = &state.decorator
          {
-            decorator.invalidate(Some(message));
+            decorator.refresh(Some(message));
          }
       });
    }
 }
 
-fn menu_row() -> MenuAction {
-   MenuAction {
-      row:         Choice {
+fn menu_row() -> Row {
+   Row {
+      face:       Choice {
          label:  "Highlight messages".to_owned(),
-         icon:   Some(Icon::Mana("Sparkles".to_owned())),
+         icon:   Some(Icon::Named("Sparkles".to_owned())),
          danger: false,
       },
-      priority:    0,
-      conditional: true,
-      children:    vec![Choice {
+      order:      0,
+      asks_first: true,
+      children:   vec![Choice {
          label:  "Highlight their messages".to_owned(),
          icon:   None,
          danger: false,
@@ -221,8 +223,7 @@ fn menu_row() -> MenuAction {
 struct HighlightPeople;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Shows messages from people you pick in a color of your choice, so you never miss what they write",
    version: "1.0.1",
@@ -231,20 +232,16 @@ struct HighlightPeople;
    enabled: false,
 )]
 impl Plugin for HighlightPeople {
-   async fn init() -> Result<(), String> {
-      let decorator = decorate(Hook::Body.into(), Decoration::MessageContent.name(), 0)?;
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let decorator = marks::add(Hook::Body, Place::MessageContent, 0)?;
+      let all = Only::ALL;
       let mut hooks = Vec::new();
-      match subscribe(Hook::Messages.into(), Event::MessageCreate.name(), all) {
+      match events::listen(Hook::Messages, Event::MessageCreate, all) {
          Ok(hook) => hooks.push(hook),
-         Err(err) => write(Level::Info, &format!("highlight-people: no new messages: {err:?}")),
+         Err(err) => app::note(&format!("highlight-people: no new messages: {err:?}")),
       }
-      let menu = add_menu_action(Hook::Menu.into(), MenuTarget::User, &menu_row())
-         .inspect_err(|err| write(Level::Info, &format!("highlight-people: no menu row: {}", err.name())))
+      let menu = menus::add(Hook::Menu, On::Person, &menu_row())
+         .inspect_err(|err| app::note(&format!("highlight-people: no menu row: {}", err.name())))
          .ok();
       let picked = load_picked();
       STATE.with_borrow_mut(|state| {
@@ -257,7 +254,7 @@ impl Plugin for HighlightPeople {
       Ok(())
    }
 
-   fn render(tag: Hook, id: u64) -> Option<Rendered> {
+   fn draw(tag: Hook, id: u64) -> Option<Drawing> {
       if tag != Hook::Body {
          return None;
       }
@@ -266,16 +263,18 @@ impl Plugin for HighlightPeople {
             return None;
          }
          match state.authors.get(&id) {
-            Some(author) if highlighted(state, *author) => Some(Rendered {
-               pieces: Vec::new(),
-               tint:   Some(state.color),
-            }),
+            Some(author) if highlighted(state, *author) => {
+               Some(Drawing {
+                  pieces: Vec::new(),
+                  wash:   Some(state.color),
+               })
+            },
             Some(_) => None,
             None => {
                if state.asked.insert(id) {
                   state.waiting.push(id);
                   if state.waiting.len() == 1 {
-                     defer(Hook::Load.into(), id);
+                     app::later(Hook::Load, id);
                   }
                }
                None
@@ -284,7 +283,7 @@ impl Plugin for HighlightPeople {
       })
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       if tag != Hook::Load {
          return;
       }
@@ -300,31 +299,38 @@ impl Plugin for HighlightPeople {
       }
    }
 
-   async fn gateway_event(_tag: Hook, payload: &Payload) {
-      let json = payload.json();
-      let message = json.get("id").and_then(|id| id.unsigned());
-      let author = json.get("author").and_then(|author| author.get("id")).and_then(|id| id.unsigned());
+   async fn heard(_tag: Hook, payload: &Heard) {
+      let json = payload;
+      let message = json.id("id");
+      let author = json.id("author/id");
       if let (Some(message), Some(author)) = (message, author) {
          remember(message, author);
       }
    }
 
-   fn menu_action_visible(_tag: Hook, _target: MenuTarget, id: u64) -> bool {
-      Some(id) != current_user()
+   fn row_fits(_tag: Hook, _target: On, id: u64) -> bool {
+      Some(id) != app::me()
    }
 
-   fn menu_children(_tag: Hook, _target: MenuTarget, id: u64) -> Vec<Choice> {
+   fn row_children(_tag: Hook, _target: On, id: u64) -> Vec<Choice> {
       let on = STATE.with_borrow(|state| highlighted(state, id));
       vec![Choice {
-         label:  if on { "Stop highlighting them" } else { "Highlight their messages" }.to_owned(),
+         label:  if on {
+            "Stop highlighting them"
+         } else {
+            "Highlight their messages"
+         }
+         .to_owned(),
          icon:   None,
          danger: false,
       }]
    }
 
-   async fn menu_action(_tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: Hook, _child: Option<u32>, _target: On, id: u64) {
       if STATE.with_borrow(|state| state.listed.contains(&id)) {
-         toast("This person is in the plugin settings. Remove them there to stop highlighting");
+         screen::toast(
+            "This person is in the plugin settings. Remove them there to stop highlighting",
+         );
          return;
       }
       let added = STATE.with_borrow_mut(|state| {
@@ -336,14 +342,18 @@ impl Plugin for HighlightPeople {
          };
          save_picked(&state.picked);
          if let Some(decorator) = &state.decorator {
-            decorator.invalidate(None);
+            decorator.refresh(None);
          }
          added
       });
-      toast(if added { "Their messages are highlighted now" } else { "Highlighting is off for them" });
+      screen::toast(if added {
+         "Their messages are highlighted now"
+      } else {
+         "Highlighting is off for them"
+      });
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       apply_options(&options);
    }
 }

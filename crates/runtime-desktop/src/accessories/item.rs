@@ -14,7 +14,7 @@ use crate::{
    icons,
    markup::{
       self,
-      Prepared,
+      ReadyText,
    },
 };
 
@@ -41,7 +41,7 @@ pub struct RenderedAccessory {
    pub text:       String,
    pub color:      Option<u32>,
    pub pieces:     Vec<gpui::Piece>,
-   pub markup:     Option<Arc<Prepared>>,
+   pub markup:     Option<Arc<ReadyText>>,
    pub tint:       Option<u32>,
    pub text_color: Option<u32>,
 }
@@ -85,19 +85,12 @@ impl RenderedAccessory {
    }
 
    pub fn piece_of(piece: &Piece) -> gpui::Piece {
-      gpui::Piece {
-         text:  piece.text.clone(),
-         color: piece.color,
-         icons: icons_of(&piece.icons),
-      }
+      let icons = icons_of(&piece.icons);
+      drawn_piece(&piece.text, piece.color, icons)
    }
 
    pub fn piece(&self) -> gpui::Piece {
-      gpui::Piece {
-         text:  self.text.clone(),
-         color: self.color,
-         icons: self.icons.clone(),
-      }
+      drawn_piece(&self.text, self.color, self.icons.clone())
    }
 
    pub const fn is_empty(&self) -> bool {
@@ -147,6 +140,14 @@ pub fn mark_item(mark: &ListMark) -> RenderedAccessory {
    }
 }
 
+fn drawn_piece(text: &str, color: Option<u32>, icons: Vec<gpui::Icon>) -> gpui::Piece {
+   gpui::Piece {
+      text: text.to_owned(),
+      color,
+      icons,
+   }
+}
+
 fn icons_of<'a>(glyphs: impl IntoIterator<Item = &'a Glyph>) -> Vec<gpui::Icon> {
    const MOST_ICONS: usize = 8;
 
@@ -164,7 +165,7 @@ fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
    (!frames.is_empty()).then(|| {
       gpui::Icon {
          frames,
-         frame_ms: shown_for(glyph.frame_ms),
+         frame_time: shown_for(glyph.frame_time),
          color: glyph.color,
          uri: uri.map(Arc::from),
          radius: uri.map_or(0, corner),
@@ -173,8 +174,8 @@ fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
    })
 }
 
-fn shown_for(frame_ms: u32) -> u32 {
-   frame_ms.clamp(16, 10_000)
+fn shown_for(frame_time: u32) -> u32 {
+   frame_time.clamp(16, 10_000)
 }
 
 fn corner(uri: &str) -> u8 {
@@ -195,12 +196,12 @@ pub const fn argb_to_rgba(argb: u32) -> u32 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BodyColor {
+pub enum NameInk {
    Tint(u32),
    Mix(u32),
 }
 
-impl BodyColor {
+impl NameInk {
    pub fn of(items: &[RenderedAccessory]) -> Option<Self> {
       let tint = last(items, |item| item.tint).map(Self::Tint);
       tint.or_else(|| last(items, |item| item.text_color).map(Self::Mix))
@@ -239,11 +240,11 @@ mod tests {
 
    fn glyph() -> Glyph {
       Glyph {
-         frames:   vec!["<svg/>".into()],
-         frame_ms: 0,
-         color:    None,
-         uri:      None,
-         tip:      None,
+         frames:     vec!["<svg/>".into()],
+         frame_time: 0,
+         color:      None,
+         uri:        None,
+         tip:        None,
       }
    }
 
@@ -273,11 +274,11 @@ mod tests {
    #[test]
    fn a_text_color_mixes_into_the_theme_by_its_alpha() {
       let theme = 0xDBDE_E1FF;
-      assert_eq!(BodyColor::Mix(0x4DFF_0000).over(theme), 0xE69B_9DFF);
-      assert_eq!(BodyColor::Mix(0xFFFF_0000).over(theme), 0xFF00_00FF);
-      assert_eq!(BodyColor::Mix(0x00FF_0000).over(theme), 0xFF00_00FF);
-      assert_eq!(BodyColor::Mix(0xFF00_FF00).over(0x1020_3080), 0x00FF_0080);
-      assert_eq!(BodyColor::Tint(0xFF00_FF00).over(theme), 0x00FF_00FF);
+      assert_eq!(NameInk::Mix(0x4DFF_0000).over(theme), 0xE69B_9DFF);
+      assert_eq!(NameInk::Mix(0xFFFF_0000).over(theme), 0xFF00_00FF);
+      assert_eq!(NameInk::Mix(0x00FF_0000).over(theme), 0xFF00_00FF);
+      assert_eq!(NameInk::Mix(0xFF00_FF00).over(0x1020_3080), 0x00FF_0080);
+      assert_eq!(NameInk::Tint(0xFF00_FF00).over(theme), 0x00FF_00FF);
    }
 
    #[test]
@@ -287,9 +288,9 @@ mod tests {
          colored(Some(2), None),
          colored(None, Some(3)),
       ];
-      assert_eq!(BodyColor::of(&items), Some(BodyColor::Tint(2)));
-      assert_eq!(BodyColor::of(&items[2..]), Some(BodyColor::Mix(3)));
-      assert_eq!(BodyColor::of(&[]), None);
+      assert_eq!(NameInk::of(&items), Some(NameInk::Tint(2)));
+      assert_eq!(NameInk::of(&items[2..]), Some(NameInk::Mix(3)));
+      assert_eq!(NameInk::of(&[]), None);
    }
 
    #[test]

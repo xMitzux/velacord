@@ -1,6 +1,9 @@
+use velacord_sdk::{
+   ToJson as _,
+   build,
+};
 mod cache;
 mod clock;
-mod kit;
 mod opts;
 mod page;
 mod presence;
@@ -13,45 +16,30 @@ use std::{
    collections::HashMap,
 };
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   ui_handler::Event,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      register,
+      Form,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      defer,
-      now,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
-   settings::{
-      Value as SettingValue,
-      define,
-   },
-   storage,
-   types::Place,
-   ui::{
-      ButtonStyle,
-      Choice,
+   options,
+   screen,
+   store,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      choose,
-      copy,
-      toast,
+      Touch,
    },
 };
 
@@ -85,7 +73,7 @@ struct Entry {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
+   hooks:   Vec<Listener>,
    command: Option<Command>,
    open:    HashMap<(u64, String), usize>,
    music:   bool,
@@ -101,9 +89,7 @@ thread_local! {
 fn with_entries<R>(work: impl FnOnce(&mut Vec<Entry>) -> R) -> R {
    ENTRIES.with_borrow_mut(|entries| {
       let list = entries.get_or_insert_with(|| {
-         let mut saved = storage::get(KEY)
-            .and_then(|text| Vec::<Entry>::parse(&text))
-            .unwrap_or_default();
+         let mut saved = store::load::<Vec<Entry>>(KEY).unwrap_or_default();
          for entry in &mut saved {
             if entry.end == 0 {
                entry.end = entry.start;
@@ -117,7 +103,7 @@ fn with_entries<R>(work: impl FnOnce(&mut Vec<Entry>) -> R) -> R {
 
 fn save_soon() {
    if !SAVING.replace(true) {
-      defer(HOOK_SAVE, 0);
+      app::later(HOOK_SAVE, 0);
    }
 }
 
@@ -135,9 +121,9 @@ fn save_now() {
       }
       entries.to_json()
    });
-   if let Err(err) = storage::set(KEY, &json) {
-      write(Level::Warn, &format!("saving the activity log: {}", err.name()));
-      toast("Couldn't save the activity log");
+   if let Err(err) = store::write(KEY, &json) {
+      app::warn(&format!("saving the activity log: {}", err.name()));
+      screen::toast("Couldn't save the activity log");
    }
 }
 
@@ -149,7 +135,7 @@ async fn on_seen(seen: presence::Seen) {
    if !presence::is_friend(seen.user) {
       return;
    }
-   let at = now();
+   let at = app::clock();
    for act in seen.stopped() {
       let key = (seen.user, act.name.clone());
       if let Some(index) = STATE.with_borrow_mut(|state| state.open.remove(&key)) {
@@ -209,7 +195,7 @@ fn verb(kind: i64) -> &'static str {
 }
 
 fn build() -> Option<Node> {
-   let column = kit::column(0, Space::Md)?;
+   let column = build::column(0, Gap::Medium)?;
    let search = STATE.with_borrow(|state| state.search.to_lowercase());
    let entries = with_entries(|entries| entries.clone());
    let matching = entries
@@ -223,15 +209,15 @@ fn build() -> Option<Node> {
       .take(SHOWN)
       .collect::<Vec<_>>();
    if matching.is_empty() {
-      kit::add(
+      build::add(
          &column,
-         kit::text(
+         build::text(
             if entries.is_empty() {
                "Nothing logged yet. Games and other activities of your friends show up here while your Discord is open."
             } else {
                "Nothing matches your search."
             },
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
    }
@@ -240,18 +226,33 @@ fn build() -> Option<Node> {
       let entry_day = clock::day(entry.start);
       if day != Some(entry_day) {
          day = Some(entry_day);
-         kit::add(&column, kit::text(&clock::date(entry.start), TextStyle::Heading));
+         build::add(
+            &column,
+            build::text(&clock::date(entry.start), Lettering::Title),
+         );
       }
       let running = entry.end == 0;
-      let end = if running { now() } else { entry.end };
+      let end = if running { app::clock() } else { entry.end };
       let accent = match entry.kind {
          presence::LISTENING => PINK,
          presence::STREAMING => RED,
          _ => VIOLET,
       };
-      let card = kit::card(Some(&format!("{} {} {}", entry.name, verb(entry.kind), entry.what)), Some(accent))?;
+      let card = build::card(
+         Some(&format!(
+            "{} {} {}",
+            entry.name,
+            verb(entry.kind),
+            entry.what
+         )),
+         Some(accent),
+      )?;
       let when = if running {
-         format!("Since {} \u{b7} {} so far", clock::time(entry.start), clock::span(end.saturating_sub(entry.start)))
+         format!(
+            "Since {} \u{b7} {} so far",
+            clock::time(entry.start),
+            clock::span(end.saturating_sub(entry.start))
+         )
       } else {
          format!(
             "{}\u{2013}{} \u{b7} {}",
@@ -260,21 +261,27 @@ fn build() -> Option<Node> {
             clock::span(end.saturating_sub(entry.start))
          )
       };
-      kit::add(&card, kit::text(&when, TextStyle::Muted));
+      build::add(&card, build::text(&when, Lettering::Quiet));
       if let Some(detail) = &entry.detail {
-         kit::add(&card, kit::text(detail, TextStyle::Body));
+         build::add(&card, build::text(detail, Lettering::Normal));
       }
-      column.insert(&card, None);
+      column.put(&card, None);
    }
-   let footer = kit::row(0, Space::Sm)?;
-   kit::add(&footer, kit::button(EXPORT, "Copy as JSON", ButtonStyle::Secondary));
-   kit::add(&footer, kit::button(WIPE, "Delete the activity log", ButtonStyle::Danger));
-   column.insert(&footer, None);
-   kit::add(
+   let footer = build::row(0, Gap::Small)?;
+   build::add(
+      &footer,
+      build::button(EXPORT, "Copy as JSON", ButtonLook::Second),
+   );
+   build::add(
+      &footer,
+      build::button(WIPE, "Delete the activity log", ButtonLook::Danger),
+   );
+   column.put(&footer, None);
+   build::add(
       &column,
-      kit::text(
+      build::text(
          "Only what your friends show as their activity while your Discord is open. Keeps the last 600 entries.",
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
    Some(column)
@@ -282,44 +289,36 @@ fn build() -> Option<Node> {
 
 fn open() {
    STATE.with_borrow_mut(|state| state.search.clear());
-   if page::open_with("Activity log", PAGE_ROOT, kit::search(SEARCH, "", "Search by name or game")) {
+   if page::open_with(
+      "Activity log",
+      PAGE_ROOT,
+      build::search(SEARCH, "", "Search by name or game"),
+   ) {
       page::fill(build());
    }
 }
 
 async fn wipe() {
-   let picked = choose(
+   let picked = screen::ask(
       Some("Delete the activity log?".to_owned()),
       Some("This deletes everything logged so far.".to_owned()),
-      vec![
-         Choice {
-            label:  "Delete".to_owned(),
-            icon:   None,
-            danger: true,
-         },
-         Choice {
-            label:  "Cancel".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-      ],
+      screen::risky_or_cancel("Delete"),
    )
    .await;
    if picked != Some(0) {
-      toast("Nothing was deleted");
+      screen::toast("Nothing was deleted");
       return;
    }
    with_entries(Vec::clear);
    STATE.with_borrow_mut(|state| state.open.clear());
    save_now();
-   toast("Activity log deleted");
+   screen::toast("Activity log deleted");
    page::fill(build());
 }
 
 struct ActivityLog;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Keeps a log of what your friends played, watched and streamed, from when to when, so you can look it up later with /activitylog",
    warning: "Saves the names and activities of your friends with times on this PC, up to 600 entries",
    version: "1.0.2",
@@ -327,30 +326,45 @@ struct ActivityLog;
    enabled: false,
 )]
 impl Plugin for ActivityLog {
-   async fn init() -> Result<(), String> {
-      define(&[
-         opts::switch("music", "Also music", "Also log songs your friends listen to. This makes the log much longer", false),
-         opts::button("open", "Open the activity log", "Shows what your friends did and when"),
-         opts::button("wipe", "Delete the activity log", "Deletes everything logged so far"),
+   async fn start() -> Result<(), String> {
+      options::show(&[
+         opts::switch(
+            "music",
+            "Also music",
+            "Also log songs your friends listen to. This makes the log much longer",
+            false,
+         ),
+         opts::button(
+            "open",
+            "Open the activity log",
+            "Shows what your friends did and when",
+         ),
+         opts::button(
+            "wipe",
+            "Delete the activity log",
+            "Deletes everything logged so far",
+         ),
       ]);
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for event in presence::EVENTS {
-         match subscribe(HOOK_PRESENCE, event, all) {
+         match events::listen(HOOK_PRESENCE, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("{event} is not followed: {err:?}")),
+            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
          }
       }
       if hooks.is_empty() {
          return Err("This Discord version doesn't share what friends are doing".to_owned());
       }
-      let command = register(COMMAND, "activitylog", "See what your friends played and when", None)
-         .inspect_err(|err| write(Level::Info, &format!("no /activitylog: {err:?}")))
-         .ok();
+      let command = commands::add(
+         COMMAND,
+         "activitylog",
+         "See what your friends played and when",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("no /activitylog: {err:?}")))
+      .ok();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.command = command;
@@ -360,30 +374,30 @@ impl Plugin for ActivityLog {
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      for seen in presence::handle(&payload.event(), &payload.json()) {
+   async fn heard(_tag: u32, payload: &Heard) {
+      for seen in presence::handle(&payload.name.clone(), payload) {
          on_seen(seen).await;
       }
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag == HOOK_SAVE {
-         sleep(SAVE_DELAY_MS).await;
+         app::sleep(SAVE_DELAY_MS).await;
          SAVING.set(false);
          save_now();
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open();
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn setting_changed(_key: String, _value: SettingValue) {
+   async fn changed(_key: String, _value: options::Value) {
       STATE.with_borrow_mut(|state| state.music = opts::flag("music", false));
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       match key.as_str() {
          "open" => open(),
          "wipe" => wipe().await,
@@ -391,17 +405,17 @@ impl Plugin for ActivityLog {
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => page::close(),
-         (SEARCH, Event::Input(text) | Event::Submit(text)) => {
+         (PAGE_ROOT, Touch::Closed) => page::close(),
+         (SEARCH, Touch::Typed(text) | Touch::Entered(text)) => {
             STATE.with_borrow_mut(|state| state.search = text);
             page::fill(build());
          },
-         (WIPE, Event::Press) => wipe().await,
-         (EXPORT, Event::Press) => {
-            copy(&with_entries(|entries| entries.to_json()));
-            toast("Copied the activity log as JSON");
+         (WIPE, Touch::Pressed) => wipe().await,
+         (EXPORT, Touch::Pressed) => {
+            screen::copy(&with_entries(|entries| entries.to_json()));
+            screen::toast("Copied the activity log as JSON");
          },
          _ => {},
       }

@@ -72,7 +72,13 @@ pub struct ZipEntry {
    pub local_offset: u64,
 }
 
-fn zip64_sizes(extra: &[u8], entry: &mut ZipEntry, raw_size: u32, raw_packed: u32, raw_offset: u32) {
+fn zip64_sizes(
+   extra: &[u8],
+   entry: &mut ZipEntry,
+   raw_size: u32,
+   raw_packed: u32,
+   raw_offset: u32,
+) {
    let mut at = 0;
    while at + 4 <= extra.len() {
       let (Some(id), Some(length)) = (u16_at(extra, at), u16_at(extra, at + 2)) else {
@@ -131,14 +137,16 @@ pub fn read_directory(bytes: &[u8], expected: u64) -> (Vec<ZipEntry>, bool) {
       let name_start = at + 46;
       let name_end = name_start + usize::from(name_length);
       let extra_end = name_end + usize::from(extra_length);
-      let (Some(name), Some(extra)) = (bytes.get(name_start..name_end), bytes.get(name_end..extra_end))
-      else {
+      let (Some(name), Some(extra)) = (
+         bytes.get(name_start..name_end),
+         bytes.get(name_end..extra_end),
+      ) else {
          break;
       };
       let name = String::from_utf8_lossy(name).replace('\\', "/");
       let mut entry = ZipEntry {
-         entry:        Entry {
-            dir:       name.ends_with('/'),
+         entry: Entry {
+            dir: name.ends_with('/'),
             encrypted: flags & 1 == 1,
             name,
          },
@@ -165,7 +173,9 @@ pub fn listing(entries: &[ZipEntry], incomplete: bool) -> Listing {
 }
 
 pub fn list_zip(whole: &[u8]) -> Option<(Vec<ZipEntry>, bool)> {
-   let tail_start = whole.len().saturating_sub(usize::try_from(TAIL_BYTES).ok()?);
+   let tail_start = whole
+      .len()
+      .saturating_sub(usize::try_from(TAIL_BYTES).ok()?);
    let directory = find_directory(&whole[tail_start..], tail_start as u64)?;
    let start = usize::try_from(directory.offset).ok()?;
    let end = start.checked_add(usize::try_from(directory.size).ok()?)?;
@@ -181,7 +191,10 @@ pub fn read_entry(whole: &[u8], entry: &ZipEntry, limit: usize) -> Option<Vec<u8
    if u32_at(whole, local) != Some(LOCAL_SIGNATURE) {
       return None;
    }
-   let data = local + 30 + usize::from(u16_at(whole, local + 26)?) + usize::from(u16_at(whole, local + 28)?);
+   let data = local
+      + 30
+      + usize::from(u16_at(whole, local + 26)?)
+      + usize::from(u16_at(whole, local + 28)?);
    let packed = whole.get(data..data.checked_add(usize::try_from(entry.packed_size).ok()?)?)?;
    match entry.method {
       0 => Some(packed.to_vec()),

@@ -13,7 +13,7 @@ use iced_x86::{
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Isa,
    },
    one,
@@ -40,7 +40,7 @@ pub struct RailEntries {
    pub guild_id:   isize,
 }
 
-pub(super) fn decode(ix: &Index<'_>, start: usize, end: usize, most: usize) -> Vec<Instruction> {
+pub(super) fn decode(ix: &CodeMap<'_>, start: usize, end: usize, most: usize) -> Vec<Instruction> {
    let Some(code) = ix.image.read(start, end.saturating_sub(start)) else {
       return Vec::new();
    };
@@ -56,7 +56,10 @@ pub(super) fn decode(ix: &Index<'_>, start: usize, end: usize, most: usize) -> V
    out
 }
 
-pub(super) fn memory_at(insn: &Instruction, operand: u32) -> Option<(Register, Register, u32, isize)> {
+pub(super) fn memory_at(
+   insn: &Instruction,
+   operand: u32,
+) -> Option<(Register, Register, u32, isize)> {
    (insn.op_kind(operand) == OpKind::Memory).then(|| {
       (
          insn.memory_base(),
@@ -78,7 +81,7 @@ pub(super) struct Head {
    pub(super) table: usize,
 }
 
-pub(super) fn targets(ix: &Index<'_>, table: usize, within: Range<usize>) -> Vec<(u32, usize)> {
+pub(super) fn targets(ix: &CodeMap<'_>, table: usize, within: Range<usize>) -> Vec<(u32, usize)> {
    (0..MOST_CASES as u32)
       .map_while(|tag| {
          let raw = ix.image.read(table + 4 * tag as usize, 4)?;
@@ -89,7 +92,7 @@ pub(super) fn targets(ix: &Index<'_>, table: usize, within: Range<usize>) -> Vec
       .collect()
 }
 
-pub(super) fn head(ix: &Index<'_>, start: usize, end: usize) -> Found<Head> {
+pub(super) fn head(ix: &CodeMap<'_>, start: usize, end: usize) -> Found<Head> {
    let insns = decode(ix, start, end, HEAD_INSNS);
    let (at, rail, len) = insns
       .iter()
@@ -98,20 +101,22 @@ pub(super) fn head(ix: &Index<'_>, start: usize, end: usize) -> Found<Head> {
          if insn.mnemonic() != Mnemonic::Cmp || insn.op_kind(0) != OpKind::Register {
             return None;
          }
-         let (base, index, _, offset) = memory_at(insn, 1)?;
-         (gpr64(insn.op0_register()) && gpr64(base) && index == Register::None && offset > 0)
-            .then_some((at, base, offset))
+         let (base, index, _, disp) = memory_at(insn, 1)?;
+         (gpr64(insn.op0_register()) && gpr64(base) && index == Register::None && disp > 0)
+            .then_some((at, base, disp))
       })
       .ok_or("the server list entries do not check an index against a length")?;
    let entries = len - 8;
    let loads_entries = insns[at..].iter().any(|insn| {
       insn.mnemonic() == Mnemonic::Mov
-         && memory_at(insn, 1).is_some_and(|(base, index, _, offset)| {
-            base == rail && index == Register::None && offset == entries
+         && memory_at(insn, 1).is_some_and(|(base, index, _, disp)| {
+            base == rail && index == Register::None && disp == entries
          })
    });
    if !loads_entries {
-      return Err(format!("the server list entries are not at rail+{entries:#x}"));
+      return Err(format!(
+         "the server list entries are not at rail+{entries:#x}"
+      ));
    }
    let shifted = insns[at..].iter().any(|insn| {
       insn.mnemonic() == Mnemonic::Shl
@@ -123,11 +128,11 @@ pub(super) fn head(ix: &Index<'_>, start: usize, end: usize) -> Found<Head> {
    }
    let slot = insns.windows(2).find_map(|pair| {
       let (load, store) = (&pair[0], &pair[1]);
-      let (_, index, _, offset) = memory_at(load, 1)?;
+      let (_, index, _, disp) = memory_at(load, 1)?;
       if load.mnemonic() != Mnemonic::Mov
          || !gpr64(load.op0_register())
          || index != Register::None
-         || offset != 4
+         || disp != 4
          || store.mnemonic() != Mnemonic::Mov
          || store.op_kind(1) != OpKind::Register
          || store.op1_register() != load.op0_register()
@@ -151,9 +156,8 @@ pub(super) fn head(ix: &Index<'_>, start: usize, end: usize) -> Found<Head> {
          (lea.mnemonic() == Mnemonic::Lea
             && lea.is_ip_rel_memory_operand()
             && movsxd.mnemonic() == Mnemonic::Movsxd
-            && memory_at(movsxd, 1).is_some_and(|(base, _, scale, _)| {
-               base == lea.op0_register() && scale == 4
-            })
+            && memory_at(movsxd, 1)
+               .is_some_and(|(base, _, scale, _)| base == lea.op0_register() && scale == 4)
             && add.mnemonic() == Mnemonic::Add
             && jumps)
             .then(|| lea.ip_rel_memory_address() as usize)
@@ -174,19 +178,19 @@ struct GuildCase {
    guilds_len: isize,
 }
 
-fn guild_case(ix: &Index<'_>, tag: u32, target: usize, end: usize) -> Option<GuildCase> {
+fn guild_case(ix: &CodeMap<'_>, tag: u32, target: usize, end: usize) -> Option<GuildCase> {
    let insns = decode(ix, target, end, CASE_INSNS);
    let payload = insns.first().and_then(|insn| {
-      let (base, index, _, offset) = memory_at(insn, 1)?;
+      let (base, index, _, disp) = memory_at(insn, 1)?;
       (insn.mnemonic() == Mnemonic::Mov && gpr64(insn.op0_register()) && index == Register::None)
-         .then_some((base, offset))
+         .then_some((base, disp))
    });
    let (len_at, holder, guilds_len) = insns.iter().enumerate().find_map(|(at, insn)| {
       if insn.mnemonic() != Mnemonic::Cmp || insn.op_kind(0) != OpKind::Register {
          return None;
       }
-      let (base, index, _, offset) = memory_at(insn, 1)?;
-      (index == Register::None && gpr64(base)).then_some((at, base, offset))
+      let (base, index, _, disp) = memory_at(insn, 1)?;
+      (index == Register::None && gpr64(base)).then_some((at, base, disp))
    })?;
    if cloned_by_call(ix, &insns, len_at, holder, guilds_len) {
       return Some(GuildCase {
@@ -198,20 +202,24 @@ fn guild_case(ix: &Index<'_>, tag: u32, target: usize, end: usize) -> Option<Gui
    let rest = &insns[len_at..];
    let vec_at = rest.iter().position(|insn| {
       insn.mnemonic() == Mnemonic::Mov
-         && memory_at(insn, 1).is_some_and(|(base, index, _, offset)| {
-            base == holder && index == Register::None && offset == guilds_len - 8
+         && memory_at(insn, 1).is_some_and(|(base, index, _, disp)| {
+            base == holder && index == Register::None && disp == guilds_len - 8
          })
    })?;
    let element = rest[vec_at..].iter().position(|insn| {
       insn.mnemonic() == Mnemonic::Mov
-         && memory_at(insn, 1).is_some_and(|(base, index, scale, offset)| {
-            base == rest[vec_at].op0_register() && index != Register::None && scale == 8 && offset == 0
+         && memory_at(insn, 1).is_some_and(|(base, index, scale, disp)| {
+            base == rest[vec_at].op0_register()
+               && index != Register::None
+               && scale == 8
+               && disp == 0
          })
    })?;
    let counted = rest[vec_at + element..].iter().any(|insn| {
       insn.has_lock_prefix()
          && matches!(insn.code(), Code::Inc_rm64)
-         && memory_at(insn, 0).is_some_and(|(base, ..)| base == rest[vec_at + element].op0_register())
+         && memory_at(insn, 0)
+            .is_some_and(|(base, ..)| base == rest[vec_at + element].op0_register())
    });
    counted.then_some(GuildCase {
       tag,
@@ -221,7 +229,7 @@ fn guild_case(ix: &Index<'_>, tag: u32, target: usize, end: usize) -> Option<Gui
 }
 
 fn cloned_by_call(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    insns: &[Instruction],
    len_at: usize,
    holder: Register,
@@ -230,12 +238,12 @@ fn cloned_by_call(
    const CLONE_INSNS: usize = 6;
    let index = insns[len_at].op0_register();
    let scaled = insns[..len_at].iter().rev().find_map(|insn| {
-      let (base, at, scale, offset) = memory_at(insn, 1)?;
+      let (base, at, scale, disp) = memory_at(insn, 1)?;
       (insn.mnemonic() == Mnemonic::Lea
          && base == Register::None
          && at == index
          && scale == 8
-         && offset == 0)
+         && disp == 0)
          .then(|| insn.op0_register())
    });
    let Some(scaled) = scaled else {
@@ -245,8 +253,8 @@ fn cloned_by_call(
       insn.mnemonic() == Mnemonic::Add
          && insn.op_kind(0) == OpKind::Register
          && insn.op0_register() == scaled
-         && memory_at(insn, 1).is_some_and(|(base, at, _, offset)| {
-            base == holder && at == Register::None && offset == guilds_len - 8
+         && memory_at(insn, 1).is_some_and(|(base, at, _, disp)| {
+            base == holder && at == Register::None && disp == guilds_len - 8
          })
    });
    let rest = &insns[len_at..];
@@ -276,12 +284,12 @@ fn cloned_by_call(
                insn.has_lock_prefix()
                   && matches!(insn.code(), Code::Inc_rm64)
                   && memory_at(insn, 0)
-                     .is_some_and(|(_, at, _, offset)| at == Register::None && offset == 0)
+                     .is_some_and(|(_, at, _, disp)| at == Register::None && disp == 0)
             })
       })
 }
 
-fn guild_id_offset(ix: &Index<'_>, item: usize, guilds: isize) -> Found<isize> {
+fn guild_id_offset(ix: &CodeMap<'_>, item: usize, guilds: isize) -> Found<isize> {
    let mut seen = vec![item];
    let mut frontier = vec![item];
    let mut offsets = Vec::new();
@@ -304,27 +312,27 @@ fn guild_id_offset(ix: &Index<'_>, item: usize, guilds: isize) -> Found<isize> {
          }
          let insns = decode(ix, func.start, func.end, usize::MAX);
          for (at, insn) in insns.iter().enumerate() {
-            let Some((base, Register::None, _, offset)) = memory_at(insn, 1) else {
+            let Some((base, Register::None, _, disp)) = memory_at(insn, 1) else {
                continue;
             };
-            if insn.mnemonic() != Mnemonic::Mov || offset != guilds || !gpr64(base) {
+            if insn.mnemonic() != Mnemonic::Mov || disp != guilds || !gpr64(base) {
                continue;
             }
             let held = insn.op0_register();
             let window = &insns[at + 1..insns.len().min(at + 1 + SCAN_INSNS)];
             let reads_len = |insn: &Instruction, base: Option<Register>| {
-               memory_at(insn, 1).is_some_and(|(held, index, _, offset)| {
+               memory_at(insn, 1).is_some_and(|(held, index, _, disp)| {
                   gpr64(held)
                      && base.is_none_or(|base| held == base)
                      && index == Register::None
-                     && offset == guilds + 8
+                     && disp == guilds + 8
                })
             };
             let loads_len = window.iter().any(|insn| reads_len(insn, Some(base)))
                || base != Register::RBP
-                  && insns[at.saturating_sub(BEFORE_INSNS)..at].iter().any(|insn| {
-                     insn.mnemonic() == Mnemonic::Mov && reads_len(insn, None)
-                  });
+                  && insns[at.saturating_sub(BEFORE_INSNS)..at]
+                     .iter()
+                     .any(|insn| insn.mnemonic() == Mnemonic::Mov && reads_len(insn, None));
             if !loads_len {
                continue;
             }
@@ -332,29 +340,24 @@ fn guild_id_offset(ix: &Index<'_>, item: usize, guilds: isize) -> Found<isize> {
                if insn.mnemonic() != Mnemonic::Cmp || insn.op_kind(1) != OpKind::Register {
                   return None;
                }
-               let (guild, index, _, offset) = memory_at(insn, 0)?;
+               let (guild, index, _, disp) = memory_at(insn, 0)?;
                let element = window.iter().any(|load| {
                   load.mnemonic() == Mnemonic::Mov
                      && load.op0_register() == guild
-                     && memory_at(load, 1)
-                        .is_some_and(|(list, at, ..)| list == held || at == held)
+                     && memory_at(load, 1).is_some_and(|(list, at, ..)| list == held || at == held)
                });
-               (element
-                  && index == Register::None
-                  && gpr64(insn.op1_register())
-                  && offset >= 0x10)
-                  .then_some(offset)
+               (element && index == Register::None && gpr64(insn.op1_register()) && disp >= 0x10)
+                  .then_some(disp)
             }));
          }
       }
       frontier = next;
    }
-   offsets.sort_unstable();
-   offsets.dedup();
+   crate::distinct(&mut offsets);
    one("the server id inside a server", &offsets)
 }
 
-pub fn entries(ix: &Index<'_>, item: usize) -> Found<RailEntries> {
+pub fn entries(ix: &CodeMap<'_>, item: usize) -> Found<RailEntries> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("server list filters are x86-64 only".to_owned());
    }
@@ -366,11 +369,13 @@ pub fn entries(ix: &Index<'_>, item: usize) -> Found<RailEntries> {
       .collect::<Vec<_>>();
    let case = one("the server tile case", &cases)?;
    let payload = match (head.slot, case.payload) {
-      (Some((frame, at)), Some((base, offset))) if frame == base && offset >= at => 4 + offset - at,
+      (Some((frame, at)), Some((base, disp))) if frame == base && disp >= at => 4 + disp - at,
       _ => return Err("the server tile reads no index from its entry".to_owned()),
    };
    if payload != 8 {
-      return Err(format!("the server tile index sits at entry+{payload:#x}, not +0x8"));
+      return Err(format!(
+         "the server tile index sits at entry+{payload:#x}, not +0x8"
+      ));
    }
    let guilds = case.guilds_len - 8;
    let guild_id = guild_id_offset(ix, item, guilds)?;

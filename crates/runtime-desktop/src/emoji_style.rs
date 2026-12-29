@@ -33,7 +33,7 @@ struct Sheet {
    off:     bool,
 }
 
-pub fn install(image: &phoenix_hook::image::Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &phoenix_hook::image::Image<'static>, ix: &crate::located::LazyMap<'_>) {
    if !crate::X86_CODE {
       return;
    }
@@ -60,7 +60,11 @@ pub fn install(image: &phoenix_hook::image::Image<'static>, ix: &crate::located:
 }
 
 pub fn supported() -> bool {
-   crate::icons::ready() && SHEET.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+   crate::icons::ready()
+      && SHEET
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .is_some()
 }
 
 pub fn set(dir: &Path) -> Result<(), String> {
@@ -91,7 +95,11 @@ fn sheets(on: bool) {
    let Some(state) = phoenix_runtime::state() else {
       return;
    };
-   let code: &[u8] = if on { &sheet.shipped } else { &phoenix_sigs::locate::X86_RETURN_FALSE };
+   let code: &[u8] = if on {
+      &sheet.shipped
+   } else {
+      &phoenix_sigs::locate::X86_RETURN_FALSE
+   };
    match unsafe { state.image.write_code(sheet.at, code) } {
       Ok(()) => sheet.off = !on,
       Err(err) => log::warn!("emoji style: {err}"),
@@ -102,7 +110,9 @@ pub fn picture(path: &str) -> Option<Vec<u8>> {
    let name = path.strip_prefix("emoji/")?.strip_suffix(".svg")?;
    if name.is_empty()
       || name.len() > LONGEST_NAME
-      || !name.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+      || !name
+         .bytes()
+         .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
    {
       return None;
    }
@@ -142,13 +152,20 @@ pub fn prepare(dir: &Path) -> Result<u32, String> {
 
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
    phoenix_runtime::fetch::get_with(url, vec![("User-Agent".to_owned(), "Velacord".to_owned())])
-      .map_err(|_| "The emoji pictures could not be downloaded. Check your connection and try again.".to_owned())
+      .map_err(|_| {
+         "The emoji pictures could not be downloaded. Check your connection and try again."
+            .to_owned()
+      })
 }
 
 fn places(entry: &serde_json::Value) -> Vec<(String, u32, u32)> {
    let mut found = Vec::new();
    let mut add = |item: &serde_json::Value, code: Option<&str>| {
-      if item.get("has_img_apple").and_then(serde_json::Value::as_bool) != Some(true) {
+      if item
+         .get("has_img_apple")
+         .and_then(serde_json::Value::as_bool)
+         != Some(true)
+      {
          return;
       }
       let (Some(code), Some(x), Some(y)) = (
@@ -164,10 +181,21 @@ fn places(entry: &serde_json::Value) -> Vec<(String, u32, u32)> {
    };
    let unified = entry.get("unified").and_then(serde_json::Value::as_str);
    add(entry, unified);
-   add(entry, entry.get("non_qualified").and_then(serde_json::Value::as_str));
-   if let Some(skins) = entry.get("skin_variations").and_then(serde_json::Value::as_object) {
+   add(
+      entry,
+      entry
+         .get("non_qualified")
+         .and_then(serde_json::Value::as_str),
+   );
+   if let Some(skins) = entry
+      .get("skin_variations")
+      .and_then(serde_json::Value::as_object)
+   {
       for skin in skins.values() {
-         add(skin, skin.get("unified").and_then(serde_json::Value::as_str));
+         add(
+            skin,
+            skin.get("unified").and_then(serde_json::Value::as_str),
+         );
       }
    }
    found
@@ -179,10 +207,19 @@ fn names(code: &str) -> Vec<String> {
    for code in [code.as_str(), code.strip_prefix("00").unwrap_or(&code)] {
       names.insert(code.to_owned());
       if !code.contains("200d") {
-         names.insert(code.split('-').filter(|part| *part != "fe0f").collect::<Vec<_>>().join("-"));
+         names.insert(
+            code
+               .split('-')
+               .filter(|part| *part != "fe0f")
+               .collect::<Vec<_>>()
+               .join("-"),
+         );
       }
    }
-   names.into_iter().filter(|name| !name.is_empty() && name.len() <= LONGEST_NAME).collect()
+   names
+      .into_iter()
+      .filter(|name| !name.is_empty() && name.len() <= LONGEST_NAME)
+      .collect()
 }
 
 fn write(dir: &Path, sheet: &RgbaImage, code: &str, x: u32, y: u32) -> Result<bool, String> {
@@ -213,7 +250,12 @@ mod tests {
       assert_eq!(heart, ["2764", "2764-fe0f"]);
       let mut keycap = names("0031-FE0F-20E3");
       keycap.sort();
-      assert_eq!(keycap, ["0031-20e3", "0031-fe0f-20e3", "31-20e3", "31-fe0f-20e3"]);
+      assert_eq!(keycap, [
+         "0031-20e3",
+         "0031-fe0f-20e3",
+         "31-20e3",
+         "31-fe0f-20e3"
+      ]);
       assert_eq!(names("1F468-200D-1F692"), ["1f468-200d-1f692"]);
    }
 

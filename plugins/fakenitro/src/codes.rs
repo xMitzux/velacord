@@ -326,7 +326,10 @@ mod tests {
 
    #[test]
    fn visible_text_never_counts_as_a_code() {
-      let bio = format!("fx1111111111111111111 [#ff0000,#00ff00] {}", hide("fx1158572178179108968"));
+      let bio = format!(
+         "fx1111111111111111111 [#ff0000,#00ff00] {}",
+         hide("fx1158572178179108968")
+      );
       let look = Look::read(&[&bio]);
       assert_eq!(look.effect, Some(1_158_572_178_179_108_968));
       assert_eq!(look.colors, None);

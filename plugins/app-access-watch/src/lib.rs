@@ -1,19 +1,13 @@
-use velacord::plugin::{
-   discord::{
-      RequestError,
-      get,
+use velacord_sdk::{
+   FromJson as _,
+   Trouble,
+   app,
+   rest,
+   screen::{
+      self,
+      Note,
    },
-   host::{
-      current_user,
-      defer,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   ui::notify,
+   store,
 };
 
 const SEEN: &str = "apps:";
@@ -26,20 +20,20 @@ const DEFAULT_INTERVAL_MIN: f64 = 30.0;
 const MAX_COOLDOWN_S: f64 = 6.0 * 3_600.0;
 const MAX_APPS: usize = 500;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "interval",
       title = "Check every (minutes)",
-      description = "How often to look at the apps that can use your account, from 10 to 240",
-      default = 30.0
+      about = "How often to look at the apps that can use your account, from 10 to 240",
+      usual = 30.0
    )]
    interval:    f64,
-   #[setting(
+   #[option(
       key = "moreAccess",
       title = "Apps that get more access",
-      description = "Also tell you when an app you already allowed gets new permissions",
-      default = true
+      about = "Also tell you when an app you already allowed gets new permissions",
+      usual = true
    )]
    more_access: bool,
 }
@@ -148,16 +142,24 @@ fn risky(scopes: &[String]) -> bool {
    reason = "between ten minutes and six hours"
 )]
 fn next_check_ms(minutes: f64, retry_after: f64) -> u32 {
-   let minutes = if minutes.is_finite() { minutes } else { DEFAULT_INTERVAL_MIN };
+   let minutes = if minutes.is_finite() {
+      minutes
+   } else {
+      DEFAULT_INTERVAL_MIN
+   };
    let planned = minutes.clamp(MIN_INTERVAL_MIN, MAX_INTERVAL_MIN) * 60.0;
-   let asked = if retry_after.is_finite() { retry_after.min(MAX_COOLDOWN_S) } else { 0.0 };
+   let asked = if retry_after.is_finite() {
+      retry_after.min(MAX_COOLDOWN_S)
+   } else {
+      0.0
+   };
    (planned.max(asked) * 1_000.0).ceil() as u32
 }
 
 async fn sleep_for(mut remaining: u32) {
    while remaining > 0 {
       let step = remaining.min(SLEEP_SLICE_MS);
-      sleep(step).await;
+      app::sleep(step).await;
       remaining -= step;
    }
 }
@@ -173,46 +175,52 @@ fn tell(name: &str, scopes: &[String], fresh: bool) {
    } else {
       ""
    };
-   notify(
-      title,
-      Some(&format!(
-         "{name} can now {}.{warning} If you didn't allow this, remove it in Settings, Authorized Apps.",
-         describe(scopes)
-      )),
-      risky(scopes),
-   );
+   screen::notify(&Note {
+      stays: risky(scopes),
+      ..Note::new(
+         title,
+         &format!(
+            "{name} can now {}.{warning} If you didn't allow this, remove it in Settings, Authorized Apps.",
+            describe(scopes)
+         ),
+      )
+   });
 }
 
 fn failed(why: &str) -> Missed {
-   write(Level::Warn, &format!("app-access-watch: {why}"));
+   app::warn(&format!("app-access-watch: {why}"));
    Missed::Failed
 }
 
 async fn fetch() -> Result<Vec<Grant>, Missed> {
-   let response = get("/oauth2/tokens".to_owned()).await.map_err(|err| {
-      match err {
-         RequestError::NoSessionYet => Missed::NotReady,
-         err => failed(&format!("listing apps: {err:?}")),
-      }
-   })?;
+   let response = rest::get("/oauth2/tokens".to_owned())
+      .await
+      .map_err(|err| {
+         match err {
+            Trouble::NotReady => Missed::NotReady,
+            err => failed(&format!("listing apps: {err:?}")),
+         }
+      })?;
    match response.status {
-      200 => Vec::<Grant>::parse(&response.body).ok_or_else(|| failed("unexpected answer")),
+      200 => Vec::<Grant>::parse(&response.body.text()).ok_or_else(|| failed("unexpected answer")),
       429 => {
-         let limit = RateLimit::parse(&response.body);
-         Err(Missed::RateLimited(limit.map_or(0.0, |limit| limit.retry_after)))
+         let limit = response.read::<RateLimit>();
+         Err(Missed::RateLimited(
+            limit.map_or(0.0, |limit| limit.retry_after),
+         ))
       },
       status => Err(failed(&format!("listing apps: HTTP {status}"))),
    }
 }
 
 async fn check() -> Result<(), Missed> {
-   let me = current_user().ok_or(Missed::NotReady)?;
+   let me = app::me().ok_or(Missed::NotReady)?;
    let grants = fetch().await?;
-   if current_user() != Some(me) {
+   if app::me() != Some(me) {
       return Err(Missed::NotReady);
    }
    let key = format!("{SEEN}{me}");
-   let stored = storage::get(&key).and_then(|text| Seen::parse(&text));
+   let stored = store::load::<Seen>(&key);
    let quiet = stored.is_none();
    let known = stored.map(|seen| seen.apps).unwrap_or_default();
    let more_access = Options::load().more_access;
@@ -253,8 +261,8 @@ async fn check() -> Result<(), Missed> {
       }
    }
    current.truncate(MAX_APPS);
-   if let Err(err) = storage::set(&key, &Seen { apps: current }.to_json()) {
-      write(Level::Warn, &format!("app-access-watch: saving: {err:?}"));
+   if let Err(err) = store::save(&key, &Seen { apps: current }) {
+      app::warn(&format!("app-access-watch: saving: {err:?}"));
    }
    Ok(())
 }
@@ -262,25 +270,24 @@ async fn check() -> Result<(), Missed> {
 struct AppAccessWatch;
 
 #[velacord_sdk::plugin(
-   grants: [discord_read],
-   settings: Options,
+   options: Options,
    description: "Tells you when a new app gets access to your Discord account, so you notice what you didn't allow",
    version: "1.0.3",
    author: "Velacord",
    warning: "Asks Discord for your authorized apps every 30 minutes by default (you can change it) and keeps the list on this PC",
 )]
 impl Plugin for AppAccessWatch {
-   async fn init() -> Result<(), String> {
-      defer(0, 0);
+   async fn start() -> Result<(), String> {
+      app::later(0u32, 0);
       Ok(())
    }
 
-   async fn deferred(_tag: u32, _id: u64) {
-      sleep(FIRST_CHECK_MS).await;
+   async fn later(_tag: u32, _id: u64) {
+      app::sleep(FIRST_CHECK_MS).await;
       loop {
          let retry_after = match check().await {
             Err(Missed::NotReady) => {
-               sleep(NOT_READY_RETRY_MS).await;
+               app::sleep(NOT_READY_RETRY_MS).await;
                continue;
             },
             Err(Missed::RateLimited(seconds)) => seconds,

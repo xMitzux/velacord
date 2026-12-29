@@ -12,8 +12,8 @@ use misstep::{
    ensure,
 };
 use phoenix_sigs::registry::{
-   GatewayEntry,
-   GatewayRegistry,
+   EventRow,
+   EventTable,
 };
 
 const EVENT_WORDS: usize = 3;
@@ -30,7 +30,7 @@ pub struct StandIn {
 }
 
 impl StandIn {
-   pub fn load(file: &Path, events: &str) -> Result<(Self, GatewayRegistry)> {
+   pub fn load(file: &Path, events: &str) -> Result<(Self, EventTable)> {
       let library = Library::open(&file.canonicalize()?)?;
       let (this, table) = unsafe {
          let receive = library.symbol(c"stand_in_gateway_receive")?;
@@ -48,13 +48,13 @@ impl StandIn {
       let names = events.lines().filter(|name| !name.is_empty());
       let entries = names.enumerate().map(|(at, name)| {
          let event = unsafe { table.add(at * EVENT_WORDS) };
-         GatewayEntry {
+         EventRow {
             name:    name.to_owned(),
             slots:   vec![event as usize],
             handler: unsafe { event.add(HANDLER_WORD).read() },
          }
       });
-      Ok((this, GatewayRegistry::from_entries(entries.collect())))
+      Ok((this, EventTable::from_entries(entries.collect())))
    }
 
    pub fn receive(&self, frame: &str) -> bool {

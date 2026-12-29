@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Op,
    },
 };
@@ -20,7 +20,7 @@ pub struct SidePanel {
    pub panel:   usize,
 }
 
-pub fn side_panel(ix: &Index<'_>, div_new: usize) -> Found<SidePanel> {
+pub fn side_panel(ix: &CodeMap<'_>, div_new: usize) -> Found<SidePanel> {
    let rows = divs(ix, CHAT, div_new);
    let [(_, rows)] = &rows[..] else {
       return Err(format!("{} functions build the chat column", rows.len()));
@@ -41,7 +41,7 @@ pub fn side_panel(ix: &Index<'_>, div_new: usize) -> Found<SidePanel> {
    })
 }
 
-pub fn page(ix: &Index<'_>, div_new: usize) -> Found<usize> {
+pub fn page(ix: &CodeMap<'_>, div_new: usize) -> Found<usize> {
    let pages = divs(ix, PAGE, div_new)
       .into_iter()
       .map(|(func, _)| func)
@@ -49,7 +49,7 @@ pub fn page(ix: &Index<'_>, div_new: usize) -> Found<usize> {
    crate::one("page", &pages)
 }
 
-fn divs(ix: &Index<'_>, file: &str, div_new: usize) -> Vec<(usize, Vec<usize>)> {
+fn divs(ix: &CodeMap<'_>, file: &str, div_new: usize) -> Vec<(usize, Vec<usize>)> {
    let mut found = BTreeMap::<usize, Vec<(u32, usize)>>::new();
    let wanted = ix
       .locations()
@@ -77,8 +77,7 @@ fn divs(ix: &Index<'_>, file: &str, div_new: usize) -> Vec<(usize, Vec<usize>)> 
    found
       .into_iter()
       .map(|(func, mut parts)| {
-         parts.sort_unstable();
-         parts.dedup();
+         crate::distinct(&mut parts);
          (func, parts.into_iter().map(|(_, slot)| slot).collect())
       })
       .collect()

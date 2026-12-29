@@ -31,6 +31,7 @@ use crate::{
 };
 
 const CHECK_EVERY: Duration = Duration::from_hours(1);
+const CHECK_AGAIN: Duration = Duration::from_mins(1);
 
 pub fn started() {
    looks::follow_theme_plugins();
@@ -50,7 +51,7 @@ pub fn started() {
       devtools_url: Arc::new(open_shell),
       on_check_updates: Some(Arc::new(update::check_now)),
       on_reload_all: Some(Arc::new(phoenix_runtime::reload_all)),
-      on_safe_restart: Some(Arc::new(safe_mode::restart_without_plugins)),
+      on_safe_restart: Some(Arc::new(safe_mode::start_safely)),
    });
    match safe_mode::reason() {
       Some(reason) => ui::notify("Velacord safe mode", Some(why_paused(reason))),
@@ -70,7 +71,7 @@ pub fn started() {
    }
    if !health::snapshot().critical_failures().is_empty() {
       recovery::start();
-   } else if !config.onboarded {
+   } else if !config.welcomed {
       onboarding::start();
    }
 }
@@ -115,8 +116,13 @@ fn claimed(what: &str, outcome: Result<(), ui::Error>) {
 fn keep_updated() {
    update::check_and_update();
    recovery::refresh_launcher();
+   let mut again = CHECK_AGAIN;
    loop {
-      thread::sleep(CHECK_EVERY);
+      let plugins_wait = phoenix_runtime::outdated()
+         .into_values()
+         .any(|wanted| wanted);
+      thread::sleep(if plugins_wait { again } else { CHECK_EVERY });
+      again = CHECK_EVERY.min(again * 2);
       if config::load().auto_update {
          update::check_and_update();
       }

@@ -21,7 +21,6 @@ use cache::{
    unpad,
    username,
 };
-use exports::velacord::plugin::ui_handler::Event;
 use lines::Lines;
 use names::{
    ADMINISTRATOR,
@@ -36,48 +35,44 @@ use sections::{
    as_text,
    build_sections,
 };
-use velacord::plugin::{
-   entities::Message,
-   host::{
-      defer,
-      now,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Trouble,
+   app,
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
    },
-   log::{
-      Level,
-      write,
+   menus::{
+      self,
+      Choice,
+      Entry,
+      Menu,
+      On,
+      Row,
    },
-   types::{
-      Icon,
-      Place,
+   screen::{
+      self,
+      Shown,
    },
-   ui::{
+   view::{
       Align,
       Badge,
       Button,
-      ButtonStyle,
+      ButtonLook,
       Card,
-      Choice,
-      Component,
-      Decorator,
-      MessageAction,
-      MenuAction,
-      MenuTarget,
-      Mounted,
+      Gap,
+      Lettering,
       Node,
-      Piece,
-      Rendered,
+      Part,
       Scroll,
-      Space,
       Stack,
-      Text,
-      TextStyle,
-      add_menu_action,
-      add_message_action,
-      add_profile_section,
-      copy,
-      current_place,
-      open_page,
-      toast,
+      Touch,
+      Words,
    },
 };
 
@@ -98,30 +93,30 @@ const BLUE: u32 = 0x5B_8DEF;
 const GOLD: u32 = 0xF6_C453;
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    text:     String,
 }
 
 thread_local! {
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static ACTION: RefCell<Option<velacord::plugin::ui::Action>> = const { RefCell::new(None) };
-   static MENU: RefCell<Vec<velacord::plugin::ui::Action>> = const { RefCell::new(Vec::new()) };
-   static SECTION: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
+   static MENU: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+   static SECTION: RefCell<Option<Marker>> = const { RefCell::new(None) };
    static LINES: RefCell<Lines> = RefCell::new(Lines::default());
 }
 
-const fn stack(gap: Space, align: Align) -> Stack {
+const fn stack(gap: Gap, align: Align) -> Stack {
    Stack {
       gap,
       align,
-      wrap: false,
+      wraps: false,
    }
 }
 
 fn row(label: &str) -> Choice {
    Choice {
       label:  label.to_owned(),
-      icon:   Some(Icon::Mana("PaperLock".to_owned())),
+      icon:   Some(Icon::Named("PaperLock".to_owned())),
       danger: false,
    }
 }
@@ -130,16 +125,16 @@ fn is_for_people(reason: &str) -> bool {
    reason.starts_with(|first: char| first.is_ascii_uppercase()) && reason.ends_with('.')
 }
 
-fn node(component: &Component) -> Result<Node, String> {
-   Node::create(u32::from(Hook::Section), component).map_err(|err| err.name().to_owned())
+fn node(component: &Part) -> Result<Node, String> {
+   Node::new(u32::from(Hook::Section), component).map_err(|err| err.name().to_owned())
 }
 
-fn colored(value: &str, style: TextStyle, color: Option<u32>) -> Result<Node, String> {
-   Node::create(
+fn colored(value: &str, style: Lettering, color: Option<u32>) -> Result<Node, String> {
+   Node::new(
       u32::from(Hook::Section),
-      &Component::Text(Text {
-         value: value.to_owned(),
-         style,
+      &Part::Words(Words {
+         text: value.to_owned(),
+         lettering: style,
          color,
       }),
    )
@@ -147,19 +142,25 @@ fn colored(value: &str, style: TextStyle, color: Option<u32>) -> Result<Node, St
 }
 
 fn overwrite_card(section: &Section, pill: u32) -> Result<Node, String> {
-   let card = Node::create_card(u32::from(Hook::Section), &Card {
-      title:  None,
-      accent: None,
-   })
-   .or_else(|_| node(&Component::Column(stack(Space::Sm, Align::Stretch))))?;
-   card.insert(&colored(&section.title, TextStyle::Heading, Some(pill))?, None);
+   let card = Node::new(
+      u32::from(Hook::Section),
+      &Part::Card(Card {
+         title: None,
+         edge:  None,
+      }),
+   )
+   .or_else(|_| node(&Part::Column(stack(Gap::Small, Align::Stretch))))?;
+   card.put(
+      &colored(&section.title, Lettering::Title, Some(pill))?,
+      None,
+   );
    for line in section.text.lines() {
       let style = if line.starts_with("Allowed (") || line.starts_with("Denied (") {
-         TextStyle::Label
+         Lettering::Label
       } else {
-         TextStyle::Body
+         Lettering::Normal
       };
-      card.insert(&colored(line, style, None)?, None);
+      card.put(&colored(line, style, None)?, None);
    }
    Ok(card)
 }
@@ -169,72 +170,78 @@ fn section_card(section: &Section) -> Result<Node, String> {
       return overwrite_card(section, pill);
    }
    let title = (!section.title.is_empty()).then(|| section.title.clone());
-   let card = Node::create_card(u32::from(Hook::Section), &Card {
-      title:  title.clone(),
-      accent: section.accent,
-   })
+   let card = Node::new(
+      u32::from(Hook::Section),
+      &Part::Card(Card {
+         title: title.clone(),
+         edge:  section.accent,
+      }),
+   )
    .or_else(|_| {
-      let fallback = node(&Component::Column(stack(Space::Sm, Align::Stretch)))?;
+      let fallback = node(&Part::Column(stack(Gap::Small, Align::Stretch)))?;
       if let Some(title) = &title {
-         fallback.insert(&colored(title, TextStyle::Heading, None)?, None);
+         fallback.put(&colored(title, Lettering::Title, None)?, None);
       }
       Ok::<Node, String>(fallback)
    })?;
    if !section.chips.is_empty() {
-      let chips = node(&Component::Row(Stack {
-         gap:   Space::Xs,
-         align: Align::Center,
-         wrap:  true,
+      let chips = node(&Part::Row(Stack {
+         gap:   Gap::Tiny,
+         align: Align::Middle,
+         wraps: true,
       }))?;
       for role in &section.chips {
-         let chip = Node::create_badge(u32::from(Hook::Section), &Badge {
-            text:  role.clone(),
-            color: section.accent,
-         })
-         .or_else(|_| colored(role, TextStyle::Label, None))?;
-         chips.insert(&chip, None);
+         let chip = Node::new(
+            u32::from(Hook::Section),
+            &Part::Badge(Badge {
+               text:  role.clone(),
+               color: section.accent,
+            }),
+         )
+         .or_else(|_| colored(role, Lettering::Label, None))?;
+         chips.put(&chip, None);
       }
-      card.insert(&chips, None);
+      card.put(&chips, None);
    } else {
       for line in section.text.lines() {
-         card.insert(&colored(line, TextStyle::Body, None)?, None);
+         card.put(&colored(line, Lettering::Normal, None)?, None);
       }
    }
    Ok(card)
 }
 
 fn open(title: &str, sections: &[Section]) -> Result<(), String> {
-   let failed = |err: velacord::plugin::ui::UiError| err.name().to_owned();
-   let root = Node::create(
+   let failed = |err: Trouble| err.name().to_owned();
+   let root = Node::new(
       u32::from(Hook::Page),
-      &Component::Column(stack(Space::Md, Align::Stretch)),
+      &Part::Column(stack(Gap::Medium, Align::Stretch)),
    )
    .map_err(failed)?;
-   let body = node(&Component::Scroll(Scroll {
-      max_height: None,
-      columns:    1,
+   let body = node(&Part::Scroll(Scroll {
+      tallest: None,
+      columns: 1,
    }))?;
-   let list = node(&Component::Column(stack(Space::Md, Align::Stretch)))?;
+   let list = node(&Part::Column(stack(Gap::Medium, Align::Stretch)))?;
    for section in sections {
-      list.insert(&section_card(section)?, None);
+      list.put(&section_card(section)?, None);
    }
-   body.insert(&list, None);
-   root.insert(&body, None);
-   let actions = node(&Component::Row(stack(Space::Sm, Align::Center)))?;
-   let button = Node::create(
+   body.put(&list, None);
+   root.put(&body, None);
+   let actions = node(&Part::Row(stack(Gap::Small, Align::Middle)))?;
+   let button = Node::new(
       u32::from(Hook::Copy),
-      &Component::Button(Button {
+      &Part::Button(Button {
          label:    "Copy".to_owned(),
          icon:     None,
-         style:    ButtonStyle::Secondary,
+         look:     ButtonLook::Second,
          active:   false,
          disabled: false,
       }),
    )
    .map_err(failed)?;
-   actions.insert(&button, None);
-   root.insert(&actions, None);
-   let mounted = open_page(title, &root).map_err(failed)?;
+   actions.put(&button, None);
+   root.put(&actions, None);
+   let mounted = screen::open_page(title, &root).map_err(failed)?;
    PAGE.set(Some(Page {
       _mounted: mounted,
       text:     as_text(title, sections),
@@ -244,22 +251,23 @@ fn open(title: &str, sections: &[Section]) -> Result<(), String> {
 
 fn open_or_say(title: &str, sections: &[Section]) {
    if let Err(err) = open(title, sections) {
-      write(
-         Level::Warn,
-         &format!("permissions-viewer: open page failed: {err}"),
-      );
-      toast("Couldn't open the permissions");
+      app::warn(&format!("permissions-viewer: open page failed: {err}"));
+      screen::toast("Couldn't open the permissions");
    }
 }
 
 fn not_available(reason: String, otherwise: &str) -> Section {
    let friendly = is_for_people(&reason);
    if !friendly {
-      write(Level::Warn, &format!("permissions-viewer: {reason}"));
+      app::warn(&format!("permissions-viewer: {reason}"));
    }
    Section {
       title: "Not available".to_owned(),
-      text: if friendly { reason } else { otherwise.to_owned() },
+      text: if friendly {
+         reason
+      } else {
+         otherwise.to_owned()
+      },
       accent: Some(BLUE),
       ..Default::default()
    }
@@ -306,14 +314,19 @@ async fn overwrite_sections(rules: &Rules) -> Vec<Section> {
    for (role, allow, deny) in role_overwrites {
       sections.push(overwrite_section(
          role.map_or_else(|| "Unknown Role".to_owned(), |role| role.name.clone()),
-         role.map(|role| role.color).filter(|color| *color != 0).unwrap_or(VIOLET),
+         role
+            .map(|role| role.color)
+            .filter(|color| *color != 0)
+            .unwrap_or(VIOLET),
          allow,
          deny,
       ));
    }
    for (user_id, allow, deny) in member_overwrites {
       sections.push(overwrite_section(
-         username(user_id).await.unwrap_or_else(|| "Unknown User".to_owned()),
+         username(user_id)
+            .await
+            .unwrap_or_else(|| "Unknown User".to_owned()),
          BLUE,
          allow,
          deny,
@@ -353,7 +366,9 @@ async fn show_channel(channel_id: u64) {
       },
       Err(reason) => {
          let otherwise = "Couldn't read the permissions for this channel. Try again in a moment.";
-         ("Permissions".to_owned(), vec![not_available(reason, otherwise)])
+         ("Permissions".to_owned(), vec![not_available(
+            reason, otherwise,
+         )])
       },
    };
    open_or_say(&title, &sections);
@@ -364,112 +379,109 @@ async fn show_server(guild: u64) {
       return;
    };
    if is_for_people(&reason) {
-      toast(&reason);
+      screen::toast(&reason);
       return;
    }
-   write(Level::Warn, &format!("permissions-viewer: server window: {reason}"));
-   toast("Couldn't read the roles of this server. Try again in a moment.");
+   app::warn(&format!("permissions-viewer: server window: {reason}"));
+   screen::toast("Couldn't read the roles of this server. Try again in a moment.");
 }
 
 async fn author(message: &Message) -> Option<Author> {
-   let shown = message.author().and_then(|author| {
-      let global_name = message
-         .json()
-         .get("author")
-         .and_then(|author| author.get("global_name")?.text());
+   let shown = message.at("author").and_then(|author| {
+      let global_name = message.text("author/global_name");
       Some(Author {
-         id:          author.id().filter(|id| *id != 0)?,
-         username:    author.username().unwrap_or_default(),
+         id:          author.id("id").filter(|id| *id != 0)?,
+         username:    author.text("username").unwrap_or_default(),
          global_name: global_name.unwrap_or_default(),
       })
    });
    if shown.is_some() {
       return shown;
    }
-   author_of(message.id()?)
+   author_of(message.id("id")?)
       .await
-      .inspect_err(|err| write(Level::Warn, &format!("permissions-viewer: author of a message: {err}")))
+      .inspect_err(|err| app::warn(&format!("permissions-viewer: author of a message: {err}")))
       .ok()?
 }
 
 struct PermissionsViewer;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read],
    description: "Shows someone's roles and permissions, what a channel allows or denies, and every role of a server with its permissions and members",
    warning: "Asks Discord who has a role when you open its members. It changes nothing, and nothing is saved or sent anywhere else",
-   min_velacord: "2026.12.25.2341",
    version: "1.4.1",
    author: "Velacord",
 )]
 impl Plugin for PermissionsViewer {
-   async fn init() -> Result<(), String> {
-      let action = add_message_action(0, &MessageAction {
-         row:         row("View Permissions"),
-         priority:    0,
-         conditional: false,
-         children:    vec![],
+   async fn start() -> Result<(), String> {
+      let action = menus::add(0u32, Menu::Message, &Row {
+         face:       row("View Permissions"),
+         order:      0,
+         asks_first: false,
+         children:   vec![],
       })?;
       ACTION.set(Some(action));
       for (hook, target, place) in [
-         (Hook::Channel, MenuTarget::Channel, "channel"),
-         (Hook::Server, MenuTarget::Guild, "server"),
+         (Hook::Channel, On::Channel, "channel"),
+         (Hook::Server, On::Guild, "server"),
       ] {
-         match add_menu_action(u32::from(hook), target, &MenuAction {
-            row:         row("View Permissions"),
-            priority:    0,
-            conditional: false,
-            children:    vec![],
+         match menus::add(u32::from(hook), target, &Row {
+            face:       row("View Permissions"),
+            order:      0,
+            asks_first: false,
+            children:   vec![],
          }) {
             Ok(menu) => MENU.with_borrow_mut(|menus| menus.push(menu)),
             Err(err) => {
-               write(
-                  Level::Info,
-                  &format!("permissions-viewer: no {place} menu row: {}", err.name()),
-               );
+               app::note(&format!(
+                  "permissions-viewer: no {place} menu row: {}",
+                  err.name()
+               ));
             },
          }
       }
-      let section = add_profile_section(u32::from(Hook::Section), "Permissions", 0)?;
+      let section = marks::add_section(u32::from(Hook::Section), "Permissions", 0)?;
       SECTION.set(Some(section));
       Ok(())
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       if server::owns(tag) {
          server::event(tag, event).await;
          return;
       }
-      if tag == u32::from(Hook::Copy) && matches!(event, Event::Press) {
+      if tag == u32::from(Hook::Copy) && matches!(event, Touch::Pressed) {
          PAGE.with_borrow(|page| {
             if let Some(page) = page {
-               copy(&page.text);
-               toast("Copied permissions");
+               screen::copy(&page.text);
+               screen::toast("Copied permissions");
             }
          });
       }
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
-      let channel = current_place().channel.or_else(|| message.channel());
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
+      let channel = screen::here().channel.or_else(|| message.channel());
       let (Some(channel), Some(author)) = (channel, author(message).await) else {
-         toast("Couldn't read this message. Try again in a moment.");
+         screen::toast("Couldn't read this message. Try again in a moment.");
          return;
       };
-      let (name, sections) = match load(channel, author.id, now()).await {
+      let (name, sections) = match load(channel, author.id, app::clock()).await {
          Ok(loaded) => {
             let sections = build_sections(loaded.channel.name.as_deref(), &loaded.permissions);
             (author.name_on(&loaded.member), sections)
          },
          Err(reason) => {
             let otherwise = "Couldn't read the permissions for this member. Try again in a moment.";
-            (author.name().to_owned(), vec![not_available(reason, otherwise)])
+            (author.name().to_owned(), vec![not_available(
+               reason, otherwise,
+            )])
          },
       };
       open_or_say(&format!("Permissions · {name}"), &sections);
    }
 
-   async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(tag: u32, _child: Option<u32>, _target: On, id: u64) {
       if tag == u32::from(Hook::Server) {
          show_server(id).await;
       } else {
@@ -477,38 +489,40 @@ impl Plugin for PermissionsViewer {
       }
    }
 
-   fn render(_tag: u32, user: u64) -> Option<Rendered> {
-      let key = (current_place().channel?, user);
-      let (text, load) = LINES.with_borrow_mut(|lines| (lines.text(key), lines.wants(key, now())));
+   fn draw(_tag: u32, user: u64) -> Option<Drawing> {
+      let key = (screen::here().channel?, user);
+      let (text, load) =
+         LINES.with_borrow_mut(|lines| (lines.text(key), lines.wants(key, app::clock())));
       if load {
-         defer(u32::from(Hook::Section), user);
+         app::later(u32::from(Hook::Section), user);
       }
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
-            text:  text?,
-            color: None,
-            icons: vec![],
+            text:    text?,
+            color:   None,
+            symbols: vec![],
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn deferred(_tag: u32, user: u64) {
+   async fn later(_tag: u32, user: u64) {
       while let Some(channel) = LINES.with_borrow_mut(|lines| lines.next_channel(user)) {
-         let line = match load(channel, user, now()).await {
+         let line = match load(channel, user, app::clock()).await {
             Ok(loaded) => Some(loaded.permissions.summary()),
             Err(reason) => {
                if !is_for_people(&reason) {
-                  write(Level::Warn, &format!("permissions-viewer: profile line: {reason}"));
+                  app::warn(&format!("permissions-viewer: profile line: {reason}"));
                }
                None
             },
          };
-         let changed = LINES.with_borrow_mut(|lines| lines.finish((channel, user), line, now()));
+         let changed =
+            LINES.with_borrow_mut(|lines| lines.finish((channel, user), line, app::clock()));
          if changed {
             SECTION.with_borrow(|section| {
                if let Some(section) = section {
-                  section.invalidate(Some(user));
+                  section.refresh(Some(user));
                }
             });
          }

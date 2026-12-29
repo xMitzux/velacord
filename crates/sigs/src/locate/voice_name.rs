@@ -1,8 +1,8 @@
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Op,
    },
 };
@@ -13,7 +13,9 @@ const CHANNEL_LEAF: &[u8] = b"vu-name-leaf-";
 const SLOT_RANGE: std::ops::Range<isize> = 0x100..0x4000;
 const HOVER_REACH: usize = 48;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(
+   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct VoiceName {
    pub row:        usize,
    pub name_color: usize,
@@ -30,21 +32,29 @@ const LAYOUT_SLOT: usize = 3;
 const RENDER_SLOT: usize = 4;
 const CALLS_AFTER: usize = 8;
 
-fn render_sharing_props(ix: &Index<'_>, table: usize) -> Option<usize> {
-   let method = |slot: usize| ix.func(ix.image.read_usize(table + slot * size_of::<usize>())?).ok();
+fn render_sharing_props(ix: &CodeMap<'_>, table: usize) -> Option<usize> {
+   let method = |slot: usize| {
+      ix.func(ix.image.read_usize(table + slot * size_of::<usize>())?)
+         .ok()
+   };
    let render = method(RENDER_SLOT)?;
    let props = render.calls().first().copied()?;
    (method(LAYOUT_SLOT)?.calls().first() == Some(&props)).then_some(render.start)
 }
 
-fn styled_name(ix: &Index<'_>, name: usize) -> Option<usize> {
+fn styled_name(ix: &CodeMap<'_>, name: usize) -> Option<usize> {
    let name = ix.func(name).ok()?;
    let mut renders = std::collections::BTreeSet::new();
    for builder in name.calls() {
       let Ok(builder) = ix.func(builder) else {
          continue;
       };
-      renders.extend(builder.loads().into_iter().filter_map(|table| render_sharing_props(ix, table)));
+      renders.extend(
+         builder
+            .loads()
+            .into_iter()
+            .filter_map(|table| render_sharing_props(ix, table)),
+      );
    }
    match renders.len() {
       1 => renders.first().copied(),
@@ -52,7 +62,7 @@ fn styled_name(ix: &Index<'_>, name: usize) -> Option<usize> {
    }
 }
 
-fn name_model(ix: &Index<'_>, row: &Func<'_>, site: usize) -> Option<(usize, usize)> {
+fn name_model(ix: &CodeMap<'_>, row: &Func<'_>, site: usize) -> Option<(usize, usize)> {
    let builders = row
       .calls_at()
       .into_iter()
@@ -115,7 +125,7 @@ fn calls_returning(func: &Func<'_>) -> Vec<usize> {
       .collect()
 }
 
-fn style_model(ix: &Index<'_>, calls: &[usize]) -> Option<usize> {
+fn style_model(ix: &CodeMap<'_>, calls: &[usize]) -> Option<usize> {
    calls.windows(3).find_map(|window| {
       let &[before, _, model] = window else {
          return None;
@@ -126,7 +136,7 @@ fn style_model(ix: &Index<'_>, calls: &[usize]) -> Option<usize> {
    })
 }
 
-fn shape_text(ix: &Index<'_>) -> Option<usize> {
+fn shape_text(ix: &CodeMap<'_>) -> Option<usize> {
    let line = ix.literal(RUNS_UNCOVERED).one("shaped line").ok()?;
    let shape = line.callers().one("shape text").ok()?;
    (shape
@@ -138,7 +148,7 @@ fn shape_text(ix: &Index<'_>) -> Option<usize> {
       .then_some(shape.start)
 }
 
-fn shape_line(ix: &Index<'_>, near: usize) -> Option<usize> {
+fn shape_line(ix: &CodeMap<'_>, near: usize) -> Option<usize> {
    let line = ix.literal(RUNS_UNCOVERED).one("shaped line").ok()?;
    let mut found = Vec::new();
    let mut seen = std::collections::HashSet::new();
@@ -169,21 +179,22 @@ fn shape_line(ix: &Index<'_>, near: usize) -> Option<usize> {
    found.into_iter().min_by_key(|shape| shape.abs_diff(near))
 }
 
-fn channel_row(ix: &Index<'_>) -> Option<(usize, [usize; 2])> {
+fn channel_row(ix: &CodeMap<'_>) -> Option<(usize, [usize; 2])> {
    let rows = ix.literal(CHANNEL_LEAF);
    let row = rows.one("voice channel row").ok()?;
    let mut slots = row
       .steps()
       .iter()
-      .filter_map(|step| match step.op {
-         Op::Offset { reg, base, offset } if reg == base && SLOT_RANGE.contains(&offset) => {
-            usize::try_from(offset).ok()
-         },
-         _ => None,
+      .filter_map(|step| {
+         match step.op {
+            Op::Offset { reg, base, disp } if reg == base && SLOT_RANGE.contains(&disp) => {
+               usize::try_from(disp).ok()
+            },
+            _ => None,
+         }
       })
       .collect::<Vec<_>>();
-   slots.sort_unstable();
-   slots.dedup();
+   crate::distinct(&mut slots);
    match slots[..] {
       [first, second] => Some((row.start, [first, second])),
       _ => None,
@@ -194,15 +205,16 @@ fn hover_slot(name: &Func<'_>) -> Option<usize> {
    let mut slots = name
       .head(HOVER_REACH)
       .iter()
-      .filter_map(|step| match step.op {
-         Op::Load {
-            offset, size: 4, ..
-         } if SLOT_RANGE.contains(&offset) => usize::try_from(offset).ok(),
-         _ => None,
+      .filter_map(|step| {
+         match step.op {
+            Op::Load { disp, size: 4, .. } if SLOT_RANGE.contains(&disp) => {
+               usize::try_from(disp).ok()
+            },
+            _ => None,
+         }
       })
       .collect::<Vec<_>>();
-   slots.sort_unstable();
-   slots.dedup();
+   crate::distinct(&mut slots);
    match slots[..] {
       [slot] => Some(slot),
       _ => None,
@@ -211,17 +223,18 @@ fn hover_slot(name: &Func<'_>) -> Option<usize> {
 
 fn leaf_user(row: &Func<'_>, site: usize) -> Option<usize> {
    let steps = row.steps();
-   let before = steps.iter().take_while(|step| step.at < site).collect::<Vec<_>>();
+   let before = steps
+      .iter()
+      .take_while(|step| step.at < site)
+      .collect::<Vec<_>>();
    let last = before.last()?;
    match last.op {
-      Op::Load {
-         offset, size: 8, ..
-      } => usize::try_from(offset).ok(),
+      Op::Load { disp, size: 8, .. } => usize::try_from(disp).ok(),
       _ => None,
    }
 }
 
-pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
+pub fn voice_name(ix: &CodeMap<'_>) -> Found<VoiceName> {
    let channel = channel_row(ix);
    let mut names = Vec::new();
    let shape = shape_text(ix);
@@ -232,7 +245,12 @@ pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
          let Some(row) = ix.function(site) else {
             continue;
          };
-         let Some((_, callee)) = row.calls_at().into_iter().filter(|&(at, _)| at < site).last() else {
+         let Some((_, callee)) = row
+            .calls_at()
+            .into_iter()
+            .filter(|&(at, _)| at < site)
+            .last()
+         else {
             continue;
          };
          let Ok(name_color) = ix.func(callee) else {
@@ -260,12 +278,17 @@ pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
          }
       }
    }
-   names.sort_unstable();
-   names.dedup();
+   crate::distinct(&mut names);
    let name = match names[..] {
       [name] => Some(name),
       _ => None,
    };
    let styled = name.and_then(|(name, _, _)| styled_name(ix, name));
-   crate::only(found, "voice user name color").map(|found| VoiceName { name, styled, ..found })
+   crate::only(found, "voice user name color").map(|found| {
+      VoiceName {
+         name,
+         styled,
+         ..found
+      }
+   })
 }

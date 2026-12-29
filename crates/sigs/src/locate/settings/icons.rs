@@ -2,13 +2,13 @@ use phoenix_hook::image::Image;
 
 use crate::{
    Found,
-   index::Index,
+   index::CodeMap,
 };
 
 const ANCHOR: &[u8] = b"DoorExit";
 const WORD: usize = size_of::<usize>();
 
-struct Names<'img> {
+struct KnownNames<'img> {
    image:  &'img Image<'img>,
    texts:  usize,
    lens:   usize,
@@ -16,7 +16,7 @@ struct Names<'img> {
    count:  usize,
 }
 
-impl<'img> Names<'img> {
+impl<'img> KnownNames<'img> {
    fn arrays(image: &'img Image<'img>, slot: usize) -> Option<Self> {
       let (texts, count) = run(slot, WORD, |slot| is_pointer(image, slot));
       Some(Self {
@@ -81,7 +81,7 @@ fn run(slot: usize, stride: usize, holds: impl Fn(usize) -> bool) -> (usize, usi
    (slot - before * stride, before + from)
 }
 
-pub fn mana_icon(ix: &Index<'_>, name: &str) -> Found<u16> {
+pub fn mana_icon(ix: &CodeMap<'_>, name: &str) -> Found<u16> {
    let strs = ix.strs().iter();
    let named = strs.filter(|text| ix.image.read(text.ptr, text.len) == Some(ANCHOR));
    let pointed = std::iter::once(ANCHOR)
@@ -89,8 +89,8 @@ pub fn mana_icon(ix: &Index<'_>, name: &str) -> Found<u16> {
       .flat_map(|text| ix.image.pointers_to(text));
    let mut slots = named.map(|text| text.slot).chain(pointed);
    let index = slots.find_map(|slot| {
-      let arrays = Names::arrays(ix.image, slot).into_iter();
-      let mut tables = arrays.chain(Names::records(ix.image, slot));
+      let arrays = KnownNames::arrays(ix.image, slot).into_iter();
+      let mut tables = arrays.chain(KnownNames::records(ix.image, slot));
       tables.find_map(|names| names.index_of(slot, name))
    });
    let index = index.ok_or_else(|| format!("no Mana icon named {name}"))?;

@@ -29,27 +29,33 @@ use crate::{
       guarded,
    },
    gpui::{
+      ClosureTable,
       Make1,
       Make2,
-      RawAnyElement,
-      RcFnVtbl,
+      RawElement,
       Scratch,
-      SharedString,
+      TextRef,
       callable,
       shared_str,
    },
    host::Parts,
    located::{
-      LazyIndex,
+      LazyMap,
       TEXT_FIELDS,
    },
    switches::locked,
 };
 
-type RawInput = Scratch<{ layout::SCRATCH_CAP }>;
+type RawInput = Scratch<{ layout::SCRATCH_BYTES }>;
 type StateOf = unsafe extern "C" fn(*mut c_void, u32, u32) -> *mut u8;
-type Update =
-   unsafe extern "C" fn(*mut c_void, *const Entity, *const u8, usize, *mut Write, *const RcFnVtbl);
+type Update = unsafe extern "C" fn(
+   *mut c_void,
+   *const Entity,
+   *const u8,
+   usize,
+   *mut Write,
+   *const ClosureTable,
+);
 type SetText = unsafe extern "C" fn(*mut c_void, *const Parts, *mut c_void, *mut Context);
 type SetTextAlone = unsafe extern "C" fn(*mut c_void, *const Parts, *mut Context);
 type SetTextInParts =
@@ -109,7 +115,7 @@ pub fn has_entities() -> bool {
    FIELDS.get().is_some()
 }
 
-pub fn find(ix: &LazyIndex<'_>) {
+pub fn find(ix: &LazyMap<'_>) {
    let wrapped = |mut found: TextFields| -> Found<TextFields> {
       let TextFields {
          line,
@@ -159,8 +165,8 @@ impl Entity {
          && let Some(state) = unsafe { entity.state(app) }
       {
          for at in places {
-            let hint = SharedString::from_static(shape.placeholder);
-            unsafe { state.add(at).cast::<SharedString>().write_unaligned(hint) };
+            let hint = TextRef::from_static(shape.placeholder);
+            unsafe { state.add(at).cast::<TextRef>().write_unaligned(hint) };
          }
       }
       Some(entity)
@@ -190,8 +196,8 @@ impl Entity {
    pub unsafe fn text(&self, app: *mut c_void) -> Option<String> {
       let found = FIELDS.get()?;
       let state = unsafe { self.state(app) }?;
-      let read: Make2<SharedString, *const u8, *const c_void> = function_at(found.state.read);
-      let mut text = SharedString::from_static("");
+      let read: Make2<TextRef, *const u8, *const c_void> = function_at(found.state.read);
+      let mut text = TextRef::from_static("");
       unsafe {
          read(&raw mut text, state, app);
          let copy = shared_str(&raw const text);
@@ -202,7 +208,7 @@ impl Entity {
 
    pub unsafe fn write(&self, app: *mut c_void, window: *mut c_void, text: &str) {
       const STATE: &str = "FieldState";
-      static WRITE: RcFnVtbl = RcFnVtbl::sized(
+      static WRITE: ClosureTable = ClosureTable::sized(
          written as *const c_void,
          size_of::<Write>(),
          align_of::<Write>(),
@@ -227,7 +233,7 @@ impl Entity {
       unsafe { update(app, self, name, len, &raw mut write, &raw const WRITE) };
    }
 
-   pub fn element(&self, shape: Shape) -> Option<RawAnyElement> {
+   pub fn element(&self, shape: Shape) -> Option<RawElement> {
       const LINES: u8 = 8;
       const GIVEN: u8 = 1;
       let found = FIELDS.get()?;
@@ -239,10 +245,10 @@ impl Entity {
       }
       if let Hint::Element { line, area } = found.hint {
          let place = if shape.multiline { area } else { line };
-         input.put(place, SharedString::from_static(shape.placeholder));
+         input.put(place, TextRef::from_static(shape.placeholder));
       }
-      let finish: Make1<RawAnyElement, *mut RawInput> = function_at(field.finish);
-      Some(RawAnyElement::built(|out| unsafe {
+      let finish: Make1<RawElement, *mut RawInput> = function_at(field.finish);
+      Some(RawElement::built(|out| unsafe {
          finish(out, &raw mut input)
       }))
    }
@@ -286,8 +292,8 @@ unsafe extern "C" fn written(
    });
 }
 
-unsafe fn give_back(found: &TextFields, text: &SharedString) {
-   if text.tag != SharedString::ARC || text.ptr.is_null() {
+unsafe fn give_back(found: &TextFields, text: &TextRef) {
+   if text.tag != TextRef::ARC || text.ptr.is_null() {
       return;
    }
    let count = text.ptr.cast::<c_void>().cast::<AtomicUsize>();
@@ -327,7 +333,7 @@ impl OwnField {
 
 pub struct PageField {
    pub text:    String,
-   pub element: RawAnyElement,
+   pub element: RawElement,
 }
 
 pub fn search_field(app: *mut c_void, window: *mut c_void) -> Option<PageField> {

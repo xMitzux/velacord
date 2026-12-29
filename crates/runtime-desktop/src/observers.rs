@@ -16,8 +16,8 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::gateway::{
-   ObserverAction,
-   observer_action,
+   EventVerdict,
+   event_verdict,
 };
 use phoenix_sigs::locate::gateway::{
    self,
@@ -32,7 +32,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    switches::Flag,
 };
@@ -67,9 +67,9 @@ static MAPPED: OnceLock<Vec<std::ops::Range<usize>>> = OnceLock::new();
 static WATCHED: LazyLock<RwLock<Watched>> = LazyLock::new(RwLock::default);
 static STRANGER: Flag = Flag::off();
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = match located::get("gateway::dispatch_observers", || {
-      gateway::dispatch_observers(ix)
+      gateway::dispatch_watch(ix)
    }) {
       Ok(found) => found,
       Err(err) => return log::warn!("dispatch observers: {err}"),
@@ -133,7 +133,7 @@ fn dispatch_of(observer: *const u8) -> Option<DispatchFn> {
 unsafe extern "C" fn dispatched(
    observer: *const u8,
    name: *const u8,
-   name_len: usize,
+   name_span: usize,
    json: *const u8,
    json_len: usize,
    store: *const c_void,
@@ -149,13 +149,13 @@ unsafe extern "C" fn dispatched(
       return;
    };
    let wanted = panic::catch_unwind(|| {
-      let name = (!name.is_null()).then(|| unsafe { slice::from_raw_parts(name, name_len) });
-      name.map_or(ObserverAction::Pass, |name| observer_action(name, json))
+      let name = (!name.is_null()).then(|| unsafe { slice::from_raw_parts(name, name_span) });
+      name.map_or(EventVerdict::Pass, |name| event_verdict(name, json))
    });
    let own = match wanted {
-      Ok(ObserverAction::Drop) => return,
-      Ok(ObserverAction::Replace(own)) => Some(own),
-      Ok(ObserverAction::Pass) | Err(_) => None,
+      Ok(EventVerdict::Drop) => return,
+      Ok(EventVerdict::Replace(own)) => Some(own),
+      Ok(EventVerdict::Pass) | Err(_) => None,
    };
    let (json, json_len) = own
       .as_ref()
@@ -164,7 +164,7 @@ unsafe extern "C" fn dispatched(
       dispatch(
          observer,
          name,
-         name_len,
+         name_span,
          json,
          json_len,
          store,

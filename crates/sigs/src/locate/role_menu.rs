@@ -8,7 +8,7 @@ use iced_x86::{
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Isa,
    },
 };
@@ -28,7 +28,7 @@ const fn sets_float(code: Code) -> bool {
    )
 }
 
-pub fn role_menu(ix: &Index<'_>) -> Found<RoleMenu> {
+pub fn role_menu(ix: &CodeMap<'_>) -> Found<RoleMenu> {
    let position = match ix.isa {
       Isa::X86_64 { win64: false } => [Register::XMM0, Register::XMM1],
       _ => [Register::XMM2, Register::XMM3],
@@ -39,7 +39,11 @@ pub fn role_menu(ix: &Index<'_>) -> Found<RoleMenu> {
          let Some(caller) = ix.function(site) else {
             continue;
          };
-         let Some(code) = caller.end.checked_sub(site).and_then(|len| ix.image.read(site, len)) else {
+         let Some(code) = caller
+            .end
+            .checked_sub(site)
+            .and_then(|len| ix.image.read(site, len))
+         else {
             continue;
          };
          let code = Decoder::with_ip(64, code, site as u64, DecoderOptions::NONE)
@@ -62,8 +66,7 @@ pub fn role_menu(ix: &Index<'_>) -> Found<RoleMenu> {
          found.extend(opened);
       }
    }
-   found.sort_unstable();
-   found.dedup();
+   crate::distinct(&mut found);
    match found[..] {
       [opened] => Ok(RoleMenu { opened }),
       _ => Err(format!("{} role menus", found.len())),

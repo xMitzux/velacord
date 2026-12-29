@@ -1,8 +1,8 @@
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       Place,
@@ -13,9 +13,7 @@ use crate::{
    pick::Pick,
 };
 
-const NO_THUMB: &str = "Phoenix has no Thumb-2 build for desktops";
-
-pub fn auto_pause(ix: &Index<'_>) -> Found<CodePatch> {
+pub fn auto_pause(ix: &CodeMap<'_>) -> Found<CodePatch> {
    let func = ix
       .literal(b"spotify: playback auto paused")
       .one("spotify auto pause")?;
@@ -29,15 +27,13 @@ pub fn auto_pause(ix: &Index<'_>) -> Found<CodePatch> {
       ));
    }
    let returns: &[u8] = match ix.isa {
-      #[cfg(desktop_locators)]
       Isa::X86_64 { .. } => &[0xC3],
       Isa::Aarch64 => &[0xC0, 0x03, 0x5F, 0xD6],
-      Isa::Thumb2 => return Err(NO_THUMB.to_owned()),
    };
    CodePatch::at(ix, func.start, returns)
 }
 
-fn keeps_argument(ix: &Index<'_>, site: usize) -> bool {
+fn keeps_argument(ix: &CodeMap<'_>, site: usize) -> bool {
    const REACH: usize = 3;
    let caller = ix.function(site);
    let steps = caller.map_or_else(Vec::new, |caller| caller.steps());
@@ -46,33 +42,33 @@ fn keeps_argument(ix: &Index<'_>, site: usize) -> bool {
    };
    let lent = at.checked_sub(1).and_then(|lend| {
       match steps[lend].op {
-         Op::Offset { reg, base, offset } => Some((reg, base, offset)),
+         Op::Offset { reg, base, disp } => Some((reg, base, disp)),
          Op::Move { dst, src } if src == ix.isa.sp() => Some((dst, src, 0)),
          _ => None,
       }
    });
-   let Some((reg, base, offset)) = lent else {
+   let Some((reg, base, disp)) = lent else {
       return false;
    };
    let uses = |step: &Step| {
       match step.op {
          Op::Offset {
             base: from,
-            offset: at,
+            disp: at,
             ..
          }
          | Op::Load {
             base: from,
-            offset: at,
+            disp: at,
             ..
-         } => (from, at) == (base, offset),
+         } => (from, at) == (base, disp),
          _ => false,
       }
    };
    let mut next = steps[at + 1..].iter().take(REACH);
    Some(reg) == ix.isa.arg(0)
       && next.any(|step| {
-         let moved = matches!(step.op, Op::Move { src, .. } if src == base && offset == 0);
+         let moved = matches!(step.op, Op::Move { src, .. } if src == base && disp == 0);
          moved
             || uses(step)
             || step
@@ -82,7 +78,7 @@ fn keeps_argument(ix: &Index<'_>, site: usize) -> bool {
       })
 }
 
-fn shared_steps(ix: &Index<'_>, stub: usize) -> Vec<Step> {
+fn shared_steps(ix: &CodeMap<'_>, stub: usize) -> Vec<Step> {
    const MOST: usize = 6;
    let mut shared = ix.outlined(stub, MOST).unwrap_or_default();
    if ix.isa == Isa::Aarch64
@@ -94,14 +90,12 @@ fn shared_steps(ix: &Index<'_>, stub: usize) -> Vec<Step> {
    shared
 }
 
-pub fn idle_activity(ix: &Index<'_>) -> Found<CodePatch> {
+pub fn idle_activity(ix: &CodeMap<'_>) -> Found<CodePatch> {
    let state = ix.isa.takes_after_slot(0)?;
    let shown = ix.isa.slot_arg(4);
    let flags = match ix.isa {
-      #[cfg(desktop_locators)]
       Isa::X86_64 { .. } => x86::idle_flags(ix, shown),
       Isa::Aarch64 => arm64::idle_flags(ix, shown.ok_or("no fifth argument register")?),
-      Isa::Thumb2 => return Err(NO_THUMB.to_owned()),
    };
    let flags = flags.into_iter().filter(|flag| {
       let func = ix.function(flag.test);
@@ -131,7 +125,7 @@ fn reads_idle_state(func: &Func<'_>, test: usize, state: Reg) -> bool {
       .collect::<Vec<_>>();
    let idle = reads
       .iter()
-      .any(|place| place.offset == 0 && matches!(place.size, 1 | 4));
+      .any(|place| place.disp == 0 && matches!(place.size, 1 | 4));
    let since = steps
       .iter()
       .take_while(|step| step.at < test)
@@ -145,7 +139,7 @@ mod arm64 {
 
    use super::IdleFlag;
    use crate::index::{
-      Index,
+      CodeMap,
       Op,
       Reg,
       op,
@@ -177,7 +171,7 @@ mod arm64 {
       }
    }
 
-   pub(super) fn idle_flags(ix: &Index<'_>, shown: Reg) -> Vec<IdleFlag> {
+   pub(super) fn idle_flags(ix: &CodeMap<'_>, shown: Reg) -> Vec<IdleFlag> {
       let tests = ix
          .image
          .scan(Pattern::new("?? ?? 00 F1 ?? 13 ?? 1A ?? ?? ?? 39"));
@@ -193,7 +187,7 @@ mod arm64 {
       flags
    }
 
-   fn adjacent(ix: &Index<'_>, test: usize, shown: Reg) -> Option<IdleFlag> {
+   fn adjacent(ix: &CodeMap<'_>, test: usize, shown: Reg) -> Option<IdleFlag> {
       const STRB_TO_SP: u32 = 0x3900_03E0;
       let [cmp, csel, strb] = [0, 4, 8].map(|by| ix.image.read_u32(test + by));
       let (cmp, csel, strb) = (cmp?, csel?, strb?);
@@ -205,7 +199,7 @@ mod arm64 {
       fits.then(|| flag(test, test + 4, csel))
    }
 
-   fn scheduled(ix: &Index<'_>, shown: Reg) -> Vec<IdleFlag> {
+   fn scheduled(ix: &CodeMap<'_>, shown: Reg) -> Vec<IdleFlag> {
       let wanted = shown_if_ne(shown).to_le_bytes();
       let sites = ix.image.find_bytes(&wanted[1..]).into_iter();
       let sites = sites.filter_map(|high| high.checked_sub(1));
@@ -219,7 +213,7 @@ mod arm64 {
       flags.collect()
    }
 
-   fn test_before(ix: &Index<'_>, site: usize) -> Option<usize> {
+   fn test_before(ix: &CodeMap<'_>, site: usize) -> Option<usize> {
       let word = |back: usize| ix.image.read_u32(site.checked_sub(back * 4)?);
       if word(1).is_some_and(tests_since) {
          return Some(site - 4);
@@ -229,7 +223,7 @@ mod arm64 {
       behind.then(|| site - 8)
    }
 
-   fn stores_flag(ix: &Index<'_>, from: usize, flag: Reg) -> bool {
+   fn stores_flag(ix: &CodeMap<'_>, from: usize, flag: Reg) -> bool {
       const REACH: usize = 8 * 4;
       let steps = op::decode(ix.image, ix.isa, from, from + REACH);
       let to_frame = steps.iter().position(|step| {
@@ -245,7 +239,6 @@ mod arm64 {
    }
 }
 
-#[cfg(desktop_locators)]
 mod x86 {
    use iced_x86::{
       Mnemonic,
@@ -256,14 +249,14 @@ mod x86 {
 
    use super::IdleFlag;
    use crate::index::{
-      Index,
+      CodeMap,
       Reg,
       op,
    };
 
    const AND_TO_CMP: u8 = 0x39;
 
-   pub(super) fn idle_flags(ix: &Index<'_>, shown: Option<Reg>) -> Vec<IdleFlag> {
+   pub(super) fn idle_flags(ix: &CodeMap<'_>, shown: Option<Reg>) -> Vec<IdleFlag> {
       let tests = ix.image.scan(Pattern::new("?? 85 ?? 0F 94 ??")).into_iter();
       let tests = tests.filter(|&test| tests_since_and_shown(ix, test, shown));
       let flags = tests.map(|test| {
@@ -276,13 +269,13 @@ mod x86 {
       flags.collect()
    }
 
-   fn instructions(ix: &Index<'_>, at: usize, count: usize) -> Vec<iced_x86::Instruction> {
+   fn instructions(ix: &CodeMap<'_>, at: usize, count: usize) -> Vec<iced_x86::Instruction> {
       const LONGEST: usize = 15;
       let steps = op::decode_head(ix.image, ix.isa, at, at + count * LONGEST, count);
       steps.iter().filter_map(|step| ix.x86(step)).collect()
    }
 
-   fn tests_since_and_shown(ix: &Index<'_>, site: usize, shown: Option<Reg>) -> bool {
+   fn tests_since_and_shown(ix: &CodeMap<'_>, site: usize, shown: Option<Reg>) -> bool {
       const SIXTH: u64 = 0x30;
       let [test, set, and] = instructions(ix, site, 3)[..] else {
          return false;
@@ -308,7 +301,7 @@ mod x86 {
       }
    }
 
-   fn frame(ix: &Index<'_>, start: usize) -> Option<u64> {
+   fn frame(ix: &CodeMap<'_>, start: usize) -> Option<u64> {
       const PROLOGUE: usize = 12;
       let steps = instructions(ix, start, PROLOGUE);
       let is_push = |insn: &&iced_x86::Instruction| {

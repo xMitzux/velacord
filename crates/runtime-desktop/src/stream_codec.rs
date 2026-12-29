@@ -15,7 +15,7 @@ use phoenix_sigs::locate::stream_codec::{
    codec_writer,
 };
 
-use crate::discord::RawVec;
+use crate::discord::VecParts;
 
 type WriteFn = unsafe extern "C" fn(*mut c_void, *const u8) -> *mut c_void;
 
@@ -47,13 +47,16 @@ impl Wanted {
 static WANTED: Mutex<Option<Wanted>> = Mutex::new(None);
 static WRITER: OnceLock<(WriteFn, CodecWriter)> = OnceLock::new();
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    let found = match crate::located::get("stream_codec::codec_writer", || codec_writer(ix)) {
       Ok(found) => found,
       Err(err) => return log::warn!("stream codec: {err}"),
    };
    if found.size > MOST_WORDS * size_of::<u64>() {
-      return log::warn!("stream codec: {} bytes a codec is more than expected", found.size);
+      return log::warn!(
+         "stream codec: {} bytes a codec is more than expected",
+         found.size
+      );
    }
    let hooked = unsafe {
       crate::hook_sret::<WriteFn>(
@@ -125,12 +128,15 @@ unsafe fn ranked(at: &CodecWriter, codec: *const u8, wanted: Wanted) -> Option<[
       std::ptr::copy_nonoverlapping(codec, bytes, at.size);
       bytes.add(at.priority).cast::<u32>().write_unaligned(rank);
    }
-   log::info!("stream codec: offering {} as number {rank}", String::from_utf8_lossy(name));
+   log::info!(
+      "stream codec: offering {} as number {rank}",
+      String::from_utf8_lossy(name)
+   );
    Some(copy)
 }
 
 unsafe fn text<'a>(codec: *const u8, offset: usize) -> Option<&'a [u8]> {
-   let text = unsafe { codec.add(offset).cast::<RawVec>().read_unaligned() };
+   let text = unsafe { codec.add(offset).cast::<VecParts>().read_unaligned() };
    if text.ptr.is_null() || text.len > MOST_NAME {
       return None;
    }

@@ -2,14 +2,14 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Op,
       Reg,
       Step,
       Value,
       flow::{
-         Regs,
+         HeldRegs,
          Val,
       },
    },
@@ -53,18 +53,18 @@ pub struct PickerMenu {
    pub sticker_id:     usize,
 }
 
-fn arg(ix: &Index<'_>, index: usize) -> Found<Reg> {
+fn arg(ix: &CodeMap<'_>, index: usize) -> Found<Reg> {
    ix.isa
       .arg(index)
       .ok_or_else(|| format!("no argument registers for {:?}", ix.isa))
 }
 
-fn field(regs: &Regs, base: Reg, offset: isize, seed: isize) -> Option<isize> {
-   let at = regs[usize::from(base)].given()? - seed + offset;
+fn field(regs: &HeldRegs, base: Reg, disp: isize, seed: isize) -> Option<isize> {
+   let at = regs[usize::from(base)].given()? - seed + disp;
    (0..MOST_FIELD).contains(&at).then_some(at)
 }
 
-fn reads(steps: &[Step], regs: &[Regs], seed: isize, size: u8) -> Vec<usize> {
+fn reads(steps: &[Step], regs: &[HeldRegs], seed: isize, size: u8) -> Vec<usize> {
    let mut found = steps
       .iter()
       .zip(regs)
@@ -72,21 +72,20 @@ fn reads(steps: &[Step], regs: &[Regs], seed: isize, size: u8) -> Vec<usize> {
          match step.op {
             Op::Load {
                base,
-               offset,
+               disp,
                size: read,
                ..
-            } if read == size => field(regs, base, offset, seed),
+            } if read == size => field(regs, base, disp, seed),
             _ => None,
          }
       })
       .filter_map(|at| usize::try_from(at).ok())
       .collect::<Vec<usize>>();
-   found.sort_unstable();
-   found.dedup();
+   crate::distinct(&mut found);
    found
 }
 
-pub fn emoji_shape(ix: &Index<'_>) -> Found<EmojiShape> {
+pub fn emoji_shape(ix: &CodeMap<'_>) -> Found<EmojiShape> {
    let second = arg(ix, 1)?;
    let shapes = ix
       .literal(EMOJI_TEXT)
@@ -102,7 +101,7 @@ pub fn emoji_shape(ix: &Index<'_>) -> Found<EmojiShape> {
    Ok(shape)
 }
 
-fn shape_of(ix: &Index<'_>, func: &Func<'_>, second: Reg) -> Option<EmojiShape> {
+fn shape_of(ix: &CodeMap<'_>, func: &Func<'_>, second: Reg) -> Option<EmojiShape> {
    let Body { steps, regs, .. } = Body::given(ix, func.flat_steps(), &[(second, CONTEXT)]);
    let &[tag, id, unicode, ..] = &reads(&steps, &regs, CONTEXT, 8)[..] else {
       return None;
@@ -115,14 +114,13 @@ fn shape_of(ix: &Index<'_>, func: &Func<'_>, second: Reg) -> Option<EmojiShape> 
       .zip(&regs)
       .filter_map(|(step, regs)| {
          match step.op {
-            Op::Offset { base, offset, .. } => field(regs, base, offset, CONTEXT),
+            Op::Offset { base, disp, .. } => field(regs, base, disp, CONTEXT),
             _ => None,
          }
       })
       .filter_map(|at| usize::try_from(at).ok())
       .collect::<Vec<usize>>();
-   names.sort_unstable();
-   names.dedup();
+   crate::distinct(&mut names);
    let &[name] = &names[..] else {
       return None;
    };
@@ -136,7 +134,7 @@ fn shape_of(ix: &Index<'_>, func: &Func<'_>, second: Reg) -> Option<EmojiShape> 
    })
 }
 
-pub fn emoji_menu(ix: &Index<'_>, gif: &GifMenu) -> Found<EmojiMenu> {
+pub fn emoji_menu(ix: &CodeMap<'_>, gif: &GifMenu) -> Found<EmojiMenu> {
    let builders = ix
       .literal(COPY_ID)
       .and(&ix.literal(IMAGE_LINK))
@@ -152,7 +150,7 @@ pub fn emoji_menu(ix: &Index<'_>, gif: &GifMenu) -> Found<EmojiMenu> {
    })
 }
 
-pub fn picker_menu(ix: &Index<'_>, item_new: usize, item_size: usize) -> Found<PickerMenu> {
+pub fn picker_menu(ix: &CodeMap<'_>, item_new: usize, item_size: usize) -> Found<PickerMenu> {
    let out = arg(ix, 0)?;
    let second = arg(ix, 1)?;
    let builders = ix
@@ -187,7 +185,7 @@ pub fn picker_menu(ix: &Index<'_>, item_new: usize, item_size: usize) -> Found<P
 
 fn icon_field(
    steps: &[Step],
-   regs: &[Regs],
+   regs: &[HeldRegs],
    out: Reg,
    item_new: usize,
    item_size: usize,
@@ -209,7 +207,7 @@ fn icon_field(
          let Op::Store {
             value: Value::Imm(_),
             base,
-            offset,
+            disp,
             size: 2,
          } = step.op
          else {
@@ -218,7 +216,7 @@ fn icon_field(
          let Val::Stack(at) = regs[usize::from(base)] else {
             return None;
          };
-         usize::try_from(at + offset - item)
+         usize::try_from(at + disp - item)
             .ok()
             .filter(|&field| (8..item_size).contains(&field))
       })
@@ -226,7 +224,7 @@ fn icon_field(
    only(icons, "emoji picker menu icon field")
 }
 
-fn sticker_id(ix: &Index<'_>, flag: usize) -> Found<usize> {
+fn sticker_id(ix: &CodeMap<'_>, flag: usize) -> Found<usize> {
    let mut found = Vec::new();
    for func in ix.source(STICKER_SOURCE).iter() {
       for callee in func.calls() {
@@ -245,7 +243,7 @@ fn sticker_id(ix: &Index<'_>, flag: usize) -> Found<usize> {
    only(found, "sticker menu state id field")
 }
 
-fn stores_id(ix: &Index<'_>, func: &Func<'_>, flag: usize) -> Option<usize> {
+fn stores_id(ix: &CodeMap<'_>, func: &Func<'_>, flag: usize) -> Option<usize> {
    let (out, third) = (arg(ix, 0).ok()?, arg(ix, 2).ok()?);
    let given = [(out, CONTEXT), (third, THIRD)];
    let Body { steps, regs, .. } = Body::given(ix, func.flat_steps(), &given);
@@ -256,13 +254,13 @@ fn stores_id(ix: &Index<'_>, func: &Func<'_>, flag: usize) -> Option<usize> {
       let Op::Store {
          value,
          base,
-         offset,
+         disp,
          size,
       } = step.op
       else {
          continue;
       };
-      let Some(at) = field(regs, base, offset, CONTEXT) else {
+      let Some(at) = field(regs, base, disp, CONTEXT) else {
          continue;
       };
       match value {

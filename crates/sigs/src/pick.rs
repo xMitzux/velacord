@@ -47,8 +47,7 @@ pub trait Pick: Iterator + Sized {
       Self::Item: Ord,
    {
       let mut list = self.collect::<Vec<_>>();
-      list.sort_unstable();
-      list.dedup();
+      crate::distinct(&mut list);
       list
    }
 

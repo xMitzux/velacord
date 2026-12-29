@@ -1,27 +1,23 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   discord::get,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Tree,
+   app,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::now,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
-   ui::{
+   rest,
+   screen::{
+      self,
+      Note,
       PictureShape,
-      notify,
-      notify_picture,
    },
 };
 
@@ -29,13 +25,13 @@ const INCOMING: u64 = 3;
 const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 const DAY_MS: u64 = 86_400_000;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Young {
-   #[choice(value = "7", label = "7 days")]
+   #[offer(value = "7", label = "7 days")]
    Week,
-   #[choice(value = "30", label = "30 days")]
+   #[offer(value = "30", label = "30 days")]
    Month,
-   #[choice(value = "90", label = "90 days")]
+   #[offer(value = "90", label = "90 days")]
    Quarter,
 }
 
@@ -49,55 +45,57 @@ impl Young {
    }
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "every",
       title = "Check every request",
-      description = "Send a summary for every friend request, not only for ones that look risky",
-      default = false
+      about = "Send a summary for every friend request, not only for ones that look risky",
+      usual = false
    )]
    every: bool,
-   #[setting(
+   #[option(
       key = "young",
       title = "New account means younger than",
-      description = "Accounts younger than this count as new",
-      default = Young::Month
+      about = "Accounts younger than this count as new",
+      usual = Young::Month
    )]
    young: Young,
 }
 
 thread_local! {
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
 }
 
 struct Facts {
-   age_days:      u64,
-   no_avatar:     bool,
-   servers:       Option<usize>,
-   friends:       Option<u64>,
-   name:          String,
-   avatar:        Option<String>,
+   age_days:  u64,
+   no_avatar: bool,
+   servers:   Option<usize>,
+   friends:   Option<u64>,
+   name:      String,
+   avatar:    Option<String>,
 }
 
 fn created_at(id: u64) -> u64 {
    (id >> 22) + DISCORD_EPOCH
 }
 
-fn text_of(value: Option<Value>) -> Option<String> {
-   value.and_then(|value| value.text()).filter(|text| !text.is_empty())
+fn text_of(value: Option<Tree>) -> Option<String> {
+   value
+      .and_then(|value| value.as_text())
+      .filter(|text| !text.is_empty())
 }
 
 fn cell_number(cell: Option<&Cell>) -> Option<u64> {
    match cell? {
-      Cell::Integer(number) => u64::try_from(*number).ok(),
+      Cell::Whole(number) => u64::try_from(*number).ok(),
       Cell::Text(text) => text.parse().ok(),
       _ => None,
    }
 }
 
 async fn cached_servers(user: u64) -> Option<usize> {
-   let rows = sql(
+   let rows = past::ask(
       "SELECT COUNT(*) FROM members WHERE k LIKE ?".to_owned(),
       vec![format!("%:{user:020}")],
    )
@@ -106,38 +104,44 @@ async fn cached_servers(user: u64) -> Option<usize> {
    cell_number(rows.rows.first()?.first()).and_then(|count| usize::try_from(count).ok())
 }
 
-async fn profile(user: u64) -> Option<Value> {
-   let response = get(format!(
+async fn profile(user: u64) -> Option<Tree> {
+   let response = rest::get(format!(
       "/users/{user}/profile?with_mutual_guilds=true&with_mutual_friends_count=true"
    ))
    .await
-   .inspect_err(|err| write(Level::Info, &format!("friend-request-check: profile: {err:?}")))
+   .inspect_err(|err| app::note(&format!("friend-request-check: profile: {err:?}")))
    .ok()?;
    if response.status != 200 {
-      write(Level::Info, &format!("friend-request-check: profile HTTP {}", response.status));
+      app::note(&format!(
+         "friend-request-check: profile HTTP {}",
+         response.status
+      ));
       return None;
    }
-   Value::parse(&response.body)
+   response.body.tree()
 }
 
-async fn gather(user: u64, person: &Value) -> Facts {
-   let name = text_of(person.get("global_name"))
-      .or_else(|| text_of(person.get("username")))
+async fn gather(user: u64, person: &Tree) -> Facts {
+   let name = text_of(person.at("global_name"))
+      .or_else(|| text_of(person.at("username")))
       .unwrap_or_else(|| "Someone".to_owned());
-   let avatar_hash = text_of(person.get("avatar"));
+   let avatar_hash = text_of(person.at("avatar"));
    let avatar = avatar_hash
       .as_ref()
       .map(|hash| format!("https://cdn.discordapp.com/avatars/{user}/{hash}.png?size=128"));
-   let age_days = now().saturating_sub(created_at(user)) / DAY_MS;
+   let age_days = app::clock().saturating_sub(created_at(user)) / DAY_MS;
    let fetched = profile(user).await;
-   let servers = match fetched.as_ref().and_then(|profile| profile.get("mutual_guilds")) {
+   let servers = match fetched
+      .as_ref()
+      .and_then(|profile| profile.at("mutual_guilds"))
+   {
       Some(list) => Some(list.items().len()),
       None => cached_servers(user).await.filter(|count| *count > 0),
    };
    let friends = fetched
       .as_ref()
-      .and_then(|profile| profile.get("mutual_friends_count"))
-      .and_then(|count| count.unsigned());
+      .and_then(|profile| profile.at("mutual_friends_count"))
+      .and_then(|count| count.as_id());
    Facts {
       age_days,
       no_avatar: avatar_hash.is_none(),
@@ -186,16 +190,18 @@ fn summary(facts: &Facts, young_days: u64) -> (bool, String) {
    let mut body = parts.join(" · ");
    let risky = young || no_ties;
    if risky {
-      body.push_str(". Scammers often send requests like this, so be careful with links, files and offers.");
+      body.push_str(
+         ". Scammers often send requests like this, so be careful with links, files and offers.",
+      );
    }
    (risky, body)
 }
 
-async fn check(person: Value) {
-   let Some(user) = person.get("id").and_then(|id| id.unsigned()) else {
+async fn check(person: Tree) {
+   let Some(user) = person.id("id") else {
       return;
    };
-   if person.get("bot").and_then(|bot| bot.boolean()).unwrap_or(false) {
+   if person.truth("bot").unwrap_or(false) {
       return;
    }
    let options = Options::load();
@@ -210,41 +216,36 @@ async fn check(person: Value) {
       format!("Friend request from {}", facts.name)
    };
    match facts.avatar {
-      Some(url) => notify_picture(&title, Some(&body), false, &url, PictureShape::Circle),
-      None => notify(&title, Some(&body), false),
+      Some(url) => screen::notify(&Note::new(&title, &body).with(&url, PictureShape::Circle)),
+      None => screen::notify(&Note::new(&title, &body)),
    }
 }
 
 struct FriendRequestCheck;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read],
-   settings: Options,
+   options: Options,
    description: "Tells you when a friend request comes from a brand-new account or from someone you share no servers or friends with",
    version: "1.0.0",
    author: "Velacord",
 )]
 impl Plugin for FriendRequestCheck {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let hook = subscribe(0, "RELATIONSHIP_ADD", all)?;
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
+      let hook = events::listen(0u32, "RELATIONSHIP_ADD", all)?;
       HOOKS.set(vec![hook]);
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let json = payload.json();
-      if json.get("type").and_then(|kind| kind.unsigned()) != Some(INCOMING) {
+   async fn heard(_tag: u32, payload: &Heard) {
+      let json = payload;
+      if json.id("type") != Some(INCOMING) {
          return;
       }
-      if json.get("should_notify").and_then(|flag| flag.boolean()) == Some(false) {
+      if json.truth("should_notify") == Some(false) {
          return;
       }
-      let Some(person) = json.get("user") else {
+      let Some(person) = json.at("user") else {
          return;
       };
       check(person).await;

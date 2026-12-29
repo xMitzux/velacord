@@ -48,10 +48,15 @@ impl Module {
          if count == 0 {
             return None;
          }
-         let words = (0..count).map(|n| word(next + 4 * n)).collect::<Option<Vec<_>>>()?;
+         let words = (0..count)
+            .map(|n| word(next + 4 * n))
+            .collect::<Option<Vec<_>>>()?;
          match op {
             OP_ENTRY_POINT if count > 3 => {
-               let bytes = words[3..].iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>();
+               let bytes = words[3..]
+                  .iter()
+                  .flat_map(|word| word.to_le_bytes())
+                  .collect::<Vec<_>>();
                let name = &bytes[..bytes.iter().position(|&b| b == 0)?];
                module.entries.push(name.to_vec());
             },
@@ -75,7 +80,7 @@ impl Module {
             && offsets
                .iter()
                .zip(0..)
-               .all(|(&offset, member)| self.offsets.get(&(id, member)) == Some(&offset))
+               .all(|(&disp, member)| self.offsets.get(&(id, member)) == Some(&disp))
       })
    }
 }

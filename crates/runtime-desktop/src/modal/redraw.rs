@@ -16,7 +16,7 @@ use crate::{
    detour::function_at,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    os,
    switches::Flag,
@@ -65,7 +65,7 @@ pub(super) fn draw_next_frame(window: *mut c_void, app: *mut c_void) {
    });
 }
 
-pub(super) fn find_next_frame(ix: &LazyIndex<'_>) -> bool {
+pub(super) fn find_next_frame(ix: &LazyMap<'_>) -> bool {
    match located::ANIMATION_FRAME.get(ix) {
       Ok(address) => {
          NEXT_FRAME.get_or_init(|| function_at(address));
@@ -77,13 +77,13 @@ pub(super) fn find_next_frame(ix: &LazyIndex<'_>) -> bool {
 }
 
 #[cfg(windows)]
-pub fn install_redraw(ix: &LazyIndex<'_>) {
+pub fn install_redraw(ix: &LazyMap<'_>) {
    let found = located::get("gpui::window_validation", || {
       phoenix_sigs::locate::gpui::window_validation(ix)
    });
    match found {
       Ok(found) => {
-         VALIDATION.store(found.offset, Ordering::Release);
+         VALIDATION.store(found.disp, Ordering::Release);
          crate::os::FORCE_UPDATE_MESSAGE.store(found.message, Ordering::Release);
          log::info!("desktop redraw: window validation {found:x?}");
       },

@@ -28,7 +28,11 @@ pub fn problem(name: &str, old_name: Option<&str>, library: &Library) -> Option<
 
 pub fn suggested(link: &str) -> String {
    let page = link.split(['?', '#']).next().unwrap_or_default();
-   let last = page.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+   let last = page
+      .trim_end_matches('/')
+      .rsplit('/')
+      .next()
+      .unwrap_or_default();
    last
       .split(|letter: char| !letter.is_ascii_alphanumeric())
       .filter(|word| !word.is_empty() && !word.contains(|letter: char| letter.is_ascii_digit()))
@@ -48,7 +52,8 @@ fn emoji_length(text: &str) -> Option<usize> {
    let body = &inside[..end];
    let named = body.strip_prefix("a:").or_else(|| body.strip_prefix(':'))?;
    let (name, id) = named.split_once(':')?;
-   let is_emoji = !name.is_empty() && !id.is_empty() && id.bytes().all(|digit| digit.is_ascii_digit());
+   let is_emoji =
+      !name.is_empty() && !id.is_empty() && id.bytes().all(|digit| digit.is_ascii_digit());
    is_emoji.then_some(end + 2)
 }
 
@@ -75,12 +80,20 @@ pub fn with_links(text: &str, link_of: impl Fn(&str) -> Option<String>) -> Optio
          rest = &rest[1..];
          continue;
       };
-      if out.chars().next_back().is_some_and(|letter| !letter.is_whitespace()) {
+      if out
+         .chars()
+         .next_back()
+         .is_some_and(|letter| !letter.is_whitespace())
+      {
          out.push(' ');
       }
       out.push_str(&link);
       rest = &rest[name.len() + 2..];
-      if rest.chars().next().is_some_and(|letter| !letter.is_whitespace()) {
+      if rest
+         .chars()
+         .next()
+         .is_some_and(|letter| !letter.is_whitespace())
+      {
          out.push(' ');
       }
       changed = true;
@@ -99,8 +112,14 @@ mod tests {
 
    #[test]
    fn puts_links_in_with_space_around_them() {
-      assert_eq!(with_links("so:jolly:!", link_of).as_deref(), Some("so https://a.b/c.gif !"));
-      assert_eq!(with_links(":Jolly: yes", link_of).as_deref(), Some("https://a.b/c.gif yes"));
+      assert_eq!(
+         with_links("so:jolly:!", link_of).as_deref(),
+         Some("so https://a.b/c.gif !")
+      );
+      assert_eq!(
+         with_links(":Jolly: yes", link_of).as_deref(),
+         Some("https://a.b/c.gif yes")
+      );
       assert_eq!(
          with_links(":other:jolly:", link_of).as_deref(),
          Some(":other https://a.b/c.gif")
@@ -115,8 +134,14 @@ mod tests {
 
    #[test]
    fn suggests_two_words_from_the_link() {
-      assert_eq!(suggested("https://tenor.com/view/happy-cat-dance-gif-12345"), "happy_cat");
-      assert_eq!(suggested("https://cdn.example/1/party-time.gif?ex=1"), "party_time");
+      assert_eq!(
+         suggested("https://tenor.com/view/happy-cat-dance-gif-12345"),
+         "happy_cat"
+      );
+      assert_eq!(
+         suggested("https://cdn.example/1/party-time.gif?ex=1"),
+         "party_time"
+      );
       assert_eq!(suggested("https://media.giphy.com/media/x1/giphy.gif"), "");
    }
 }

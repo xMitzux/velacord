@@ -1,7 +1,7 @@
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       RegSet,
       Value,
    },
@@ -10,12 +10,12 @@ use crate::{
 const NO_BUTTON: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct CallButtons {
+pub struct CallBar {
    pub func:  usize,
    pub video: usize,
 }
 
-pub fn call_buttons(ix: &Index<'_>) -> Found<CallButtons> {
+pub fn call_bar(ix: &CodeMap<'_>) -> Found<CallBar> {
    let func = ix
       .literal(b"PrivateChannelCallButton")
       .one("call buttons")?;
@@ -30,7 +30,7 @@ pub fn call_buttons(ix: &Index<'_>) -> Found<CallButtons> {
          && answer.has(place.base)
          && (value == Value::Imm(NO_BUTTON) || empty.holds(value))
       {
-         slots.push(place.offset);
+         slots.push(place.disp);
       }
       answer.pass(ix.isa, step);
       empty.lose(ix.isa, step);
@@ -41,7 +41,7 @@ pub fn call_buttons(ix: &Index<'_>) -> Found<CallButtons> {
    if let [0, video] = slots[..]
       && video > 0
    {
-      return Ok(CallButtons {
+      return Ok(CallBar {
          func:  func.start,
          video: video.unsigned_abs(),
       });

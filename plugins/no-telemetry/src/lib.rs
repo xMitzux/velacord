@@ -1,26 +1,21 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::discord_write_handler::RequestVerdict;
-use velacord::plugin::{
-   discord::{
-      Endpoint,
-      Interceptor,
+use velacord_sdk::{
+   Tree,
+   Verdict,
+   rest::{
+      self,
       Method,
-      Pattern,
       Request,
       Route,
+      Target,
    },
-   discord_write::{
-      intercept_requests,
-      respond_locally,
-   },
-   entities::Body,
 };
 
 const NO_CONTENT: u16 = 204;
 
 thread_local! {
-   static GATES: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+   static GATES: RefCell<Vec<rest::Watch>> = const { RefCell::new(Vec::new()) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -45,31 +40,28 @@ impl Hook {
       }
    }
 
-   fn gate(self) -> Interceptor {
-      intercept_requests(self.into(), &Route {
-         method:   Some(Method::Post),
-         endpoint: Endpoint::Path(Pattern {
-            prefix: self.path().to_owned(),
-            suffix: None,
-         }),
-      })
+   fn gate(self) -> rest::Watch {
+      rest::hold_requests(
+         self,
+         &Route::to(Target::Path(self.path().to_owned())).only(Method::Post),
+      )
    }
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "science",
       title = "Block analytics events",
-      description = "Reports about what you click and open in Discord",
-      default = true
+      about = "Reports about what you click and open in Discord",
+      usual = true
    )]
    science: bool,
-   #[setting(
+   #[option(
       key = "metrics",
       title = "Block client metrics",
-      description = "Reports about how fast Discord runs and which errors it had",
-      default = true
+      about = "Reports about how fast Discord runs and which errors it had",
+      usual = true
    )]
    metrics: bool,
 }
@@ -78,23 +70,22 @@ struct NoTelemetry;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   settings: Options,
-   grants: [discord_write],
+   options: Options,
    description: "Keeps Discord's reports about how you use the app and how it runs on your PC. Everything else is still sent",
    version: "0.1.2",
    author: "Velacord",
 )]
 impl Plugin for NoTelemetry {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       GATES.set(vec![Hook::Events.gate(), Hook::Counters.gate()]);
       Ok(())
    }
 
-   fn discord_request(tag: Hook, _request: Request, _body: &Body) -> RequestVerdict {
+   fn asked(tag: Hook, _request: Request, _body: &Tree) -> Verdict {
       if !tag.blocked() {
-         return RequestVerdict::Keep;
+         return Verdict::Keep;
       }
-      respond_locally(NO_CONTENT, "");
-      RequestVerdict::Drop
+      rest::answer_instead(NO_CONTENT, "");
+      Verdict::Drop
    }
 }

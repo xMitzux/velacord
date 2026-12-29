@@ -1,34 +1,23 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
+use velacord_sdk::{
+   Tree,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      CommandOption,
-      CommandShape,
-      Invocation,
-      OptionKind,
-      OptionValue,
-      Outcome,
-      declare_command,
+      Field,
+      Form,
+      Given,
+      Takes,
    },
-   discord_write::{
-      Write,
-      WriteMethod,
-      send,
+   rest::{
+      self,
+      Method,
    },
-   host::now,
-   http::{
-      Method as HttpMethod,
-      Request as HttpRequest,
-      fetch,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   types::Place,
-   ui::toast,
+   screen,
+   web,
 };
 
 const VOICE_FLAG: u64 = 1 << 13;
@@ -70,12 +59,16 @@ fn packets(bytes: &[u8]) -> Result<(Vec<usize>, i64, u16), &'static str> {
       }
       let granule = read_i64(bytes, at + 6).ok_or("The file ends too early")?;
       let segments = usize::from(*bytes.get(at + 26).ok_or("The file ends too early")?);
-      let table = bytes.get(at + 27..at + 27 + segments).ok_or("The file ends too early")?;
+      let table = bytes
+         .get(at + 27..at + 27 + segments)
+         .ok_or("The file ends too early")?;
       let mut data = at + 27 + segments;
       for &lace in table {
          let lace = usize::from(lace);
          if index == 0 && !seen_head {
-            let packet = bytes.get(data..data + lace).ok_or("The file ends too early")?;
+            let packet = bytes
+               .get(data..data + lace)
+               .ok_or("The file ends too early")?;
             if packet.starts_with(b"OpusHead") {
                pre_skip = read_u16(packet, 10).unwrap_or(0);
                seen_head = true;
@@ -167,37 +160,48 @@ fn quoted(text: &str) -> String {
    out + rest + "\""
 }
 
-async fn discord(method: WriteMethod, path: String, body: String) -> Result<String, String> {
-   let response = send(Write {
-      method,
-      path,
-      body: Some(body),
-   })
-   .await
-   .map_err(|err| format!("Discord couldn't be reached ({})", err.name()))?;
+async fn discord(method: Method, path: String, body: String) -> Result<String, String> {
+   let response = rest::send(method, path, Some(body))
+      .await
+      .map_err(|err| format!("Discord couldn't be reached ({})", err.name()))?;
    if !(200..300).contains(&response.status) {
-      write(Level::Warn, &format!("voice message: HTTP {} {}", response.status, response.body));
+      app::warn(&format!(
+         "voice message: HTTP {} {}",
+         response.status,
+         response.body.text()
+      ));
       return Err(format!("Discord said no (error {})", response.status));
    }
-   Ok(response.body)
+   Ok(response.body.text())
 }
 
-async fn send_voice(channel: u64, bytes: Vec<u8>, audio: &Audio, silent: bool) -> Result<(), String> {
+async fn send_voice(
+   channel: u64,
+   bytes: Vec<u8>,
+   audio: &Audio,
+   silent: bool,
+) -> Result<(), String> {
    let slot_request = format!(
       r#"{{"files":[{{"filename":"{FILE_NAME}","file_size":{},"id":"0","is_clip":false}}]}}"#,
       bytes.len()
    );
-   let answer = discord(WriteMethod::Post, format!("/channels/{channel}/attachments"), slot_request).await?;
-   let slot = Value::parse(&answer)
-      .and_then(|body| body.get("attachments")?.items().into_iter().next())
+   let answer = discord(
+      Method::Post,
+      format!("/channels/{channel}/attachments"),
+      slot_request,
+   )
+   .await?;
+   let slot = Tree::parse(&answer)
+      .and_then(|body| body.at("attachments")?.items().into_iter().next())
       .ok_or("Discord didn't give an upload spot")?;
-   let upload_url = slot.get("upload_url").and_then(|url| url.text()).ok_or("Discord didn't give an upload spot")?;
+   let upload_url = slot
+      .text("upload_url")
+      .ok_or("Discord didn't give an upload spot")?;
    let uploaded = slot
-      .get("upload_filename")
-      .and_then(|name| name.text())
+      .text("upload_filename")
       .ok_or("Discord didn't give an upload spot")?;
-   let put = fetch(HttpRequest {
-      method:  HttpMethod::Put,
+   let put = web::fetch(web::Request {
+      method:  web::Method::Put,
       url:     upload_url,
       headers: vec![("Content-Type".to_owned(), "audio/ogg".to_owned())],
       body:    Some(bytes),
@@ -208,31 +212,36 @@ async fn send_voice(channel: u64, bytes: Vec<u8>, audio: &Audio, silent: bool) -
       return Err(format!("The upload failed (error {})", put.status));
    }
    let flags = VOICE_FLAG | if silent { SILENT_FLAG } else { 0 };
-   let nonce = now().saturating_sub(DISCORD_EPOCH) << 22;
+   let nonce = app::clock().saturating_sub(DISCORD_EPOCH) << 22;
    let message = format!(
       r#"{{"flags":{flags},"channel_id":"{channel}","content":"","nonce":"{nonce}","sticker_ids":[],"type":0,"attachments":[{{"id":"0","filename":"{FILE_NAME}","uploaded_filename":{},"duration_secs":{:.2},"waveform":"{}"}}]}}"#,
       quoted(&uploaded),
       audio.seconds,
       audio.waveform
    );
-   discord(WriteMethod::Post, format!("/channels/{channel}/messages"), message).await?;
+   discord(
+      Method::Post,
+      format!("/channels/{channel}/messages"),
+      message,
+   )
+   .await?;
    Ok(())
 }
 
-fn shape() -> CommandShape {
-   CommandShape::Options(vec![
-      CommandOption {
+fn shape() -> Form {
+   Form::Fields(vec![
+      Field {
          name: "file".to_owned(),
-         description: "An Ogg Opus audio file, like one saved from a voice recorder app".to_owned(),
-         kind: OptionKind::Attachment,
-         required: true,
+         about: "An Ogg Opus audio file, like one saved from a voice recorder app".to_owned(),
+         takes: Takes::File,
+         needed: true,
          ..Default::default()
       },
-      CommandOption {
+      Field {
          name: "silent".to_owned(),
-         description: "Send it without a notification".to_owned(),
-         kind: OptionKind::Boolean,
-         required: false,
+         about: "Send it without a notification".to_owned(),
+         takes: Takes::Truth,
+         needed: false,
          ..Default::default()
       },
    ])
@@ -241,16 +250,15 @@ fn shape() -> CommandShape {
 struct VoiceMessages;
 
 #[velacord_sdk::plugin(
-   grants: [discord_write, http],
    description: "Sends an audio file as a real voice message with /voicemessage",
    warning: "Uploads the audio file you pick to Discord and sends it as a voice message. No other service is contacted",
    version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for VoiceMessages {
-   async fn init() -> Result<(), String> {
-      let command = declare_command(
-         0,
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
+         0u32,
          "voicemessage",
          "Sends an Ogg Opus audio file as a voice message",
          None,
@@ -261,41 +269,44 @@ impl Plugin for VoiceMessages {
       Ok(())
    }
 
-   async fn invoked(_tag: u32, invocation: Invocation, place: Place) -> Outcome {
+   async fn run(_tag: u32, invocation: Call) -> commands::Answer {
+      let place = invocation.spot;
       let Some(channel) = place.channel else {
-         toast("Open a channel first");
-         return Outcome::None;
+         screen::toast("Open a channel first");
+         return commands::Answer::Nothing;
       };
       let mut file = None;
       let mut silent = false;
-      for argument in invocation.arguments {
-         match argument.value {
-            OptionValue::Attachment(found) => file = Some(found),
-            OptionValue::Boolean(flag) if argument.name == "silent" => silent = flag,
+      for argument in invocation.given {
+         match argument.1 {
+            Given::File(found) => file = Some(found),
+            Given::Truth(flag) if argument.0 == "silent" => silent = flag,
             _ => {},
          }
       }
       let Some(file) = file else {
-         toast("Pick an audio file to send");
-         return Outcome::None;
+         screen::toast("Pick an audio file to send");
+         return commands::Answer::Nothing;
       };
       let audio = match inspect(&file.bytes) {
          Ok(audio) => audio,
          Err(reason) => {
-            toast(reason);
-            return Outcome::Reply(format!("{reason}. Voice messages need an .ogg file with Opus audio."));
+            screen::toast(reason);
+            return commands::Answer::Reply(format!(
+               "{reason}. Voice messages need an .ogg file with Opus audio."
+            ));
          },
       };
-      toast("Sending voice message");
+      screen::toast("Sending voice message");
       match send_voice(channel, file.bytes, &audio, silent).await {
          Ok(()) => {
-            toast("Voice message sent");
-            Outcome::None
+            screen::toast("Voice message sent");
+            commands::Answer::Nothing
          },
          Err(reason) => {
-            write(Level::Warn, &format!("voice message: {reason}"));
-            toast(&format!("Couldn't send the voice message. {reason}"));
-            Outcome::None
+            app::warn(&format!("voice message: {reason}"));
+            screen::toast(&format!("Couldn't send the voice message. {reason}"));
+            commands::Answer::Nothing
          },
       }
    }

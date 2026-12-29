@@ -4,20 +4,22 @@ use wasmtime::component::Resource;
 
 use super::{
    Guest,
-   bindings::velacord::plugin::{
-      settings::{
-         Hold,
-         Kind,
+   bindings::velacord::api::{
+      options::{
+         Control as Wish,
+         WhileOn,
       },
       tweaks::{
-         self,
-         HostHeld,
+         Host,
+         HostKept,
       },
-      ui::UiError,
    },
    lock,
-   settings::setting_of,
-   ui::refusal,
+   options::setting_of,
+   trouble::{
+      Trouble,
+      platform,
+   },
 };
 use crate::{
    Control,
@@ -25,9 +27,9 @@ use crate::{
    Tweak,
 };
 
-pub struct Held(Holding);
+pub struct Kept(Holding);
 
-impl Drop for Held {
+impl Drop for Kept {
    fn drop(&mut self) {
       if let Some(platform) = crate::platform() {
          platform.let_go(self.0);
@@ -36,29 +38,24 @@ impl Drop for Held {
 }
 
 impl Guest {
-   fn hold(&self, what: &Hold) -> Result<Held, UiError> {
-      let platform = crate::platform().ok_or(UiError::NotOnThisPlatform)?;
+   fn hold(&self, what: &WhileOn) -> Result<Kept, Trouble> {
+      let platform = platform()?;
       let plugin = &self.plugin.name;
       let held = match what {
-         Hold::Hide(id) => platform.hide(plugin, id),
-         Hold::Tweak(name) => {
-            let tweak: Tweak = name.parse().map_err(|()| UiError::NotFoundInThisBuild)?;
+         WhileOn::Hide(id) => platform.hide(plugin, id),
+         WhileOn::Tweak(name) => {
+            let tweak: Tweak = name.parse().map_err(|()| Trouble::OtherBuild)?;
             platform.take(plugin, tweak)
          },
       };
-      held.map(Held).map_err(refusal)
+      Ok(Kept(held?))
    }
 
-   fn hold_for_guest(&mut self, what: &Hold) -> Result<Resource<Held>, UiError> {
-      let held = self.hold(what)?;
-      self.table.push(held).map_err(|_| UiError::Failed)
-   }
-
-   fn switched_holds(&self) -> BTreeMap<String, Hold> {
+   fn switched_holds(&self) -> BTreeMap<String, WhileOn> {
       let specs = lock(&self.plugin.specs);
       let chosen = lock(&self.plugin.chosen);
       let switches = specs.iter().filter_map(|spec| {
-         let Kind::Switch(switch) = &spec.kind else {
+         let Wish::Switch(switch) = &spec.control else {
             return None;
          };
          let hold = switch.holds.as_ref()?;
@@ -80,26 +77,28 @@ impl Guest {
          }
          match self.hold(&what) {
             Ok(held) => drop(self.holds.insert(key, held)),
-            Err(UiError::NotOnThisPlatform) => {},
+            Err(Trouble::OtherSystem) => {},
             Err(err) => log::warn!("[{}] {key} holds nothing: {err:?}", self.plugin.name),
          }
       }
    }
 }
 
-impl tweaks::Host for Guest {
-   fn take(&mut self, tweak: String) -> Result<Resource<Held>, UiError> {
-      self.hold_for_guest(&Hold::Tweak(tweak))
+impl Host for Guest {
+   fn hide(&mut self, id: String) -> Result<Resource<Kept>, Trouble> {
+      let kept = self.hold(&WhileOn::Hide(id))?;
+      self.keep(kept)
    }
 
-   fn hide(&mut self, id: String) -> Result<Resource<Held>, UiError> {
-      self.hold_for_guest(&Hold::Hide(id))
+   fn take(&mut self, tweak: String) -> Result<Resource<Kept>, Trouble> {
+      let kept = self.hold(&WhileOn::Tweak(tweak))?;
+      self.keep(kept)
    }
 }
 
-impl HostHeld for Guest {
-   fn drop(&mut self, held: Resource<Held>) -> wasmtime::Result<()> {
-      self.table.delete(held)?;
+impl HostKept for Guest {
+   fn drop(&mut self, kept: Resource<Kept>) -> wasmtime::Result<()> {
+      self.table.delete(kept)?;
       Ok(())
    }
 }

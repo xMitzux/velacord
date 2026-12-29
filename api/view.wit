@@ -1,0 +1,305 @@
+package velacord:api@1.0.0;
+
+interface view {
+   use base.{color, icon, id, trouble};
+
+   enum gap { none, tiny, small, medium, large, huge }
+   enum align { start, middle, end, stretch }
+   enum lettering { normal, quiet, title, label, code }
+   enum button-look { main, second, bare, pill, symbol, danger }
+   enum input-look { normal, search }
+
+   record stack {
+      gap: gap,
+      align: align,
+      wraps: bool,
+   }
+
+   record split {
+      side-width: u32,
+      height: option<u32>,
+   }
+
+   record scroll {
+      columns: u8,
+      tallest: option<u32>,
+   }
+
+   record card {
+      title: option<string>,
+      edge: option<color>,
+   }
+
+   record words {
+      text: string,
+      color: option<color>,
+      lettering: lettering,
+   }
+
+   record badge {
+      text: string,
+      color: option<color>,
+   }
+
+   record stat {
+      value: string,
+      label: string,
+      hint: option<string>,
+      color: option<color>,
+   }
+
+   record picture {
+      url: string,
+      width: u32,
+      height: u32,
+   }
+
+   record button {
+      look: button-look,
+      icon: option<icon>,
+      label: string,
+      active: bool,
+      disabled: bool,
+   }
+
+   record input {
+      look: input-look,
+      hint: string,
+      text: string,
+      many-lines: bool,
+   }
+
+   record check {
+      on: bool,
+      label: string,
+   }
+
+   record offer {
+      value: string,
+      label: string,
+   }
+
+   record pick {
+      chosen: option<string>,
+      offers: list<offer>,
+   }
+
+   record notch {
+      at: f32,
+      label: option<string>,
+   }
+
+   record slider {
+      at: f32,
+      least: f32,
+      most: f32,
+      step: f32,
+      notches: list<notch>,
+   }
+
+   record progress {
+      done: f32,
+      label: string,
+   }
+
+   record choice {
+      icon: option<icon>,
+      label: string,
+      danger: bool,
+   }
+
+   variant front {
+      dot(color),
+      picture(string),
+      icon(tuple<icon, option<color>>),
+   }
+
+   record item {
+      front: option<front>,
+      label: string,
+      color: option<color>,
+      active: bool,
+      pressable: bool,
+      menu: list<choice>,
+   }
+
+   variant part {
+      row(stack),
+      column(stack),
+      split(split),
+      scroll(scroll),
+      card(card),
+      line,
+      words(words),
+      badge(badge),
+      stat(stat),
+      picture(picture),
+      icon(icon),
+      item(item),
+      button(button),
+      input(input),
+      toggle(check),
+      checkbox(check),
+      dropdown(pick),
+      segments(pick),
+      radio(pick),
+      slider(slider),
+      progress(progress),
+   }
+
+   record person {
+      id: id,
+      channel: option<id>,
+      guild: option<id>,
+   }
+
+   variant touch {
+      pressed,
+      typed(string),
+      entered(string),
+      switched(bool),
+      opened(id),
+      closed,
+   }
+
+   resource node {
+      new: static func(tag: u32, part: part) -> result<node, trouble>;
+      change: func(part: part) -> result<_, trouble>;
+      put: func(child: borrow<node>, before: option<borrow<node>>);
+      take: func(child: borrow<node>);
+      fill-in: func(text: string);
+      color-code: func(on: bool) -> result<_, trouble>;
+      opens-profile: func(of: option<person>) -> result<_, trouble>;
+   }
+}
+
+interface on-touch {
+   use base.{spot};
+   use view.{touch};
+
+   touched: async func(tag: u32, touch: touch, spot: spot);
+}
+
+interface screen {
+   use base.{icon, id, spot, trouble};
+   use view.{choice, node};
+
+   enum dialog-size { small, medium, large, side }
+   enum picture-shape { square, circle }
+
+   record dialog {
+      size: dialog-size,
+      title: string,
+      subtitle: option<string>,
+   }
+
+   record note {
+      title: string,
+      text: option<string>,
+      stays: bool,
+      picture: option<tuple<string, picture-shape>>,
+   }
+
+   record keys {
+      key: string,
+      ctrl: bool,
+      alt: bool,
+      shift: bool,
+   }
+
+   resource shown;
+
+   here: func() -> spot;
+   moved: async func(within-ms: u32);
+   toast: func(text: string);
+   notify: func(note: note);
+   ask: async func(title: option<string>, text: option<string>, offers: list<choice>) -> option<u32>;
+   copy: func(text: string);
+   write: func(text: string) -> result<_, trouble>;
+   open-link: func(url: string) -> result<_, trouble>;
+
+   place: func(slot: string, root: borrow<node>) -> result<shown, trouble>;
+   open-page: func(title: string, root: borrow<node>) -> result<shown, trouble>;
+   open-dialog: func(dialog: dialog, root: borrow<node>, footer: option<borrow<node>>) -> result<shown, trouble>;
+   shortcut: func(tag: u32, keys: keys) -> result<shown, trouble>;
+   folder-icon: func(folder: id, url: string) -> result<shown, trouble>;
+
+   resource tab {
+      show: func(person: id, root: borrow<node>) -> result<shown, trouble>;
+      icon: func(icon: icon) -> result<_, trouble>;
+   }
+
+   add-tab: func(tag: u32, title: string, order: s32) -> result<tab, trouble>;
+
+   record panel-button {
+      tag: u32,
+      icon: option<icon>,
+      label: string,
+      active: bool,
+   }
+
+   record panel-bar {
+      done: f32,
+      left: string,
+      right: string,
+   }
+
+   record panel {
+      title: string,
+      subtitle: string,
+      picture: option<string>,
+      bar: option<panel-bar>,
+      buttons: list<panel-button>,
+   }
+
+   resource user-panel {
+      show: func(panel: option<panel>);
+   }
+
+   add-panel: func(panel: option<panel>) -> result<user-panel, trouble>;
+}
+
+interface marks {
+   use base.{id, tint, trouble};
+
+   record film {
+      frame-ms: u32,
+      frames: list<string>,
+   }
+
+   variant art {
+      still(string),
+      film(film),
+   }
+
+   record symbol {
+      art: art,
+      color: option<tint>,
+      link: option<string>,
+   }
+
+   record piece {
+      text: string,
+      symbols: list<symbol>,
+      color: option<tint>,
+   }
+
+   record drawing {
+      wash: option<tint>,
+      pieces: list<piece>,
+   }
+
+   resource marker {
+      refresh: func(about: option<id>);
+   }
+
+   add: func(tag: u32, where: string, order: s32) -> result<marker, trouble>;
+   add-section: func(tag: u32, title: string, order: s32) -> result<marker, trouble>;
+}
+
+interface on-draw {
+   use base.{id};
+   use marks.{drawing};
+
+   draw: func(tag: u32, about: id) -> option<drawing>;
+}

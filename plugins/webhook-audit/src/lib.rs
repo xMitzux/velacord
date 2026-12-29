@@ -1,6 +1,4 @@
 mod clock;
-mod kit;
-
 use std::{
    cell::RefCell,
    collections::{
@@ -9,43 +7,39 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   discord::{
-      RequestError,
-      get,
-   },
-   host::now,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::{
-      Cell,
-      sql,
-   },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      ButtonStyle,
+use velacord_sdk::{
+   Icon,
+   Spot,
+   Tree,
+   Trouble,
+   app,
+   build,
+   menus::{
+      self,
       Choice,
-      Component,
+      Entry,
+      On,
+      Row,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   rest,
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      MenuAction,
-      MenuTarget,
-      Mounted,
+      Shown,
+   },
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
+      Part,
       Scroll,
-      Space,
-      TextStyle,
-      add_menu_action,
-      open_dialog,
-      toast,
+      Touch,
    },
 };
 
@@ -70,8 +64,8 @@ struct Webhook {
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
+   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
 }
 
 fn created_at(id: u64) -> u64 {
@@ -81,22 +75,22 @@ fn created_at(id: u64) -> u64 {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
    .filter(|text| !text.is_empty())
 }
 
-fn word(value: &Value, key: &str) -> Option<String> {
+fn word(value: &Tree, key: &str) -> Option<String> {
    value
-      .get(key)
-      .and_then(|found| found.text())
+      .field(key)
+      .and_then(|found| found.as_text())
       .filter(|text| !text.trim().is_empty())
 }
 
 async fn server_name(guild: u64) -> String {
-   let row = sql(
+   let row = past::ask(
       "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), \
        json_extract(CAST(v AS TEXT), '$.name') FROM guilds WHERE k = ? LIMIT 1"
          .to_owned(),
@@ -112,7 +106,7 @@ async fn server_name(guild: u64) -> String {
 }
 
 async fn channel_names(guild: u64) -> HashMap<u64, String> {
-   let rows = match sql(
+   let rows = match past::ask(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ?".to_owned(),
       vec![format!("{guild:020}:%")],
    )
@@ -120,7 +114,7 @@ async fn channel_names(guild: u64) -> HashMap<u64, String> {
    {
       Ok(rows) => rows.rows,
       Err(err) => {
-         write(Level::Info, &format!("webhook-audit: channel names: {err}"));
+         app::note(&format!("webhook-audit: channel names: {err}"));
          Vec::new()
       },
    };
@@ -134,10 +128,10 @@ async fn channel_names(guild: u64) -> HashMap<u64, String> {
       .collect()
 }
 
-fn read_webhook(hook: &Value) -> Option<Webhook> {
-   let id = hook.get("id").and_then(|id| id.unsigned())?;
+fn read_webhook(hook: &Tree) -> Option<Webhook> {
+   let id = hook.id("id")?;
    let name = word(hook, "name").unwrap_or_else(|| "Unnamed webhook".to_owned());
-   let creator = hook.get("user").and_then(|user| {
+   let creator = hook.at("user").and_then(|user| {
       word(&user, "global_name")
          .or_else(|| word(&user, "username"))
          .map(|name| {
@@ -147,15 +141,15 @@ fn read_webhook(hook: &Value) -> Option<Webhook> {
             }
          })
    });
-   let kind = match hook.get("type").and_then(|kind| kind.integer()) {
+   let kind = match hook.whole("type") {
       Some(2) => {
          let source = hook
-            .get("source_channel")
+            .at("source_channel")
             .and_then(|channel| word(&channel, "name"))
             .map(|name| format!(" #{name}"))
             .unwrap_or_default();
          let place = hook
-            .get("source_guild")
+            .at("source_guild")
             .and_then(|guild| word(&guild, "name"))
             .map(|name| format!(" in {name}"))
             .unwrap_or_default();
@@ -167,7 +161,7 @@ fn read_webhook(hook: &Value) -> Option<Webhook> {
    Some(Webhook {
       id,
       name,
-      channel: hook.get("channel_id").and_then(|id| id.unsigned()),
+      channel: hook.id("channel_id"),
       creator,
       kind,
    })
@@ -175,82 +169,126 @@ fn read_webhook(hook: &Value) -> Option<Webhook> {
 
 fn webhook_card(hook: &Webhook, channels: &HashMap<u64, String>) -> Option<Node> {
    let created = created_at(hook.id);
-   let fresh = now().saturating_sub(created) < WEEK_MS;
-   let card = kit::card(Some(&hook.name), Some(if fresh { ORANGE } else { BLUE }))?;
+   let fresh = app::clock().saturating_sub(created) < WEEK_MS;
+   let card = build::card(Some(&hook.name), Some(if fresh { ORANGE } else { BLUE }))?;
    let channel = hook
       .channel
       .and_then(|channel| channels.get(&channel))
-      .map_or_else(|| "a channel that isn't loaded".to_owned(), |name| format!("#{name}"));
-   kit::add(&card, kit::text(&format!("Posts in {channel}"), TextStyle::Body));
-   let creator = hook
-      .creator
-      .as_ref()
-      .map_or_else(|| "Created by an unknown person".to_owned(), |name| format!("Created by {name}"));
-   kit::add(&card, kit::text(&creator, TextStyle::Body));
-   kit::add(
+      .map_or_else(
+         || "a channel that isn't loaded".to_owned(),
+         |name| format!("#{name}"),
+      );
+   build::add(
       &card,
-      kit::text(
-         &format!("Created {} \u{b7} {}", clock::date(created), clock::ago(created)),
-         TextStyle::Muted,
+      build::text(&format!("Posts in {channel}"), Lettering::Normal),
+   );
+   let creator = hook.creator.as_ref().map_or_else(
+      || "Created by an unknown person".to_owned(),
+      |name| format!("Created by {name}"),
+   );
+   build::add(&card, build::text(&creator, Lettering::Normal));
+   build::add(
+      &card,
+      build::text(
+         &format!(
+            "Created {} \u{b7} {}",
+            clock::date(created),
+            clock::ago(created)
+         ),
+         Lettering::Quiet,
       ),
    );
-   let badges = kit::row(0, Space::Xs)?;
+   let badges = build::row(0, Gap::Tiny)?;
    if fresh {
-      kit::add(&badges, kit::badge("New", ORANGE));
+      build::add(&badges, build::badge("New", ORANGE));
    }
-   kit::add(&badges, kit::badge(&hook.kind, GREY));
-   card.insert(&badges, None);
+   build::add(&badges, build::badge(&hook.kind, GREY));
+   card.put(&badges, None);
    Some(card)
 }
 
 fn build(server: &str, hooks: &[Webhook], channels: &HashMap<u64, String>) -> Option<(Node, Node)> {
-   let root = kit::column(ROOT, Space::Md)?;
-   let tiles = kit::row(0, Space::Sm)?;
+   let root = build::column(ROOT, Gap::Medium)?;
+   let tiles = build::row(0, Gap::Small)?;
    let this_week = hooks
       .iter()
-      .filter(|hook| now().saturating_sub(created_at(hook.id)) < WEEK_MS)
+      .filter(|hook| app::clock().saturating_sub(created_at(hook.id)) < WEEK_MS)
       .count();
-   let with_hooks = hooks.iter().filter_map(|hook| hook.channel).collect::<HashSet<_>>().len();
-   kit::add(&tiles, kit::stat("Webhooks", &hooks.len().to_string(), Some("can post as anyone they like"), Some(VIOLET)));
-   kit::add(&tiles, kit::stat("Created this week", &this_week.to_string(), Some("in the last 7 days"), Some(ORANGE)));
-   kit::add(&tiles, kit::stat("Channels with webhooks", &with_hooks.to_string(), None, Some(GREEN)));
-   root.insert(&tiles, None);
-   let scroll = Node::create(
+   let with_hooks = hooks
+      .iter()
+      .filter_map(|hook| hook.channel)
+      .collect::<HashSet<_>>()
+      .len();
+   build::add(
+      &tiles,
+      build::stat(
+         "Webhooks",
+         &hooks.len().to_string(),
+         Some("can post as anyone they like"),
+         Some(VIOLET),
+      ),
+   );
+   build::add(
+      &tiles,
+      build::stat(
+         "Created this week",
+         &this_week.to_string(),
+         Some("in the last 7 days"),
+         Some(ORANGE),
+      ),
+   );
+   build::add(
+      &tiles,
+      build::stat(
+         "Channels with webhooks",
+         &with_hooks.to_string(),
+         None,
+         Some(GREEN),
+      ),
+   );
+   root.put(&tiles, None);
+   let scroll = Node::new(
       0,
-      &Component::Scroll(Scroll {
-         max_height: Some(460),
-         columns:    1,
+      &Part::Scroll(Scroll {
+         tallest: Some(460),
+         columns: 1,
       }),
    )
    .ok()?;
-   let list = kit::column(0, Space::Sm)?;
+   let list = build::column(0, Gap::Small)?;
    if hooks.is_empty() {
-      kit::add(&list, kit::text(&format!("{server} has no webhooks."), TextStyle::Muted));
-   }
-   for hook in hooks.iter().take(SHOWN_LIMIT) {
-      kit::add(&list, webhook_card(hook, channels));
-   }
-   if hooks.len() > SHOWN_LIMIT {
-      kit::add(
+      build::add(
          &list,
-         kit::text(&format!("And {} older ones.", hooks.len() - SHOWN_LIMIT), TextStyle::Muted),
+         build::text(&format!("{server} has no webhooks."), Lettering::Quiet),
       );
    }
-   scroll.insert(&list, None);
-   root.insert(&scroll, None);
-   let footer = kit::row(0, Space::Sm)?;
-   kit::add(&footer, kit::button(CLOSE, "Close", ButtonStyle::Primary));
+   for hook in hooks.iter().take(SHOWN_LIMIT) {
+      build::add(&list, webhook_card(hook, channels));
+   }
+   if hooks.len() > SHOWN_LIMIT {
+      build::add(
+         &list,
+         build::text(
+            &format!("And {} older ones.", hooks.len() - SHOWN_LIMIT),
+            Lettering::Quiet,
+         ),
+      );
+   }
+   scroll.put(&list, None);
+   root.put(&scroll, None);
+   let footer = build::row(0, Gap::Small)?;
+   build::add(&footer, build::button(CLOSE, "Close", ButtonLook::Main));
    Some((root, footer))
 }
 
 async fn open(guild: u64) {
-   toast("Loading webhooks");
-   let response = match get(format!("/guilds/{guild}/webhooks")).await {
+   screen::toast("Loading webhooks");
+   let response = match rest::get(format!("/guilds/{guild}/webhooks")).await {
       Ok(response) => response,
       Err(err) => {
-         write(Level::Warn, &format!("webhook-audit: {}", err.name()));
-         toast(match err {
-            RequestError::NoSessionYet => "Discord is still starting. Try again in a moment",
+         app::warn(&format!("webhook-audit: {}", err.name()));
+         screen::toast(match err {
+            Trouble::NotReady => "Discord is still starting. Try again in a moment",
             _ => "Couldn't load the webhooks. Try again in a moment",
          });
          return;
@@ -259,29 +297,33 @@ async fn open(guild: u64) {
    match response.status {
       200 => {},
       403 => {
-         toast("You need the Manage Webhooks permission to see this server's webhooks");
+         screen::toast("You need the Manage Webhooks permission to see this server's webhooks");
          return;
       },
       429 => {
-         toast("Discord asked to slow down. Try again in a few seconds");
+         screen::toast("Discord asked to slow down. Try again in a few seconds");
          return;
       },
       other => {
-         write(Level::Warn, &format!("webhook-audit: HTTP {other}"));
-         toast("Couldn't load the webhooks. Try again in a moment");
+         app::warn(&format!("webhook-audit: HTTP {other}"));
+         screen::toast("Couldn't load the webhooks. Try again in a moment");
          return;
       },
    }
-   let Some(list) = Value::parse(&response.body) else {
-      toast("Couldn't read the webhooks");
+   let Some(list) = response.body.tree() else {
+      screen::toast("Couldn't read the webhooks");
       return;
    };
-   let mut hooks = list.items().iter().filter_map(read_webhook).collect::<Vec<_>>();
+   let mut hooks = list
+      .items()
+      .iter()
+      .filter_map(read_webhook)
+      .collect::<Vec<_>>();
    hooks.sort_by(|left, right| right.id.cmp(&left.id));
    let server = server_name(guild).await;
    let channels = channel_names(guild).await;
    let Some((root, footer)) = build(&server, &hooks, &channels) else {
-      toast("Couldn't open the webhook list");
+      screen::toast("Couldn't open the webhook list");
       return;
    };
    let subtitle = match hooks.len() {
@@ -290,7 +332,7 @@ async fn open(guild: u64) {
       count => format!("{count} webhooks, newest first"),
    };
    SHOWN.set(None);
-   match open_dialog(
+   match screen::open_dialog(
       &Dialog {
          title:    format!("Webhooks in {server}"),
          subtitle: Some(subtitle),
@@ -301,8 +343,8 @@ async fn open(guild: u64) {
    ) {
       Ok(mounted) => SHOWN.set(Some(mounted)),
       Err(err) => {
-         write(Level::Warn, &format!("webhook-audit: dialog: {}", err.name()));
-         toast("Couldn't open the webhook list");
+         app::warn(&format!("webhook-audit: dialog: {}", err.name()));
+         screen::toast("Couldn't open the webhook list");
       },
    }
 }
@@ -310,35 +352,34 @@ async fn open(guild: u64) {
 struct WebhookAudit;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read],
    description: "Adds a Webhooks row to the server menu that shows every webhook, who made it and when",
    version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for WebhookAudit {
-   async fn init() -> Result<(), String> {
-      let action = add_menu_action(MENU, MenuTarget::Guild, &MenuAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let action = menus::add(MENU, On::Guild, &Row {
+         face:       Choice {
             label:  "Webhooks".to_owned(),
-            icon:   Some(Icon::Mana("Webhook".to_owned())),
+            icon:   Some(Icon::Named("Webhook".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: false,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: false,
+         children:   Vec::new(),
       })
       .map_err(|err| err.name().to_owned())?;
       ACTION.set(Some(action));
       Ok(())
    }
 
-   async fn menu_action(_tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: u32, _child: Option<u32>, _target: On, id: u64) {
       open(id).await;
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
-      if matches!((tag, &event), (CLOSE, Event::Press) | (_, Event::Dismissed)) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
+      if matches!((tag, &event), (CLOSE, Touch::Pressed) | (_, Touch::Closed)) {
          SHOWN.set(None);
       }
    }

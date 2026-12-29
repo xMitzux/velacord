@@ -12,7 +12,7 @@ use phoenix_hook::image::{
    Format,
    FunctionTable,
    Image,
-   Segment,
+   MappedPart,
    Unwind,
 };
 
@@ -46,21 +46,19 @@ where
    let (machine, relative) = match header.e_machine(endian) {
       elf::EM_AARCH64 => (Machine::Aarch64, Some(elf::R_AARCH64_RELATIVE.0)),
       elf::EM_X86_64 => (Machine::X86_64, Some(elf::R_X86_64_RELATIVE.0)),
-      elf::EM_ARM => (Machine::Arm, None),
       other => return Err(Fault::Machine(other.0.into())),
    };
    let mut image = Image::new(path, Format::Elf);
-   image.pointer_width = if machine == Machine::Arm { 4 } else { 8 };
    for part in header.program_headers(endian, data)? {
       let bytes = part.data(endian, data).map_err(|()| Fault::Truncated)?;
       let addr = usize::try_from(part.p_vaddr(endian).into())?;
       match part.p_type(endian) {
          elf::PT_LOAD => {
             let allows = |flag: elf::ProgramFlags| part.p_flags(endian).0 & flag.0 != 0;
-            image.segments.push(Segment {
+            image.segments.push(MappedPart {
                addr,
                bytes: filled_up(bytes, part.p_memsz(endian).into())?,
-               executable: allows(elf::PF_X),
+               holds_code: allows(elf::PF_X),
                writable: allows(elf::PF_W),
             });
          },

@@ -1,4 +1,4 @@
-use phoenix_runtime::MountSlot;
+use phoenix_runtime::ButtonSpot;
 use plugin_harness::{
    App,
    with_plugin,
@@ -8,7 +8,7 @@ const GIF: &str = "https://tenor.com/view/cat-1";
 const SEND: &str = "POST /channels/*/messages";
 
 fn shuffle(app: &App) -> (Vec<String>, Vec<String>) {
-   app.button(MountSlot::GifPicker).press();
+   app.button(ButtonSpot::GifPicker).press();
    (app.requests(), app.toasts())
 }
 

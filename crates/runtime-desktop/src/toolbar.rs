@@ -12,7 +12,7 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::{
-   layout::SCRATCH_CAP,
+   layout::SCRATCH_BYTES,
    locate::channel::{
       self,
       ChannelToolbar,
@@ -27,14 +27,14 @@ use crate::{
    },
    gpui::{
       self,
-      RcFnVtbl,
+      ClosureTable,
       Scratch,
-      SharedString,
+      TextRef,
    },
    host::word_at,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    presses::Presses,
    switches::{
@@ -46,24 +46,24 @@ use crate::{
 type ButtonFn = unsafe extern "C" fn(
    made: *mut u8,
    id: *const u8,
-   id_len: usize,
+   id_length: usize,
    icon: u32,
-   tooltip: *mut SharedString,
+   tooltip: *mut TextRef,
    is_selected: u8,
    app: *mut c_void,
 ) -> *mut u8;
 type FlagButtonFn = unsafe extern "C" fn(
    made: *mut u8,
    id: *const u8,
-   id_len: usize,
+   id_length: usize,
    icon: u32,
-   tooltip: *mut SharedString,
+   tooltip: *mut TextRef,
    is_selected: u8,
    flag: u8,
    app: *mut c_void,
 ) -> *mut u8;
 type AddFn = unsafe extern "C" fn(longer: *mut u8, bar: *mut u8, button: *mut u8) -> *mut u8;
-type Made = Scratch<SCRATCH_CAP>;
+type Made = Scratch<SCRATCH_BYTES>;
 
 static BUTTON: Original<ButtonFn> = Original::new();
 static FLAG_BUTTON: Original<FlagButtonFn> = Original::new();
@@ -72,7 +72,7 @@ static FOUND: OnceLock<ChannelToolbar> = OnceLock::new();
 static READY: Flag = Flag::off();
 static BUTTONS: LazyLock<Mutex<Arc<Vec<Button>>>> = LazyLock::new(Mutex::default);
 static PRESSES: Presses = Presses::new("velacord-header");
-static PRESSED: RcFnVtbl = RcFnVtbl::for_u64(pressed as *const c_void);
+static PRESSED: ClosureTable = ClosureTable::for_u64(pressed as *const c_void);
 
 thread_local! {
    static MEMBERS_DRAWN: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
@@ -86,7 +86,7 @@ struct Button {
    element: &'static str,
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    const WHAT: &str = "header buttons";
 
    let found = located::get("channel::channel_toolbar", || channel::channel_toolbar(ix));
@@ -158,28 +158,28 @@ fn saw(id: *const u8, app: *mut c_void) {
 unsafe extern "C" fn button(
    made: *mut u8,
    id: *const u8,
-   id_len: usize,
+   id_length: usize,
    icon: u32,
-   tooltip: *mut SharedString,
+   tooltip: *mut TextRef,
    is_selected: u8,
    app: *mut c_void,
 ) -> *mut u8 {
    saw(id, app);
-   unsafe { BUTTON.function()(made, id, id_len, icon, tooltip, is_selected, app) }
+   unsafe { BUTTON.function()(made, id, id_length, icon, tooltip, is_selected, app) }
 }
 
 unsafe extern "C" fn flag_button(
    made: *mut u8,
    id: *const u8,
-   id_len: usize,
+   id_length: usize,
    icon: u32,
-   tooltip: *mut SharedString,
+   tooltip: *mut TextRef,
    is_selected: u8,
    flag: u8,
    app: *mut c_void,
 ) -> *mut u8 {
    saw(id, app);
-   unsafe { FLAG_BUTTON.function()(made, id, id_len, icon, tooltip, is_selected, flag, app) }
+   unsafe { FLAG_BUTTON.function()(made, id, id_length, icon, tooltip, is_selected, flag, app) }
 }
 
 unsafe extern "C" fn added(longer: *mut u8, bar: *mut u8, button: *mut u8) -> *mut u8 {
@@ -197,15 +197,15 @@ unsafe extern "C" fn added(longer: *mut u8, bar: *mut u8, button: *mut u8) -> *m
 unsafe fn made(button: &Button, app: *mut c_void) -> Option<Made> {
    let mut made = Made::zeroed();
    let place = made.as_mut_ptr();
-   let (id, id_len) = (button.element.as_ptr(), button.element.len());
+   let (id, id_length) = (button.element.as_ptr(), button.element.len());
    let icon = u32::from(button.icon);
-   let mut tooltip = SharedString::from_str(&button.label);
+   let mut tooltip = TextRef::from_str(&button.label);
    let tooltip = &raw mut tooltip;
    if let Some(build) = FLAG_BUTTON.known() {
-      unsafe { build(place, id, id_len, icon, tooltip, 0, 0, app) };
+      unsafe { build(place, id, id_length, icon, tooltip, 0, 0, app) };
    } else {
       let build = BUTTON.known()?;
-      unsafe { build(place, id, id_len, icon, tooltip, 0, app) };
+      unsafe { build(place, id, id_length, icon, tooltip, 0, app) };
    }
    Some(made)
 }
@@ -231,14 +231,9 @@ unsafe fn add(bar: *mut u8, button: &Button, app: *mut c_void) {
    }
 }
 
-unsafe extern "C" fn pressed(
-   id: *const u64,
-   _event: *const c_void,
-   _window: *mut c_void,
-   _app: *mut c_void,
-) {
-   if !id.is_null() {
-      PRESSES.send(unsafe { id.read() });
+unsafe extern "C" fn pressed(id: *const u64, _: *const c_void, _: *mut c_void, _: *mut c_void) {
+   if let Some(&id) = unsafe { id.as_ref() } {
+      PRESSES.send(id);
    }
 }
 

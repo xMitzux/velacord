@@ -19,27 +19,27 @@ use crate::config;
 const MARKER: &str = "in-app-update";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Applied {
-   Nothing,
-   Took,
-   Kept { version: String, why: Kept },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kept {
-   Replaced {
-      by:          String,
-      auto_update: bool,
-   },
    NotLoaded {
       running: String,
    },
+   Exchanged {
+      auto_update: bool,
+      by:          String,
+   },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Applied {
+   Took,
+   Kept { why: Kept, version: String },
+   Nothing,
 }
 
 impl Kept {
    pub fn describe(&self) -> String {
       let (by, auto_update) = match self {
-         Self::Replaced { by, auto_update } => (by, *auto_update),
+         Self::Exchanged { by, auto_update } => (by, *auto_update),
          Self::NotLoaded { running } => {
             return format!(
                "it is installed, but Discord started with {running}. Quit Discord from the tray \
@@ -77,7 +77,7 @@ fn outcome(marker: &str, stamp: &str, running: &str, auto_update: bool) -> Appli
          running: running.to_owned(),
       }
    } else {
-      Kept::Replaced {
+      Kept::Exchanged {
          by: installed.to_owned(),
          auto_update,
       }
@@ -169,18 +169,21 @@ mod tests {
    fn an_update_the_launcher_took_back_names_what_came_instead() {
       for auto_update in [true, false] {
          for by in [OLD, EARLY] {
-            let why = Kept::Replaced {
+            let why = Kept::Exchanged {
                by: by.to_owned(),
                auto_update,
             };
             assert_eq!(outcome(NEW, by, by, auto_update), kept(why.clone()));
             let said = why.describe();
-            assert!(said.contains(&format!("replaced it with {by} when")), "{said}");
+            assert!(
+               said.contains(&format!("replaced it with {by} when")),
+               "{said}"
+            );
             assert_eq!(said.contains("auto update is on"), auto_update, "{said}");
             assert_eq!(said.contains("Auto update is off"), !auto_update, "{said}");
          }
       }
-      let early = Kept::Replaced {
+      let early = Kept::Exchanged {
          by:          EARLY.to_owned(),
          auto_update: true,
       };

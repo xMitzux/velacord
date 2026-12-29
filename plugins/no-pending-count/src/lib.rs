@@ -1,20 +1,20 @@
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "friendRequests",
+      tweak = HideFriendRequestCount,
+      usual = true,
       title = "Hide friend requests count",
-      description = "Leaves open friend requests out of the numbers on Home, on Friends and in the inbox",
-      default = true,
-      tweak = HideFriendRequestCount
+      about = "Leaves open friend requests out of the numbers on Home, on Friends and in the inbox"
    )]
    #[expect(dead_code, reason = "the switch itself holds the change")]
    friend_requests:  bool,
-   #[setting(
+   #[option(
       key = "messageRequests",
+      tweak = HideMessageRequestCount,
+      usual = true,
       title = "Hide message requests count",
-      description = "Leaves message requests out of the number on Home and on their own row. The row itself stays",
-      default = true,
-      tweak = HideMessageRequestCount
+      about = "Leaves message requests out of the number on Home and on their own row. The row itself stays"
    )]
    #[expect(dead_code, reason = "the switch itself holds the change")]
    message_requests: bool,
@@ -24,8 +24,7 @@ struct NoPendingCount;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   settings: Options,
-   grants: [],
+   options: Options,
    description: "Removes the red numbers for friend requests and message requests that wait for an answer (Desktop)",
    version: "0.2.1",
    author: "Velacord",

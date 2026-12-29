@@ -2,24 +2,16 @@ mod web;
 
 use std::cell::RefCell;
 
-use velacord::plugin::{
+use velacord_sdk::{
+   Tree,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      CommandShape,
-      Invocation,
-      Outcome,
-      declare_command,
+      Form,
    },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   types::Place,
-   ui::{
-      insert_composer,
-      toast,
-   },
+   screen,
 };
 
 use crate::web::get_json;
@@ -28,13 +20,13 @@ const CAT: u32 = 1;
 const DOG: u32 = 2;
 const FOX: u32 = 3;
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "sendRightAway",
       title = "Send right away",
-      description = "Send the picture at once. When off, the link goes into the message box so you can add text first",
-      default = true
+      about = "Send the picture at once. When off, the link goes into the message box so you can add text first",
+      usual = true
    )]
    send_right_away: bool,
 }
@@ -43,11 +35,11 @@ thread_local! {
    static COMMANDS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
 }
 
-fn picture_in(tag: u32, json: &Value) -> Option<String> {
+fn picture_in(tag: u32, json: &Tree) -> Option<String> {
    let link = match tag {
-      CAT => json.items().into_iter().next()?.get("url")?.text(),
-      DOG => json.get("message")?.text(),
-      FOX => json.get("image")?.text(),
+      CAT => json.items().into_iter().next()?.at("url")?.as_text(),
+      DOG => json.at("message")?.as_text(),
+      FOX => json.at("image")?.as_text(),
       _ => None,
    }?;
    link.starts_with("https://").then_some(link)
@@ -72,24 +64,23 @@ const fn animal(tag: u32) -> &'static str {
 struct AnimalPics;
 
 #[velacord_sdk::plugin(
-   grants: [http],
-   settings: Options,
+   options: Options,
    description: "Adds /cat, /dog and /fox, which send a random cute animal picture",
    warning: "Asks thecatapi.com, dog.ceo or randomfox.ca for a picture each time you use /cat, /dog or /fox",
    version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for AnimalPics {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let mut held = Vec::new();
       for (tag, name, description) in [
          (CAT, "cat", "Send a random cat picture"),
          (DOG, "dog", "Send a random dog picture"),
          (FOX, "fox", "Send a random fox picture"),
       ] {
-         match declare_command(tag, name, description, None, &CommandShape::Options(Vec::new())) {
+         match commands::add(tag, name, description, None, &Form::Fields(Vec::new())) {
             Ok(command) => held.push(command),
-            Err(err) => write(Level::Warn, &format!("/{name} was not added: {err:?}")),
+            Err(err) => app::warn(&format!("/{name} was not added: {err:?}")),
          }
       }
       if held.is_empty() {
@@ -99,24 +90,27 @@ impl Plugin for AnimalPics {
       Ok(())
    }
 
-   async fn invoked(tag: u32, _invocation: Invocation, _place: Place) -> Outcome {
+   async fn run(tag: u32, _invocation: Call) -> commands::Answer {
       let picture = match get_json(source(tag)).await {
          Ok(json) => picture_in(tag, &json),
          Err(failure) => {
-            toast(failure.text());
-            return Outcome::None;
+            screen::toast(failure.text());
+            return commands::Answer::Nothing;
          },
       };
       let Some(picture) = picture else {
-         toast(&format!("No {} turned up this time. Try again", animal(tag)));
-         return Outcome::None;
+         screen::toast(&format!(
+            "No {} turned up this time. Try again",
+            animal(tag)
+         ));
+         return commands::Answer::Nothing;
       };
       if Options::load().send_right_away {
-         return Outcome::Send(picture);
+         return commands::Answer::Send(picture);
       }
-      if insert_composer(&picture).is_err() {
-         toast("Couldn't put the picture in the message box");
+      if screen::write(&picture).is_err() {
+         screen::toast("Couldn't put the picture in the message box");
       }
-      Outcome::None
+      commands::Answer::Nothing
    }
 }

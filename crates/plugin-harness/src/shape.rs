@@ -23,6 +23,10 @@ const SHAPES: &[(&str, &str)] = &[
    ),
    ("MESSAGE_CREATE", MESSAGE),
    ("MESSAGE_UPDATE", MESSAGE),
+   (
+      "MESSAGE_DELETE",
+      r#"{ "id": "id", "channel_id": "id", "guild_id?": "id" }"#,
+   ),
    ("TYPING_START", r#"{ "user_id": "id", "channel_id": "id" }"#),
    (
       "VOICE_STATE_UPDATE",

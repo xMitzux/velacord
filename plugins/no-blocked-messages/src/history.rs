@@ -1,14 +1,11 @@
 use std::collections::BTreeSet;
 
-use crate::velacord::plugin::{
-   discord::{
+use velacord_sdk::{
+   Tree,
+   app,
+   rest::{
+      self,
       Request,
-      get,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
    },
 };
 
@@ -28,16 +25,16 @@ struct Line {
    text:   String,
 }
 
-fn lines(messages: &Value, hidden: &BTreeSet<u64>) -> Vec<Line> {
+fn lines(messages: &Tree, hidden: &BTreeSet<u64>) -> Vec<Line> {
    messages
       .items()
       .iter()
       .filter_map(|message| {
-         let author = message.get("author").and_then(|author| author.get("id")?.unsigned());
+         let author = message.id("author/id");
          Some(Line {
-            id:     message.get("id")?.unsigned()?,
+            id:     message.id("id")?,
             hidden: author.is_some_and(|author| hidden.contains(&author)),
-            text:   message.to_text(),
+            text:   message.json(false),
          })
       })
       .collect()
@@ -57,17 +54,17 @@ async fn page(channel: u64, way: Way, from: u64, hidden: &BTreeSet<u64>) -> Opti
       Way::Newer => "after",
    };
    let path = format!("/channels/{channel}/messages?limit={BIG_PAGE}&{side}={from}");
-   let messages = match get(path).await {
-      Ok(response) if response.status == 200 => Value::parse(&response.body),
+   let messages = match rest::get(path).await {
+      Ok(response) if response.status == 200 => response.body.tree(),
       Ok(response) => {
-         write(
-            Level::Warn,
-            &format!("more messages didn't load, status {}", response.status),
-         );
+         app::warn(&format!(
+            "more messages didn't load, status {}",
+            response.status
+         ));
          None
       },
       Err(err) => {
-         write(Level::Warn, &format!("more messages didn't load: {}", err.name()));
+         app::warn(&format!("more messages didn't load: {}", err.name()));
          None
       },
    };
@@ -107,22 +104,18 @@ async fn more(
    found
 }
 
-pub fn authors(messages: &Value) -> Vec<(u64, u64)> {
+pub fn authors(messages: &Tree) -> Vec<(u64, u64)> {
    messages
       .items()
       .iter()
       .filter_map(|message| {
-         let author = message.get("author")?.get("id")?.unsigned()?;
-         Some((message.get("id")?.unsigned()?, author))
+         let author = message.id("author/id")?;
+         Some((message.id("id")?, author))
       })
       .collect()
 }
 
-pub async fn without(
-   request: &Request,
-   messages: &Value,
-   hidden: &BTreeSet<u64>,
-) -> Option<String> {
+pub async fn without(request: &Request, messages: &Tree, hidden: &BTreeSet<u64>) -> Option<String> {
    let all = lines(messages, hidden);
    if !all.iter().any(|line| line.hidden) {
       return None;
@@ -150,9 +143,6 @@ pub async fn without(
    } else {
       kept.extend(all.into_iter().filter(|line| !line.hidden));
    }
-   let texts = kept
-      .into_iter()
-      .map(|line| line.text)
-      .collect::<Vec<_>>();
+   let texts = kept.into_iter().map(|line| line.text).collect::<Vec<_>>();
    Some(format!("[{}]", texts.join(",")))
 }

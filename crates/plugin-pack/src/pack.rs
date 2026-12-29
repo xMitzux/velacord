@@ -47,13 +47,13 @@ const FEATURES: [&str; 7] = [
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct Manifest {
-   description: String,
-   version:     String,
-   author:      String,
-   #[serde(skip_serializing_if = "Option::is_none")]
-   warning:     Option<String>,
    #[serde(skip_serializing_if = "Option::is_none")]
    platform:    Option<Vec<String>>,
+   version:     String,
+   author:      String,
+   description: String,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   warning:     Option<String>,
    #[serde(default, skip_serializing_if = "is_listed")]
    unlisted:    bool,
 }

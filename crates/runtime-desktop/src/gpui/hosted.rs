@@ -37,11 +37,11 @@ use phoenix_sigs::locate::{
 
 use super::{
    raw::{
+      ClosureTable,
       ElementIdBuf,
       Handler,
-      RawAnyElement,
-      RcFnVtbl,
-      SharedString,
+      RawElement,
+      TextRef,
       intern_str,
    },
    select::{
@@ -62,15 +62,15 @@ use crate::{
    detour::function_at,
    host::Parts,
    located::{
-      LazyIndex,
+      LazyMap,
       get,
    },
 };
 
 type Text = *const u8;
 type NewProgress =
-   unsafe extern "C" fn(*mut Raw, Text, usize, *mut SharedString, *const c_void) -> *mut Raw;
-type NewCheckbox = unsafe extern "C" fn(*mut Raw, Text, usize, *mut SharedString, bool) -> *mut Raw;
+   unsafe extern "C" fn(*mut Raw, Text, usize, *mut TextRef, *const c_void) -> *mut Raw;
+type NewCheckbox = unsafe extern "C" fn(*mut Raw, Text, usize, *mut TextRef, bool) -> *mut Raw;
 type NewSegment = unsafe extern "C" fn(*mut u8, Text, usize, Text, usize) -> *mut u8;
 type NewSliderState = unsafe extern "C" fn(*mut c_void, *mut c_void, *const f32) -> *mut c_void;
 
@@ -88,7 +88,7 @@ fn chooser_calls(chooser: &mut Chooser) -> Vec<&mut usize> {
    chooser.element.calls().into_iter().chain(own).collect()
 }
 
-pub fn locate(ix: &LazyIndex<'_>) {
+pub fn locate(ix: &LazyMap<'_>) {
    const WITHOUT: &str = "pages do without it";
    Widget {
       name:     "SegmentedControl",
@@ -200,9 +200,9 @@ pub fn segmented(
    id: &str,
    labels: &[&str],
    chosen: Option<usize>,
-   on_change: *const RcFnVtbl,
+   on_change: *const ClosureTable,
    value: u64,
-) -> Option<RawAnyElement> {
+) -> Option<RawElement> {
    let (kit, found) = (toolkit()?, SEGMENTED.get()?);
    let new: Make2<Raw, Text, usize> = function_at(found.element.make);
    let new_option: NewSegment = function_at(found.option.make);
@@ -229,9 +229,9 @@ pub fn radio(
    key: u64,
    labels: &[&str],
    chosen: Option<usize>,
-   on_change: *const RcFnVtbl,
+   on_change: *const ClosureTable,
    value: u64,
-) -> Option<RawAnyElement> {
+) -> Option<RawElement> {
    let (kit, found) = (toolkit()?, RADIO.get()?);
    let new: Make1<Raw, *mut ElementIdBuf> = function_at(found.chooser.element.make);
    let new_option: Make2<u8, *mut Parts, *mut Parts> = function_at(found.chooser.option.make);
@@ -249,7 +249,7 @@ pub fn radio(
    } = found.id;
    id.put(at.kind.at, at.kind.value);
    id.put(at.key, key);
-   id.put(name_at, SharedString::from_static(name));
+   id.put(name_at, TextRef::from_static(name));
    let mut control = Raw::built(|out| unsafe { new(out, &raw mut id) });
    control.put(found.chooser.options, options);
    if let Some(at) = chosen {
@@ -264,14 +264,14 @@ pub fn checkbox(
    id: &str,
    label: &str,
    checked: bool,
-   on_change: *const RcFnVtbl,
+   on_change: *const ClosureTable,
    value: u64,
-) -> Option<RawAnyElement> {
+) -> Option<RawElement> {
    const SHOWN: u8 = 1;
    let (kit, found) = (toolkit()?, CHECKBOX.get()?);
    let new: NewCheckbox = function_at(found.element.make);
    let id = intern_str(id);
-   let mut label = SharedString::from_str(label);
+   let mut label = TextRef::from_str(label);
    let mut control =
       Raw::built(|out| unsafe { new(out, id.as_ptr(), id.len(), &raw mut label, checked) });
    control.put(found.shown, SHOWN);
@@ -279,11 +279,11 @@ pub fn checkbox(
    Some(finished(kit, found.element.finish, control))
 }
 
-pub fn badge(text: &str, rgba: Option<u32>) -> Option<RawAnyElement> {
+pub fn badge(text: &str, rgba: Option<u32>) -> Option<RawElement> {
    const GIVEN: u32 = 1;
    let (kit, found) = (toolkit()?, BADGE.get()?);
-   let new: Make1<Raw, *mut SharedString> = function_at(found.element.make);
-   let mut text = SharedString::from_str(text);
+   let new: Make1<Raw, *mut TextRef> = function_at(found.element.make);
+   let mut text = TextRef::from_str(text);
    let mut control = Raw::built(|out| unsafe { new(out, &raw mut text) });
    if let Some(rgba) = rgba {
       control.put(found.background, [GIVEN, rgba]);
@@ -291,12 +291,12 @@ pub fn badge(text: &str, rgba: Option<u32>) -> Option<RawAnyElement> {
    Some(finished(kit, found.element.finish, control))
 }
 
-pub fn progress(id: &str, value: f32, label: &str) -> Option<RawAnyElement> {
+pub fn progress(id: &str, value: f32, label: &str) -> Option<RawElement> {
    const IN_DIALOGS: u8 = 1;
    let (kit, found) = (toolkit()?, PROGRESS.get()?);
    let new: NewProgress = function_at(found.element.make);
    let id = intern_str(id);
-   let mut label = SharedString::from_str(label);
+   let mut label = TextRef::from_str(label);
    let mut control =
       Raw::built(|out| unsafe { new(out, id.as_ptr(), id.len(), &raw mut label, kit.caller()) });
    for (at, number) in [(found.least, 0.0), (found.most, 1.0), (found.value, value)] {
@@ -323,7 +323,7 @@ pub unsafe fn slider(
    id: &str,
    state: *const c_void,
    marks: &[(f32, Option<&str>)],
-) -> Option<RawAnyElement> {
+) -> Option<RawElement> {
    const NO_LABEL: u8 = 0xFF;
    let (kit, found) = (toolkit()?, SLIDER.get()?);
    let new: Make3<Raw, Text, usize, *const c_void> = function_at(found.element.make);
@@ -332,8 +332,8 @@ pub unsafe fn slider(
       unsafe {
          match label {
             Some(label) => {
-               at.cast::<SharedString>()
-                  .write_unaligned(SharedString::from_str(label));
+               at.cast::<TextRef>()
+                  .write_unaligned(TextRef::from_str(label));
             },
             None => at.write(NO_LABEL),
          }

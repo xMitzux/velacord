@@ -3,13 +3,11 @@ use std::cell::{
    RefCell,
 };
 
-use exports::velacord::plugin::voice_join_handler::Verdict;
-use velacord::plugin::{
-   host::now,
-   ui::{
-      Mounted,
-      hook_voice_join_requests,
-      toast,
+use velacord_sdk::{
+   app,
+   chat,
+   screen::{
+      self,
    },
 };
 
@@ -24,24 +22,24 @@ struct FirstClick {
 }
 
 thread_local! {
-   static HOOK: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+   static HOOK: RefCell<Option<chat::Watch>> = const { RefCell::new(None) };
    static FIRST: Cell<Option<FirstClick>> = const { Cell::new(None) };
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "windowMs",
       title = "Double-click window (ms)",
-      description = "How far apart your two clicks may be, in milliseconds. 1000 is one second, 5000 is the most",
-      default = 500.0
+      about = "How far apart your two clicks may be, in milliseconds. 1000 is one second, 5000 is the most",
+      usual = 500.0
    )]
    window_ms: f64,
-   #[setting(
+   #[option(
       key = "showHint",
       title = "Show hint on single click",
-      description = "Reminds you with a short message when one click didn't join the channel",
-      default = false
+      about = "Reminds you with a short message when one click didn't join the channel",
+      usual = false
    )]
    show_hint: bool,
 }
@@ -61,17 +59,15 @@ struct DoubleClickVoiceChannel;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   settings: Options,
-   grants: [],
+   options: Options,
    description: "Joins a voice channel only when you click it twice, so one wrong click does nothing",
    version: "0.1.1",
    author: "Velacord",
    enabled: false,
-   min_velacord: "2026.12.11.1614",
 )]
 impl Plugin for DoubleClickVoiceChannel {
-   async fn init() -> Result<(), String> {
-      let hook = hook_voice_join_requests(JOIN).map_err(|err| {
+   async fn start() -> Result<(), String> {
+      let hook = chat::watch_joins(JOIN).map_err(|err| {
          format!(
             "Voice channels still join with one click, this Discord version isn't supported: {}",
             err.name()
@@ -81,19 +77,19 @@ impl Plugin for DoubleClickVoiceChannel {
       Ok(())
    }
 
-   fn voice_join_requested(_tag: u32, channel: u64) -> Verdict {
+   fn may_join(_tag: u32, channel: u64) -> bool {
       let options = Options::load();
-      let at = now();
+      let at = app::clock();
       let second = FIRST.take().is_some_and(|first| {
          first.channel == channel && at.saturating_sub(first.at) <= options.window()
       });
       if second {
-         return Verdict::Keep;
+         return true;
       }
       FIRST.set(Some(FirstClick { channel, at }));
       if options.show_hint {
-         toast("Click the channel twice to join");
+         screen::toast("Click the channel twice to join");
       }
-      Verdict::Drop
+      false
    }
 }

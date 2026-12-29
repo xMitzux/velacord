@@ -13,10 +13,10 @@ pub const DEVTOOLS_SHORTCUT: &str = "Ctrl+Shift+X";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Shortcut {
-   pub key:   u8,
+   pub alt:   bool,
    pub ctrl:  bool,
    pub shift: bool,
-   pub alt:   bool,
+   pub key:   u8,
 }
 
 static HANDLER: OnceLock<fn(Shortcut) -> bool> = OnceLock::new();

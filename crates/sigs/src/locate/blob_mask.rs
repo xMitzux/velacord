@@ -1,7 +1,7 @@
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Op,
    },
    one,
@@ -18,7 +18,7 @@ pub struct BlobMask {
    pub size:  usize,
 }
 
-pub fn blob_mask(ix: &Index<'_>) -> Found<BlobMask> {
+pub fn blob_mask(ix: &CodeMap<'_>) -> Found<BlobMask> {
    let third = ix.isa.arg(2).ok_or("no third argument register")?;
    let mut found = ix
       .text(NAME)

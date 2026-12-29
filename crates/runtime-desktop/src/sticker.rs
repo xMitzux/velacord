@@ -15,7 +15,7 @@ use crate::{
    host::word_at,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    switches::{
       CodeSwitch,
@@ -36,7 +36,7 @@ static LOCKS: CodeSwitch = CodeSwitch::new("sticker locks");
 static UPSELLS: CodeSwitch = CodeSwitch::new("sticker upsells");
 static IS_ON: Flag = Flag::off();
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    GATES.found(
       located::get("sticker::locked_gates", || sticker::locked_gates(ix)),
       "stickers needing Nitro show the ad",

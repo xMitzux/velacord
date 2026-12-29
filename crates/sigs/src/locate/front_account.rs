@@ -1,7 +1,7 @@
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Isa,
       Op,
       Reg,
@@ -29,7 +29,7 @@ const AFTER: usize = 48;
 const MIN_FIELD: isize = 0x1000;
 const MAX_READ: isize = 0x100;
 
-pub fn front_session(ix: &Index<'_>, render: usize, args: usize) -> Found<FrontSession> {
+pub fn front_session(ix: &CodeMap<'_>, render: usize, args: usize) -> Found<FrontSession> {
    let pair = match ix.isa {
       Isa::X86_64 { win64: true } if args < 6 => {
          return Err(format!(
@@ -104,13 +104,13 @@ pub fn front_session(ix: &Index<'_>, render: usize, args: usize) -> Found<FrontS
    }
 }
 
-fn passed_args(ix: &Index<'_>, steps: &[Step], regs: [Reg; 2]) -> Vec<[Option<usize>; 2]> {
+fn passed_args(ix: &CodeMap<'_>, steps: &[Step], regs: [Reg; 2]) -> Vec<[Option<usize>; 2]> {
    let mut held = vec![[None; 2]; steps.len()];
    walk(ix.isa, steps, |index, step, vals| {
       if matches!(step.op, Op::Call(_)) {
          held[index] = regs.map(|reg| {
             match vals[usize::from(reg)] {
-               Val::Spilled { slot, bias: 0 } => stack_arg(ix, slot),
+               Val::Parked { slot, shift_by: 0 } => stack_arg(ix, slot),
                _ => None,
             }
          });
@@ -132,38 +132,37 @@ fn passed_args(ix: &Index<'_>, steps: &[Step], regs: [Reg; 2]) -> Vec<[Option<us
    held
 }
 
-fn window_field(ix: &Index<'_>, accessor: usize, arg0: u8) -> Option<isize> {
+fn window_field(ix: &CodeMap<'_>, accessor: usize, arg0: u8) -> Option<isize> {
    let steps = ix.func(accessor).ok()?.steps();
    steps.iter().take(HEAD).find_map(|step| {
       match step.op {
          Op::Load {
             base,
-            offset,
+            disp,
             size: 4,
             ..
-         } if base == arg0 && offset >= MIN_FIELD => Some(offset),
+         } if base == arg0 && disp >= MIN_FIELD => Some(disp),
          _ => None,
       }
    })
 }
 
-fn result_reads(ix: &Index<'_>, after: &[Step]) -> Vec<isize> {
+fn result_reads(ix: &CodeMap<'_>, after: &[Step]) -> Vec<isize> {
    let mut reads = Vec::new();
    follow(ix.isa, after, ix.isa.ret(), |step, holds| {
       if let Op::Load {
          base,
-         offset,
+         disp,
          size: 8,
          ..
       } = step.op
          && holds(base)
-         && (0..MAX_READ).contains(&offset)
-         && offset % 8 == 0
+         && (0..MAX_READ).contains(&disp)
+         && disp % 8 == 0
       {
-         reads.push(offset);
+         reads.push(disp);
       }
    });
-   reads.sort_unstable();
-   reads.dedup();
+   crate::distinct(&mut reads);
    reads
 }

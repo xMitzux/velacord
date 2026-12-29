@@ -13,7 +13,7 @@ use std::{
 #[cfg(arm64_desktop)] use phoenix_sigs::locate::modal;
 use phoenix_sigs::locate::{
    modal::{
-      Dismiss,
+      CloseWay,
       HitboxBehavior,
    },
    scroll::VecPush,
@@ -27,28 +27,28 @@ use crate::{
    edge_scroll::hitbox_bounds,
    gpui::{
       self,
+      ClosureTable,
       RawDiv,
-      RcFnVtbl,
    },
    host::Parts,
 };
 
 type IsHovered = unsafe extern "C" fn(*const c_void, *const c_void) -> bool;
 type Grow = unsafe extern "C" fn(*mut c_void);
-type AddListener = unsafe extern "C" fn(*mut c_void, *mut u8, *const RcFnVtbl);
+type AddListener = unsafe extern "C" fn(*mut c_void, *mut u8, *const ClosureTable);
 
 pub const PHASE_BUBBLE: u8 = 0;
 pub const PHASE_CAPTURE: u8 = 1;
 
-static MOUSE: OnceLock<Dismiss> = OnceLock::new();
+static MOUSE: OnceLock<CloseWay> = OnceLock::new();
 static BLOCKING: AtomicUsize = AtomicUsize::new(0);
 
-pub(super) fn found_mouse(found: Dismiss) {
+pub(super) fn found_mouse(found: CloseWay) {
    MOUSE.get_or_init(|| found);
 }
 
 #[cfg(arm64_desktop)]
-pub(super) fn find_mouse_alone(ix: &crate::located::LazyIndex<'_>) {
+pub(super) fn find_mouse_alone(ix: &crate::located::LazyMap<'_>) {
    let Some(layout) = gpui::layout() else {
       return;
    };
@@ -62,7 +62,7 @@ pub(super) fn find_mouse_alone(ix: &crate::located::LazyIndex<'_>) {
 }
 
 pub(super) fn found_blocking(found: &HitboxBehavior, room: usize) {
-   let HitboxBehavior { offset, .. } = *found;
+   let HitboxBehavior { disp: offset, .. } = *found;
    if (1..room).contains(&offset) {
       BLOCKING.store(offset, Ordering::Release);
       log::info!("desktop modal: dialogs block the mouse (+{offset:#x})");
@@ -74,10 +74,10 @@ pub(super) fn found_blocking(found: &HitboxBehavior, room: usize) {
    }
 }
 
-pub fn hovered(hitbox: *const c_void, window: *const c_void) -> bool {
+pub fn hovered(hit_area: *const c_void, window: *const c_void) -> bool {
    MOUSE.get().is_some_and(|mouse| {
       let is_hovered: IsHovered = function_at(mouse.hovered);
-      unsafe { is_hovered(hitbox, window) }
+      unsafe { is_hovered(hit_area, window) }
    })
 }
 
@@ -141,7 +141,7 @@ pub unsafe fn push_listener(
    push: VecPush,
    listeners: *mut c_void,
    data: *mut u8,
-   table: &'static RcFnVtbl,
+   table: &'static ClosureTable,
 ) {
    let table = ptr::from_ref(table);
    unsafe {
@@ -152,7 +152,7 @@ pub unsafe fn push_listener(
    }
 }
 
-pub fn listen_mouse_down(div: &mut RawDiv, data: *mut u8, table: &'static RcFnVtbl) -> bool {
+pub fn listen_mouse_down(div: &mut RawDiv, data: *mut u8, table: &'static ClosureTable) -> bool {
    let Some((mouse, held)) = MOUSE.get().zip(interactivity(div)) else {
       return false;
    };
@@ -163,7 +163,7 @@ pub fn listen_mouse_down(div: &mut RawDiv, data: *mut u8, table: &'static RcFnVt
    true
 }
 
-pub(super) fn listen(div: &mut RawDiv, table: &'static RcFnVtbl) -> bool {
+pub(super) fn listen(div: &mut RawDiv, table: &'static ClosureTable) -> bool {
    listen_mouse_down(div, ptr::dangling_mut(), table)
 }
 
@@ -178,25 +178,25 @@ pub fn block_mouse(div: &mut RawDiv) -> bool {
 }
 
 pub(super) struct Press {
-   pub(super) data:   *const u8,
+   pub(super) data:     *const u8,
    #[cfg_attr(
       not(x86_desktop),
       expect(dead_code, reason = "only x86 knows the button")
    )]
-   pub(super) event:  *const c_void,
-   pub(super) phase:  u8,
-   pub(super) hitbox: *const c_void,
-   pub(super) window: *const c_void,
-   pub(super) app:    *mut u8,
+   pub(super) event:    *const c_void,
+   pub(super) phase:    u8,
+   pub(super) hit_area: *const c_void,
+   pub(super) window:   *const c_void,
+   pub(super) app:      *mut u8,
 }
 
 impl Press {
    pub(super) fn is_hit(&self) -> bool {
-      self.phase == PHASE_BUBBLE && hovered(self.hitbox, self.window)
+      self.phase == PHASE_BUBBLE && hovered(self.hit_area, self.window)
    }
 
    pub(super) fn bounds(&self) -> Option<[f32; 4]> {
-      unsafe { hitbox_bounds(self.hitbox.cast()) }
+      unsafe { hitbox_bounds(self.hit_area.cast()) }
    }
 
    pub(super) fn stop(&self) -> bool {
@@ -249,15 +249,15 @@ pub(super) trait Hears {
    fn hear(press: &Press);
 }
 
-pub(super) const fn listener<T: Hears>() -> RcFnVtbl {
-   RcFnVtbl::zst(heard::<T> as *const c_void)
+pub(super) const fn listener<T: Hears>() -> ClosureTable {
+   ClosureTable::zst(heard::<T> as *const c_void)
 }
 
 unsafe fn heard<T: Hears>(
    data: *const u8,
    event: *const c_void,
    phase: u8,
-   hitbox: *const c_void,
+   hit_area: *const c_void,
    window: *const c_void,
    app: *mut u8,
 ) {
@@ -266,7 +266,7 @@ unsafe fn heard<T: Hears>(
          data,
          event,
          phase,
-         hitbox,
+         hit_area,
          window,
          app,
       });
@@ -284,7 +284,7 @@ impl Hears for Swallow {
 }
 
 pub fn swallow_presses(div: &mut RawDiv) -> bool {
-   static SWALLOW: RcFnVtbl = listener::<Swallow>();
+   static SWALLOW: ClosureTable = listener::<Swallow>();
    listen(div, &SWALLOW)
 }
 

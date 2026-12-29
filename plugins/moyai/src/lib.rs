@@ -3,33 +3,21 @@ use std::cell::{
    RefCell,
 };
 
-use velacord::plugin::{
-   audio::{
-      AudioError,
-      Sound,
-      play,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      now,
-   },
-   log::{
-      Level,
-      write,
-   },
-   ui::{
-      current_place,
-      toast,
-   },
-};
 use velacord_sdk::{
-   Event,
+   Trouble,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   screen,
+   sound::{
+      self,
+      Clip,
+   },
    tone::{
       Note,
       Wave,
@@ -47,26 +35,26 @@ enum Hook {
    Reaction,
 }
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(key = "messages", title = "Boom on messages", default = true)]
+   #[option(key = "messages", title = "Boom on messages", usual = true)]
    messages:  bool,
-   #[setting(key = "reactions", title = "Boom on reactions", default = true)]
+   #[option(key = "reactions", title = "Boom on reactions", usual = true)]
    reactions: bool,
-   #[setting(key = "own", title = "Boom on your own moyai too", default = false)]
+   #[option(key = "own", title = "Boom on your own moyai too", usual = false)]
    own:       bool,
-   #[setting(
+   #[option(
       key = "volume",
       title = "Volume",
-      description = "From 0 to 100",
-      default = 60.0
+      about = "From 0 to 100",
+      usual = 60.0
    )]
    volume:    f64,
 }
 
 thread_local! {
    static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    static LAST: Flag<u64> = const { Flag::new(0) };
    static WARNED: Flag<bool> = const { Flag::new(false) };
 }
@@ -99,21 +87,21 @@ fn boom_sound() -> Vec<u8> {
 }
 
 fn in_open_channel(channel: Option<u64>) -> bool {
-   channel.is_some() && current_place().channel == channel
+   channel.is_some() && screen::here().channel == channel
 }
 
 async fn boom(options: &Options) {
-   let at = now();
+   let at = app::clock();
    if at.saturating_sub(LAST.get()) < COOLDOWN_MS {
       return;
    }
    LAST.set(at);
-   match play(Sound::Bytes(boom_sound()), volume(options)).await {
-      Ok(()) | Err(AudioError::Busy) => {},
+   match sound::play(Clip::Bytes(boom_sound()), volume(options)).await {
+      Ok(()) | Err(Trouble::Busy) => {},
       Err(err) => {
-         write(Level::Warn, &format!("moyai: play: {}", err.name()));
+         app::warn(&format!("moyai: play: {}", err.name()));
          if !WARNED.replace(true) {
-            toast("Moyai can't play sounds on this computer");
+            screen::toast("Moyai can't play sounds on this computer");
          }
       },
    }
@@ -123,8 +111,7 @@ struct Moyai;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, audio],
-   settings: Options,
+   options: Options,
    description: "Plays a deep boom when someone sends or reacts with the moyai emoji in the channel you have open",
    version: "1.0.0",
    author: "Velacord",
@@ -132,24 +119,20 @@ struct Moyai;
    enabled: false,
 )]
 impl Plugin for Moyai {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let mut hooks = vec![subscribe(Hook::Message.into(), Event::MessageCreate.name(), all)?];
-      match subscribe(Hook::Reaction.into(), REACTION_ADD, all) {
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
+      let mut hooks = vec![events::listen(Hook::Message, Event::MessageCreate, all)?];
+      match events::listen(Hook::Reaction, REACTION_ADD, all) {
          Ok(hook) => hooks.push(hook),
-         Err(err) => write(Level::Info, &format!("moyai: reactions not followed: {}", err.name())),
+         Err(err) => app::note(&format!("moyai: reactions not followed: {}", err.name())),
       }
       HOOKS.set(hooks);
       Ok(())
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       let options = options();
-      let me = current_user();
+      let me = app::me();
       match tag {
          Hook::Message => {
             if !options.messages || !in_open_channel(payload.channel()) {
@@ -166,15 +149,12 @@ impl Plugin for Moyai {
             if !options.reactions || !in_open_channel(payload.channel()) {
                return;
             }
-            let json = payload.json();
-            let user = json.get("user_id").and_then(|id| id.unsigned());
+            let json = payload;
+            let user = json.id("user_id");
             if !options.own && me.is_some() && user == me {
                return;
             }
-            let name = json
-               .get("emoji")
-               .and_then(|emoji| emoji.get("name"))
-               .and_then(|name| name.text());
+            let name = json.text("emoji/name");
             if name.as_deref() == Some(MOYAI) {
                boom(&options).await;
             }
@@ -182,7 +162,7 @@ impl Plugin for Moyai {
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       OPTIONS.set(Some(options));
    }
 }

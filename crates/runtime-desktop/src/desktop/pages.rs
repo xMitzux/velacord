@@ -9,14 +9,14 @@ use std::{
 
 use phoenix_runtime::{
    ButtonStyle,
-   ChoiceSpec,
+   Denied,
    DialogSpec,
    PageControl,
-   PageEvent,
    PageKind,
    PageNode,
    PageSpec,
-   UiRefusal,
+   PageTouch,
+   RowLook,
 };
 
 use super::found;
@@ -27,11 +27,11 @@ use crate::{
    },
    modal::{
       self,
-      ChoiceOption,
-      ModalButton,
-      ModalSection,
+      ChoiceRow,
+      DialogButton,
+      DialogSection,
       OnPress,
-      PageModalSpec,
+      PageDialogSpec,
    },
    switches::locked,
 };
@@ -40,7 +40,7 @@ const WAIT_FOR_A_CHOICE: Duration = Duration::from_secs(600);
 
 static OPEN: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 
-pub fn open(id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
+pub fn open(id: u64, page: &PageSpec) -> Result<(), Denied> {
    found(modal::hooked())?;
    let window = modal::open_page_closing(window(id, page), Some(Arc::new(move || dismissed(id))));
    locked(&OPEN).insert(id, window);
@@ -66,35 +66,35 @@ pub fn close(id: u64) {
 fn dismissed(id: u64) {
    locked(&OPEN).remove(&id);
    modal::recycle_page(id);
-   phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed);
+   phoenix_runtime::wasm_page_event(id, PageTouch::Dismissed);
 }
 
-fn window(id: u64, page: &PageSpec) -> PageModalSpec {
+fn window(id: u64, page: &PageSpec) -> PageDialogSpec {
    let mut root = page.root.clone();
    let below = page.dialog.as_ref().map_or_else(
       || {
          let main = take_main_button(id, &mut root);
-         main.map_or_else(Vec::new, |button| vec![ModalSection::Footer(vec![button])])
+         main.map_or_else(Vec::new, |button| vec![DialogSection::Footer(vec![button])])
       },
       |dialog| dialog_parts(id, dialog),
    );
-   let mut sections = vec![ModalSection::Tree {
+   let mut sections = vec![DialogSection::Tree {
       page: id,
       root,
       on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
    }];
    sections.extend(below);
-   PageModalSpec {
+   PageDialogSpec {
       title: page.title.clone(),
       sections,
    }
 }
 
 fn press(id: u64, key: u32) -> OnPress {
-   Arc::new(move || phoenix_runtime::wasm_page_event(id, PageEvent::Pressed(key)))
+   Arc::new(move || phoenix_runtime::wasm_page_event(id, PageTouch::Pressed(key)))
 }
 
-fn take_main_button(id: u64, root: &mut PageNode) -> Option<ModalButton> {
+fn take_main_button(id: u64, root: &mut PageNode) -> Option<DialogButton> {
    let is_main = |node: &mut PageNode| {
       matches!(node.kind, PageKind::Button {
          style: ButtonStyle::Primary,
@@ -106,26 +106,26 @@ fn take_main_button(id: u64, root: &mut PageNode) -> Option<ModalButton> {
    footer_button(id, &main)
 }
 
-fn dialog_parts(id: u64, dialog: &DialogSpec) -> Vec<ModalSection> {
+fn dialog_parts(id: u64, dialog: &DialogSpec) -> Vec<DialogSection> {
    let mut buttons = Vec::new();
    if let Some(footer) = &dialog.footer {
       gather_buttons(id, footer, &mut buttons);
    }
-   let about = ModalSection::Dialog {
+   let about = DialogSection::Dialog {
       size:     dialog.size,
       subtitle: dialog.subtitle.clone(),
    };
-   vec![about, ModalSection::Footer(buttons)]
+   vec![about, DialogSection::Footer(buttons)]
 }
 
-fn gather_buttons(id: u64, node: &PageNode, buttons: &mut Vec<ModalButton>) {
+fn gather_buttons(id: u64, node: &PageNode, buttons: &mut Vec<DialogButton>) {
    buttons.extend(footer_button(id, node));
    for child in &node.children {
       gather_buttons(id, child, buttons);
    }
 }
 
-fn footer_button(id: u64, node: &PageNode) -> Option<ModalButton> {
+fn footer_button(id: u64, node: &PageNode) -> Option<DialogButton> {
    let PageKind::Button {
       label,
       style,
@@ -137,7 +137,7 @@ fn footer_button(id: u64, node: &PageNode) -> Option<ModalButton> {
       return None;
    };
    let usable = !disabled;
-   Some(ModalButton {
+   Some(DialogButton {
       label:    label.clone(),
       danger:   usable && *style == ButtonStyle::Danger,
       primary:  usable && (*active || *style == ButtonStyle::Primary),
@@ -149,15 +149,15 @@ fn footer_button(id: u64, node: &PageNode) -> Option<ModalButton> {
    })
 }
 
-pub fn choose(title: Option<&str>, message: Option<&str>, choices: &[ChoiceSpec]) -> Option<u32> {
+pub fn choose(title: Option<&str>, message: Option<&str>, choices: &[RowLook]) -> Option<u32> {
    let text = message.map(|text| {
-      ModalSection::Text {
+      DialogSection::Text {
          title: None,
          text:  text.to_owned(),
       }
    });
    let options = choices.iter().map(|choice| {
-      ChoiceOption {
+      ChoiceRow {
          label:  choice.label.clone(),
          danger: choice.danger,
       }
@@ -167,7 +167,7 @@ pub fn choose(title: Option<&str>, message: Option<&str>, choices: &[ChoiceSpec]
    u32::try_from(picked).ok()
 }
 
-pub fn can_draw(control: PageControl) -> Result<(), UiRefusal> {
+pub fn can_draw(control: PageControl) -> Result<(), Denied> {
    let is_there = match control {
       PageControl::Badge => hosted::has_badge(),
       PageControl::Checkbox => hosted::has_checkbox(),
@@ -215,10 +215,10 @@ mod tests {
       }
    }
 
-   fn footer(spec: &PageModalSpec) -> Option<Vec<(&str, bool, bool)>> {
+   fn footer(spec: &PageDialogSpec) -> Option<Vec<(&str, bool, bool)>> {
       spec.sections.iter().find_map(|section| {
          match section {
-            ModalSection::Footer(buttons) => {
+            DialogSection::Footer(buttons) => {
                Some(
                   buttons
                      .iter()
@@ -231,9 +231,9 @@ mod tests {
       })
    }
 
-   fn left_in_the_page(spec: &PageModalSpec) -> usize {
+   fn left_in_the_page(spec: &PageDialogSpec) -> usize {
       match &spec.sections[0] {
-         ModalSection::Tree { root, .. } => root.children.len(),
+         DialogSection::Tree { root, .. } => root.children.len(),
          _ => panic!("the page comes first"),
       }
    }
@@ -278,7 +278,7 @@ mod tests {
       };
       let spec = window(7, &page);
       assert_eq!(left_in_the_page(&spec), 1);
-      assert!(matches!(spec.sections[1], ModalSection::Dialog { .. }));
+      assert!(matches!(spec.sections[1], DialogSection::Dialog { .. }));
       assert_eq!(
          footer(&spec),
          Some(vec![

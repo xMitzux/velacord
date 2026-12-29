@@ -1,6 +1,9 @@
+use velacord_sdk::{
+   ToJson as _,
+   build,
+};
 mod cache;
 mod clock;
-mod kit;
 mod opts;
 mod page;
 mod presence;
@@ -10,45 +13,36 @@ use std::cell::{
    RefCell,
 };
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   ui_handler::Event,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      register,
+      Form,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      defer,
-      now,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
-   settings::define,
-   storage,
-   types::Place,
-   ui::{
-      ButtonStyle,
-      Choice,
-      Decorator,
-      Node,
+   marks::{
+      self,
+      Drawing,
+      Marker,
       Piece,
-      Rendered,
-      Space,
-      TextStyle,
-      add_profile_section,
-      choose,
-      toast,
+   },
+   options,
+   screen,
+   store,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
+      Node,
+      Touch,
    },
 };
 
@@ -81,9 +75,9 @@ struct Person {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
+   hooks:   Vec<Listener>,
    command: Option<Command>,
-   section: Option<Decorator>,
+   section: Option<Marker>,
 }
 
 thread_local! {
@@ -94,32 +88,30 @@ thread_local! {
 
 fn with_people<R>(work: impl FnOnce(&mut Vec<Person>) -> R) -> R {
    PEOPLE.with_borrow_mut(|people| {
-      let list = people.get_or_insert_with(|| {
-         storage::get(KEY)
-            .and_then(|text| Vec::<Person>::parse(&text))
-            .unwrap_or_default()
-      });
+      let list = people.get_or_insert_with(|| store::load::<Vec<Person>>(KEY).unwrap_or_default());
       work(list)
    })
 }
 
 fn save_soon() {
    if !SAVING.replace(true) {
-      defer(HOOK_SAVE, 0);
+      app::later(HOOK_SAVE, 0);
    }
 }
 
 fn save_now() {
    let json = with_people(|people| {
       if people.len() > PEOPLE_LIMIT {
-         people.sort_by_key(|person| std::cmp::Reverse(person.statuses.last().map_or(0, |status| status.at)));
+         people.sort_by_key(|person| {
+            std::cmp::Reverse(person.statuses.last().map_or(0, |status| status.at))
+         });
          people.truncate(PEOPLE_LIMIT);
       }
       people.to_json()
    });
-   if let Err(err) = storage::set(KEY, &json) {
-      write(Level::Warn, &format!("saving status history: {}", err.name()));
-      toast("Couldn't save the status history");
+   if let Err(err) = store::write(KEY, &json) {
+      app::warn(&format!("saving status history: {}", err.name()));
+      screen::toast("Couldn't save the status history");
    }
 }
 
@@ -140,14 +132,14 @@ async fn on_seen(seen: presence::Seen) {
       return;
    }
    let name = cache::user_name(seen.user).await;
-   let at = now();
+   let at = app::clock();
    with_people(|people| {
       let index = match people.iter().position(|person| person.user == seen.user) {
          Some(index) => index,
          None => {
             people.push(Person {
-               user: seen.user,
-               name: name.clone(),
+               user:     seen.user,
+               name:     name.clone(),
                statuses: Vec::new(),
             });
             people.len() - 1
@@ -165,7 +157,7 @@ async fn on_seen(seen: presence::Seen) {
    save_soon();
    STATE.with_borrow(|state| {
       if let Some(section) = &state.section {
-         section.invalidate(Some(seen.user));
+         section.refresh(Some(seen.user));
       }
    });
 }
@@ -185,38 +177,59 @@ fn profile_lines(user: u64) -> Option<String> {
       .rev()
       .skip(1)
       .take(ON_PROFILE)
-      .map(|status| format!("\u{201c}{}\u{201d} \u{b7} {}", status.text, clock::date(status.at)))
+      .map(|status| {
+         format!(
+            "\u{201c}{}\u{201d} \u{b7} {}",
+            status.text,
+            clock::date(status.at)
+         )
+      })
       .collect::<Vec<_>>();
    Some(lines.join("\n"))
 }
 
 fn build() -> Option<Node> {
-   let column = kit::column(0, Space::Md)?;
+   let column = build::column(0, Gap::Medium)?;
    let mut recent = with_people(|people| {
       people
          .iter()
-         .flat_map(|person| person.statuses.iter().map(|status| (person.name.clone(), status.clone())))
+         .flat_map(|person| {
+            person
+               .statuses
+               .iter()
+               .map(|status| (person.name.clone(), status.clone()))
+         })
          .collect::<Vec<_>>()
    });
    recent.sort_by_key(|(_, status)| std::cmp::Reverse(status.at));
    if recent.is_empty() {
-      kit::add(
+      build::add(
          &column,
-         kit::text(
+         build::text(
             "Nothing saved yet. Your friends' custom statuses show up here as they change while your Discord is open.",
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
    }
-   let card = kit::card(Some("Latest custom statuses"), Some(VIOLET))?;
+   let card = build::card(Some("Latest custom statuses"), Some(VIOLET))?;
    for (name, status) in recent.iter().take(SHOWN) {
-      kit::add(
+      build::add(
          &card,
-         kit::text(&format!("{} \u{b7} {name} \u{b7} \u{201c}{}\u{201d}", clock::stamp(status.at), status.text), TextStyle::Body),
+         build::text(
+            &format!(
+               "{} \u{b7} {name} \u{b7} \u{201c}{}\u{201d}",
+               clock::stamp(status.at),
+               status.text
+            ),
+            Lettering::Normal,
+         ),
       );
    }
-   column.insert(&card, None);
-   kit::add(&column, kit::button(WIPE, "Delete the status history", ButtonStyle::Danger));
+   column.put(&card, None);
+   build::add(
+      &column,
+      build::button(WIPE, "Delete the status history", ButtonLook::Danger),
+   );
    Some(column)
 }
 
@@ -227,30 +240,19 @@ fn open() {
 }
 
 async fn wipe() {
-   let picked = choose(
+   let picked = screen::ask(
       Some("Delete the status history?".to_owned()),
       Some("This deletes every custom status saved so far.".to_owned()),
-      vec![
-         Choice {
-            label:  "Delete".to_owned(),
-            icon:   None,
-            danger: true,
-         },
-         Choice {
-            label:  "Cancel".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-      ],
+      screen::risky_or_cancel("Delete"),
    )
    .await;
    if picked != Some(0) {
-      toast("Nothing was deleted");
+      screen::toast("Nothing was deleted");
       return;
    }
    with_people(Vec::clear);
    save_now();
-   toast("Status history deleted");
+   screen::toast("Status history deleted");
    if page::is_open() {
       page::fill(build());
    }
@@ -259,7 +261,6 @@ async fn wipe() {
 struct StatusHistory;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Remembers your friends' earlier custom statuses and shows them on their profile and with /statushistory",
    warning: "Saves your friends' custom statuses on this PC",
    version: "1.0.2",
@@ -267,32 +268,42 @@ struct StatusHistory;
    enabled: false,
 )]
 impl Plugin for StatusHistory {
-   async fn init() -> Result<(), String> {
-      define(&[
-         opts::button("open", "Open the status history", "Shows the latest custom statuses of your friends"),
-         opts::button("wipe", "Delete the status history", "Deletes every custom status saved so far"),
+   async fn start() -> Result<(), String> {
+      options::show(&[
+         opts::button(
+            "open",
+            "Open the status history",
+            "Shows the latest custom statuses of your friends",
+         ),
+         opts::button(
+            "wipe",
+            "Delete the status history",
+            "Deletes every custom status saved so far",
+         ),
       ]);
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for event in presence::EVENTS {
-         match subscribe(HOOK_PRESENCE, event, all) {
+         match events::listen(HOOK_PRESENCE, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("{event} is not followed: {err:?}")),
+            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
          }
       }
       if hooks.is_empty() {
          return Err("This Discord version doesn't share custom statuses with plugins".to_owned());
       }
-      let section = add_profile_section(SECTION, "Earlier statuses", 40)
-         .inspect_err(|err| write(Level::Info, &format!("no profile section: {}", err.name())))
+      let section = marks::add_section(SECTION, "Earlier statuses", 40)
+         .inspect_err(|err| app::note(&format!("no profile section: {}", err.name())))
          .ok();
-      let command = register(COMMAND, "statushistory", "See your friends' latest custom statuses", None)
-         .inspect_err(|err| write(Level::Info, &format!("no /statushistory: {err:?}")))
-         .ok();
+      let command = commands::add(
+         COMMAND,
+         "statushistory",
+         "See your friends' latest custom statuses",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("no /statushistory: {err:?}")))
+      .ok();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.section = section;
@@ -302,38 +313,38 @@ impl Plugin for StatusHistory {
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      for seen in presence::handle(&payload.event(), &payload.json()) {
+   async fn heard(_tag: u32, payload: &Heard) {
+      for seen in presence::handle(&payload.name.clone(), payload) {
          on_seen(seen).await;
       }
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag == HOOK_SAVE {
-         sleep(SAVE_DELAY_MS).await;
+         app::sleep(SAVE_DELAY_MS).await;
          SAVING.set(false);
          save_now();
       }
    }
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
+   fn draw(_tag: u32, id: u64) -> Option<Drawing> {
       let text = profile_lines(id)?;
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
             text,
             color: None,
-            icons: Vec::new(),
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open();
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       match key.as_str() {
          "open" => open(),
          "wipe" => wipe().await,
@@ -341,10 +352,10 @@ impl Plugin for StatusHistory {
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => page::close(),
-         (WIPE, Event::Press) => wipe().await,
+         (PAGE_ROOT, Touch::Closed) => page::close(),
+         (WIPE, Touch::Pressed) => wipe().await,
          _ => {},
       }
    }

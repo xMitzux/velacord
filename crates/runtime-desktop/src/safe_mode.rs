@@ -15,11 +15,11 @@ const STEADY: Duration = Duration::from_secs(60);
 
 const POLL: Duration = Duration::from_secs(5);
 
-const HUNG_POLLS: u32 = 2;
+const HUNG_CHECKS: u32 = 2;
 
-const STREAK_FILE: &str = "unclean-starts";
+const STARTS_FILE: &str = "unclean-starts";
 
-const ASKED_FILE: &str = "safe-mode-next";
+const WISH_FILE: &str = "safe-mode-next";
 
 const PAUSED_FILE: &str = "paused-for";
 
@@ -38,7 +38,7 @@ pub enum Reason {
 }
 
 static HOME: OnceLock<PathBuf> = OnceLock::new();
-static REASON: OnceLock<Reason> = OnceLock::new();
+static CAUSE: OnceLock<Reason> = OnceLock::new();
 static DECIDED: OnceLock<()> = OnceLock::new();
 static STARTED: OnceLock<()> = OnceLock::new();
 static PRIOR: OnceLock<u32> = OnceLock::new();
@@ -48,7 +48,7 @@ pub fn decide(home: &Path) {
       return;
    }
    let _ = HOME.set(home.to_path_buf());
-   let asked = std::fs::remove_file(home.join(ASKED_FILE)).is_ok();
+   let asked = std::fs::remove_file(home.join(WISH_FILE)).is_ok();
    let streak = read_streak(home);
    let key = current_key();
    let paused_for = std::fs::read_to_string(home.join(PAUSED_FILE)).ok();
@@ -69,11 +69,11 @@ pub fn decide(home: &Path) {
    }
    if let Some(reason) = reason {
       log::warn!("safe mode: {reason:?}, {streak} bad sessions in a row");
-      let _ = REASON.set(reason);
+      let _ = CAUSE.set(reason);
       phoenix_runtime::set_safe_mode(true);
    }
    let _ = PRIOR.set(streak);
-   write_streak(streak.saturating_add(1));
+   save_streak(streak.saturating_add(1));
 }
 
 pub fn begin(home: &Path) {
@@ -99,14 +99,18 @@ fn choose(asked: bool, streak: u32, key: &str, paused_for: Option<&str>) -> Opti
 }
 
 fn read_streak(home: &Path) -> u32 {
-   let path = home.join(STREAK_FILE);
+   let path = home.join(STARTS_FILE);
    let text = std::fs::read_to_string(&path).unwrap_or_default();
    let (count, steady) = match text.trim().strip_suffix(STEADY_MARK) {
       Some(count) => (count.trim(), true),
       None => (text.trim(), false),
    };
    let streak = count.parse::<u32>().unwrap_or(0);
-   let modified = |path: &Path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+   let modified = |path: &Path| {
+      std::fs::metadata(path)
+         .and_then(|meta| meta.modified())
+         .ok()
+   };
    match (modified(&home.join(CRASH_FILE)), modified(&path)) {
       (Some(crashed), Some(written)) if steady && crashed > written => streak.saturating_add(1),
       _ => streak,
@@ -130,33 +134,35 @@ fn current_key() -> String {
 
 #[must_use]
 pub fn features_off() -> bool {
-   matches!(REASON.get(), Some(Reason::Unclean))
+   matches!(CAUSE.get(), Some(Reason::Unclean))
 }
 
 pub fn leave() {
    if let Some(home) = HOME.get() {
       let _ = std::fs::remove_file(home.join(PAUSED_FILE));
-      write_streak(0);
+      save_streak(0);
    }
 }
 
 pub fn reason() -> Option<Reason> {
-   REASON.get().copied()
+   CAUSE.get().copied()
 }
 
-pub fn restart_without_plugins() {
+pub fn start_safely() {
    let Some(home) = HOME.get() else {
       return;
    };
-   if let Err(err) = std::fs::write(home.join(ASKED_FILE), "") {
+   if let Err(err) = std::fs::write(home.join(WISH_FILE), "") {
       log::warn!("safe mode: {err}");
       phoenix_ui_desktop::toast("Couldn't restart without plugins. Try again.");
       return;
    }
    if let Err(err) = crate::recovery::restart() {
-      let _ = std::fs::remove_file(home.join(ASKED_FILE));
+      let _ = std::fs::remove_file(home.join(WISH_FILE));
       log::warn!("safe mode: restart: {err}");
-      phoenix_ui_desktop::toast("Couldn't restart without plugins. Close Discord and open it again.");
+      phoenix_ui_desktop::toast(
+         "Couldn't restart without plugins. Close Discord and open it again.",
+      );
    }
 }
 
@@ -174,9 +180,9 @@ fn watch(streak: u32) {
          healthy = true;
       }
       hung = if os::hung() { hung + 1 } else { 0 };
-      if hung >= HUNG_POLLS && !frozen {
+      if hung >= HUNG_CHECKS && !frozen {
          log::warn!("safe mode: Discord's window stopped answering");
-         write_streak(streak.saturating_add(1));
+         save_streak(streak.saturating_add(1));
          frozen = true;
       } else if hung == 0 && frozen {
          log::info!("safe mode: Discord's window answers again");
@@ -196,13 +202,18 @@ fn set_aside_in(home: &Path) {
    let crash = home.join(CRASH_FILE);
    if crash.is_file() {
       match std::fs::rename(&crash, home.join(SURVIVED_FILE)) {
-         Ok(()) => log::info!("safe mode: Discord kept running after a caught access violation, not counted as a crash"),
+         Ok(()) => {
+            log::info!(
+               "safe mode: Discord kept running after a caught access violation, not counted as a \
+                crash"
+            )
+         },
          Err(err) => log::warn!("safe mode: {SURVIVED_FILE}: {err}"),
       }
    }
 }
 
-fn write_streak(streak: u32) {
+fn save_streak(streak: u32) {
    save(&streak.to_string());
 }
 
@@ -214,14 +225,15 @@ fn save(text: &str) {
    let Some(home) = HOME.get() else {
       return;
    };
-   let written = std::fs::create_dir_all(home).and_then(|()| std::fs::write(home.join(STREAK_FILE), text));
+   let written =
+      std::fs::create_dir_all(home).and_then(|()| std::fs::write(home.join(STARTS_FILE), text));
    if let Err(err) = written {
-      log::warn!("safe mode: {STREAK_FILE}: {err}");
+      log::warn!("safe mode: {STARTS_FILE}: {err}");
    }
 }
 
 extern "C" fn clean_exit() {
-   write_streak(0);
+   save_streak(0);
 }
 
 unsafe extern "C" {
@@ -255,19 +267,23 @@ mod tests {
       let _ = std::fs::remove_dir_all(&home);
       std::fs::create_dir_all(&home).unwrap();
       let wait = || std::thread::sleep(Duration::from_millis(1100));
-      std::fs::write(home.join(STREAK_FILE), "1").unwrap();
+      std::fs::write(home.join(STARTS_FILE), "1").unwrap();
       wait();
       std::fs::write(home.join(CRASH_FILE), "access violation").unwrap();
       assert_eq!(read_streak(&home), 1, "an early crash is counted once");
-      std::fs::write(home.join(STREAK_FILE), "0 steady").unwrap();
+      std::fs::write(home.join(STARTS_FILE), "0 steady").unwrap();
       assert_eq!(read_streak(&home), 0);
       wait();
       std::fs::write(home.join(CRASH_FILE), "access violation").unwrap();
       assert_eq!(read_streak(&home), 1, "a late crash counts");
-      std::fs::write(home.join(STREAK_FILE), "1 steady").unwrap();
+      std::fs::write(home.join(STARTS_FILE), "1 steady").unwrap();
       wait();
       std::fs::write(home.join(CRASH_FILE), "access violation").unwrap();
-      assert_eq!(read_streak(&home), 2, "two late crashes in a row pause Velacord");
+      assert_eq!(
+         read_streak(&home),
+         2,
+         "two late crashes in a row pause Velacord"
+      );
       std::fs::remove_dir_all(home).unwrap();
    }
 
@@ -276,7 +292,7 @@ mod tests {
       let home = std::env::temp_dir().join(format!("velacord-survived-{}", std::process::id()));
       let _ = std::fs::remove_dir_all(&home);
       std::fs::create_dir_all(&home).unwrap();
-      std::fs::write(home.join(STREAK_FILE), "1 steady").unwrap();
+      std::fs::write(home.join(STARTS_FILE), "1 steady").unwrap();
       std::thread::sleep(Duration::from_millis(1100));
       std::fs::write(home.join(CRASH_FILE), "access violation").unwrap();
       set_aside_in(&home);

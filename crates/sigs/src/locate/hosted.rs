@@ -1,8 +1,9 @@
-pub mod badge;
 pub mod checkbox;
-pub mod progress;
 pub mod radio;
 pub mod segmented;
+
+pub mod badge;
+pub mod progress;
 pub mod slider;
 
 use std::fmt::Debug;
@@ -11,8 +12,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       flow::Val,
    },
    locate::{
@@ -61,12 +62,12 @@ impl Call {
       calls.collect()
    }
 
-   fn is_located(&self, ix: &Index<'_>) -> bool {
+   fn is_located(&self, ix: &CodeMap<'_>) -> bool {
       let located = |arg: &Val| matches!(*arg, Val::Addr(at) if ix.location_at(at).is_some());
       self.args.iter().any(located)
    }
 
-   pub(crate) fn first_located(ix: &Index<'_>, calls: &[Self]) -> Found<usize> {
+   pub(crate) fn first_located(ix: &CodeMap<'_>, calls: &[Self]) -> Found<usize> {
       let located = calls.iter().position(|call| call.is_located(ix));
       located.ok_or_else(|| "no into_any_element call".to_owned())
    }
@@ -81,7 +82,7 @@ pub(crate) struct Page<'ix> {
 }
 
 impl<'ix> Page<'ix> {
-   pub(crate) fn anchored(ix: &'ix Index<'ix>, anchor: &[u8]) -> Found<Option<Self>> {
+   pub(crate) fn anchored(ix: &'ix CodeMap<'ix>, anchor: &[u8]) -> Found<Option<Self>> {
       let Landmark { func, text, .. } = Landmark::of(ix, anchor)?;
       Self::loading(func, text, anchor.len())
    }
@@ -129,7 +130,7 @@ pub(crate) struct Built {
 }
 
 impl Built {
-   pub(crate) fn by(ix: &Index<'_>, builder: usize) -> Found<Self> {
+   pub(crate) fn by(ix: &CodeMap<'_>, builder: usize) -> Found<Self> {
       let slot = ix.isa.returns_through()?;
       let body = Body::given(ix, ix.func(builder)?.flat_steps(), &[(slot, 0)]);
       let stores = body.lines().flat_map(|line| {

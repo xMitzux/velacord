@@ -1,9 +1,8 @@
-use crate::{
-   history::{
-      message_id,
-      text_of,
-   },
-   velacord::plugin::json::Value,
+use velacord_sdk::Tree;
+
+use crate::history::{
+   message_id,
+   text_of,
 };
 
 const VOICE_MESSAGE_FLAG: u64 = 1 << 13;
@@ -47,11 +46,14 @@ pub struct Item {
    pub embedded: bool,
 }
 
-fn number(value: &Value, key: &str) -> u64 {
-   value.get(key).and_then(|number| number.unsigned()).unwrap_or(0)
+fn number(value: &Tree, key: &str) -> u64 {
+   value
+      .field(key)
+      .and_then(|number| number.as_id())
+      .unwrap_or(0)
 }
 
-fn side(value: &Value, key: &str) -> u32 {
+fn side(value: &Tree, key: &str) -> u32 {
    u32::try_from(number(value, key)).unwrap_or(0)
 }
 
@@ -70,21 +72,32 @@ fn sort_of(content_type: &str, name: &str, voice: bool) -> Sort {
    if content_type == "image/gif" || ext == "gif" {
       return Sort::Gif;
    }
-   if content_type.starts_with("image/") || matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "avif" | "bmp") {
+   if content_type.starts_with("image/")
+      || matches!(
+         ext.as_str(),
+         "png" | "jpg" | "jpeg" | "webp" | "avif" | "bmp"
+      )
+   {
       return Sort::Picture;
    }
-   if content_type.starts_with("video/") || matches!(ext.as_str(), "mp4" | "webm" | "mov" | "mkv" | "m4v") {
+   if content_type.starts_with("video/")
+      || matches!(ext.as_str(), "mp4" | "webm" | "mov" | "mkv" | "m4v")
+   {
       return Sort::Video;
    }
-   if content_type.starts_with("audio/") || matches!(ext.as_str(), "mp3" | "ogg" | "wav" | "flac" | "m4a" | "opus") {
+   if content_type.starts_with("audio/")
+      || matches!(
+         ext.as_str(),
+         "mp3" | "ogg" | "wav" | "flac" | "m4a" | "opus"
+      )
+   {
       return Sort::Audio;
    }
    Sort::File
 }
 
 fn site_name(url: &str) -> String {
-   url
-      .split_once("://")
+   url.split_once("://")
       .map_or(url, |(_, rest)| rest)
       .split(['/', '?', '#'])
       .next()
@@ -93,13 +106,13 @@ fn site_name(url: &str) -> String {
       .to_owned()
 }
 
-pub fn items_in(message: &Value) -> Vec<Item> {
+pub fn items_in(message: &Tree) -> Vec<Item> {
    if message_id(message).is_none() {
       return Vec::new();
    }
    let voice = number(message, "flags") & VOICE_MESSAGE_FLAG != 0;
    let mut found = Vec::new();
-   for attachment in message.get("attachments").map(|list| list.items()).unwrap_or_default() {
+   for attachment in message.list("attachments") {
       let Some(url) = text_of(&attachment, "url") else {
          continue;
       };
@@ -117,7 +130,7 @@ pub fn items_in(message: &Value) -> Vec<Item> {
          embedded: false,
       });
    }
-   for embed in message.get("embeds").map(|list| list.items()).unwrap_or_default() {
+   for embed in message.list("embeds") {
       let kind = text_of(&embed, "type").unwrap_or_default();
       let sort = match kind.as_str() {
          "image" => Sort::Picture,
@@ -125,7 +138,7 @@ pub fn items_in(message: &Value) -> Vec<Item> {
          "video" => Sort::Video,
          _ => continue,
       };
-      let picture = embed.get("thumbnail").or_else(|| embed.get("image"));
+      let picture = embed.at("thumbnail").or_else(|| embed.at("image"));
       let url = text_of(&embed, "url")
          .or_else(|| picture.as_ref().and_then(|picture| text_of(picture, "url")));
       let Some(url) = url else {
@@ -134,9 +147,9 @@ pub fn items_in(message: &Value) -> Vec<Item> {
       let preview = picture
          .as_ref()
          .and_then(|picture| text_of(picture, "proxy_url").or_else(|| text_of(picture, "url")));
-      let (width, height) = picture
-         .as_ref()
-         .map_or((0, 0), |picture| (side(picture, "width"), side(picture, "height")));
+      let (width, height) = picture.as_ref().map_or((0, 0), |picture| {
+         (side(picture, "width"), side(picture, "height"))
+      });
       found.push(Item {
          sort,
          name: text_of(&embed, "title").unwrap_or_else(|| site_name(&url)),

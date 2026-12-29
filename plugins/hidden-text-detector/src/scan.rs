@@ -85,18 +85,20 @@ fn sort(ch: char) -> Option<(Sort, &'static str)> {
 }
 
 fn right_to_left(text: &str) -> bool {
-   text.chars().any(|ch| {
-      matches!(u32::from(ch), 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFC)
-   })
+   text
+      .chars()
+      .any(|ch| matches!(u32::from(ch), 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFC))
 }
 
 fn joins_letters(before: Option<char>, after: Option<char>) -> bool {
    let visible = |ch: Option<char>| {
-      ch.is_some_and(|ch| !ch.is_ascii()
+      ch.is_some_and(|ch| {
+         !ch.is_ascii()
             && sort(ch).is_none()
             && !is_tag(ch)
             && (selector(ch).is_none() || matches!(ch, '\u{FE0E}' | '\u{FE0F}'))
-            && !ch.is_whitespace())
+            && !ch.is_whitespace()
+      })
    };
    visible(before) && visible(after)
 }
@@ -108,7 +110,10 @@ struct Walk<'a> {
 
 impl Walk<'_> {
    fn flag_tags(&self, start: usize, end: usize) -> bool {
-      let before = start.checked_sub(1).and_then(|at| self.chars.get(at)).copied();
+      let before = start
+         .checked_sub(1)
+         .and_then(|at| self.chars.get(at))
+         .copied();
       before == Some(BLACK_FLAG)
          && self.chars.get(end - 1) == Some(&CANCEL_TAG)
          && end - start <= LONGEST_FLAG_TAGS
@@ -118,7 +123,10 @@ impl Walk<'_> {
    }
 
    fn harmless(&self, at: usize, ch: char, kind: Sort) -> bool {
-      let before = at.checked_sub(1).and_then(|prev| self.chars.get(prev)).copied();
+      let before = at
+         .checked_sub(1)
+         .and_then(|prev| self.chars.get(prev))
+         .copied();
       let after = self.chars.get(at + 1).copied();
       match ch {
          '\u{200C}' | '\u{200D}' => joins_letters(before, after),
@@ -162,7 +170,10 @@ pub fn scan(text: &str) -> Report {
             .iter()
             .filter_map(|tag| {
                let plain = u32::from(*tag) - 0xE0000;
-               (0x20..0x7F).contains(&plain).then(|| char::from_u32(plain)).flatten()
+               (0x20..0x7F)
+                  .contains(&plain)
+                  .then(|| char::from_u32(plain))
+                  .flatten()
             })
             .collect::<String>();
          report.tags += at - start;
@@ -189,7 +200,10 @@ pub fn scan(text: &str) -> Report {
             continue;
          }
          report.selectors += run.len();
-         let bytes = run.iter().filter_map(|ch| selector(*ch)).collect::<Vec<_>>();
+         let bytes = run
+            .iter()
+            .filter_map(|ch| selector(*ch))
+            .collect::<Vec<_>>();
          match decode_bytes(&bytes) {
             Some(decoded) => {
                if !report.data_text.is_empty() {
@@ -198,7 +212,11 @@ pub fn scan(text: &str) -> Report {
                report.data_text.push_str(&decoded);
                report.marked.push_str(&format!("⟦data: {decoded}⟧"));
             },
-            None => report.marked.push_str(&format!("⟦{} selectors⟧", run.len())),
+            None => {
+               report
+                  .marked
+                  .push_str(&format!("⟦{} selectors⟧", run.len()))
+            },
          }
          continue;
       }
@@ -222,8 +240,8 @@ pub fn scan(text: &str) -> Report {
 }
 
 pub fn suspicious(text: &str) -> bool {
-   let quick = text.chars().any(|ch| {
-      !ch.is_ascii() && (sort(ch).is_some() || is_tag(ch) || selector(ch).is_some())
-   });
+   let quick = text
+      .chars()
+      .any(|ch| !ch.is_ascii() && (sort(ch).is_some() || is_tag(ch) || selector(ch).is_some()));
    quick && scan(text).total() > 0
 }

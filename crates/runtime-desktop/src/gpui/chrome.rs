@@ -11,20 +11,20 @@ use super::{
    hosted,
    pictures::svg_any,
    raw::{
+      ClosureTable,
       Handler,
-      RawAnyElement,
       RawButton,
       RawDiv,
-      RcFnVtbl,
-      fraction,
+      RawElement,
       gpui_px,
+      share_done,
       zoomed,
    },
    select::native_select,
    style::WRAP,
    toolkit::{
       BtnSize,
-      BtnVariant,
+      ButtonKind,
       Toolkit,
       toolkit,
    },
@@ -57,12 +57,12 @@ impl Colors {
       let hsla = |color| color_to_hsla(color, None);
       Self {
          text:   hsla(now.text),
-         muted:  hsla(now.text_muted),
+         muted:  hsla(now.quiet_text),
          accent: hsla(now.accent),
          bad:    hsla(now.danger),
-         good:   hsla(now.positive),
+         good:   hsla(now.approve),
          line:   hsla(now.border),
-         field:  hsla(now.bg_code),
+         field:  hsla(now.code_back),
       }
    }
 }
@@ -81,7 +81,7 @@ pub struct Card {
 pub struct Button<'a> {
    pub id:      &'a str,
    pub label:   &'a str,
-   pub variant: BtnVariant,
+   pub variant: ButtonKind,
    pub size:    BtnSize,
    pub run:     OnClick,
 }
@@ -91,7 +91,7 @@ impl<'a> Button<'a> {
       Self {
          id,
          label,
-         variant: BtnVariant::Secondary,
+         variant: ButtonKind::Secondary,
          size,
          run,
       }
@@ -106,7 +106,7 @@ impl<'a> Button<'a> {
    }
 
    pub const fn critical(mut self) -> Self {
-      self.variant = BtnVariant::Critical;
+      self.variant = ButtonKind::Critical;
       self
    }
 
@@ -116,13 +116,13 @@ impl<'a> Button<'a> {
 
    pub const fn primary_if(mut self, primary: bool) -> Self {
       if primary {
-         self.variant = BtnVariant::Primary;
+         self.variant = ButtonKind::Primary;
       }
       self
    }
 }
 
-type NewChoice = fn(&str, &[&str], Option<usize>, *const RcFnVtbl, u64) -> Option<RawAnyElement>;
+type NewChoice = fn(&str, &[&str], Option<usize>, *const ClosureTable, u64) -> Option<RawElement>;
 
 pub struct Choice<'a> {
    pub id:      &'static str,
@@ -255,7 +255,7 @@ impl Ui {
             s.solid_background(color);
          })
       };
-      let filled = bar(fraction(done.clamp(0.0, 1.0)), self.colors.accent);
+      let filled = bar(share_done(done.clamp(0.0, 1.0)), self.colors.accent);
       bar(W_FULL, faded(self.colors.line, 0.35)).with(filled)
    }
 
@@ -322,7 +322,7 @@ impl Ui {
       Some(button.clickable(run))
    }
 
-   fn native(&self, choice: &Choice<'_>, new: NewChoice) -> Option<RawAnyElement> {
+   fn native(&self, choice: &Choice<'_>, new: NewChoice) -> Option<RawElement> {
       if !self.kit.holds_elements() {
          return None;
       }
@@ -331,7 +331,7 @@ impl Ui {
       new(choice.id, &names, choice.chosen, &raw const CHOSEN, number)
    }
 
-   pub fn segments(&self, choice: &Choice<'_>) -> Option<RawAnyElement> {
+   pub fn segments(&self, choice: &Choice<'_>) -> Option<RawElement> {
       self.native(choice, hosted::segmented)
    }
 
@@ -350,7 +350,7 @@ impl Ui {
          .collect();
       let shown = choice.chosen.map_or(choice.none, |at| options[at].0);
       let id = choice.id;
-      self.dropdown(shown, view::is_open(id), &options, false, |div, at| {
+      self.dropdown((shown, view::is_open(id), false), &options, |div, at| {
          let run = at.map(|at| choice.options[at].1.clone());
          div.clickable(std::sync::Arc::new(move |click| {
             match &run {
@@ -375,13 +375,11 @@ impl Ui {
 
    pub fn dropdown(
       &self,
-      shown: &str,
-      open: bool,
+      (shown, open, checks): (&str, bool, bool),
       options: &[(&str, bool)],
-      checks: bool,
       clickable: impl Fn(RawDiv, Option<usize>) -> RawDiv,
    ) -> (RawDiv, Option<RawDiv>) {
-      const HALF: u64 = fraction(0.5);
+      const HALF: u64 = share_done(0.5);
       let Colors {
          text,
          muted,
@@ -425,11 +423,11 @@ impl Ui {
 }
 
 #[cfg(any(x86_desktop, target_os = "macos"))]
-fn with_tip(button: RawDiv, id: &str, tip: &str) -> Option<RawAnyElement> {
+fn with_tip(button: RawDiv, id: &str, tip: &str) -> Option<RawElement> {
    crate::composer::buttons::with_tooltip(button, id, tip)
 }
 
 #[cfg(not(any(x86_desktop, target_os = "macos")))]
-const fn with_tip(_button: RawDiv, _id: &str, _tip: &str) -> Option<RawAnyElement> {
+const fn with_tip(_button: RawDiv, _id: &str, _tip: &str) -> Option<RawElement> {
    None
 }

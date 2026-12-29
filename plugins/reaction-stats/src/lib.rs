@@ -1,5 +1,8 @@
+use velacord_sdk::{
+   ToJson as _,
+   build,
+};
 mod clock;
-mod kit;
 mod names;
 mod page;
 
@@ -8,54 +11,42 @@ use std::cell::{
    RefCell,
 };
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   ui_handler::Event,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   Tree,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      register,
+      Form,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   data,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   settings::{
-      Kind,
-      Spec,
-      Value as SettingValue,
-      define,
-   },
-   storage,
-   stores::find_message,
-   types::Place,
-   ui::{
-      ButtonStyle,
-      Decorator,
-      Node,
+   marks::{
+      self,
+      Drawing,
+      Marker,
       Piece,
-      Rendered,
-      Space,
-      add_profile_section,
-      copy,
-      toast,
+   },
+   options::{
+      self,
+      Control,
+      OptionRow,
+   },
+   past,
+   screen,
+   store,
+   view::{
+      ButtonLook,
+      Gap,
+      Node,
+      Touch,
    },
 };
 
@@ -81,44 +72,44 @@ const RESET: u32 = 12;
 
 #[derive(Clone, Default, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct EmojiCount {
-   #[json(rename = "k", default)]
+   #[json(name = "k", usual)]
    key:   String,
-   #[json(rename = "n", default)]
+   #[json(name = "n", usual)]
    label: String,
-   #[json(rename = "c", default)]
+   #[json(name = "c", usual)]
    count: u64,
 }
 
 #[derive(Clone, Default, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Person {
-   #[json(rename = "i", default)]
+   #[json(name = "i", usual)]
    id:     u64,
-   #[json(rename = "n", default)]
+   #[json(name = "n", usual)]
    name:   String,
-   #[json(rename = "c", default)]
+   #[json(name = "c", usual)]
    count:  u64,
-   #[json(rename = "l", default)]
+   #[json(name = "l", usual)]
    last:   u64,
-   #[json(rename = "e", default)]
+   #[json(name = "e", usual)]
    emojis: Vec<EmojiCount>,
 }
 
 #[derive(Clone, Default, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Stats {
-   #[json(default)]
+   #[json(usual)]
    since:  u64,
-   #[json(default)]
+   #[json(usual)]
    total:  u64,
-   #[json(default)]
+   #[json(usual)]
    people: Vec<Person>,
-   #[json(default)]
+   #[json(usual)]
    emojis: Vec<EmojiCount>,
 }
 
 struct Held {
-   _hooks:   Vec<Subscription>,
+   _hooks:   Vec<Listener>,
    _command: Option<Command>,
-   section:  Option<Decorator>,
+   section:  Option<Marker>,
 }
 
 thread_local! {
@@ -134,12 +125,11 @@ fn storage_key(me: u64) -> String {
 }
 
 fn load_stats(me: u64) -> Stats {
-   storage::get(&storage_key(me))
-      .and_then(|text| Stats::parse(&text))
+   store::load::<Stats>(&storage_key(me))
       .filter(|stats| stats.since > 0)
       .unwrap_or_else(|| {
          Stats {
-            since: now(),
+            since: app::clock(),
             ..Stats::default()
          }
       })
@@ -160,7 +150,7 @@ fn with_stats<R>(me: u64, work: impl FnOnce(&mut Stats) -> R) -> R {
 }
 
 fn current_stats() -> Option<Stats> {
-   let me = current_user()?;
+   let me = app::me()?;
    Some(with_stats(me, |stats| stats.clone()))
 }
 
@@ -170,14 +160,19 @@ fn by_count<T>(list: &mut [T], count: impl Fn(&T) -> u64) {
 
 fn save_soon() {
    if !SAVING.replace(true) {
-      defer(HOOK_SAVE, 0);
+      app::later(HOOK_SAVE, 0);
    }
 }
 
 fn save_now() {
    let Some((me, json)) = DATA.with_borrow_mut(|data| {
       let (me, stats) = data.as_mut()?;
-      stats.people.sort_by(|left, right| right.count.cmp(&left.count).then(right.last.cmp(&left.last)));
+      stats.people.sort_by(|left, right| {
+         right
+            .count
+            .cmp(&left.count)
+            .then(right.last.cmp(&left.last))
+      });
       stats.people.truncate(PEOPLE_LIMIT);
       by_count(&mut stats.emojis, |emoji| emoji.count);
       stats.emojis.truncate(EMOJI_LIMIT);
@@ -185,31 +180,31 @@ fn save_now() {
    }) else {
       return;
    };
-   if let Err(err) = storage::set(&storage_key(me), &json) {
-      write(Level::Warn, &format!("reaction-stats: saving failed: {}", err.name()));
-      toast("Couldn't save reaction stats");
+   if let Err(err) = store::write(&storage_key(me), &json) {
+      app::warn(&format!("reaction-stats: saving failed: {}", err.name()));
+      screen::toast("Couldn't save reaction stats");
    }
 }
 
 fn define_settings() {
-   define(&[Spec {
+   options::show(&[OptionRow {
       key:         "open".to_owned(),
       title:       "Open reaction stats".to_owned(),
-      description: Some(
+      about: Some(
          "See who reacts to your messages most and with which emoji. You can also type /reactionstats"
             .to_owned(),
       ),
-      kind:        Kind::Button(None),
+      control:        Control::Button(None),
    }]);
 }
 
-fn id_of(value: Option<Value>) -> Option<u64> {
-   value?.unsigned()
+fn id_of(value: Option<Tree>) -> Option<u64> {
+   value?.as_id()
 }
 
-fn emoji_of(emoji: &Value) -> Option<(String, String)> {
-   let name = emoji.get("name").and_then(|name| name.text()).filter(|name| !name.is_empty());
-   match id_of(emoji.get("id")) {
+fn emoji_of(emoji: &Tree) -> Option<(String, String)> {
+   let name = emoji.text("name").filter(|name| !name.is_empty());
+   match id_of(emoji.at("id")) {
       Some(id) => {
          let name = name.unwrap_or_else(|| "emoji".to_owned());
          Some((format!("{name}:{id}"), format!(":{name}:")))
@@ -228,11 +223,11 @@ fn remember_mine(id: u64) {
    });
 }
 
-async fn author_of(json: &Value, channel: Option<u64>, message: u64) -> Option<u64> {
-   if let Some(author) = id_of(json.get("message_author_id")) {
+async fn author_of(json: &Tree, channel: Option<u64>, message: u64) -> Option<u64> {
+   if let Some(author) = id_of(json.at("message_author_id")) {
       return Some(author);
    }
-   if let Some(me) = current_user()
+   if let Some(me) = app::me()
       && MINE.with_borrow(|mine| mine.contains(&message))
    {
       return Some(me);
@@ -247,16 +242,20 @@ async fn author_of(json: &Value, channel: Option<u64>, message: u64) -> Option<u
          return Some(author);
       }
    }
-   find_message(message).await?.author()?.id()
+   past::message(message).await?.at("author")?.id("id")
 }
 
-fn member_name(json: &Value) -> Option<String> {
-   let member = json.get("member").filter(|member| member.kind() == JsonKind::Object)?;
-   let user = member.get("user").filter(|user| user.kind() == JsonKind::Object)?;
+fn member_name(json: &Tree) -> Option<String> {
+   let member = json
+      .at("member")
+      .filter(|member| member.sort() == data::Kind::Object)?;
+   let user = member
+      .at("user")
+      .filter(|user| user.sort() == data::Kind::Object)?;
    ["global_name", "username"].into_iter().find_map(|key| {
       user
-         .get(key)
-         .and_then(|name| name.text())
+         .field(key)
+         .and_then(|name| name.as_text())
          .filter(|name| !name.trim().is_empty())
    })
 }
@@ -279,13 +278,15 @@ fn bump_emoji(list: &mut Vec<EmojiCount>, key: &str, label: &str, limit: usize) 
 }
 
 async fn count_reaction(me: u64, reactor: u64, emoji: (String, String), name_hint: Option<String>) {
-   let known = with_stats(me, |stats| stats.people.iter().any(|person| person.id == reactor));
+   let known = with_stats(me, |stats| {
+      stats.people.iter().any(|person| person.id == reactor)
+   });
    let name = match name_hint {
       Some(name) => Some(name),
       None if known => None,
       None => names::user_name(reactor).await,
    };
-   let at = now();
+   let at = app::clock();
    with_stats(me, |stats| {
       stats.total += 1;
       bump_emoji(&mut stats.emojis, &emoji.0, &emoji.1, EMOJI_LIMIT * 2);
@@ -296,18 +297,28 @@ async fn count_reaction(me: u64, reactor: u64, emoji: (String, String), name_hin
             if let Some(name) = name {
                person.name = name;
             }
-            bump_emoji(&mut person.emojis, &emoji.0, &emoji.1, PERSON_EMOJI_LIMIT * 2);
+            bump_emoji(
+               &mut person.emojis,
+               &emoji.0,
+               &emoji.1,
+               PERSON_EMOJI_LIMIT * 2,
+            );
          },
          None => {
             if stats.people.len() >= PEOPLE_LIMIT * 2 {
-               stats.people.sort_by(|left, right| right.count.cmp(&left.count).then(right.last.cmp(&left.last)));
+               stats.people.sort_by(|left, right| {
+                  right
+                     .count
+                     .cmp(&left.count)
+                     .then(right.last.cmp(&left.last))
+               });
                stats.people.truncate(PEOPLE_LIMIT);
             }
             stats.people.push(Person {
-               id: reactor,
-               name: name.unwrap_or_else(|| "Unknown user".to_owned()),
-               count: 1,
-               last: at,
+               id:     reactor,
+               name:   name.unwrap_or_else(|| "Unknown user".to_owned()),
+               count:  1,
+               last:   at,
                emojis: vec![EmojiCount {
                   key:   emoji.0.clone(),
                   label: emoji.1.clone(),
@@ -319,27 +330,27 @@ async fn count_reaction(me: u64, reactor: u64, emoji: (String, String), name_hin
    });
    HELD.with_borrow(|held| {
       if let Some(section) = held.as_ref().and_then(|held| held.section.as_ref()) {
-         section.invalidate(Some(reactor));
+         section.refresh(Some(reactor));
       }
    });
    save_soon();
 }
 
-async fn on_reaction(json: &Value) {
-   let Some(me) = current_user() else {
+async fn on_reaction(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
-   let Some(message) = id_of(json.get("message_id")) else {
+   let Some(message) = id_of(json.at("message_id")) else {
       return;
    };
-   let channel = id_of(json.get("channel_id"));
-   let Some(reactor) = id_of(json.get("user_id")) else {
+   let channel = id_of(json.at("channel_id"));
+   let Some(reactor) = id_of(json.at("user_id")) else {
       return;
    };
    if reactor == me {
       return;
    }
-   let Some(emoji) = json.get("emoji").and_then(|emoji| emoji_of(&emoji)) else {
+   let Some(emoji) = json.at("emoji").and_then(|emoji| emoji_of(&emoji)) else {
       return;
    };
    if author_of(json, channel, message).await != Some(me) {
@@ -349,22 +360,22 @@ async fn on_reaction(json: &Value) {
    refresh_page();
 }
 
-async fn on_reactions(json: &Value) {
-   let Some(me) = current_user() else {
+async fn on_reactions(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
-   let Some(message) = id_of(json.get("message_id")) else {
+   let Some(message) = id_of(json.at("message_id")) else {
       return;
    };
-   if author_of(json, id_of(json.get("channel_id")), message).await != Some(me) {
+   if author_of(json, id_of(json.at("channel_id")), message).await != Some(me) {
       return;
    }
-   for reaction in json.get("reactions").map(|list| list.items()).unwrap_or_default() {
-      let Some(emoji) = reaction.get("emoji").and_then(|emoji| emoji_of(&emoji)) else {
+   for reaction in json.list("reactions") {
+      let Some(emoji) = reaction.at("emoji").and_then(|emoji| emoji_of(&emoji)) else {
          continue;
       };
-      for reactor in reaction.get("users").map(|list| list.items()).unwrap_or_default() {
-         if let Some(reactor) = reactor.unsigned().filter(|reactor| *reactor != me) {
+      for reactor in reaction.list("users") {
+         if let Some(reactor) = reactor.as_id().filter(|reactor| *reactor != me) {
             count_reaction(me, reactor, emoji.clone(), None).await;
          }
       }
@@ -372,13 +383,13 @@ async fn on_reactions(json: &Value) {
    refresh_page();
 }
 
-fn on_my_message(json: &Value) {
-   let Some(me) = current_user() else {
+fn on_my_message(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
-   let author = json.get("author").and_then(|author| id_of(author.get("id")));
+   let author = json.at("author").and_then(|author| id_of(author.at("id")));
    if author == Some(me)
-      && let Some(id) = id_of(json.get("id"))
+      && let Some(id) = id_of(json.at("id"))
    {
       remember_mine(id);
    }
@@ -386,7 +397,12 @@ fn on_my_message(json: &Value) {
 
 fn ranked_people(stats: &Stats) -> Vec<Person> {
    let mut people = stats.people.clone();
-   people.sort_by(|left, right| right.count.cmp(&left.count).then(right.last.cmp(&left.last)));
+   people.sort_by(|left, right| {
+      right
+         .count
+         .cmp(&left.count)
+         .then(right.last.cmp(&left.last))
+   });
    people
 }
 
@@ -397,7 +413,9 @@ fn ranked_emojis(list: &[EmojiCount]) -> Vec<EmojiCount> {
 }
 
 fn favorite(person: &Person) -> Option<String> {
-   ranked_emojis(&person.emojis).first().map(|emoji| emoji.label.clone())
+   ranked_emojis(&person.emojis)
+      .first()
+      .map(|emoji| emoji.label.clone())
 }
 
 fn person_detail(person: &Person) -> String {
@@ -416,16 +434,25 @@ fn summary(stats: &Stats) -> String {
    format!(
       "{} on your messages from {}.",
       page::plural(stats.total, "reaction", "reactions"),
-      page::plural(u64::try_from(stats.people.len()).unwrap_or(0), "person", "people")
+      page::plural(
+         u64::try_from(stats.people.len()).unwrap_or(0),
+         "person",
+         "people"
+      )
    )
 }
 
 fn content_node(stats: &Stats) -> Option<Node> {
-   let column = kit::column(0, Space::Md)?;
+   let column = build::column(0, Gap::Medium)?;
    let emojis = ranked_emojis(&stats.emojis);
    {
       page::tiles(&column, &[
-         ("Reactions", page::count_or_dash(stats.total), Some("on your messages".to_owned()), Some(page::VIOLET)),
+         (
+            "Reactions",
+            page::count_or_dash(stats.total),
+            Some("on your messages".to_owned()),
+            Some(page::VIOLET),
+         ),
          (
             "People",
             page::count_or_dash(u64::try_from(stats.people.len()).unwrap_or(0)),
@@ -434,13 +461,18 @@ fn content_node(stats: &Stats) -> Option<Node> {
          ),
          (
             "Top emoji",
-            emojis.first().map_or_else(|| "\u{2014}".to_owned(), |emoji| emoji.label.clone()),
+            emojis
+               .first()
+               .map_or_else(|| "\u{2014}".to_owned(), |emoji| emoji.label.clone()),
             emojis.first().map(|emoji| page::times(emoji.count)),
             Some(page::GOLD),
          ),
       ]);
       page::body(&column, &summary(stats));
-      page::muted(&column, &format!("Counting since {}", clock::date(stats.since)));
+      page::muted(
+         &column,
+         &format!("Counting since {}", clock::date(stats.since)),
+      );
    }
    let people = ranked_people(stats)
       .iter()
@@ -461,8 +493,8 @@ fn content_node(stats: &Stats) -> Option<Node> {
       .collect::<Vec<_>>();
    page::listing(&column, "Top emoji", None, "No emoji yet.", &top);
    page::actions(&column, &[
-      (COPY_TEXT, "Copy as text", ButtonStyle::Secondary),
-      (RESET, "Reset reaction stats", ButtonStyle::Danger),
+      (COPY_TEXT, "Copy as text", ButtonLook::Second),
+      (RESET, "Reset reaction stats", ButtonLook::Danger),
    ]);
    Some(column)
 }
@@ -486,8 +518,8 @@ fn refresh_page() {
 
 fn open_stats() {
    PAGE.set(None);
-   if current_user().is_none() {
-      toast("Reaction stats are not ready yet, try again in a moment");
+   if app::me().is_none() {
+      screen::toast("Reaction stats are not ready yet, try again in a moment");
       return;
    }
    match Page::open("Reaction stats", PAGE_ROOT) {
@@ -495,13 +527,16 @@ fn open_stats() {
          PAGE.set(Some(page));
          refresh_page();
       },
-      None => toast("Couldn't open reaction stats"),
+      None => screen::toast("Couldn't open reaction stats"),
    }
 }
 
 fn as_text(stats: &Stats) -> String {
    let mut lines = vec![
-      format!("Reaction stats, counting since {}", clock::date(stats.since)),
+      format!(
+         "Reaction stats, counting since {}",
+         clock::date(stats.since)
+      ),
       summary(stats),
       String::new(),
       "Who reacts most:".to_owned(),
@@ -525,26 +560,26 @@ async fn reset() {
    )
    .await
    {
-      toast("Nothing was deleted");
+      screen::toast("Nothing was deleted");
       return;
    }
-   let Some(me) = current_user() else {
+   let Some(me) = app::me() else {
       return;
    };
    with_stats(me, |stats| {
       *stats = Stats {
-         since: now(),
+         since: app::clock(),
          ..Stats::default()
       };
    });
    save_now();
    HELD.with_borrow(|held| {
       if let Some(section) = held.as_ref().and_then(|held| held.section.as_ref()) {
-         section.invalidate(None);
+         section.refresh(None);
       }
    });
    refresh_page();
-   toast("Reaction stats reset");
+   screen::toast("Reaction stats reset");
 }
 
 fn section_text(user: u64) -> Option<String> {
@@ -553,7 +588,10 @@ fn section_text(user: u64) -> Option<String> {
       if *me == user {
          return None;
       }
-      let person = stats.people.iter().find(|person| person.id == user && person.count > 0)?;
+      let person = stats
+         .people
+         .iter()
+         .find(|person| person.id == user && person.count > 0)?;
       let mut text = format!("Reacted to your messages {}", page::times(person.count));
       if let Some(emoji) = favorite(person) {
          text.push_str(&format!(", mostly with {emoji}"));
@@ -565,7 +603,6 @@ fn section_text(user: u64) -> Option<String> {
 struct ReactionStats;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Counts who reacts to your messages and with which emoji, with a stats page, a /reactionstats command and a line on their profile",
    version: "1.1.4",
    author: "Velacord",
@@ -573,51 +610,53 @@ struct ReactionStats;
    enabled: false,
 )]
 impl Plugin for ReactionStats {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       define_settings();
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for (tag, event) in [
          (HOOK_REACTION, "MESSAGE_REACTION_ADD"),
          (HOOK_MANY, "MESSAGE_REACTION_ADD_MANY"),
          (HOOK_MINE, "MESSAGE_CREATE"),
       ] {
-         match subscribe(tag, event, all) {
+         match events::listen(tag, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("reaction-stats: no {event}: {err:?}")),
+            Err(err) => app::note(&format!("reaction-stats: no {event}: {err:?}")),
          }
       }
       if hooks.is_empty() {
          return Err("no reaction events in this build".to_owned());
       }
-      let command = register(
+      let command = commands::add(
          COMMAND,
          "reactionstats",
          "Shows who reacts to your messages most and with which emoji",
          None,
+         &Form::Words,
       )
-      .inspect_err(|err| write(Level::Info, &format!("reaction-stats: no /reactionstats: {err:?}")))
+      .inspect_err(|err| app::note(&format!("reaction-stats: no /reactionstats: {err:?}")))
       .ok();
-      let section = add_profile_section(SECTION, "Reactions", 61)
-         .inspect_err(|err| write(Level::Info, &format!("reaction-stats: no profile section: {}", err.name())))
+      let section = marks::add_section(SECTION, "Reactions", 61)
+         .inspect_err(|err| {
+            app::note(&format!(
+               "reaction-stats: no profile section: {}",
+               err.name()
+            ))
+         })
          .ok();
       HELD.set(Some(Held {
          _hooks: hooks,
          _command: command,
          section,
       }));
-      if let Some(me) = current_user() {
+      if let Some(me) = app::me() {
          with_stats(me, |_| ());
       }
       Ok(())
    }
 
-   async fn gateway_event(tag: u32, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: u32, payload: &Heard) {
+      let json = payload;
       match tag {
          HOOK_MINE => on_my_message(&json),
          HOOK_MANY => on_reactions(&json).await,
@@ -625,50 +664,50 @@ impl Plugin for ReactionStats {
       }
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag == HOOK_SAVE {
-         sleep(SAVE_DELAY_MS).await;
+         app::sleep(SAVE_DELAY_MS).await;
          SAVING.set(false);
          save_now();
       }
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == "open" {
          open_stats();
       }
    }
 
-   async fn setting_changed(_key: String, _value: SettingValue) {}
+   async fn changed(_key: String, _value: options::Value) {}
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open_stats();
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (COPY_TEXT, Event::Press) => {
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (COPY_TEXT, Touch::Pressed) => {
             if let Some(stats) = current_stats() {
-               copy(&as_text(&stats));
-               toast("Copied reaction stats");
+               screen::copy(&as_text(&stats));
+               screen::toast("Copied reaction stats");
             }
          },
-         (RESET, Event::Press) => reset().await,
+         (RESET, Touch::Pressed) => reset().await,
          _ => {},
       }
    }
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
+   fn draw(_tag: u32, id: u64) -> Option<Drawing> {
       let text = section_text(id)?;
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
             text,
             color: None,
-            icons: Vec::new(),
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 }

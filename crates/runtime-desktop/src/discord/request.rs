@@ -18,7 +18,7 @@ use super::{
    },
    memory::{
       self,
-      RawVec,
+      VecParts,
    },
 };
 
@@ -36,7 +36,7 @@ pub struct Body {
 #[repr(C)]
 pub struct Method([u8; STRING_SIZE]);
 
-const _: () = assert!(size_of::<Body>() == BODY_SIZE && size_of::<RawVec>() == STRING_SIZE);
+const _: () = assert!(size_of::<Body>() == BODY_SIZE && size_of::<VecParts>() == STRING_SIZE);
 
 impl Body {
    pub const fn new(tag: u64, bytes: Bytes) -> Self {
@@ -85,7 +85,7 @@ pub struct Request<'a> {
    layout:      RequestLayout,
    pub headers: &'a HeaderMap,
    body:        &'a mut Body,
-   url:         &'a mut RawVec,
+   url:         &'a mut VecParts,
    method:      &'a Method,
 }
 
@@ -186,11 +186,14 @@ pub mod tests {
                   LAYOUT.body.filled(),
                   Bytes::new(body.as_bytes().to_vec()),
                ));
-            place.byte_add(LAYOUT.url).cast::<RawVec>().write(RawVec {
-               cap: url.capacity(),
-               ptr: url.as_mut_ptr(),
-               len: url.len(),
-            });
+            place
+               .byte_add(LAYOUT.url)
+               .cast::<VecParts>()
+               .write(VecParts {
+                  cap: url.capacity(),
+                  ptr: url.as_mut_ptr(),
+                  len: url.len(),
+               });
             place
                .byte_add(LAYOUT.method)
                .cast::<Method>()

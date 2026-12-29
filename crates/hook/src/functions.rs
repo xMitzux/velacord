@@ -1,6 +1,9 @@
 use std::sync::OnceLock;
 
-use crate::image::Image;
+use crate::image::{
+   Image,
+   WORD,
+};
 
 type Span = (usize, usize);
 
@@ -166,13 +169,13 @@ impl Unwind {
       let common = (entry + 4).checked_sub(image.read_u32(entry + 4)? as usize)?;
       let encoding = Self::encoding(image, common)?;
       let mut fields = image.rest(entry + 8)?;
-      let first = encoded(&mut fields, encoding, image.pointer_width)?;
+      let first = encoded(&mut fields, encoding, WORD)?;
       let from = match encoding & HOW {
          0 => 0,
          RELATIVE => entry + 8,
          _ => return None,
       };
-      let len = encoded(&mut fields, encoding, image.pointer_width)?;
+      let len = encoded(&mut fields, encoding, WORD)?;
       (from.checked_add_signed(first)? == start).then_some(len)?.try_into().ok()
    }
 
@@ -207,7 +210,7 @@ impl Unwind {
             b'R' => encoding = *fields.split_off_first()?,
             b'P' => {
                let personality = *fields.split_off_first()?;
-               encoded(&mut fields, personality, image.pointer_width)?;
+               encoded(&mut fields, personality, WORD)?;
             },
             _ => return None,
          }
@@ -328,13 +331,13 @@ mod tests {
    use super::*;
    use crate::image::{
       Format,
-      Segment,
+      MappedPart,
    };
 
    fn image(format: Format, addr: usize, bytes: Vec<u8>, table: FunctionTable) -> Image<'static> {
       let mut image = Image::new("", format);
-      let code = Segment { addr: 0x4000, bytes: Cow::Owned(vec![0xC3; 0x100]), executable: true, writable: false };
-      let data = Segment { addr, bytes: Cow::Owned(bytes), executable: false, writable: false };
+      let code = MappedPart { addr: 0x4000, bytes: Cow::Owned(vec![0xC3; 0x100]), holds_code: true, writable: false };
+      let data = MappedPart { addr, bytes: Cow::Owned(bytes), holds_code: false, writable: false };
       image.segments.extend([code, data]);
       image.table = table;
       image

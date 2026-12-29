@@ -10,19 +10,20 @@ use phoenix_hook::image::Image;
 #[cfg(windows)] use phoenix_runtime::RecordingRefusal;
 use phoenix_runtime::{
    AudioRefusal,
-   BannerPicture,
-   ButtonSpec,
-   ChoiceSpec,
-   CommandRefusal,
+   BannerImage,
+   ButtonParts,
+   ButtonSpot,
+   CommandDenied,
    CoverLook,
    Decoration,
+   Denied,
+   GifRow,
    Here,
    Holding,
    ImportedDesign,
    Look,
    LookError,
    MemoryUse,
-   MountSlot,
    NavigationRefusal,
    Notice,
    PageControl,
@@ -30,26 +31,25 @@ use phoenix_runtime::{
    PanelSpec,
    Picker,
    Platform,
+   PluginCommand,
+   PluginTab,
    PresenceRefusal,
+   RowLook,
    ScreenPiece,
    ShortcutSpec,
    SoundSource,
    StreamRefusal,
    ThemeInfo,
    Tweak,
-   UiRefusal,
    WasmAction,
-   WasmCommand,
-   WasmCompletions,
-   WasmDecorator,
    WasmEmojiAction,
-   WasmGifAction,
+   WasmHints,
+   WasmMark,
    WasmStickerAction,
-   WasmTab,
    account::FrontAccount,
    discord::{
-      Authorization,
-      DiscordError,
+      ApiFault,
+      AppConsent,
    },
    fetch::{
       FetchError,
@@ -110,13 +110,13 @@ use plain::plain;
 
 pub struct Desktop;
 
-fn found(is_there: bool) -> Result<(), UiRefusal> {
-   is_there.then_some(()).ok_or(UiRefusal::NotFoundInThisBuild)
+fn found(is_there: bool) -> Result<(), Denied> {
+   is_there.then_some(()).ok_or(Denied::NotFoundInThisBuild)
 }
 
-fn failed(what: &str, err: &impl Display) -> UiRefusal {
+fn failed(what: &str, err: &impl Display) -> Denied {
    log::warn!("{what}: {err}");
-   UiRefusal::Failed
+   Denied::Failed
 }
 
 fn redecorate(decoration: Decoration, only: Option<u64>) {
@@ -133,7 +133,7 @@ fn redecorate(decoration: Decoration, only: Option<u64>) {
       | Decoration::AuthorRole
       | Decoration::ChannelEnd
       | Decoration::ChannelStart
-      | Decoration::MemberName => {
+      | Decoration::NameSpot => {
          if let Some(place) = Place::of(decoration) {
             place.decorations().redecorate(only);
          }
@@ -156,12 +156,12 @@ impl Platform for Desktop {
       welcome::started();
    }
 
-   fn staff(&self, image: &'static Image<'static>) {
-      staff::start(image);
-   }
-
    fn gateway(&self, store: *mut c_void) {
       unsafe { staff::apply(store) };
+   }
+
+   fn staff(&self, image: &'static Image<'static>) {
+      staff::start(image);
    }
 
    fn store_owner(&self, store: *mut c_void, accounts: &[u64]) -> Option<u64> {
@@ -194,24 +194,24 @@ impl Platform for Desktop {
       path: &str,
       headers: Vec<(String, String)>,
       body: Vec<u8>,
-   ) -> Result<Response, DiscordError> {
+   ) -> Result<Response, ApiFault> {
       discord::send(method, path, headers, body)
    }
 
-   fn authorize(&self, request: &Authorization) -> Result<String, DiscordError> {
+   fn authorize(&self, request: &AppConsent) -> Result<String, ApiFault> {
       discord::authorize(request)
    }
 
-   fn command(&self, name: &str, request: &str) -> Result<String, DiscordError> {
+   fn command(&self, name: &str, request: &str) -> Result<String, ApiFault> {
       use client_commands::Error;
 
       let name = name.to_owned();
       client_commands::run(request).map_err(|err| {
          match err {
-            Error::Pending => DiscordError::CommandPending { name },
-            Error::Unavailable => DiscordError::NoCommands,
+            Error::Pending => ApiFault::CommandPending { name },
+            Error::Unavailable => ApiFault::NoCommands,
             Error::Reply => {
-               DiscordError::Command {
+               ApiFault::Command {
                   name,
                   message: "the reply is not UTF-8".to_owned(),
                }
@@ -253,7 +253,6 @@ impl Platform for Desktop {
 
    fn plugins_changed(&self) {
       looks::follow_theme_plugins();
-      backdrop::check_soon();
       settings::refresh();
    }
 
@@ -271,9 +270,9 @@ impl Platform for Desktop {
       title: &str,
       body: Option<&str>,
       sticky: bool,
-      picture: Option<BannerPicture<'_>>,
+      picture: Option<BannerImage<'_>>,
    ) {
-      let picture = picture.map(|BannerPicture { round, url }| {
+      let picture = picture.map(|BannerImage { round, url }| {
          notices::Picture {
             round,
             url: url.to_owned(),
@@ -283,7 +282,7 @@ impl Platform for Desktop {
          picture,
          title: plain(title),
          body: body.map(plain),
-         duration: (!sticky).then_some(notices::DURATION),
+         stays_for: (!sticky).then_some(notices::DURATION),
          ..notices::Notice::plain(plugin, title, body)
       };
       if notices::show(banner).is_none() {
@@ -315,30 +314,17 @@ impl Platform for Desktop {
       routes::LIST
    }
 
-   fn native_query(&self, what: &str) -> Option<String> {
-      #[cfg(target_os = "linux")]
-      if let Some(window) = what.strip_prefix("window-input:") {
-         return shortcuts::linux::query_window_input(window);
-      }
-      let answer = match what {
-         "draw-hooked" => gpui_theme::draw_hooked(),
-         "frames" => frames::available(),
-         _ => return None,
-      };
-      Some(answer.to_string())
-   }
-
-   fn mount_button(
+   fn put_button(
       &self,
       _: &str,
-      slot: MountSlot,
+      slot: ButtonSpot,
       id: u64,
-      button: &ButtonSpec,
-   ) -> Result<(), UiRefusal> {
+      button: &ButtonParts,
+   ) -> Result<(), Denied> {
       mounted::mount(id, slot, button)
    }
 
-   fn update_button(&self, id: u64, button: &ButtonSpec) {
+   fn update_button(&self, id: u64, button: &ButtonParts) {
       mounted::update(id, button);
    }
 
@@ -346,11 +332,11 @@ impl Platform for Desktop {
       mounted::unmount(id);
    }
 
-   fn set_folder_icon(&self, id: u64, folder: u64, url: &str) -> Result<(), UiRefusal> {
+   fn set_folder_icon(&self, id: u64, folder: u64, url: &str) -> Result<(), Denied> {
       found(folder_icons::set(id, folder, url))
    }
 
-   fn user_panels(&self) -> Result<(), UiRefusal> {
+   fn user_panels(&self) -> Result<(), Denied> {
       found(user_panel::hooked())
    }
 
@@ -365,7 +351,7 @@ impl Platform for Desktop {
       user_panel::remove(&[id]);
    }
 
-   fn open_page(&self, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
+   fn open_page(&self, id: u64, page: &PageSpec) -> Result<(), Denied> {
       pages::open(id, page)
    }
 
@@ -377,7 +363,7 @@ impl Platform for Desktop {
       pages::close(id);
    }
 
-   fn page_control(&self, control: PageControl) -> Result<(), UiRefusal> {
+   fn page_control(&self, control: PageControl) -> Result<(), Denied> {
       pages::can_draw(control)
    }
 
@@ -385,41 +371,41 @@ impl Platform for Desktop {
       &self,
       title: Option<&str>,
       message: Option<&str>,
-      options: &[ChoiceSpec],
-   ) -> Result<Option<u32>, UiRefusal> {
+      options: &[RowLook],
+   ) -> Result<Option<u32>, Denied> {
       Ok(pages::choose(title, message, options))
    }
 
-   fn profile_cards(&self) -> Result<(), UiRefusal> {
+   fn profile_cards(&self) -> Result<(), Denied> {
       found(profile_card::ready())
    }
 
-   fn tab_added(&self, tab: &WasmTab) -> Result<(), UiRefusal> {
+   fn tab_added(&self, tab: &PluginTab) -> Result<(), Denied> {
       context_menu::tab_added(tab);
       Ok(())
    }
 
-   fn tab_removed(&self, tab: &WasmTab) {
+   fn tab_removed(&self, tab: &PluginTab) {
       context_menu::tab_removed(tab.id);
    }
 
-   fn show_tab(&self, _: &WasmTab, _: u64, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
+   fn fill_tab(&self, _: &PluginTab, _: u64, id: u64, page: &PageSpec) -> Result<(), Denied> {
       pages::open(id, page)
    }
 
-   fn action_added(&self, action: &WasmAction) -> Result<(), UiRefusal> {
+   fn action_added(&self, action: &WasmAction) -> Result<(), Denied> {
       if context_menu::supports(action.target) {
          context_menu::wasm_added(action);
          return Ok(());
       }
-      Err(UiRefusal::NotOnThisPlatform)
+      Err(Denied::NotOnThisPlatform)
    }
 
    fn action_removed(&self, action: &WasmAction) {
       context_menu::wasm_removed(action.id);
    }
 
-   fn emoji_action_added(&self, action: &WasmEmojiAction) -> Result<(), UiRefusal> {
+   fn emoji_action_added(&self, action: &WasmEmojiAction) -> Result<(), Denied> {
       emoji_menu::added(action)
    }
 
@@ -427,15 +413,15 @@ impl Platform for Desktop {
       emoji_menu::removed(action.id);
    }
 
-   fn gif_action_added(&self, action: &WasmGifAction) -> Result<(), UiRefusal> {
+   fn gif_row_added(&self, action: &GifRow) -> Result<(), Denied> {
       gif_menu::added(action)
    }
 
-   fn gif_action_removed(&self, action: &WasmGifAction) {
+   fn gif_row_removed(&self, action: &GifRow) {
       gif_menu::removed(action.id);
    }
 
-   fn sticker_action_added(&self, action: &WasmStickerAction) -> Result<(), UiRefusal> {
+   fn sticker_action_added(&self, action: &WasmStickerAction) -> Result<(), Denied> {
       emoji_menu::sticker_added(action)
    }
 
@@ -443,19 +429,19 @@ impl Platform for Desktop {
       emoji_menu::sticker_removed(action.id);
    }
 
-   fn decorator_added(&self, decorator: &WasmDecorator) {
+   fn mark_added(&self, decorator: &WasmMark) {
       redecorate(decorator.decoration, None);
    }
 
-   fn decorator_removed(&self, decorator: &WasmDecorator) {
+   fn mark_removed(&self, decorator: &WasmMark) {
       redecorate(decorator.decoration, None);
    }
 
-   fn redecorate(&self, decorator: &WasmDecorator, only: Option<u64>) {
+   fn redecorate(&self, decorator: &WasmMark, only: Option<u64>) {
       redecorate(decorator.decoration, only);
    }
 
-   fn command_added(&self, command: &WasmCommand) -> Result<(), CommandRefusal> {
+   fn command_added(&self, command: &PluginCommand) -> Result<(), CommandDenied> {
       commands::add(command)
    }
 
@@ -463,31 +449,31 @@ impl Platform for Desktop {
       commands::remove(id);
    }
 
-   fn completions_added(&self, rows: WasmCompletions) -> Result<(), UiRefusal> {
+   fn hints_added(&self, rows: WasmHints) -> Result<(), Denied> {
       completions::added(rows)
    }
 
-   fn completions_removed(&self, id: u64) {
+   fn hints_removed(&self, id: u64) {
       completions::removed(id);
    }
 
    #[cfg(any(x86_desktop, arm64_desktop))]
-   fn insert_composer(&self, text: &str) -> Result<(), UiRefusal> {
+   fn insert_composer(&self, text: &str) -> Result<(), Denied> {
       composer::input::insert(self, text)
    }
 
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   fn composer_keys(&self, on: bool) -> Result<(), UiRefusal> {
+   fn composer_keys(&self, on: bool) -> Result<(), Denied> {
       composer_keys::keys(on)
    }
 
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   fn composer_pastes(&self, on: bool) -> Result<(), UiRefusal> {
+   fn composer_pastes(&self, on: bool) -> Result<(), Denied> {
       composer_keys::pastes(on)
    }
 
-   fn add_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
-      let key = shortcuts::key_name(&shortcut.key).ok_or(UiRefusal::NotFoundInThisBuild)?;
+   fn add_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), Denied> {
+      let key = shortcuts::key_name(&shortcut.key).ok_or(Denied::NotFoundInThisBuild)?;
       shortcuts::hold(id, ShortcutSpec { key, ..shortcut });
       Ok(())
    }
@@ -496,7 +482,7 @@ impl Platform for Desktop {
       shortcuts::release(id);
    }
 
-   fn add_global_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
+   fn add_global_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), Denied> {
       desk::add_global_shortcut(id, &shortcut)
    }
 
@@ -504,20 +490,19 @@ impl Platform for Desktop {
       desk::remove_global_shortcut(id);
    }
 
-   fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
+   fn double_taps(&self, on: bool) -> Result<(), Denied> {
       double_click::set_active(on);
       Ok(())
    }
 
-   fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
+   fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, Denied> {
       let id = holds::take(plugin, tweaks::hold_for(tweak)?);
-      id.map(Holding::Tweak).ok_or(UiRefusal::NotFoundInThisBuild)
+      id.map(Holding::Tweak).ok_or(Denied::NotFoundInThisBuild)
    }
 
-   fn hide(&self, plugin: &str, id: &str) -> Result<Holding, UiRefusal> {
+   fn hide(&self, plugin: &str, id: &str) -> Result<Holding, Denied> {
       let id = holds::take(plugin, tweaks::hidden(id)?);
-      id.map(Holding::Hidden)
-         .ok_or(UiRefusal::NotFoundInThisBuild)
+      id.map(Holding::Hidden).ok_or(Denied::NotFoundInThisBuild)
    }
 
    fn let_go(&self, holding: Holding) {
@@ -626,27 +611,11 @@ impl Platform for Desktop {
       image_zoom::lens()
    }
 
-   fn request_frames(&self) {
-      os::request_frames();
-   }
-
-   fn animate_frames(&self, on: bool) -> bool {
-      frames::set_animating(on)
-   }
-
-   fn present_again(&self, pace_with_display: bool) {
-      frames::present_again(pace_with_display);
-   }
-
-   fn backdrop_changed(&self) {
-      backdrop::changed();
-   }
-
    fn set_look(&self, id: u64, look: &Look) -> Result<(), LookError> {
       look::set(id, look)
    }
 
-   fn drop_look(&self, id: u64) {
+   fn look_dropped(&self, id: u64) {
       looks::release(&looks::Owner::Wasm(id));
    }
 
@@ -697,7 +666,7 @@ impl Platform for Desktop {
       recovery::restart().map_err(LookError::Failed)
    }
 
-   fn restart_in_background(&self) -> Result<(), UiRefusal> {
+   fn restart_in_background(&self) -> Result<(), Denied> {
       system::restart_in_background()
    }
 
@@ -713,7 +682,7 @@ impl Platform for Desktop {
       system::bring_to_front();
    }
 
-   fn hide_from_capture(&self, on: bool) -> Result<(), UiRefusal> {
+   fn hide_from_capture(&self, on: bool) -> Result<(), Denied> {
       system::hide_from_capture(on)
    }
 
@@ -725,7 +694,7 @@ impl Platform for Desktop {
       system::memory_use()
    }
 
-   fn trim_memory(&self) -> Result<(), UiRefusal> {
+   fn trim_memory(&self) -> Result<(), Denied> {
       system::trim_memory()
    }
 
@@ -733,11 +702,11 @@ impl Platform for Desktop {
       system::running_programs(names)
    }
 
-   fn copy(&self, text: &str) -> Result<(), UiRefusal> {
+   fn copy(&self, text: &str) -> Result<(), Denied> {
       phoenix_ui_desktop::copy(text).map_err(|err| failed("copy", &err))
    }
 
-   fn open_url(&self, url: &str) -> Result<(), UiRefusal> {
+   fn open_url(&self, url: &str) -> Result<(), Denied> {
       phoenix_ui_desktop::open_url(url).map_err(|err| failed(&format!("open {url}"), &err))
    }
 
@@ -749,7 +718,7 @@ impl Platform for Desktop {
       })
    }
 
-   fn show_cover(&self, id: u64, look: CoverLook) -> Result<(), UiRefusal> {
+   fn show_cover(&self, id: u64, look: CoverLook) -> Result<(), Denied> {
       desk::show_cover(id, look)
    }
 
@@ -787,9 +756,9 @@ impl Platform for Desktop {
    }
 
    #[cfg(any(x86_desktop, arm64_desktop))]
-   fn voice_joins(&self, on: bool) -> Result<(), UiRefusal> {
-      found(!on || voice_join::ready())?;
-      voice_join::set_wasm_active(on);
+   fn voice_joins(&self, on: bool) -> Result<(), Denied> {
+      found(!on || join_calls::ready())?;
+      join_calls::set_wasm_active(on);
       Ok(())
    }
 

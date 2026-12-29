@@ -28,9 +28,9 @@ use phoenix_sigs::locate::media_viewer::{
 use crate::{
    gpui::{
       self,
-      RawAnyElement,
+      ClosureTable,
       RawDiv,
-      RcFnVtbl,
+      RawElement,
       W_FULL,
       argb_to_hsla,
       gpui_px,
@@ -83,19 +83,19 @@ static WINDOW_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 static APP_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const VIEWER: crate::redraw::Target = crate::redraw::Target::View(usize::MAX - 0x200);
 
-static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
-   drop_in_place: noop_drop as *const c_void,
+static PRESS_VTBL: ClosureTable = ClosureTable {
+   drop_in_place: keep_data as *const c_void,
    size:          0,
    align:         1,
-   call_once:     press as *const c_void,
-   call_mut:      press as *const c_void,
+   run_once:      press as *const c_void,
+   run_again:     press as *const c_void,
    call:          press as *const c_void,
    extra:         ptr::null(),
 };
 
-const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
+const unsafe extern "C" fn keep_data(_data: *mut u8) {}
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    let found = match crate::located::get("media_viewer::image_viewer", || image_viewer(ix)) {
       Ok(found) => found,
       Err(err) => {
@@ -217,7 +217,7 @@ unsafe extern "C" fn view_detour(
    result
 }
 
-fn wrap(out: *mut RawAnyElement, view: &View, lens: ZoomLens) {
+fn wrap(out: *mut RawElement, view: &View, lens: ZoomLens) {
    let Some(mut root) = gpui::raw_div() else {
       return;
    };
@@ -396,12 +396,12 @@ unsafe fn press(
    _data: *const u8,
    event: *mut u8,
    phase: u8,
-   hitbox: *const c_void,
+   hit_area: *const c_void,
    window: *const c_void,
    _app: *mut u8,
 ) {
    let _ = std::panic::catch_unwind(|| {
-      if phase != modal::PHASE_BUBBLE || !modal::hovered(hitbox, window) {
+      if phase != modal::PHASE_BUBBLE || !modal::hovered(hit_area, window) {
          return;
       }
       if unsafe { event.add(BUTTON).read() } != LEFT || lens().is_none() {

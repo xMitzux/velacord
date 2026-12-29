@@ -1,24 +1,14 @@
 use std::cell::Cell as Counter;
 
-use velacord::plugin::{
-   host::{
-      defer,
-      local_offset,
-      now,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
+use velacord_sdk::{
+   Trouble,
+   app,
    presence::{
+      self,
       Activity,
-      ActivityKind,
-      PresenceError,
-      clear_activity,
-      show_activity,
+      Doing,
    },
-   ui::toast,
+   screen,
 };
 
 const TICK: u32 = 1;
@@ -26,40 +16,36 @@ const SETTLE_MS: u32 = 1500;
 const MINUTE_MS: u64 = 60_000;
 const DAY_MS: i64 = 86_400_000;
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "application",
       title = "Application ID",
-      description = "From discord.com/developers/applications. Its name becomes the activity name. Only one activity of your own shows at a time",
-      default = ""
+      about = "From discord.com/developers/applications. Its name becomes the activity name. Only one activity of your own shows at a time",
+      usual = ""
    )]
    application: String,
-   #[setting(
+   #[option(
       key = "place",
       title = "Your place",
-      description = "Optional, like Berlin. Shown next to the time",
-      default = ""
+      about = "Optional, like Berlin. Shown next to the time",
+      usual = ""
    )]
    place:       String,
-   #[setting(
+   #[option(
       key = "offset",
       title = "Show the UTC offset",
-      description = "Adds UTC+1 or similar, handy for friends in other time zones",
-      default = true
+      about = "Adds UTC+1 or similar, handy for friends in other time zones",
+      usual = true
    )]
    offset:      bool,
-   #[setting(
-      key = "twelve",
-      title = "Use the 12-hour clock",
-      default = false
-   )]
+   #[option(key = "twelve", title = "Use the 12-hour clock", usual = false)]
    twelve:      bool,
-   #[setting(
+   #[option(
       key = "largeImage",
       title = "Big picture",
-      description = "An image link or an art asset name of the application",
-      default = ""
+      about = "An image link or an art asset name of the application",
+      usual = ""
    )]
    large_image: String,
 }
@@ -111,7 +97,7 @@ fn utc_label(offset_seconds: i32) -> String {
 }
 
 fn activity(options: &Options, at: u64) -> Activity {
-   let offset = local_offset(at).unwrap_or(0);
+   let offset = app::utc_offset(at).unwrap_or(0);
    let mut parts = Vec::new();
    if let Some(place) = text(&options.place) {
       parts.push(place);
@@ -120,69 +106,67 @@ fn activity(options: &Options, at: u64) -> Activity {
       parts.push(utc_label(offset));
    }
    Activity {
-      kind:        ActivityKind::Playing,
-      details:     Some(format!("{} local time", clock(at, offset, options.twelve))),
-      state:       (!parts.is_empty()).then(|| parts.join(" · ")),
-      started_at:  None,
-      ends_at:     None,
-      large_image: text(&options.large_image),
-      large_text:  None,
-      small_image: None,
-      small_text:  None,
-      buttons:     Vec::new(),
+      doing:   Doing::Playing,
+      details: Some(format!("{} local time", clock(at, offset, options.twelve))),
+      state:   (!parts.is_empty()).then(|| parts.join(" · ")),
+      since:   None,
+      until:   None,
+      picture: text(&options.large_image).map(|picture| (picture, None)),
+      badge:   None,
+      links:   Vec::new(),
    }
 }
 
-fn problem(err: PresenceError) -> &'static str {
+fn problem(err: Trouble) -> &'static str {
    match err {
-      PresenceError::BadApplication => "Discord didn't accept that application ID",
-      PresenceError::Refused => "Discord turned this activity down, check the picture",
-      PresenceError::NoRichPresence => "Discord's rich presence isn't running right now",
-      PresenceError::NotOnThisPlatform => "Showing your local time only works on desktop",
-      PresenceError::Failed => "Couldn't show your local time",
+      Trouble::Invalid => "Discord didn't accept that application ID",
+      Trouble::NotAllowed => "Discord turned this activity down, check the picture",
+      Trouble::NotReady => "Discord's rich presence isn't running right now",
+      Trouble::OtherSystem => "Showing your local time only works on desktop",
+      _ => "Couldn't show your local time",
    }
 }
 
 async fn run(round: u64, asked: bool) {
    if asked {
-      sleep(SETTLE_MS).await;
+      app::sleep(SETTLE_MS).await;
       if ROUND.get() != round {
          return;
       }
    }
    let options = Options::load();
    let Some(application) = application(&options) else {
-      clear_activity().await;
+      presence::clear().await;
       if asked {
-         toast("Add an application ID to show your local time");
+         screen::toast("Add an application ID to show your local time");
       }
       return;
    };
    let mut first = true;
    while ROUND.get() == round {
-      let at = now();
-      match show_activity(application, activity(&options, at)).await {
+      let at = app::clock();
+      match presence::show(application, activity(&options, at)).await {
          Ok(()) => {
             if first && asked {
-               toast("Your local time is on your profile");
+               screen::toast("Your local time is on your profile");
             }
          },
          Err(err) => {
-            write(Level::Warn, &format!("local-time-presence: {}", err.name()));
+            app::warn(&format!("local-time-presence: {}", err.name()));
             if first && asked {
-               toast(problem(err));
+               screen::toast(problem(err));
             }
-            if matches!(err, PresenceError::BadApplication | PresenceError::NotOnThisPlatform) {
+            if matches!(err, Trouble::Invalid | Trouble::OtherSystem) {
                return;
             }
          },
       }
       first = false;
-      let until_next_minute = MINUTE_MS - now() % MINUTE_MS + 200;
+      let until_next_minute = MINUTE_MS - app::clock() % MINUTE_MS + 200;
       let mut waited = 0_u64;
       while waited < until_next_minute && ROUND.get() == round {
          let step = (until_next_minute - waited).min(1000);
-         sleep(u32::try_from(step).unwrap_or(1000)).await;
+         app::sleep(u32::try_from(step).unwrap_or(1000)).await;
          waited += step;
       }
    }
@@ -191,14 +175,13 @@ async fn run(round: u64, asked: bool) {
 fn restart(asked: bool) {
    let round = ROUND.get() + 1;
    ROUND.set(round);
-   defer(TICK, round * 2 + u64::from(asked));
+   app::later(TICK, round * 2 + u64::from(asked));
 }
 
 struct LocalTimePresence;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [presence],
+   options: Options,
    description: "Shows your local time as an activity on your profile, so friends abroad know when it's late for you",
    version: "1.0.1",
    author: "Velacord",
@@ -207,19 +190,19 @@ struct LocalTimePresence;
    enabled: false,
 )]
 impl Plugin for LocalTimePresence {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       restart(false);
       Ok(())
    }
 
-   async fn deferred(tag: u32, id: u64) {
+   async fn later(tag: u32, id: u64) {
       if tag != TICK {
          return;
       }
       run(id / 2, id % 2 == 1).await;
    }
 
-   async fn setting_changed(_key: OptionsKey, _options: Options) {
+   async fn changed(_key: OptionsKey, _options: Options) {
       restart(true);
    }
 }

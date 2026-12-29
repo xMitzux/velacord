@@ -1,6 +1,4 @@
 mod clock;
-mod kit;
-
 use std::{
    cell::RefCell,
    collections::{
@@ -9,59 +7,50 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Trouble,
+   app,
+   build,
    commands::{
-      Argument,
+      self,
+      Call,
       Command,
-      Outcome,
-      Parameter,
-      ParameterKind,
-      Value as CommandValue,
-      declare,
+      Field,
+      Form,
+      Takes,
    },
-   discord::{
-      RequestError,
-      get,
-   },
-   entities::Message,
-   host::{
-      defer,
-      now,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::find_message,
-   types::{
-      Icon,
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
       Place,
    },
-   ui::{
-      Action,
-      ButtonStyle,
+   menus::{
+      self,
       Choice,
-      Decorator,
+      Entry,
+      Menu,
+      Row,
+   },
+   past,
+   rest,
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      MessageAction,
-      Mounted,
+   },
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Piece,
-      Rendered,
-      Space,
-      TextStyle,
-      add_message_action,
-      choose,
-      copy,
-      decorate,
-      open_dialog,
-      toast,
+      Touch,
    },
 };
-use velacord_sdk::Decoration;
 
 const ROW: u32 = 1;
 const COMMAND: u32 = 2;
@@ -142,35 +131,83 @@ const PERMISSIONS: &[(u32, &str, bool)] = &[
 
 const SCOPES: &[(&str, &str, bool)] = &[
    ("bot", "Adds a bot to a server you pick", false),
-   ("applications.commands", "Adds the app's slash commands", false),
+   (
+      "applications.commands",
+      "Adds the app's slash commands",
+      false,
+   ),
    ("identify", "Sees your username, avatar and banner", false),
    ("email", "Shares your email address with the app", true),
    ("guilds", "Sees the list of servers you are in", false),
    ("guilds.join", "Lets the app add you to servers", true),
-   ("guilds.members.read", "Sees your nickname, roles and join date in your servers", false),
-   ("connections", "Sees your linked accounts like Steam or YouTube", true),
+   (
+      "guilds.members.read",
+      "Sees your nickname, roles and join date in your servers",
+      false,
+   ),
+   (
+      "connections",
+      "Sees your linked accounts like Steam or YouTube",
+      true,
+   ),
    ("gdm.join", "Lets the app add you to group chats", true),
    ("relationships.read", "Sees your friends list", true),
-   ("dm_channels.read", "Sees who you have direct messages with", true),
-   ("messages.read", "Reads the messages in your Discord app", true),
+   (
+      "dm_channels.read",
+      "Sees who you have direct messages with",
+      true,
+   ),
+   (
+      "messages.read",
+      "Reads the messages in your Discord app",
+      true,
+   ),
    ("rpc", "Controls your Discord app on this computer", true),
    ("rpc.notifications.read", "Reads your notifications", true),
    ("rpc.voice.read", "Sees your voice settings", true),
    ("rpc.voice.write", "Changes your voice settings", true),
    ("rpc.video.read", "Sees your camera settings", true),
    ("rpc.video.write", "Changes your camera settings", true),
-   ("rpc.screenshare.read", "Sees your screen share settings", true),
-   ("rpc.screenshare.write", "Changes your screen share settings", true),
+   (
+      "rpc.screenshare.read",
+      "Sees your screen share settings",
+      true,
+   ),
+   (
+      "rpc.screenshare.write",
+      "Changes your screen share settings",
+      true,
+   ),
    ("rpc.activities.write", "Changes your activity", true),
    ("activities.read", "Sees your activities", false),
    ("activities.write", "Updates your activity", false),
    ("voice", "Joins voice chats for you", true),
-   ("webhook.incoming", "Creates a webhook in a channel you pick", false),
-   ("role_connections.write", "Updates your linked role data", false),
-   ("applications.builds.read", "Reads the app's game builds", false),
+   (
+      "webhook.incoming",
+      "Creates a webhook in a channel you pick",
+      false,
+   ),
+   (
+      "role_connections.write",
+      "Updates your linked role data",
+      false,
+   ),
+   (
+      "applications.builds.read",
+      "Reads the app's game builds",
+      false,
+   ),
    ("applications.builds.upload", "Uploads game builds", false),
-   ("applications.entitlements", "Sees what you bought from the app", false),
-   ("applications.store.update", "Changes the app's store listing", false),
+   (
+      "applications.entitlements",
+      "Sees what you bought from the app",
+      false,
+   ),
+   (
+      "applications.store.update",
+      "Changes the app's store listing",
+      false,
+   ),
    ("openid", "Signs you in to the app", false),
    ("presences.read", "Sees your online status", false),
 ];
@@ -194,16 +231,16 @@ struct App {
 }
 
 struct Shown {
-   _mounted:  Mounted,
+   _mounted:  screen::Shown,
    _nodes:    Vec<Node>,
    client_id: u64,
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
    static SLASH: RefCell<Option<Command>> = const { RefCell::new(None) };
    static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static DECORATOR: RefCell<Option<Marker>> = const { RefCell::new(None) };
    static NOTES: RefCell<Notes> = RefCell::new(Notes::default());
 }
 
@@ -269,12 +306,16 @@ fn is_authorize_path(path: &str) -> bool {
 
 fn authorize_links(text: &str) -> Vec<String> {
    let mut found: Vec<String> = Vec::new();
-   for piece in text.split(|letter: char| letter.is_whitespace() || matches!(letter, '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']')) {
+   for piece in text.split(|letter: char| {
+      letter.is_whitespace() || matches!(letter, '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']')
+   }) {
       let bare = piece
          .trim_start_matches("https://")
          .trim_start_matches("http://")
          .trim_end_matches(['.', ',', '!', '*', '_', '|', '~', '`']);
-      let (host, rest) = bare.find(['/', '?']).map_or((bare, ""), |at| bare.split_at(at));
+      let (host, rest) = bare
+         .find(['/', '?'])
+         .map_or((bare, ""), |at| bare.split_at(at));
       if !DISCORD_HOSTS.contains(&host.to_ascii_lowercase().as_str()) {
          continue;
       }
@@ -290,7 +331,12 @@ fn authorize_links(text: &str) -> Vec<String> {
 }
 
 fn parse_invite(link: &str) -> Option<Invite> {
-   let query = link.split_once('?')?.1.split('#').next().unwrap_or_default();
+   let query = link
+      .split_once('?')?
+      .1
+      .split('#')
+      .next()
+      .unwrap_or_default();
    let mut invite = Invite {
       link:          link.to_owned(),
       client_id:     0,
@@ -338,42 +384,41 @@ fn is_discord_host(host: &str) -> bool {
 }
 
 async fn app_info(client_id: u64) -> Option<App> {
-   let response = match get(format!("/applications/{client_id}/rpc")).await {
+   let response = match rest::get(format!("/applications/{client_id}/rpc")).await {
       Ok(response) => response,
       Err(err) => {
          let reason = match err {
-            RequestError::NoSessionYet => "no session yet",
-            RequestError::Network => "network",
-            RequestError::BadPath => "bad path",
+            Trouble::NotReady => "no session yet",
+            Trouble::Offline => "network",
+            _ => "bad path",
          };
-         write(Level::Info, &format!("bot-invite-check: app lookup failed: {reason}"));
+         app::note(&format!("bot-invite-check: app lookup failed: {reason}"));
          return None;
       },
    };
    if response.status != 200 {
-      write(Level::Info, &format!("bot-invite-check: app lookup answered {}", response.status));
+      app::note(&format!(
+         "bot-invite-check: app lookup answered {}",
+         response.status
+      ));
       return None;
    }
-   let json = Value::parse(&response.body)?;
+   let json = response.body.tree()?;
    let text = |key: &str| {
       json
-         .get(key)
-         .and_then(|value| value.text())
+         .field(key)
+         .and_then(|value| value.as_text())
          .filter(|text| !text.trim().is_empty())
    };
-   let bot_flags = json
-      .get("bot")
-      .and_then(|bot| bot.get("public_flags"))
-      .and_then(|flags| flags.unsigned())
-      .unwrap_or(0);
+   let bot_flags = json.id("bot/public_flags").unwrap_or(0);
    let verified = bot_flags & VERIFIED_BOT != 0
-      || json.get("is_verified").and_then(|flag| flag.boolean()) == Some(true)
-      || json.get("verified").and_then(|flag| flag.boolean()) == Some(true);
+      || json.truth("is_verified") == Some(true)
+      || json.truth("verified") == Some(true);
    Some(App {
       name: text("name"),
       about: text("description").or_else(|| text("summary")),
       verified,
-      servers: json.get("approximate_guild_count").and_then(|count| count.unsigned()),
+      servers: json.id("approximate_guild_count"),
    })
 }
 
@@ -390,7 +435,12 @@ fn granted(permissions: u64) -> (Vec<&'static str>, Vec<String>) {
          None => ordinary.push(format!("Unknown permission (number {bit})")),
       }
    }
-   let order = |name: &&str| PERMISSIONS.iter().position(|(_, known, _)| known == name).unwrap_or(usize::MAX);
+   let order = |name: &&str| {
+      PERMISSIONS
+         .iter()
+         .position(|(_, known, _)| known == name)
+         .unwrap_or(usize::MAX)
+   };
    dangerous.sort_by_key(order);
    (dangerous, ordinary)
 }
@@ -400,10 +450,18 @@ fn scope_notes(invite: &Invite) -> Vec<(String, bool)> {
       .scopes
       .iter()
       .map(|scope| {
-         SCOPES.iter().find(|(known, _, _)| known == scope).map_or_else(
-            || (format!("{scope}: an access right Velacord does not know"), false),
-            |(_, meaning, risky)| (format!("{scope}: {meaning}"), *risky),
-         )
+         SCOPES
+            .iter()
+            .find(|(known, _, _)| known == scope)
+            .map_or_else(
+               || {
+                  (
+                     format!("{scope}: an access right Velacord does not know"),
+                     false,
+                  )
+               },
+               |(_, meaning, risky)| (format!("{scope}: {meaning}"), *risky),
+            )
       })
       .collect::<Vec<_>>();
    if let Some(redirect) = &invite.redirect {
@@ -416,7 +474,11 @@ fn scope_notes(invite: &Invite) -> Vec<(String, bool)> {
          None => notes.push(("Sends you to an unreadable address afterwards".to_owned(), true)),
       }
    }
-   if invite.response_type.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("token")) {
+   if invite
+      .response_type
+      .as_deref()
+      .is_some_and(|kind| kind.eq_ignore_ascii_case("token"))
+   {
       notes.push((
          "Hands a login token for your account straight to that site".to_owned(),
          true,
@@ -427,7 +489,10 @@ fn scope_notes(invite: &Invite) -> Vec<(String, bool)> {
 
 fn verdict(dangerous: &[&str]) -> (String, u32) {
    if dangerous.contains(&"Administrator") {
-      return ("Asks for Administrator: full control of your server".to_owned(), RED);
+      return (
+         "Asks for Administrator: full control of your server".to_owned(),
+         RED,
+      );
    }
    match dangerous.len() {
       0 => ("No dangerous rights".to_owned(), GREEN),
@@ -437,31 +502,39 @@ fn verdict(dangerous: &[&str]) -> (String, u32) {
 }
 
 fn show(invite: &Invite, app: Option<&App>) -> Option<()> {
-   let root = kit::column(0, Space::Md)?;
+   let root = build::column(0, Gap::Medium)?;
    let name = app
       .and_then(|app| app.name.clone())
       .unwrap_or_else(|| "Unknown app".to_owned());
-   kit::add(&root, kit::text(&name, TextStyle::Heading));
+   build::add(&root, build::text(&name, Lettering::Title));
    if let Some(about) = app.and_then(|app| app.about.as_ref()) {
-      kit::add(&root, kit::text(about, TextStyle::Muted));
+      build::add(&root, build::text(about, Lettering::Quiet));
    }
    if app.is_none() {
-      kit::add(
+      build::add(
          &root,
-         kit::text("Discord did not share details about this app. It may have been deleted.", TextStyle::Muted),
+         build::text(
+            "Discord did not share details about this app. It may have been deleted.",
+            Lettering::Quiet,
+         ),
       );
    }
    let (dangerous, ordinary) = granted(invite.permissions);
    let (summary, color) = verdict(&dangerous);
    let created = clock::snowflake_ms(invite.client_id);
-   let age_days = now().saturating_sub(created) / DAY_MS;
-   let stats = kit::row(0, Space::Sm)?;
-   kit::add(&stats, kit::stat("Verdict", &summary, None, Some(color)));
+   let age_days = app::clock().saturating_sub(created) / DAY_MS;
+   let stats = build::row(0, Gap::Small)?;
+   build::add(&stats, build::stat("Verdict", &summary, None, Some(color)));
    let age_hint = format!("Created {}", clock::date(created));
    let age_color = (age_days < 30).then_some(ORANGE);
-   kit::add(
+   build::add(
       &stats,
-      kit::stat("App age", &clock::span(now().saturating_sub(created)), Some(age_hint.as_str()), age_color),
+      build::stat(
+         "App age",
+         &clock::span(app::clock().saturating_sub(created)),
+         Some(age_hint.as_str()),
+         age_color,
+      ),
    );
    if let Some(app) = app {
       let (badge, hint) = if app.verified {
@@ -469,55 +542,87 @@ fn show(invite: &Invite, app: Option<&App>) -> Option<()> {
       } else {
          ("No badge", "No verified badge was found")
       };
-      kit::add(&stats, kit::stat("Verified", badge, Some(hint), None));
+      build::add(&stats, build::stat("Verified", badge, Some(hint), None));
       if let Some(servers) = app.servers {
-         kit::add(&stats, kit::stat("Servers", &format!("About {servers}"), None, None));
+         build::add(
+            &stats,
+            build::stat("Servers", &format!("About {servers}"), None, None),
+         );
       }
    }
-   kit::add(&root, Some(stats));
+   build::add(&root, Some(stats));
    if age_days < 30 {
-      kit::add(
+      build::add(
          &root,
-         kit::tinted("This app is less than a month old. Scam bots are often brand new.", TextStyle::Label, ORANGE),
+         build::colored(
+            "This app is less than a month old. Scam bots are often brand new.",
+            Lettering::Label,
+            ORANGE,
+         ),
       );
    }
-   let rights = kit::card(Some("Rights in your server"), (!dangerous.is_empty()).then_some(RED))?;
+   let rights = build::card(
+      Some("Rights in your server"),
+      (!dangerous.is_empty()).then_some(RED),
+   )?;
    if dangerous.is_empty() && ordinary.is_empty() {
-      kit::add(&rights, kit::text("No server rights requested", TextStyle::Muted));
+      build::add(
+         &rights,
+         build::text("No server rights requested", Lettering::Quiet),
+      );
    }
    for name in &dangerous {
-      kit::add(&rights, kit::tinted(name, TextStyle::Label, RED));
+      build::add(&rights, build::colored(name, Lettering::Label, RED));
    }
    if !ordinary.is_empty() {
-      kit::add(&rights, kit::text(&ordinary.join(", "), TextStyle::Body));
+      build::add(
+         &rights,
+         build::text(&ordinary.join(", "), Lettering::Normal),
+      );
    }
-   kit::add(&root, Some(rights));
+   build::add(&root, Some(rights));
    let notes = scope_notes(invite);
    let risky = notes.iter().filter(|(_, risky)| *risky).count();
-   let access = kit::card(Some("Access to your account"), (risky > 0).then_some(ORANGE))?;
+   let access = build::card(
+      Some("Access to your account"),
+      (risky > 0).then_some(ORANGE),
+   )?;
    if notes.is_empty() {
-      kit::add(&access, kit::text("No access rights listed", TextStyle::Muted));
+      build::add(
+         &access,
+         build::text("No access rights listed", Lettering::Quiet),
+      );
    }
-   for (note, risky) in notes.iter().filter(|(_, risky)| *risky).chain(notes.iter().filter(|(_, risky)| !*risky)) {
+   for (note, risky) in notes
+      .iter()
+      .filter(|(_, risky)| *risky)
+      .chain(notes.iter().filter(|(_, risky)| !*risky))
+   {
       if *risky {
-         kit::add(&access, kit::tinted(note, TextStyle::Label, ORANGE));
+         build::add(&access, build::colored(note, Lettering::Label, ORANGE));
       } else {
-         kit::add(&access, kit::text(note, TextStyle::Body));
+         build::add(&access, build::text(note, Lettering::Normal));
       }
    }
-   kit::add(&root, Some(access));
+   build::add(&root, Some(access));
    let mut facts = vec![format!("App ID: {}", invite.client_id)];
    if let Some(guild) = invite.guild {
       facts.push(format!("Picks the server with ID {guild} for you"));
    }
    for fact in facts {
-      kit::add(&root, kit::text(&fact, TextStyle::Muted));
+      build::add(&root, build::text(&fact, Lettering::Quiet));
    }
-   kit::add(&root, kit::text("This check never opens the link.", TextStyle::Muted));
-   let footer = kit::row(0, Space::Sm)?;
-   kit::add(&footer, kit::button(CLOSE, "Close", ButtonStyle::Secondary));
-   kit::add(&footer, kit::button(COPY_ID, "Copy app ID", ButtonStyle::Secondary));
-   let mounted = open_dialog(
+   build::add(
+      &root,
+      build::text("This check never opens the link.", Lettering::Quiet),
+   );
+   let footer = build::row(0, Gap::Small)?;
+   build::add(&footer, build::button(CLOSE, "Close", ButtonLook::Second));
+   build::add(
+      &footer,
+      build::button(COPY_ID, "Copy app ID", ButtonLook::Second),
+   );
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    "Bot invite check".to_owned(),
          subtitle: Some(shortened_link(&invite.link)),
@@ -526,7 +631,7 @@ fn show(invite: &Invite, app: Option<&App>) -> Option<()> {
       &root,
       Some(&footer),
    )
-   .inspect_err(|err| write(Level::Warn, &format!("bot-invite-check: dialog: {}", err.name())))
+   .inspect_err(|err| app::warn(&format!("bot-invite-check: dialog: {}", err.name())))
    .ok()?;
    SHOWN.set(Some(Shown {
       _mounted:  mounted,
@@ -545,14 +650,14 @@ fn shortened_link(link: &str) -> String {
 
 async fn check(link: &str) {
    let Some(invite) = parse_invite(link) else {
-      toast("That link has no app ID, so it can't be checked");
+      screen::toast("That link has no app ID, so it can't be checked");
       return;
    };
-   toast("Checking the bot invite");
+   screen::toast("Checking the bot invite");
    let app = app_info(invite.client_id).await;
    SHOWN.set(None);
    if show(&invite, app.as_ref()).is_none() {
-      toast("The check could not be shown");
+      screen::toast("The check could not be shown");
    }
 }
 
@@ -565,18 +670,23 @@ fn rank(color: u32) -> u8 {
 }
 
 fn invite_line(invite: &Invite, app: Option<&App>) -> (String, u32) {
-   let name = app.and_then(|app| app.name.clone()).unwrap_or_else(|| "an unknown app".to_owned());
+   let name = app
+      .and_then(|app| app.name.clone())
+      .unwrap_or_else(|| "an unknown app".to_owned());
    let (dangerous, _) = granted(invite.permissions);
    let (summary, mut color) = verdict(&dangerous);
    let mut parts = vec![format!("Bot invite for {name}"), summary];
-   let age = now().saturating_sub(clock::snowflake_ms(invite.client_id));
+   let age = app::clock().saturating_sub(clock::snowflake_ms(invite.client_id));
    if age / DAY_MS < 30 {
       parts.push(format!("only {} old", clock::span(age)));
       if rank(color) < rank(ORANGE) {
          color = ORANGE;
       }
    }
-   let risky = scope_notes(invite).iter().filter(|(_, risky)| *risky).count();
+   let risky = scope_notes(invite)
+      .iter()
+      .filter(|(_, risky)| *risky)
+      .count();
    if risky > 0 {
       parts.push(if risky == 1 {
          "1 risky account right".to_owned()
@@ -626,7 +736,7 @@ async fn note_for(message: &Message) -> Option<(String, u32)> {
 }
 
 async fn look_up(id: u64) {
-   let note = match find_message(id).await {
+   let note = match past::message(id).await {
       Some(message) => note_for(&message).await,
       None => None,
    };
@@ -635,7 +745,7 @@ async fn look_up(id: u64) {
    if shown {
       DECORATOR.with_borrow(|decorator| {
          if let Some(decorator) = decorator {
-            decorator.invalidate(Some(id));
+            decorator.refresh(Some(id));
          }
       });
    }
@@ -644,45 +754,50 @@ async fn look_up(id: u64) {
 struct BotInviteCheck;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read],
    description: "Checks bot invite links in the chat before you use them and shows right under the link which app it is, how old it is and whether it asks for dangerous rights",
    version: "1.1.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for BotInviteCheck {
-   async fn init() -> Result<(), String> {
-      match add_message_action(ROW, &MessageAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      match menus::add(ROW, Menu::Message, &Row {
+         face:       Choice {
             label:  "Check bot invite".to_owned(),
-            icon:   Some(Icon::Mana("MagnifyingGlass".to_owned())),
+            icon:   Some(Icon::Named("MagnifyingGlass".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       }) {
          Ok(action) => ACTION.set(Some(action)),
-         Err(err) => write(Level::Info, &format!("bot-invite-check: no message action: {}", err.name())),
+         Err(err) => {
+            app::note(&format!(
+               "bot-invite-check: no message action: {}",
+               err.name()
+            ))
+         },
       }
-      match declare(
+      match commands::add(
          COMMAND,
          "botinvite",
          "Check a bot invite link without opening it",
          None,
-         &[Parameter {
-            name:        "link".to_owned(),
-            description: "The bot invite link to check".to_owned(),
-            kind:        ParameterKind::Text,
-            required:    true,
-         }],
+         &Form::Fields(vec![Field {
+            name: "link".to_owned(),
+            about: "The bot invite link to check".to_owned(),
+            takes: Takes::Text,
+            needed: true,
+            ..Field::default()
+         }]),
       ) {
          Ok(command) => SLASH.set(Some(command)),
-         Err(err) => write(Level::Info, &format!("bot-invite-check: no command: {err:?}")),
+         Err(err) => app::note(&format!("bot-invite-check: no command: {err:?}")),
       }
-      match decorate(NOTE, Decoration::MessageContent.name(), 0) {
+      match marks::add(NOTE, Place::MessageContent, 0) {
          Ok(decorator) => DECORATOR.set(Some(decorator)),
-         Err(err) => write(Level::Info, &format!("bot-invite-check: no chat line: {}", err.name())),
+         Err(err) => app::note(&format!("bot-invite-check: no chat line: {}", err.name())),
       }
       if ACTION.with_borrow(Option::is_none)
          && SLASH.with_borrow(Option::is_none)
@@ -693,85 +808,97 @@ impl Plugin for BotInviteCheck {
       Ok(())
    }
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
+   fn draw(_tag: u32, id: u64) -> Option<Drawing> {
       let (text, color) = NOTES.with_borrow_mut(|notes| {
          match notes.found.get(&id) {
             Some(note) => note.clone(),
             None => {
                notes.remember(id, None);
-               defer(NOTE, id);
+               app::later(NOTE, id);
                None
             },
          }
       })?;
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
             text,
             color: Some(OPAQUE | color),
-            icons: Vec::new(),
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn deferred(_tag: u32, id: u64) {
+   async fn later(_tag: u32, id: u64) {
       look_up(id).await;
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       !authorize_links(&message.content().unwrap_or_default()).is_empty()
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       let links = authorize_links(&message.content().unwrap_or_default());
       let link = if links.len() > 1 {
          let rows = links
             .iter()
-            .map(|link| Choice {
-               label:  shortened_link(link),
-               icon:   None,
-               danger: false,
+            .map(|link| {
+               Choice {
+                  label:  shortened_link(link),
+                  icon:   None,
+                  danger: false,
+               }
             })
             .collect();
-         let Some(picked) = choose(Some("Check which invite?".to_owned()), None, rows).await else {
+         let Some(picked) = screen::ask(Some("Check which invite?".to_owned()), None, rows).await
+         else {
             return;
          };
-         usize::try_from(picked).ok().and_then(|index| links.get(index).cloned())
+         usize::try_from(picked)
+            .ok()
+            .and_then(|index| links.get(index).cloned())
       } else {
          links.into_iter().next()
       };
       match link {
          Some(link) => check(&link).await,
-         None => toast("This message has no bot invite link"),
+         None => screen::toast("This message has no bot invite link"),
       }
    }
 
-   async fn command_with(_tag: u32, arguments: Vec<Argument>, _place: Place) -> Outcome {
-      let typed = arguments.iter().find_map(|argument| match &argument.value {
-         CommandValue::Text(text) => Some(text.clone()),
-         _ => None,
+   async fn run(
+      _tag: u32,
+      Call {
+         given: arguments, ..
+      }: Call,
+   ) -> commands::Answer {
+      let typed = arguments.iter().find_map(|argument| {
+         match &argument.1 {
+            commands::Given::Text(text) => Some(text.clone()),
+            _ => None,
+         }
       });
       let Some(typed) = typed.filter(|text| !text.trim().is_empty()) else {
-         toast("Paste a bot invite link after /botinvite");
-         return Outcome::None;
+         screen::toast("Paste a bot invite link after /botinvite");
+         return commands::Answer::Nothing;
       };
       match authorize_links(&typed).into_iter().next() {
          Some(link) => check(&link).await,
-         None => toast("That is not a Discord bot invite link"),
+         None => screen::toast("That is not a Discord bot invite link"),
       }
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (CLOSE, Event::Press) | (_, Event::Dismissed) => SHOWN.set(None),
-         (COPY_ID, Event::Press) => {
+         (CLOSE, Touch::Pressed) | (_, Touch::Closed) => SHOWN.set(None),
+         (COPY_ID, Touch::Pressed) => {
             match SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.client_id)) {
                Some(id) => {
-                  copy(&id.to_string());
-                  toast("App ID copied");
+                  screen::copy(&id.to_string());
+                  screen::toast("App ID copied");
                },
-               None => toast("The check is no longer open"),
+               None => screen::toast("The check is no longer open"),
             }
          },
          _ => {},

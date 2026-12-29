@@ -5,17 +5,21 @@ use super::{
    site::Asset,
 };
 use crate::{
-   ChoiceSpec,
+   RowLook,
    display::display_name,
    installer,
    installs::{
       file_lock,
       put_wasm,
    },
-   native,
+   parallel,
    permissions::Permission,
    repos,
+   seal,
+   wasm,
 };
+
+pub(super) const AT_ONCE: usize = 8;
 
 #[derive(Default)]
 pub(super) struct Report {
@@ -35,8 +39,10 @@ pub(super) fn install_all<'a>(
    allow: impl Fn(&str, &[Permission]) -> bool,
 ) -> Report {
    let mut report = Report::default();
-   for name in names {
-      let code = download(update, name);
+   let names = names.into_iter().collect::<Vec<_>>();
+   let codes = parallel::map(&names, AT_ONCE, |name| download(update, name));
+   compile_ahead(&names, &codes);
+   for (name, code) in names.into_iter().zip(codes) {
       match code.and_then(|code| install(name, code, |added| allow(name, added))) {
          Ok(Taken::Installed) => {
             log::info!("ota updated plugin {name}");
@@ -53,12 +59,24 @@ pub(super) fn install_all<'a>(
    report
 }
 
+fn compile_ahead(names: &[&String], codes: &[Result<Vec<u8>, String>]) {
+   let Some((state, host)) = crate::state().zip(wasm::host()) else {
+      return;
+   };
+   let new = names
+      .iter()
+      .zip(codes)
+      .filter_map(|(name, code)| Some((name.as_str(), seal::open(code.clone().ok()?))))
+      .collect::<Vec<_>>();
+   host.compile_new(&new, &state.choices_path());
+}
+
 pub(super) fn download(update: &Update, name: &str) -> Result<Vec<u8>, String> {
    let Some(origin) = update.origins.get(name) else {
       return Asset::of(update, name).download();
    };
    let code =
-      repos::fetch_verified(origin).and_then(|code| installer::check(name, &code).map(|()| code));
+      repos::fetch_checked(origin).and_then(|code| installer::check(name, &code).map(|()| code));
    code.map_err(|error| error.to_string())
 }
 
@@ -73,24 +91,28 @@ fn install(
    }
    let files = file_lock();
    check_installed(name)?;
-   native::pin(name);
    put_wasm(&files, name, code).map_err(|error| error.to_string())?;
    drop(files);
-   crate::needs_restart(name);
+   if crate::plugin(name).is_some_and(|plugin| plugin.state.is_on()) {
+      crate::needs_restart(name);
+   }
    Ok(Taken::Installed)
 }
 
 pub(super) fn check_installed(name: &str) -> Result<(), String> {
-   let reach = crate::reach(name);
-   reach
-      .map(drop)
+   let here = crate::is_installed(name) || crate::is_outdated(name);
+   here
+      .then_some(())
       .ok_or_else(|| format!("{name} was uninstalled"))
 }
 
 pub(super) fn added_reach(name: &str, code: &[u8]) -> Result<Vec<Permission>, String> {
    let newer = crate::component_reach(name, code).map_err(|error| error.to_string())?;
-   let current = crate::reach(name);
-   Ok(current.map_or_else(Vec::new, |current| current.widened(&newer)))
+   Ok(match crate::reach(name) {
+      Some(current) => current.widened(&newer),
+      None if repos::sources().contains_key(name) => newer.declared(),
+      None => Vec::new(),
+   })
 }
 
 pub(super) fn ask(name: &str, added: &[Permission]) -> bool {
@@ -100,8 +122,8 @@ pub(super) fn ask(name: &str, added: &[Permission]) -> bool {
    let plugin = display_name(name);
    let [title, message] = question(&plugin, added, catalog::note_on(name));
    let options = [
-      ChoiceSpec::new("Allow and Update", true),
-      ChoiceSpec::new("Not Now", false),
+      RowLook::new("Allow and Update", true),
+      RowLook::new("Not Now", false),
    ];
    let picked = platform.choose(Some(&title), Some(&message), &options);
    log::info!("{plugin}'s update asks for {added:?}: {picked:?}");

@@ -1,0 +1,140 @@
+package velacord:api@1.0.0;
+
+interface looks {
+   variant look-trouble {
+      other-system,
+      failed(string),
+   }
+
+   enum side { right, left }
+   enum edge { top, right, bottom, left }
+   enum lean { start, middle, end, fill }
+   enum lettering { usual, system, imported }
+
+   record theme {
+      name: string,
+      file: string,
+      author: option<string>,
+      about: option<string>,
+   }
+
+   record backdrop {
+      file: string,
+      right: f32,
+      down: f32,
+      zoom: f32,
+      blur: f32,
+      strength: f32,
+   }
+
+   record surfaces {
+      corners: f32,
+      gap: f32,
+      frame: u32,
+      chat: u32,
+      channels: u32,
+      servers: u32,
+      members: u32,
+      profile: u32,
+      panel: u32,
+      call: u32,
+      windows: u32,
+      menus: u32,
+   }
+
+   record room {
+      channels: side,
+      channel-width: f32,
+      servers: side,
+      members: side,
+      panel-above: bool,
+      backdrop: option<backdrop>,
+      surfaces: option<surfaces>,
+   }
+
+   record server-bar {
+      at: edge,
+      icon-size: f32,
+      gap: f32,
+      middle: bool,
+      circles: bool,
+      search: bool,
+   }
+
+   enum folder-face { always, when-several, never }
+
+   record folders {
+      own-bar: bool,
+      face: folder-face,
+      icons-stay: bool,
+      moves: bool,
+      only-one: bool,
+      opens-with-server: bool,
+      closes-on-pick: bool,
+      closes-on-home: bool,
+      closes-elsewhere: bool,
+   }
+
+   enum area { chat, message-box, channels, servers, members, panel, title-bar }
+
+   record docked {
+      edge: edge,
+      lean: lean,
+      thick: f32,
+      long: f32,
+   }
+
+   record frame {
+      left: f32,
+      top: f32,
+      width: f32,
+      height: f32,
+   }
+
+   variant seat {
+      usual,
+      free(frame),
+      docked(docked),
+   }
+
+   record tile {
+      area: area,
+      seat: seat,
+      corners: option<f32>,
+      backdrop: option<backdrop>,
+      hidden: bool,
+   }
+
+   record design-file {
+      design: string,
+      pictures: list<tuple<string, string>>,
+   }
+
+   resource look;
+
+   themes: func() -> result<list<theme>, look-trouble>;
+   open-themes: func() -> result<_, look-trouble>;
+   use-theme: func(file: string) -> result<look, look-trouble>;
+   style: func(css: string) -> result<look, look-trouble>;
+
+   fonts: func() -> result<list<string>, look-trouble>;
+   use-fonts: func(text: string, code: string) -> result<look, look-trouble>;
+   letter: async func(lettering: lettering) -> result<_, look-trouble>;
+   import-font: async func() -> result<bool, look-trouble>;
+   fetch-font: async func(link: string) -> result<string, look-trouble>;
+
+   fetch-emoji: async func(style: string) -> result<u32, look-trouble>;
+   use-emoji: func(style: string) -> result<look, look-trouble>;
+
+   furnish: func(room: room) -> result<look, look-trouble>;
+   set-server-bar: func(bar: server-bar) -> result<look, look-trouble>;
+   set-folders: func(folders: folders) -> result<look, look-trouble>;
+   lay-out: func(tiles: list<tile>) -> result<look, look-trouble>;
+   edit-tiles: async func(tiles: list<tile>) -> result<option<list<tile>>, look-trouble>;
+
+   pick-picture: async func() -> result<option<string>, look-trouble>;
+   camera-picture: func(file: string) -> result<look, look-trouble>;
+   save-design: async func(name: string, design: string, pictures: list<string>) -> result<bool, look-trouble>;
+   open-design: async func() -> result<option<design-file>, look-trouble>;
+   restart: func() -> result<_, look-trouble>;
+}

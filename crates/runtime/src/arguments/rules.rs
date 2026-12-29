@@ -1,6 +1,6 @@
 use super::{
+   ArgumentRule,
    Choice,
-   Parameter,
    ParameterKind,
    Subcommand,
    SubcommandKind,
@@ -10,12 +10,12 @@ const LONGEST_NAME: usize = 32;
 const LONGEST_DESCRIPTION: usize = 100;
 const MOST: usize = 25;
 
-struct Names<'a> {
+struct KnownNames<'a> {
    what: &'a str,
    used: Vec<String>,
 }
 
-impl Names<'_> {
+impl KnownNames<'_> {
    fn take(&mut self, name: &str) -> Result<String, String> {
       let what = self.what;
       let name = name.trim().to_lowercase();
@@ -39,11 +39,11 @@ fn describe(description: &str, name: &str) -> String {
    words.chars().take(LONGEST_DESCRIPTION).collect()
 }
 
-pub fn validate(parameters: Vec<Parameter>) -> Result<Vec<Parameter>, String> {
+pub fn validate(parameters: Vec<ArgumentRule>) -> Result<Vec<ArgumentRule>, String> {
    if parameters.len() > MOST {
       return Err(format!("more than {MOST} parameters"));
    }
-   let mut names = Names {
+   let mut names = KnownNames {
       what: "parameter",
       used: Vec::new(),
    };
@@ -66,21 +66,21 @@ pub fn validate(parameters: Vec<Parameter>) -> Result<Vec<Parameter>, String> {
    checked.collect()
 }
 
-fn problem(parameter: &Parameter) -> Option<String> {
-   let Parameter {
+fn problem(parameter: &ArgumentRule) -> Option<String> {
+   let ArgumentRule {
       kind,
       name,
       choices,
-      min_value,
-      max_value,
-      min_length,
-      max_length,
+      floor_value,
+      ceiling_value,
+      min_chars,
+      max_chars,
       ..
    } = parameter;
    let takes = kind.facts().words;
    let text = *kind == ParameterKind::Text;
-   let has_bounds = min_value.or(*max_value).is_some();
-   let has_lengths = min_length.or(*max_length).is_some();
+   let has_bounds = floor_value.or(*ceiling_value).is_some();
+   let has_lengths = min_chars.or(*max_chars).is_some();
 
    if choices.len() > MOST {
       return Some(format!("{name} has more than {MOST} choices"));
@@ -107,9 +107,9 @@ fn problem(parameter: &Parameter) -> Option<String> {
          "{name} only takes suggestions as text without choices"
       ));
    }
-   let low = min_value.unwrap_or(f64::MIN);
-   let high = max_value.unwrap_or(f64::MAX);
-   let lengths = min_length.unwrap_or(0)..=max_length.unwrap_or(u32::MAX);
+   let low = floor_value.unwrap_or(f64::MIN);
+   let high = ceiling_value.unwrap_or(f64::MAX);
+   let lengths = min_chars.unwrap_or(0)..=max_chars.unwrap_or(u32::MAX);
    if !low.is_finite() || !high.is_finite() || low > high || lengths.is_empty() {
       return Some(format!("{name}'s bounds are out of order"));
    }
@@ -130,7 +130,7 @@ fn check_level(level: Vec<Subcommand>, groups: bool) -> Result<Vec<Subcommand>, 
    if !(1..=MOST).contains(&level.len()) {
       return Err(format!("a group holds 1 to {MOST} subcommands"));
    }
-   let mut names = Names {
+   let mut names = KnownNames {
       what: "subcommand",
       used: Vec::new(),
    };

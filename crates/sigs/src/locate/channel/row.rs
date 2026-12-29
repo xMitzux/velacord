@@ -4,8 +4,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Isa,
       Line,
       Op,
@@ -25,11 +25,11 @@ use crate::{
    pick::Pick,
 };
 
-const CHANNEL_ROW_ID: &[u8] = b"sidebar-channel";
-const CHANNEL_NAME_ID: &[u8] = b"ch-name";
-const LIST_ITEM_SOURCE: &str = "list_item.rs";
-const MAX_LABEL_SETTER: usize = 0x100;
-const ID_WINDOW: usize = 8;
+const ROW_ID: &[u8] = b"sidebar-channel";
+const NAME_ID: &[u8] = b"ch-name";
+const ROW_FILE: &str = "list_item.rs";
+const SETTER_BYTES: usize = 0x100;
+const ID_REACH: usize = 8;
 const RBP: Reg = 5;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -52,7 +52,7 @@ pub struct Naming {
 pub struct RowState {
    pub frame:   Frame,
    pub channel: usize,
-   pub args:    Option<RenderArgs>,
+   pub args:    Option<PaintArgs>,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -62,13 +62,13 @@ pub struct StartSlot {
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct RenderArgs {
+pub struct PaintArgs {
    pub window: usize,
    pub app:    usize,
 }
 
-pub fn channel_row(ix: &Index<'_>) -> Found<ChannelRow> {
-   let rows = ix.literal(CHANNEL_ROW_ID);
+pub fn channel_row(ix: &CodeMap<'_>) -> Found<ChannelRow> {
+   let rows = ix.literal(ROW_ID);
    rows.iter().decoded("channel row", |row| {
       if ix.isa == (Isa::X86_64 { win64: true }) {
          frame_row(ix, row)
@@ -78,7 +78,7 @@ pub fn channel_row(ix: &Index<'_>) -> Found<ChannelRow> {
    })
 }
 
-pub fn channel_row_start(ix: &Index<'_>) -> Found<StartSlot> {
+pub fn channel_row_start(ix: &CodeMap<'_>) -> Found<StartSlot> {
    let row = channel_row(ix)?;
    let steps = ix.func(row.draw)?.steps();
    let label_at = steps
@@ -88,16 +88,16 @@ pub fn channel_row_start(ix: &Index<'_>) -> Found<StartSlot> {
    start_slot(ix, &steps, label_at, row.naming.func, row.label)
 }
 
-fn frame_row(ix: &Index<'_>, func: &Func<'_>) -> Found<ChannelRow> {
+fn frame_row(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<ChannelRow> {
    let steps = func.steps();
-   let names = ix.text(CHANNEL_NAME_ID);
+   let names = ix.text(NAME_ID);
    let loads = steps.iter().enumerate().filter_map(|(at, step)| {
       let (reg, text) = step.op.address()?;
       names.contains(&text).then_some((at, reg))
    });
    let (name_at, name) = loads.single("channel name id load")?;
    let stores = || {
-      let next = steps.iter().enumerate().skip(name_at + 1).take(ID_WINDOW);
+      let next = steps.iter().enumerate().skip(name_at + 1).take(ID_REACH);
       next.filter_map(|(at, step)| {
          let (value, into) = step.op.stores_word()?;
          Some((at, value, into))
@@ -113,7 +113,7 @@ fn frame_row(ix: &Index<'_>, func: &Func<'_>) -> Found<ChannelRow> {
    let (stored_at, channel, _) = channels.single("channel id store")?;
    let loaded = set_before(ix.isa, &steps, stored_at, channel).and_then(|at| {
       let (_, from) = steps[at].op.loads_word()?;
-      (from.base == RBP && from.offset >= 0).then_some((at, from.offset))
+      (from.base == RBP && from.disp >= 0).then_some((at, from.disp))
    });
    let (loaded_at, channel) = loaded.ok_or("the channel id is not loaded from the frame")?;
 
@@ -184,43 +184,42 @@ fn framed_arg(isa: Isa, steps: &[Step], at: usize, reg: Reg) -> Option<isize> {
    }
    match steps[set].op {
       Op::Offset {
-         base: RBP, offset, ..
-      } => Some(offset),
+         base: RBP, disp, ..
+      } => Some(disp),
       _ => None,
    }
 }
 
 fn changes_slot(step: &Step, slot: isize) -> bool {
-   let overlaps =
-      |into: Place| into.base == RBP && into.offset < slot + 8 && slot < into.next().offset;
-   let is_passed = matches!(step.op, Op::Offset { base: RBP, offset, .. } if offset == slot);
+   let overlaps = |into: Place| into.base == RBP && into.disp < slot + 8 && slot < into.next().disp;
+   let is_passed = matches!(step.op, Op::Offset { base: RBP, disp, .. } if disp == slot);
    is_passed || step.op.stores().any(|(_, into)| overlaps(into))
 }
 
-fn spilled_args(isa: Isa, steps: &[Step]) -> Option<RenderArgs> {
+fn spilled_args(isa: Isa, steps: &[Step]) -> Option<PaintArgs> {
    const PROLOGUE: usize = 32;
    let spill = |index: usize| {
       let arg = isa.arg(index)?;
       let mut head = steps.iter().take(PROLOGUE).enumerate();
       let (at, slot) = head.find_map(|(at, step)| {
          let (value, into) = step.op.stores_word()?;
-         (value == arg && into.base == RBP).then_some((at, into.offset))
+         (value == arg && into.base == RBP).then_some((at, into.disp))
       })?;
       let is_kept = !steps[..at].iter().any(|step| step.sets(arg))
          && !steps[at + 1..].iter().any(|step| changes_slot(step, slot));
       usize::try_from(slot).ok().filter(|_| is_kept)
    };
-   Some(RenderArgs {
+   Some(PaintArgs {
       window: spill(2)?,
       app:    spill(3)?,
    })
 }
 
-fn stack_row(ix: &Index<'_>, func: &Func<'_>) -> Found<ChannelRow> {
+fn stack_row(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<ChannelRow> {
    const CHANNEL_BELOW_NAME: isize = 0x10;
    let isa = ix.isa;
    let body = func.flat_body();
-   let names = ix.text(CHANNEL_NAME_ID);
+   let names = ix.text(NAME_ID);
    let stores = || {
       body.lines().filter_map(|line| {
          let (value, into) = line.op().stores_word()?;
@@ -231,9 +230,9 @@ fn stack_row(ix: &Index<'_>, func: &Func<'_>) -> Found<ChannelRow> {
       stores().filter(|(_, _, value)| matches!(value, Val::Addr(text) if names.contains(text)));
    let (name_at, name_field, _) = ids.single("channel name id store")?;
    let channels = stores().filter_map(|(at, slot, value)| {
-      let is_field = at.abs_diff(name_at) <= ID_WINDOW && slot == name_field - CHANNEL_BELOW_NAME;
+      let is_field = at.abs_diff(name_at) <= ID_REACH && slot == name_field - CHANNEL_BELOW_NAME;
       match value {
-         Val::Spilled { slot, bias: 0 } if is_field => Some((at, slot)),
+         Val::Parked { slot, shift_by: 0 } if is_field => Some((at, slot)),
          _ => None,
       }
    });
@@ -279,7 +278,7 @@ fn stack_row(ix: &Index<'_>, func: &Func<'_>) -> Found<ChannelRow> {
    };
    let args = spill(1)
       .zip(spill(2))
-      .map(|(window, app)| RenderArgs { window, app });
+      .map(|(window, app)| PaintArgs { window, app });
    Ok(ChannelRow {
       draw: func.start,
       naming: Naming {
@@ -298,8 +297,8 @@ fn stack_row(ix: &Index<'_>, func: &Func<'_>) -> Found<ChannelRow> {
 }
 
 fn overwrites(line: Line<'_>, slot: isize) -> bool {
-   if let Op::Offset { base, offset, .. } = line.op()
-      && line.on_stack(Place::word(base, offset)) == Some(slot)
+   if let Op::Offset { base, disp, .. } = line.op()
+      && line.on_stack(Place::word(base, disp)) == Some(slot)
    {
       return true;
    }
@@ -309,9 +308,9 @@ fn overwrites(line: Line<'_>, slot: isize) -> bool {
    })
 }
 
-fn label_slot(ix: &Index<'_>, setter: usize) -> Option<usize> {
+fn label_slot(ix: &CodeMap<'_>, setter: usize) -> Option<usize> {
    let func = ix.func(setter).ok()?;
-   if func.size() > MAX_LABEL_SETTER {
+   if func.size() > SETTER_BYTES {
       return None;
    }
    let body = func.flat_body();
@@ -320,7 +319,7 @@ fn label_slot(ix: &Index<'_>, setter: usize) -> Option<usize> {
          return false;
       };
       let location = ix.location_at(target);
-      location.is_some_and(|location| ix.str_of(location.file).ends_with(LIST_ITEM_SOURCE))
+      location.is_some_and(|location| ix.str_of(location.file).ends_with(ROW_FILE))
    });
    if !is_list_item {
       return None;
@@ -335,9 +334,7 @@ fn replaced_field(isa: Isa, body: &Body) -> Option<usize> {
    let held = RegSet::along(isa, &body.steps, isa.slot_arg(0)?);
    let fields = body.steps.iter().zip(held).filter_map(|(step, held)| {
       match step.op {
-         Op::Offset { base, offset, .. } if held.has(base) && offset > 0 => {
-            usize::try_from(offset).ok()
-         },
+         Op::Offset { base, disp, .. } if held.has(base) && disp > 0 => usize::try_from(disp).ok(),
          _ => None,
       }
    });
@@ -350,7 +347,7 @@ struct ReplacedField {
 }
 
 impl ReplacedField {
-   fn read(ix: &Index<'_>, func: &Func<'_>) -> Option<Self> {
+   fn read(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<Self> {
       let steps = func.steps();
       let item = ix.isa.arg(1).filter(|_| returns_slot(ix.isa, &steps))?;
       let stores = steps.iter().filter_map(|step| step.op.stores_word());
@@ -358,8 +355,8 @@ impl ReplacedField {
       let fields = steps.windows(2).enumerate().filter_map(|(at, pair)| {
          let (item, from) = pair[0].op.loads_word()?;
          match pair[1].op {
-            Op::Offset { base, offset, .. } if base == item && from == saved => {
-               Some((at + 1, usize::try_from(offset).ok()?))
+            Op::Offset { base, disp, .. } if base == item && from == saved => {
+               Some((at + 1, usize::try_from(disp).ok()?))
             },
             _ => None,
          }
@@ -392,18 +389,18 @@ fn returns_slot(isa: Isa, steps: &[Step]) -> bool {
 }
 
 fn start_slot(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    steps: &[Step],
    label_at: usize,
-   label_setter: usize,
+   sets_label: usize,
    label: usize,
 ) -> Found<StartSlot> {
-   let element_drop = ReplacedField::read(ix, &ix.func(label_setter)?)
+   let element_drop = ReplacedField::read(ix, &ix.func(sets_label)?)
       .and_then(|replaced| replaced.drop)
       .ok_or("the label setter drops no element")?;
    let setters = steps[label_at + 1..].iter().filter_map(|step| {
       let setter = ix.func(step.op.callee()?).ok()?;
-      let setter = Some(setter).filter(|setter| setter.size() <= MAX_LABEL_SETTER)?;
+      let setter = Some(setter).filter(|setter| setter.size() <= SETTER_BYTES)?;
       let replaced = ReplacedField::read(ix, &setter)?;
       let is_start = replaced.drop == Some(element_drop) && replaced.field != label;
       is_start.then_some((step, replaced.field))

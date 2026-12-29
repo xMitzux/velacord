@@ -15,8 +15,8 @@ use phoenix_hook::{
 use phoenix_runtime::lists::SideList;
 use phoenix_sigs::locate::rows::{
    DmRow,
-   MemberName,
-   MemberRow,
+   NameSpot,
+   PersonRow,
    Recipient,
 };
 
@@ -48,10 +48,10 @@ pub fn dm_names_hooked() -> bool {
    DRAW_DM.is_hooked()
 }
 
-pub fn install_member(image: &Image<'static>, row: &MemberRow) {
+pub fn install_member(image: &Image<'static>, row: &PersonRow) {
    const WHAT: &str = "desktop members: member name hook failed";
 
-   let MemberName::Closure { closure, env } = row.name else {
+   let NameSpot::Closure { closure, env } = row.name else {
       return;
    };
    NAME_USER.get_or_init(|| env);
@@ -101,17 +101,17 @@ pub fn install_dm(image: &Image<'static>, row: &DmRow) {
    const ROW: &str = "desktop members: DM row hook failed";
    const CHILD: &str = "desktop members: DM child hook failed";
 
-   let Recipient::Props { child } = row.user.held else {
+   let Recipient::Props { child: inner } = row.user.held else {
       return;
    };
    DM.get_or_init(|| *row);
    let is_hooked = unsafe {
       DRAW_DM.at_builder(image, row.draw, draw_dm, ROW)
-         && ADD_CHILD.at_builder_in(image, child, RETURN, add_child as AddChildFrom, CHILD)
+         && ADD_CHILD.at_builder_in(image, inner, RETURN, add_child as AddChildFrom, CHILD)
    };
    if is_hooked {
       log::info!(
-         "desktop members: hooked DM row @ {:#x} (name @ {:#x}, child {child:#x})",
+         "desktop members: hooked DM row @ {:#x} (name @ {:#x}, child {inner:#x})",
          row.draw,
          row.call
       );
@@ -145,10 +145,10 @@ unsafe extern "C" fn draw_dm(
 unsafe extern "C" fn add_child(
    out: *mut c_void,
    div: *mut c_void,
-   child: *mut c_void,
+   inner: *mut c_void,
    from: usize,
 ) -> *mut c_void {
-   let row = unsafe { ADD_CHILD.function()(out, div, child) };
+   let row = unsafe { ADD_CHILD.function()(out, div, inner) };
    let is_name = DM.get().is_some_and(|dm| dm.call + CALL_BYTES == from);
    if is_name && let Some(user) = DM_WITH.get() {
       append_to_row(row, user, SideList::DirectMessages);
@@ -188,11 +188,11 @@ fn called_at(image: &Image<'_>, call: usize) -> Option<usize> {
    }
 }
 
-pub fn install_builder(image: &Image<'static>, row: &MemberRow) {
+pub fn install_builder(image: &Image<'static>, row: &PersonRow) {
    const WHAT: &str = "desktop members: member name builder hook failed";
    const ADD: &str = "desktop members: member name add hook failed";
 
-   let MemberName::Builder {
+   let NameSpot::Builder {
       stack_args, adds, ..
    } = &row.name
    else {

@@ -3,6 +3,7 @@ use std::{
       Mutex,
       PoisonError,
       atomic::{
+         AtomicU64,
          AtomicUsize,
          Ordering,
       },
@@ -12,6 +13,7 @@ use std::{
 use crate::{
    Error,
    image::Image,
+   opening::JUMP,
    process,
 };
 
@@ -34,6 +36,56 @@ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, Error>
    }));
    drop(open);
    Ok(before)
+}
+
+pub struct Patch {
+   pub at:    usize,
+   pub code:  [u8; JUMP],
+   pub steps: Vec<(usize, usize)>,
+}
+
+impl Patch {
+   unsafe fn write(&self) {
+      for (at, byte) in (self.at..).zip(self.code) {
+         unsafe { (at as *mut u8).write_volatile(byte) };
+      }
+      process::code_changed(self.at, JUMP);
+   }
+
+   unsafe fn write_at_once(&self) -> bool {
+      let word = self.at - self.at % size_of::<u64>();
+      let from = self.at - word;
+      let Some(end) = self.steps.is_empty().then_some(from + JUMP).filter(|end| *end <= size_of::<u64>()) else {
+         return false;
+      };
+      let word = unsafe { AtomicU64::from_ptr(word as *mut u64) };
+      let mut bytes = word.load(Ordering::Acquire).to_ne_bytes();
+      bytes[from..end].copy_from_slice(&self.code);
+      word.store(u64::from_ne_bytes(bytes), Ordering::SeqCst);
+      process::code_changed(self.at, JUMP);
+      true
+   }
+}
+
+pub unsafe fn place(patches: &[Patch]) -> Result<(), Error> {
+   let Some(first) = patches.first() else {
+      return Ok(());
+   };
+   let page = process::page_size();
+   let touched = |patch: &Patch| [patch.at, patch.at + JUMP - 1].map(|at| at - at % page);
+   let mut pages: Vec<usize> = patches.iter().flat_map(touched).collect();
+   pages.sort_unstable();
+   pages.dedup();
+   let steps: Vec<(usize, usize)> = patches.iter().flat_map(|patch| patch.steps.iter().copied()).collect();
+
+   let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+   let open = process::Writable::open(&pages, page)?;
+   if patches.len() > 1 || !unsafe { first.write_at_once() } {
+      let write = || patches.iter().for_each(|patch| unsafe { patch.write() });
+      let still = open.with_others_still(&steps, write);
+      still.map_err(|source| Error::Protect { addr: first.at, source })?;
+   }
+   Ok(())
 }
 
 impl Image<'static> {

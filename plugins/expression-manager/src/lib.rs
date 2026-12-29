@@ -1,68 +1,47 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event as UiEvent;
-use velacord::plugin::{
-   discord_write::{
-      RequestError,
-      Response,
-      UploadRequest,
-      Write,
-      WriteMethod,
-      send,
-      upload,
-   },
-   entities::{
-      Message,
-      StickerFormat,
-      StickerItem,
-   },
-   host::current_user,
-   http::{
-      Method,
-      Request,
-      fetch,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::{
-      Cell,
-      sql,
-   },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      Align,
-      Button,
-      ButtonStyle,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Tree,
+   Trouble,
+   app,
+   menus::{
+      self,
       Choice,
-      Component,
+      Entry,
+      Menu,
+      Row,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   rest::{
+      self,
+      Method,
+      Parcel,
+   },
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      EmojiAction,
-      Input,
-      InputStyle,
-      MessageAction,
-      Mounted,
-      Node,
-      PickedEmoji,
-      Space,
-      Stack,
-      StickerAction,
-      UiError,
-      add_emoji_action,
-      add_message_action,
-      add_sticker_action,
-      choose,
-      copy,
-      open_dialog,
-      toast,
+      Shown,
    },
+   view::{
+      self,
+      Align,
+      Button,
+      ButtonLook,
+      Gap,
+      Input,
+      InputLook,
+      Node,
+      Part,
+      Stack,
+   },
+   web,
 };
 
 const CLONE_EMOJI: u32 = 0;
@@ -103,15 +82,15 @@ struct Emoji {
 struct Sticker {
    name:   String,
    id:     u64,
-   format: StickerFormat,
+   format: u8,
 }
 
 impl Sticker {
    fn ending(&self) -> &'static str {
       match self.format {
-         StickerFormat::Lottie => "json",
-         StickerFormat::Gif => "gif",
-         StickerFormat::Png | StickerFormat::Apng => "png",
+         menus::Sticker::LOTTIE => "json",
+         menus::Sticker::GIF => "gif",
+         _ => "png",
       }
    }
 }
@@ -183,13 +162,13 @@ struct Naming {
    expression: Expression,
    draft:      String,
    _nodes:     Vec<Node>,
-   _mounted:   Mounted,
+   _mounted:   Shown,
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
-   static EMOJI_ACTION: RefCell<Option<EmojiAction>> = const { RefCell::new(None) };
-   static STICKER_ACTION: RefCell<Option<StickerAction>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
+   static EMOJI_ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
+   static STICKER_ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
    static NAMING: RefCell<Option<Naming>> = const { RefCell::new(None) };
 }
 
@@ -244,13 +223,19 @@ fn expressions(message: &Message) -> Vec<Expression> {
       .into_iter()
       .map(Expression::Emoji)
       .collect::<Vec<_>>();
-   all.extend(message.sticker_items().into_iter().map(|sticker| {
-      Expression::Sticker(Sticker {
-         name:   sticker.name,
-         id:     sticker.id,
-         format: sticker.format,
-      })
-   }));
+   all.extend(
+      message
+         .list("sticker_items")
+         .iter()
+         .filter_map(menus::Sticker::of)
+         .map(|sticker| {
+            Expression::Sticker(Sticker {
+               name:   sticker.name,
+               id:     sticker.id,
+               format: sticker.format,
+            })
+         }),
+   );
    all
 }
 
@@ -268,7 +253,7 @@ async fn pick<T: Clone>(title: &str, items: &[T], label: impl Fn(&T) -> String) 
       [only] => Some(only.clone()),
       _ => {
          let options = items.iter().map(|item| plain(label(item))).collect();
-         let index = choose(Some(title.to_owned()), None, options).await?;
+         let index = screen::ask(Some(title.to_owned()), None, options).await?;
          items.get(usize::try_from(index).ok()?).cloned()
       },
    }
@@ -293,84 +278,95 @@ fn base64(bytes: &[u8]) -> String {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
 }
 
-fn id_of(value: &Value) -> Option<u64> {
-   value.unsigned().or_else(|| value.text()?.parse().ok())
+fn id_of(value: &Tree) -> Option<u64> {
+   value.as_id().or_else(|| value.as_text()?.parse().ok())
 }
 
-fn bits(value: Option<Value>) -> u64 {
+fn bits(value: Option<Tree>) -> u64 {
    value
-      .and_then(|value| value.text().and_then(|text| text.parse().ok()).or_else(|| value.unsigned()))
+      .and_then(|value| {
+         value
+            .as_text()
+            .and_then(|text| text.parse().ok())
+            .or_else(|| value.as_id())
+      })
       .unwrap_or(0)
 }
 
-async fn can_add_emojis(guild: &Value, guild_id: u64, me: u64) -> bool {
+async fn can_add_emojis(guild: &Tree, guild_id: u64, me: u64) -> bool {
    let owner = guild
-      .get("properties")
-      .and_then(|properties| properties.get("owner_id"))
-      .or_else(|| guild.get("owner_id"))
+      .at("properties")
+      .and_then(|properties| properties.at("owner_id"))
+      .or_else(|| guild.at("owner_id"))
       .as_ref()
       .and_then(id_of);
    if owner == Some(me) {
       return true;
    }
-   let member = sql(
+   let member = past::ask(
       "SELECT CAST(v AS TEXT) FROM members WHERE k = ? LIMIT 1".to_owned(),
       vec![format!("{guild_id:020}:{me:020}")],
    )
    .await
    .ok()
    .and_then(|rows| cell_text(rows.rows.first()?.first()))
-   .and_then(|text| Value::parse(&text));
+   .and_then(|text| Tree::parse(&text));
    let held = member
-      .and_then(|member| member.get("roles"))
+      .and_then(|member| member.at("roles"))
       .map(|roles| roles.items().iter().filter_map(id_of).collect::<Vec<_>>())
       .unwrap_or_default();
    let perms = guild
-      .get("roles")
-      .map(|roles| roles.items())
-      .unwrap_or_default()
+      .list("roles")
       .iter()
       .filter(|role| {
-         role.get("id")
+         role
+            .at("id")
             .as_ref()
             .and_then(id_of)
             .is_some_and(|id| id == guild_id || held.contains(&id))
       })
-      .fold(0, |perms, role| perms | bits(role.get("permissions")));
+      .fold(0, |perms, role| perms | bits(role.at("permissions")));
    perms & (ADMINISTRATOR | MANAGE_EXPRESSIONS | CREATE_EXPRESSIONS) != 0
 }
 
 async fn servers() -> Vec<(u64, String)> {
-   let Some(me) = current_user() else {
+   let Some(me) = app::me() else {
       return Vec::new();
    };
-   let rows = match sql("SELECT k, CAST(v AS TEXT) FROM guilds".to_owned(), Vec::new()).await {
+   let rows = match past::ask(
+      "SELECT k, CAST(v AS TEXT) FROM guilds".to_owned(),
+      Vec::new(),
+   )
+   .await
+   {
       Ok(rows) => rows,
       Err(err) => {
-         write(Level::Warn, &format!("expression-manager: servers: {err}"));
+         app::warn(&format!("expression-manager: servers: {err}"));
          return Vec::new();
       },
    };
    let mut list = Vec::new();
    for row in &rows.rows {
-      let Some(id) = cell_text(row.first())
-         .and_then(|key| key.rsplit(':').next()?.trim_start_matches('0').parse::<u64>().ok())
-      else {
+      let Some(id) = cell_text(row.first()).and_then(|key| {
+         key.rsplit(':')
+            .next()?
+            .trim_start_matches('0')
+            .parse::<u64>()
+            .ok()
+      }) else {
          continue;
       };
-      let Some(guild) = cell_text(row.get(1)).and_then(|text| Value::parse(&text)) else {
+      let Some(guild) = cell_text(row.get(1)).and_then(|text| Tree::parse(&text)) else {
          continue;
       };
       let Some(name) = guild
-         .get("properties")
-         .and_then(|properties| properties.get("name"))
-         .and_then(|name| name.text())
+         .text("properties/name")
          .filter(|name| !name.is_empty())
       else {
          continue;
@@ -384,8 +380,8 @@ async fn servers() -> Vec<(u64, String)> {
 }
 
 async fn download(url: &str) -> Result<Vec<u8>, String> {
-   let response = fetch(Request {
-      method:  Method::Get,
+   let response = web::fetch(web::Request {
+      method:  web::Method::Get,
       url:     url.to_owned(),
       headers: Vec::new(),
       body:    None,
@@ -399,9 +395,9 @@ async fn download(url: &str) -> Result<Vec<u8>, String> {
 }
 
 fn failure_text(kind: &str, status: u16, body: &str) -> String {
-   let code = Value::parse(body)
-      .and_then(|error| error.get("code"))
-      .and_then(|code| code.unsigned());
+   let code = Tree::parse(body)
+      .and_then(|error| error.at("code"))
+      .and_then(|code| code.as_id());
    match (status, code) {
       (_, Some(NO_EMOJI_SLOTS)) => "That server has no free emoji slots left".to_owned(),
       (_, Some(NO_STICKER_SLOTS)) => "That server has no free sticker slots left".to_owned(),
@@ -414,40 +410,48 @@ fn failure_text(kind: &str, status: u16, body: &str) -> String {
    }
 }
 
-fn node(tag: Hook, component: &Component) -> Result<Node, UiError> {
-   Node::create(tag.into(), component)
+fn node(tag: Hook, component: &Part) -> Result<Node, Trouble> {
+   Node::new(tag.into(), component)
 }
 
-fn button(tag: Hook, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
-   node(tag, &Component::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      style,
-      active: false,
-      disabled: false,
-   }))
+fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
+   node(
+      tag,
+      &Part::Button(Button {
+         label:    label.to_owned(),
+         icon:     None,
+         look:     style,
+         active:   false,
+         disabled: false,
+      }),
+   )
 }
 
-fn open_namer(expression: Expression) -> Result<(), UiError> {
-   let stack = |align| Stack {
-      gap: Space::Sm,
-      align,
-      wrap: false,
+fn open_namer(expression: Expression) -> Result<(), Trouble> {
+   let stack = |align| {
+      Stack {
+         gap: Gap::Small,
+         align,
+         wraps: false,
+      }
    };
-   let root = node(Hook::Part, &Component::Column(stack(Align::Stretch)))?;
-   let field = node(Hook::Field, &Component::Input(Input {
-      initial:     expression.name().to_owned(),
-      placeholder: format!("Name for the {}", expression.kind()),
-      style:       InputStyle::Plain,
-      multiline:   false,
-   }))?;
-   root.insert(&field, None);
-   let footer = node(Hook::Part, &Component::Row(stack(Align::End)))?;
-   let cancel = button(Hook::Cancel, "Cancel", ButtonStyle::Secondary)?;
-   let next = button(Hook::Next, "Choose server", ButtonStyle::Primary)?;
-   footer.insert(&cancel, None);
-   footer.insert(&next, None);
-   let mounted = open_dialog(
+   let root = node(Hook::Part, &Part::Column(stack(Align::Stretch)))?;
+   let field = node(
+      Hook::Field,
+      &Part::Input(Input {
+         text:       expression.name().to_owned(),
+         hint:       format!("Name for the {}", expression.kind()),
+         look:       InputLook::Normal,
+         many_lines: false,
+      }),
+   )?;
+   root.put(&field, None);
+   let footer = node(Hook::Part, &Part::Row(stack(Align::End)))?;
+   let cancel = button(Hook::Cancel, "Cancel", ButtonLook::Second)?;
+   let next = button(Hook::Next, "Choose server", ButtonLook::Main)?;
+   footer.put(&cancel, None);
+   footer.put(&next, None);
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    format!("Clone {}", expression.called(expression.name())),
          subtitle: Some(format!(
@@ -469,8 +473,8 @@ fn open_namer(expression: Expression) -> Result<(), UiError> {
 }
 
 fn name_sticker(sticker: Sticker) {
-   if matches!(sticker.format, StickerFormat::Lottie) {
-      toast("This animated sticker can only be added to partnered or verified servers");
+   if sticker.format == menus::Sticker::LOTTIE {
+      screen::toast("This animated sticker can only be added to partnered or verified servers");
       return;
    }
    name_it(Expression::Sticker(sticker));
@@ -478,8 +482,11 @@ fn name_sticker(sticker: Sticker) {
 
 fn name_it(expression: Expression) {
    if let Err(err) = open_namer(expression) {
-      write(Level::Warn, &format!("expression-manager: no name window: {}", err.name()));
-      toast("The name window could not be opened");
+      app::warn(&format!(
+         "expression-manager: no name window: {}",
+         err.name()
+      ));
+      screen::toast("The name window could not be opened");
    }
 }
 
@@ -495,7 +502,7 @@ async fn finish_naming() {
       return;
    };
    if !fits {
-      toast(&format!("{rule} for the name"));
+      screen::toast(&format!("{rule} for the name"));
       return;
    }
    let Some(naming) = NAMING.take() else {
@@ -510,28 +517,30 @@ async fn finish_naming() {
 async fn pick_server(kind: &str, called: &str) -> Option<(u64, String)> {
    let servers = servers().await;
    if servers.is_empty() {
-      toast(&format!("You can't add {kind}s in any of your servers"));
+      screen::toast(&format!("You can't add {kind}s in any of your servers"));
       return None;
    }
-   let picked = pick(&format!("Add {called} to which server?"), &servers, |(_, name)| {
-      name.clone()
-   })
+   let picked = pick(
+      &format!("Add {called} to which server?"),
+      &servers,
+      |(_, name)| name.clone(),
+   )
    .await;
    if picked.is_none() {
-      toast("Nothing was cloned");
+      screen::toast("Nothing was cloned");
    }
    picked
 }
 
-fn report(kind: &str, sent: Result<Response, RequestError>, called: &str, server_name: &str) {
+fn report(kind: &str, sent: Result<rest::Answer, Trouble>, called: &str, server_name: &str) {
    match sent {
       Ok(response) if (200..300).contains(&response.status) => {
-         toast(&format!("Added {called} to {server_name}"));
+         screen::toast(&format!("Added {called} to {server_name}"));
       },
-      Ok(response) => toast(&failure_text(kind, response.status, &response.body)),
+      Ok(response) => screen::toast(&failure_text(kind, response.status, &response.body.text())),
       Err(err) => {
-         write(Level::Warn, &format!("expression-manager: {err:?}"));
-         toast("Discord could not be reached");
+         app::warn(&format!("expression-manager: {err:?}"));
+         screen::toast("Discord could not be reached");
       },
    }
 }
@@ -541,12 +550,12 @@ async fn clone_emoji(emoji: Emoji, name: String) {
    let Some((server, server_name)) = pick_server("emoji", &called).await else {
       return;
    };
-   toast(&format!("Adding {called} to {server_name}"));
+   screen::toast(&format!("Adding {called} to {server_name}"));
    let bytes = match download(&emoji_url(&emoji)).await {
       Ok(bytes) => bytes,
       Err(err) => {
-         write(Level::Warn, &format!("expression-manager: {err}"));
-         toast("The emoji image could not be downloaded");
+         app::warn(&format!("expression-manager: {err}"));
+         screen::toast("The emoji image could not be downloaded");
          return;
       },
    };
@@ -555,12 +564,7 @@ async fn clone_emoji(emoji: Emoji, name: String) {
       "{{\"name\":\"{name}\",\"image\":\"data:image/{kind};base64,{}\"}}",
       base64(&bytes)
    );
-   let sent = send(Write {
-      method: WriteMethod::Post,
-      path:   format!("/guilds/{server}/emojis"),
-      body:   Some(body),
-   })
-   .await;
+   let sent = rest::send(Method::Post, format!("/guilds/{server}/emojis"), Some(body)).await;
    report("emoji", sent, &called, &server_name);
 }
 
@@ -569,22 +573,25 @@ async fn clone_sticker(sticker: Sticker, name: String) {
    let Some((server, server_name)) = pick_server("sticker", &called).await else {
       return;
    };
-   toast(&format!("Adding {called} to {server_name}"));
+   screen::toast(&format!("Adding {called} to {server_name}"));
    let ending = sticker.ending();
-   let url = format!("https://media.discordapp.net/stickers/{}.{ending}", sticker.id);
+   let url = format!(
+      "https://media.discordapp.net/stickers/{}.{ending}",
+      sticker.id
+   );
    let bytes = match download(&url).await {
       Ok(bytes) => bytes,
       Err(err) => {
-         write(Level::Warn, &format!("expression-manager: {err}"));
-         toast("The sticker image could not be downloaded");
+         app::warn(&format!("expression-manager: {err}"));
+         screen::toast("The sticker image could not be downloaded");
          return;
       },
    };
    if bytes.len() > STICKER_LIMIT {
-      toast("This sticker is too big. Discord only takes stickers up to 512 KB.");
+      screen::toast("This sticker is too big. Discord only takes stickers up to 512 KB.");
       return;
    }
-   let sent = upload(UploadRequest {
+   let sent = rest::upload(Parcel {
       path:       format!("/guilds/{server}/stickers"),
       fields:     vec![
          ("name".to_owned(), name),
@@ -592,9 +599,8 @@ async fn clone_sticker(sticker: Sticker, name: String) {
          ("tags".to_owned(), STICKER_TAGS.to_owned()),
       ],
       file_field: "file".to_owned(),
-      file_name:  format!("sticker.{ending}"),
-      file_type:  format!("image/{ending}"),
-      file:       bytes,
+      file_kind:  format!("image/{ending}"),
+      file:       (format!("sticker.{ending}"), bytes),
    })
    .await;
    report("sticker", sent, &called, &server_name);
@@ -604,24 +610,22 @@ struct ExpressionManager;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, discord_write, http],
    description: "Adds a message menu and emoji and sticker picker menus to copy emojis and stickers into your own servers, under their name or one you pick, and copy emoji or sticker links",
    version: "1.4.0",
    author: "Velacord",
    warning: "Downloads the emoji or sticker from Discord when you copy it, then uploads it to the server you picked. It uses no other site",
-   min_velacord: "2026.12.20.2150",
 )]
 impl Plugin for ExpressionManager {
-   async fn init() -> Result<(), String> {
-      let action = add_message_action(Hook::Action.into(), &MessageAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let action = menus::add(Hook::Action, Menu::Message, &Row {
+         face:       Choice {
             label:  "Emojis and stickers".to_owned(),
-            icon:   Some(Icon::Mana("EmojiGrinningFaceWithBigEyes".to_owned())),
+            icon:   Some(Icon::Named("EmojiGrinningFaceWithBigEyes".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    vec![
+         order:      0,
+         asks_first: true,
+         children:   vec![
             Choice {
                label:  "Clone emoji to a server".to_owned(),
                icon:   None,
@@ -634,51 +638,59 @@ impl Plugin for ExpressionManager {
             },
             Choice {
                label:  "Copy emoji or sticker link".to_owned(),
-               icon:   Some(Icon::Mana("Link".to_owned())),
+               icon:   Some(Icon::Named("Link".to_owned())),
                danger: false,
             },
          ],
       })
       .map_err(|err| err.name().to_owned())?;
       ACTION.set(Some(action));
-      match add_emoji_action(Hook::Emoji.into(), &Choice {
-         label:  "Clone emoji to a server".to_owned(),
-         icon:   Some(Icon::Mana("Copy".to_owned())),
-         danger: false,
-      }) {
+      match menus::add(
+         Hook::Emoji,
+         Menu::Emoji,
+         &Row::of(Choice {
+            label:  "Clone emoji to a server".to_owned(),
+            icon:   Some(Icon::Named("Copy".to_owned())),
+            danger: false,
+         }),
+      ) {
          Ok(action) => EMOJI_ACTION.set(Some(action)),
          Err(err) => {
-            write(
-               Level::Info,
-               &format!("expression-manager: no emoji picker row: {}", err.name()),
-            );
+            app::note(&format!(
+               "expression-manager: no emoji picker row: {}",
+               err.name()
+            ));
          },
       }
-      match add_sticker_action(Hook::Sticker.into(), &Choice {
-         label:  "Clone sticker to a server".to_owned(),
-         icon:   Some(Icon::Mana("Copy".to_owned())),
-         danger: false,
-      }) {
+      match menus::add(
+         Hook::Sticker,
+         Menu::Sticker,
+         &Row::of(Choice {
+            label:  "Clone sticker to a server".to_owned(),
+            icon:   Some(Icon::Named("Copy".to_owned())),
+            danger: false,
+         }),
+      ) {
          Ok(action) => STICKER_ACTION.set(Some(action)),
          Err(err) => {
-            write(
-               Level::Info,
-               &format!("expression-manager: no sticker picker row: {}", err.name()),
-            );
+            app::note(&format!(
+               "expression-manager: no sticker picker row: {}",
+               err.name()
+            ));
          },
       }
       Ok(())
    }
 
-   async fn emoji_action(_tag: Hook, emoji: PickedEmoji) {
+   async fn emoji_chosen(_tag: Hook, emoji: menus::Emoji) {
       name_it(Expression::Emoji(Emoji {
          name:     emoji.name,
          id:       emoji.id,
-         animated: emoji.animated,
+         animated: emoji.moves,
       }));
    }
 
-   async fn sticker_action(_tag: Hook, sticker: StickerItem) {
+   async fn sticker_chosen(_tag: Hook, sticker: menus::Sticker) {
       name_sticker(Sticker {
          name:   sticker.name,
          id:     sticker.id,
@@ -686,11 +698,11 @@ impl Plugin for ExpressionManager {
       });
    }
 
-   fn action_visible(_tag: Hook, message: &Message) -> bool {
+   fn message_fits(_tag: Hook, message: &Message) -> bool {
       !expressions(message).is_empty()
    }
 
-   async fn message_action(_tag: Hook, child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: Hook, child: Option<u32>, message: &Message) {
       let all = expressions(message);
       match child {
          Some(CLONE_EMOJI) => {
@@ -704,11 +716,13 @@ impl Plugin for ExpressionManager {
                })
                .collect::<Vec<_>>();
             if emojis.is_empty() {
-               toast("This message has no custom emoji");
+               screen::toast("This message has no custom emoji");
                return;
             }
-            let Some(emoji) = pick("Which emoji?", &emojis, |emoji| format!(":{}:", emoji.name)).await else {
-               toast("Nothing was cloned");
+            let Some(emoji) =
+               pick("Which emoji?", &emojis, |emoji| format!(":{}:", emoji.name)).await
+            else {
+               screen::toast("Nothing was cloned");
                return;
             };
             name_it(Expression::Emoji(emoji));
@@ -724,13 +738,13 @@ impl Plugin for ExpressionManager {
                })
                .collect::<Vec<_>>();
             if stickers.is_empty() {
-               toast("This message has no sticker");
+               screen::toast("This message has no sticker");
                return;
             }
             let Some(sticker) =
                pick("Which sticker?", &stickers, |sticker| sticker.name.clone()).await
             else {
-               toast("Nothing was cloned");
+               screen::toast("Nothing was cloned");
                return;
             };
             name_sticker(sticker);
@@ -738,26 +752,26 @@ impl Plugin for ExpressionManager {
          Some(COPY_LINK) => {
             match pick("Copy which link?", &all, Expression::label).await {
                Some(expression) => {
-                  copy(&expression.link());
-                  toast("Link copied");
+                  screen::copy(&expression.link());
+                  screen::toast("Link copied");
                },
-               None => toast("Nothing was copied"),
+               None => screen::toast("Nothing was copied"),
             }
          },
-         _ => toast("Pick what to do from the menu"),
+         _ => screen::toast("Pick what to do from the menu"),
       }
    }
 
-   async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
+   async fn touched(tag: Hook, event: view::Touch, _place: Spot) {
       match (tag, event) {
-         (Hook::Field, UiEvent::Input(text)) => {
+         (Hook::Field, view::Touch::Typed(text)) => {
             NAMING.with_borrow_mut(|naming| {
                if let Some(naming) = naming {
                   naming.draft = text;
                }
             });
          },
-         (Hook::Field, UiEvent::Submit(text)) => {
+         (Hook::Field, view::Touch::Entered(text)) => {
             NAMING.with_borrow_mut(|naming| {
                if let Some(naming) = naming {
                   naming.draft = text;
@@ -765,13 +779,13 @@ impl Plugin for ExpressionManager {
             });
             finish_naming().await;
          },
-         (Hook::Next, UiEvent::Press) => finish_naming().await,
-         (Hook::Cancel, UiEvent::Press) => {
+         (Hook::Next, view::Touch::Pressed) => finish_naming().await,
+         (Hook::Cancel, view::Touch::Pressed) => {
             if NAMING.take().is_some() {
-               toast("Nothing was cloned");
+               screen::toast("Nothing was cloned");
             }
          },
-         (_, UiEvent::Dismissed) => {
+         (_, view::Touch::Closed) => {
             NAMING.take();
          },
          _ => {},

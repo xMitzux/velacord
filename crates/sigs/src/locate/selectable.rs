@@ -12,9 +12,9 @@ use iced_x86::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Funcs,
-      Index,
+      FuncList,
       Isa,
       Line,
       Location,
@@ -46,16 +46,16 @@ const RDI: Reg = 7;
    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 pub struct TextLayout {
-   pub bytes:      usize,
-   pub keyed:      usize,
-   pub key:        usize,
-   pub highlights: usize,
-   pub text:       usize,
-   pub caller:     usize,
+   pub bytes:    usize,
+   pub keyed:    usize,
+   pub key:      usize,
+   pub marks_at: usize,
+   pub text:     usize,
+   pub caller:   usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ScopeLayout {
+pub struct SpanLayout {
    pub bytes:  usize,
    pub child:  usize,
    pub handle: usize,
@@ -80,7 +80,7 @@ impl Handle {
 pub struct Selectable {
    pub text:   SelectableText,
    pub handle: SelectionHandle,
-   pub scope:  ScopeLayout,
+   pub scope:  SpanLayout,
    pub region: Element,
    pub caller: usize,
 }
@@ -97,14 +97,14 @@ pub struct SelectionHandle {
    pub shape: Handle,
 }
 
-fn only_x86(ix: &Index<'_>) -> Found<()> {
+fn only_x86(ix: &CodeMap<'_>) -> Found<()> {
    if matches!(ix.isa, Isa::X86_64 { .. }) {
       return Ok(());
    }
    Err("only x86-64 copies show how text is selected".to_owned())
 }
 
-pub fn selectable(ix: &Index<'_>) -> Found<Selectable> {
+pub fn selectable(ix: &CodeMap<'_>) -> Found<Selectable> {
    only_x86(ix)?;
    let (out, this) = (ix.isa.takes(0)?, ix.isa.takes(1)?);
    let text_into_any = text_into_any(ix)?;
@@ -160,7 +160,7 @@ pub fn selectable(ix: &Index<'_>) -> Found<Selectable> {
    })
 }
 
-pub fn copy_selection(ix: &Index<'_>) -> Found<usize> {
+pub fn copy_selection(ix: &CodeMap<'_>) -> Found<usize> {
    const LISTENER: usize = 0x80;
    only_x86(ix)?;
    let tests_niche = |func: &Func<'_>| {
@@ -179,19 +179,19 @@ pub fn copy_selection(ix: &Index<'_>) -> Found<usize> {
    Ok(copies.one("selection copy")?.start)
 }
 
-fn is_source(ix: &Index<'_>, location: &Location) -> bool {
+fn is_source(ix: &CodeMap<'_>, location: &Location) -> bool {
    let file = ix.str_of(location.file).replace('\\', "/");
    file.ends_with(SOURCE)
 }
 
-fn location_in(ix: &Index<'_>, line: &Line<'_>, index: usize) -> Option<Location> {
+fn location_in(ix: &CodeMap<'_>, line: &Line<'_>, index: usize) -> Option<Location> {
    match line.arg(index) {
       Val::Addr(at) => ix.location_at(at),
       _ => None,
    }
 }
 
-fn text_into_any<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+fn text_into_any<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
    const TYPE_NAME: &[u8] = b"mana_gpui::components::selectable::SelectableText";
    const CALLER: usize = 2;
    let boxes = ix.literal(TYPE_NAME).filter(|func| {
@@ -206,7 +206,7 @@ fn text_into_any<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    boxes.one("SelectableText into_any_element")
 }
 
-fn calls_from_source(ix: &Index<'_>, func: &Func<'_>) -> bool {
+fn calls_from_source(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
    const CALLER: usize = 2;
    let body = func.body();
    body.calls().any(|(call, _)| {
@@ -221,15 +221,18 @@ enum Way {
    Written,
 }
 
-fn repeated(ix: &Index<'_>, line: &Line<'_>) -> Option<usize> {
+fn repeated(ix: &CodeMap<'_>, line: &Line<'_>) -> Option<usize> {
    const REP: [u8; 1] = [0xF3];
-   let width = match line.step.native {
-      Native::X86(Mnemonic::Movsb) => 1,
-      Native::X86(Mnemonic::Movsw) => 2,
-      Native::X86(Mnemonic::Movsd) => 4,
-      Native::X86(Mnemonic::Movsq) => 8,
-      _ => return None,
+   const MOVES: [Mnemonic; 4] = [
+      Mnemonic::Movsb,
+      Mnemonic::Movsw,
+      Mnemonic::Movsd,
+      Mnemonic::Movsq,
+   ];
+   let Native::X86(mnemonic) = line.step.native else {
+      return None;
    };
+   let width = 1 << MOVES.iter().position(|&moves| moves == mnemonic)?;
    match line.reg(RCX) {
       Val::Imm(count) if ix.bytes(line.step.at) == Some(REP) => {
          usize::try_from(count).ok()?.checked_mul(width)
@@ -238,7 +241,7 @@ fn repeated(ix: &Index<'_>, line: &Line<'_>) -> Option<usize> {
    }
 }
 
-fn extent(ix: &Index<'_>, func: &Func<'_>, owner: Reg, way: Way) -> usize {
+fn extent(ix: &CodeMap<'_>, func: &Func<'_>, owner: Reg, way: Way) -> usize {
    let walked = if way == Way::Read { RSI } else { RDI };
    let body = func.body();
    let held = RegSet::along(ix.isa, &body.steps, owner);
@@ -257,7 +260,7 @@ fn extent(ix: &Index<'_>, func: &Func<'_>, owner: Reg, way: Way) -> usize {
    ends.max().unwrap_or(0)
 }
 
-fn text_layout(ix: &Index<'_>, into_any: &Func<'_>) -> Found<TextLayout> {
+fn text_layout(ix: &CodeMap<'_>, into_any: &Func<'_>) -> Found<TextLayout> {
    let parents = into_any.callers();
    let grandparents = parents.callers();
    let near = parents.iter().chain(grandparents.iter());
@@ -281,17 +284,17 @@ struct TextStores {
 }
 
 impl TextStores {
-   fn of(ix: &Index<'_>, new: &Func<'_>) -> Option<Self> {
+   fn of(ix: &CodeMap<'_>, new: &Func<'_>) -> Option<Self> {
       let (out, caller) = (ix.isa.arg(0)?, ix.isa.arg(2)?);
       let body = new.body();
       let outs = RegSet::along(ix.isa, &body.steps, out).into_iter();
       let callers = RegSet::along(ix.isa, &body.steps, caller);
       let mut found = Self::default();
       for (line, (outs, callers)) in body.lines().zip(outs.zip(callers)) {
-         let inside = |place: Place| outs.has(place.base).then_some(place.offset);
+         let inside = |place: Place| outs.has(place.base).then_some(place.disp);
          match line.op() {
-            Op::Offset { reg, base, offset } if reg == out && offset > 0 => {
-               let inner = inside(Place::word(base, offset));
+            Op::Offset { reg, base, disp } if reg == out && disp > 0 => {
+               let inner = inside(Place::word(base, disp));
                found.inner = found.inner.or(inner);
             },
             Op::Other => {
@@ -350,26 +353,26 @@ impl TextStores {
       let ([key, caller], [pointer]) = (&self.caller[..], &self.dangling[..]) else {
          return None;
       };
-      let (key_tag, highlights) = (key - 8, pointer - 8);
-      let empty = [key_tag, highlights, highlights + 16];
+      let (key_tag, marks_at) = (key - 8, pointer - 8);
+      let empty = [key_tag, marks_at, marks_at + 16];
       if !empty.iter().all(|at| self.zeroed.contains(at)) {
          return None;
       }
       let text = self.inner.or_else(|| self.string())?;
-      let [key_tag, key, highlights, text, caller] =
-         [key_tag, *key, highlights, text, *caller].map(|at| usize::try_from(at).ok());
+      let [key_tag, key, marks_at, text, caller] =
+         [key_tag, *key, marks_at, text, *caller].map(|at| usize::try_from(at).ok());
       Some(TextLayout {
-         bytes:      caller? + WORD,
-         keyed:      key_tag?,
-         key:        key?,
-         highlights: highlights?,
-         text:       text?,
-         caller:     caller?,
+         bytes:    caller? + WORD,
+         keyed:    key_tag?,
+         key:      key?,
+         marks_at: marks_at?,
+         text:     text?,
+         caller:   caller?,
       })
    }
 }
 
-fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+fn handle_new<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
    const CELLS: usize = 3;
    const LONGEST: usize = 0x400;
    let source = ix.source(SOURCE);
@@ -411,7 +414,7 @@ fn most_often(called: impl Iterator<Item = usize>) -> usize {
    called.tally().first().map_or(0, |&(times, _)| times)
 }
 
-fn clones_pair(ix: &Index<'_>, func: &Func<'_>) -> bool {
+fn clones_pair(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
    let (Some(first), Some(pair)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
       return false;
    };
@@ -431,7 +434,7 @@ fn clones_pair(ix: &Index<'_>, func: &Func<'_>) -> bool {
    passed.any(|(callee, reg)| clones_from(ix, &callee.steps(), reg))
 }
 
-fn clones_from(ix: &Index<'_>, steps: &[Step], pair: Reg) -> bool {
+fn clones_from(ix: &CodeMap<'_>, steps: &[Step], pair: Reg) -> bool {
    const REACH: usize = 4;
    let held = RegSet::along(ix.isa, steps, pair);
    let clones = |word: isize| {
@@ -449,7 +452,7 @@ fn clones_from(ix: &Index<'_>, steps: &[Step], pair: Reg) -> bool {
    clones(0) && clones(8)
 }
 
-fn counts_up(ix: &Index<'_>, step: &Step, cell: Reg) -> bool {
+fn counts_up(ix: &CodeMap<'_>, step: &Step, cell: Reg) -> bool {
    matches!(step.native, Native::X86(Mnemonic::Inc))
       && ix.changed(step) == Some(Place::word(cell, 0))
 }
@@ -479,7 +482,7 @@ impl Piece {
 }
 
 struct ScopeStores<'a> {
-   ix:      &'a Index<'a>,
+   ix:      &'a CodeMap<'a>,
    info:    InstructionInfoFactory,
    handles: RegSet,
    words:   RegSet,
@@ -489,7 +492,7 @@ struct ScopeStores<'a> {
 }
 
 impl<'a> ScopeStores<'a> {
-   fn of(ix: &'a Index<'a>, scope_new: &Func<'_>) -> Found<Self> {
+   fn of(ix: &'a CodeMap<'a>, scope_new: &Func<'_>) -> Found<Self> {
       let args = [ix.isa.takes(0)?, ix.isa.takes(1)?, ix.isa.takes(2)?];
       let body = scope_new.body();
       let [outs, handles, keys] = args.map(|arg| RegSet::along(ix.isa, &body.steps, arg));
@@ -538,9 +541,9 @@ impl<'a> ScopeStores<'a> {
          return;
       }
       let base = general(insn.memory_base()).filter(|_| insn.memory_index() == Register::None);
-      let offset = isize::try_from(insn.memory_displacement64().cast_signed()).ok();
-      let place = base.zip(offset);
-      let place = place.map(|(base, offset)| Place::word(base, offset));
+      let disp = isize::try_from(insn.memory_displacement64().cast_signed()).ok();
+      let place = base.zip(disp);
+      let place = place.map(|(base, disp)| Place::word(base, disp));
       let slot = place.and_then(|place| line.on_stack(place));
       let moves = matches!(
          insn.mnemonic(),
@@ -559,12 +562,12 @@ impl<'a> ScopeStores<'a> {
          (kind, _) => kind,
       };
       let size = insn.memory_size().size();
-      let into_scope = place.filter(|place| out.has(place.base) && place.offset >= 0);
+      let into_scope = place.filter(|place| out.has(place.base) && place.disp >= 0);
       if let Some(place) = into_scope {
          let source = self.loaded.get(&insn.op1_register().full_register());
          let source = source.filter(|_| moves).copied();
          self.scope.push(Piece {
-            at: place.offset,
+            at: place.disp,
             size,
             kind: source.map_or(kind, Field::Moved),
          });
@@ -575,7 +578,7 @@ impl<'a> ScopeStores<'a> {
 
    fn follow_words(&mut self, line: &Line<'_>) {
       let word = line.op().load().filter(|(_, from)| {
-         let is_word = from.size == 8 && [0, 8, 16].contains(&from.offset);
+         let is_word = from.size == 8 && [0, 8, 16].contains(&from.disp);
          is_word && self.handles.has(from.base)
       });
       self.words.lose(self.ix.isa, line.step);
@@ -627,7 +630,7 @@ fn general(register: Register) -> Option<Reg> {
    }
 }
 
-fn cloned_handle(ix: &Index<'_>, line: &Line<'_>) -> Vec<Piece> {
+fn cloned_handle(ix: &CodeMap<'_>, line: &Line<'_>) -> Vec<Piece> {
    let clone = line.op().callee().and_then(|callee| ix.func(callee).ok());
    let (Some(clone), Val::Stack(at), Some(out)) = (clone, line.arg(0), ix.isa.arg(0)) else {
       return Vec::new();
@@ -643,7 +646,7 @@ fn cloned_handle(ix: &Index<'_>, line: &Line<'_>) -> Vec<Piece> {
    words.collect()
 }
 
-fn copied_head(ix: &Index<'_>, line: &Line<'_>) -> Option<Piece> {
+fn copied_head(ix: &CodeMap<'_>, line: &Line<'_>) -> Option<Piece> {
    match (line.reg(RSI), line.reg(RCX)) {
       (Val::Stack(from), Val::Imm(len)) if ix.repeats_movsb(line.step) => {
          Some(Piece {
@@ -672,7 +675,7 @@ fn stored(insn: &Instruction, keys: RegSet) -> Field {
    }
 }
 
-fn scope_layout(ix: &Index<'_>, scope_new: &Func<'_>, shape: Handle) -> Found<ScopeLayout> {
+fn scope_layout(ix: &CodeMap<'_>, scope_new: &Func<'_>, shape: Handle) -> Found<SpanLayout> {
    let stores = ScopeStores::of(ix, scope_new)?;
    let fields = stores.fields()?;
    let size = stores.scope.last().map_or(0, Piece::end);
@@ -680,7 +683,7 @@ fn scope_layout(ix: &Index<'_>, scope_new: &Func<'_>, shape: Handle) -> Found<Sc
       .ok_or_else(|| format!("{scope_new:?} fills a selection scope with {fields:x?}"))
 }
 
-fn laid_out(fields: &[Piece], size: isize, shape: Handle) -> Option<ScopeLayout> {
+fn laid_out(fields: &[Piece], size: isize, shape: Handle) -> Option<SpanLayout> {
    let of = |kind: Field| fields.iter().filter(move |field| field.kind == kind);
    let key = of(Field::Key).lone().filter(|key| key.size == WORD)?;
    let (words, tag) = handle_words(fields, shape)?;
@@ -698,7 +701,7 @@ fn laid_out(fields: &[Piece], size: isize, shape: Handle) -> Option<ScopeLayout>
    }
    let [size, child, handle, key] =
       [size, child.at, handle, key.at].map(|at| usize::try_from(at).ok());
-   Some(ScopeLayout {
+   Some(SpanLayout {
       bytes: size?,
       child: child?,
       handle: handle?,
@@ -733,7 +736,7 @@ fn handle_words(fields: &[Piece], shape: Handle) -> Option<(Vec<isize>, Option<T
    Some((cloned, Some(Tag { at, value })))
 }
 
-fn region_new<'ix>(ix: &'ix Index<'ix>, scope_news: &Funcs<'_>) -> Found<Func<'ix>> {
+fn region_new<'ix>(ix: &'ix CodeMap<'ix>, scope_news: &FuncList<'_>) -> Found<Func<'ix>> {
    const NAME: &[u8] = b"scope";
    let mut takers = Vec::new();
    for scope_new in scope_news.iter() {
@@ -760,7 +763,7 @@ fn region_new<'ix>(ix: &'ix Index<'ix>, scope_news: &Funcs<'_>) -> Found<Func<'i
    named.single("selection region constructor")
 }
 
-fn region_into_any(ix: &Index<'_>, region_new: &Func<'_>, size: usize) -> Found<usize> {
+fn region_into_any(ix: &CodeMap<'_>, region_new: &Func<'_>, size: usize) -> Found<usize> {
    let this = ix.isa.takes(1)?;
    let after = |parent: Func<'_>| {
       let steps = parent.steps();
@@ -779,7 +782,7 @@ fn region_into_any(ix: &Index<'_>, region_new: &Func<'_>, size: usize) -> Found<
       .agreed("selection region into_any_element")
 }
 
-fn moved(ix: &Index<'_>, func: &Func<'_>, this: Reg) -> usize {
+fn moved(ix: &CodeMap<'_>, func: &Func<'_>, this: Reg) -> usize {
    let body = func.body();
    let blocks = body.lines().filter(|line| ix.repeats_movsb(line.step));
    let lens = blocks.filter_map(|line| {

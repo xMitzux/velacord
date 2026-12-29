@@ -1,20 +1,17 @@
 [package]
-name        = "phoenix-hook"
+name = "phoenix-hook"
 description = "Finds places in the running Discord and hooks them"
-
-edition = { workspace = true }
-license = { workspace = true }
-version = { workspace = true }
+version.workspace = true
+license.workspace = true
+edition.workspace = true
 
 [dependencies]
-shadowhook = { workspace = true }
-
-flub     = { workspace = true }
-iced-x86 = { workspace = true }
-memchr   = { workspace = true }
+flub.workspace = true
+iced-x86.workspace = true
+memchr.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+libc.workspace = true
 
 [lints]
 workspace = true

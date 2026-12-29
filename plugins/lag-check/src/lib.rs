@@ -3,55 +3,40 @@ use std::cell::{
    RefCell,
 };
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   ui_handler::Event as UiEvent,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   Tree,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      register,
+      Form,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      Held as Step,
-      defer,
-      delays,
-      now,
-      sleep,
+   options::{
+      self,
+      Control,
+      OptionRow,
    },
-   http::{
-      Method,
-      Request,
-      fetch,
-   },
-   json::Value as Json,
-   log::{
-      Level,
-      write,
-   },
-   settings::{
-      Kind,
-      Spec,
-      define,
-   },
-   types::Place,
-   ui::{
-      ButtonStyle,
+   view::{
+      self,
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
    },
+   web,
 };
-use velacord_sdk::Event;
 
 mod arrivals;
-mod kit;
 mod page;
 mod verdict;
 
@@ -85,7 +70,7 @@ const BLUE: u32 = 0x5B_8DEF;
 
 #[derive(Default)]
 struct State {
-   message: Option<Subscription>,
+   message: Option<Listener>,
    command: Option<Command>,
    last:    Option<Findings>,
 }
@@ -96,23 +81,23 @@ thread_local! {
 }
 
 async fn ask(url: &str) -> (Answer, Option<Vec<u8>>) {
-   let started = now();
-   let answer = fetch(Request {
-      method:  Method::Get,
+   let started = app::clock();
+   let answer = web::fetch(web::Request {
+      method:  web::Method::Get,
       url:     url.to_owned(),
       headers: Vec::new(),
       body:    None,
    })
    .await;
-   let took = now().saturating_sub(started);
+   let took = app::clock().saturating_sub(started);
    match answer {
       Ok(response) if response.status == 200 => (Answer::Took(took), Some(response.body)),
       Ok(response) => {
-         write(Level::Info, &format!("{url} answered with HTTP {}", response.status));
+         app::note(&format!("{url} answered with HTTP {}", response.status));
          (Answer::Failed, None)
       },
       Err(err) => {
-         write(Level::Info, &format!("{url} didn't answer: {err:?}"));
+         app::note(&format!("{url} didn't answer: {err:?}"));
          (Answer::Failed, None)
       },
    }
@@ -133,30 +118,29 @@ async fn ask_often(url: &str) -> (Answer, Option<Vec<u8>>) {
 }
 
 fn reported_trouble(body: &[u8]) -> Option<String> {
-   let json = Json::parse(&String::from_utf8_lossy(body))?;
+   let json = Tree::parse(&String::from_utf8_lossy(body))?;
    json
-      .get("incidents")?
+      .at("incidents")?
       .items()
       .iter()
       .filter(|incident| {
          incident
-            .get("impact")
-            .and_then(|impact| impact.text())
+            .text("impact")
             .is_some_and(|impact| impact != "none")
       })
-      .find_map(|incident| incident.get("name")?.text())
+      .find_map(|incident| incident.text("name"))
 }
 
 fn slowest_plugin(from: u64) -> Option<Held> {
-   delays()
+   app::slow_moments()
       .into_iter()
       .filter(|delay| delay.at >= from)
-      .max_by_key(|delay| delay.ms)
+      .max_by_key(|delay| delay.took_ms)
       .map(|delay| {
          Held {
             plugin:  delay.plugin,
-            ms:      delay.ms,
-            sending: delay.held == Step::Sending,
+            ms:      delay.took_ms,
+            sending: delay.part == app::SlowPart::Sending,
          }
       })
 }
@@ -176,7 +160,7 @@ async fn check() {
    page::fill(build());
    let (discord, _) = ask_often(DISCORD).await;
    let (internet, status) = ask_often(STATUS).await;
-   let from = now().saturating_sub(RECENT_MS);
+   let from = app::clock().saturating_sub(RECENT_MS);
    let findings = Findings {
       discord,
       internet,
@@ -247,30 +231,44 @@ fn answer_tile(label: &str, hint: &str, answer: Option<Answer>) -> Option<Node> 
       Some(Answer::Took(ms)) if Answer::Took(ms).slow() => (seconds(ms), YELLOW),
       Some(Answer::Took(ms)) => (seconds(ms), GREEN),
    };
-   kit::stat(label, &value, Some(hint), Some(color))
+   build::stat(label, &value, Some(hint), Some(color))
 }
 
 fn arrival_tile(from: u64) -> Option<Node> {
    let hint = "slowest in 10 minutes";
    match arrivals::since(from).and_then(|late| late.into_iter().max()) {
-      None => kit::stat("Messages to you", "\u{2014}", Some("not enough messages yet"), Some(BLUE)),
-      Some(late) if late >= LATE_MESSAGE_MS => {
-         kit::stat("Messages to you", &seconds(late), Some(hint), Some(YELLOW))
+      None => {
+         build::stat(
+            "Messages to you",
+            "\u{2014}",
+            Some("not enough messages yet"),
+            Some(BLUE),
+         )
       },
-      Some(late) => kit::stat("Messages to you", &seconds(late), Some(hint), Some(GREEN)),
+      Some(late) if late >= LATE_MESSAGE_MS => {
+         build::stat("Messages to you", &seconds(late), Some(hint), Some(YELLOW))
+      },
+      Some(late) => build::stat("Messages to you", &seconds(late), Some(hint), Some(GREEN)),
    }
 }
 
 fn plugin_tile(from: u64) -> Option<Node> {
    match slowest_plugin(from) {
-      None => kit::stat("Velacord plugins", "No delay", Some("in 10 minutes"), Some(GREEN)),
+      None => {
+         build::stat(
+            "Velacord plugins",
+            "No delay",
+            Some("in 10 minutes"),
+            Some(GREEN),
+         )
+      },
       Some(held) => {
          let color = if held.ms >= verdict::SLOW_PLUGIN_MS {
             YELLOW
          } else {
             GREEN
          };
-         kit::stat(
+         build::stat(
             "Velacord plugins",
             &seconds(u64::from(held.ms)),
             Some(&format!("longest: {}", held.plugin)),
@@ -281,52 +279,79 @@ fn plugin_tile(from: u64) -> Option<Node> {
 }
 
 fn build() -> Option<Node> {
-   let column = kit::column(0, Space::Md)?;
-   let from = now().saturating_sub(RECENT_MS);
+   let column = build::column(0, Gap::Medium)?;
+   let from = app::clock().saturating_sub(RECENT_MS);
    let findings = STATE.with_borrow(|state| state.last.clone());
    let checking = CHECKING.get();
    if checking {
-      let card = kit::card(Some("Checking"), Some(BLUE))?;
-      kit::add(&card, kit::text("This takes a few seconds.", TextStyle::Body));
-      column.insert(&card, None);
+      let card = build::card(Some("Checking"), Some(BLUE))?;
+      build::add(
+         &card,
+         build::text("This takes a few seconds.", Lettering::Normal),
+      );
+      column.put(&card, None);
    } else if let Some(findings) = &findings {
       for cause in causes(findings) {
          let (color, title, text) = explain(cause, findings);
-         let card = kit::card(Some(title), Some(color))?;
+         let card = build::card(Some(title), Some(color))?;
          for line in text.lines() {
-            kit::add(&card, kit::text(line, TextStyle::Body));
+            build::add(&card, build::text(line, Lettering::Normal));
          }
-         column.insert(&card, None);
+         column.put(&card, None);
       }
    } else {
-      let card = kit::card(Some("Is Discord slow right now?"), Some(BLUE))?;
-      kit::add(
+      let card = build::card(Some("Is Discord slow right now?"), Some(BLUE))?;
+      build::add(
          &card,
-         kit::text("Press the button and see where the lag comes from.", TextStyle::Body),
+         build::text(
+            "Press the button and see where the lag comes from.",
+            Lettering::Normal,
+         ),
       );
-      column.insert(&card, None);
+      column.put(&card, None);
    }
-   let tiles = kit::row(0, Space::Sm)?;
+   let tiles = build::row(0, Gap::Small)?;
    let shown = findings.as_ref().filter(|_| !checking);
-   kit::add(&tiles, answer_tile("Discord", "time to answer", shown.map(|found| found.discord)));
-   kit::add(&tiles, answer_tile("Internet", "time to answer", shown.map(|found| found.internet)));
-   kit::add(&tiles, arrival_tile(from));
-   kit::add(&tiles, plugin_tile(from));
-   column.insert(&tiles, None);
-   if !checking {
-      let label = if findings.is_some() { "Check again" } else { "Check now" };
-      kit::add(&column, kit::button(CHECK, label, ButtonStyle::Primary));
-   }
-   kit::add(
-      &column,
-      kit::text(
-         "The check opens discord.com and discordstatus.com, without your account.",
-         TextStyle::Muted,
+   build::add(
+      &tiles,
+      answer_tile(
+         "Discord",
+         "time to answer",
+         shown.map(|found| found.discord),
       ),
    );
-   kit::add(
+   build::add(
+      &tiles,
+      answer_tile(
+         "Internet",
+         "time to answer",
+         shown.map(|found| found.internet),
+      ),
+   );
+   build::add(&tiles, arrival_tile(from));
+   build::add(&tiles, plugin_tile(from));
+   column.put(&tiles, None);
+   if !checking {
+      let label = if findings.is_some() {
+         "Check again"
+      } else {
+         "Check now"
+      };
+      build::add(&column, build::button(CHECK, label, ButtonLook::Main));
+   }
+   build::add(
       &column,
-      kit::text("Nothing is saved. The times are gone when you close Discord.", TextStyle::Muted),
+      build::text(
+         "The check opens discord.com and discordstatus.com, without your account.",
+         Lettering::Quiet,
+      ),
+   );
+   build::add(
+      &column,
+      build::text(
+         "Nothing is saved. The times are gone when you close Discord.",
+         Lettering::Quiet,
+      ),
    );
    Some(column)
 }
@@ -340,50 +365,51 @@ fn open() {
 struct LagCheck;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, http],
    description: "Shows if lag comes from Discord, your internet or a Velacord plugin. Open it with /lag",
    warning: "When you press Check now, it opens discord.com and discordstatus.com without your account. Both see your IP address, like with every website. Nothing is saved",
    version: "1.0.0",
    author: "Velacord",
 )]
 impl Plugin for LagCheck {
-   async fn init() -> Result<(), String> {
-      define(&[Spec {
-         key:         "open".to_owned(),
-         title:       "Open the lag check".to_owned(),
-         description: Some("Shows where the lag comes from".to_owned()),
-         kind:        Kind::Button(None),
+   async fn start() -> Result<(), String> {
+      options::show(&[OptionRow {
+         key:     "open".to_owned(),
+         title:   "Open the lag check".to_owned(),
+         about:   Some("Shows where the lag comes from".to_owned()),
+         control: Control::Button(None),
       }]);
-      let message = subscribe(HOOK_MESSAGE, Event::MessageCreate.name(), Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      })
-      .inspect_err(|err| write(Level::Info, &format!("new messages are not timed: {err:?}")))
-      .ok();
-      let command = register(COMMAND, "lag", "See where the lag comes from", None)
-         .inspect_err(|err| write(Level::Info, &format!("no /lag: {err:?}")))
+      let message = events::listen(HOOK_MESSAGE, Event::MessageCreate, Only::ALL)
+         .inspect_err(|err| app::note(&format!("new messages are not timed: {err:?}")))
          .ok();
+      let command = commands::add(
+         COMMAND,
+         "lag",
+         "See where the lag comes from",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("no /lag: {err:?}")))
+      .ok();
       STATE.with_borrow_mut(|state| {
          state.message = message;
          state.command = command;
       });
-      defer(TICK, 0);
+      app::later(TICK, 0);
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      if let Some(message) = payload.id() {
-         arrivals::arrived(message, now());
+   async fn heard(_tag: u32, payload: &Heard) {
+      if let Some(message) = payload.id("id") {
+         arrivals::arrived(message, app::clock());
       }
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       match tag {
          TICK => {
             loop {
-               arrivals::awake(now());
-               sleep(TICK_MS).await;
+               arrivals::awake(app::clock());
+               app::sleep(TICK_MS).await;
             }
          },
          CHECK => check().await,
@@ -391,21 +417,21 @@ impl Plugin for LagCheck {
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open();
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == "open" {
          open();
       }
    }
 
-   async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
+   async fn touched(tag: u32, event: view::Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, UiEvent::Dismissed) => page::close(),
-         (CHECK, UiEvent::Press) => defer(CHECK, 0),
+         (PAGE_ROOT, view::Touch::Closed) => page::close(),
+         (CHECK, view::Touch::Pressed) => app::later(CHECK, 0),
          _ => {},
       }
    }

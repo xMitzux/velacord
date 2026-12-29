@@ -3,69 +3,62 @@ use std::{
    collections::HashSet,
 };
 
-use exports::velacord::plugin::rewrite_handler::Verdict;
-use velacord::plugin::{
-   discord::{
-      Endpoint,
-      Interceptor,
+use velacord_sdk::{
+   Tree,
+   app,
+   data::mark,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   rest::{
+      self,
       Method,
-      Pattern,
       Request,
       Route,
-      observe,
+      Target,
    },
-   entities::{
-      Body,
-      MessageFlags,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::current_user,
-   json::Value,
-   rewrite::intercept,
-   ui::toast,
+   screen,
 };
-use velacord_sdk::Event;
 
 const DM: u64 = 1;
 const GROUP_DM: u64 = 3;
 const UNREAD_LIMIT: usize = 5_000;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Affect {
-   #[choice(value = "both", label = "Direct messages and group chats")]
+   #[offer(value = "both", label = "Direct messages and group chats")]
    Both,
-   #[choice(value = "user", label = "Only direct messages")]
+   #[offer(value = "user", label = "Only direct messages")]
    User,
-   #[choice(value = "group", label = "Only group chats")]
+   #[offer(value = "group", label = "Only group chats")]
    Group,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "affect",
       title = "Where to apply",
-      description = "Which kind of private chat gets only one ping",
-      default = Affect::Both
+      about = "Which kind of private chat gets only one ping",
+      usual = Affect::Both
    )]
    affect:         Affect,
-   #[setting(
+   #[option(
       key = "allowMentions",
       title = "Always ping for @mentions",
-      description = "Messages that mention you still ping every time",
-      default = false
+      about = "Messages that mention you still ping every time",
+      usual = false
    )]
    allow_mentions: bool,
-   #[setting(
+   #[option(
       key = "allowEveryone",
       title = "Always ping for @everyone",
-      description = "Messages with @everyone or @here in group chats still ping every time",
-      default = false
+      about = "Messages with @everyone or @here in group chats still ping every time",
+      usual = false
    )]
    allow_everyone: bool,
 }
@@ -78,9 +71,9 @@ enum Hook {
 }
 
 struct Held {
-   _created: Subscription,
-   _acked:   Option<Subscription>,
-   _sent:    Interceptor,
+   _created: Listener,
+   _acked:   Option<Listener>,
+   _sent:    rest::Watch,
 }
 
 thread_local! {
@@ -88,8 +81,8 @@ thread_local! {
    static PINGED: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
 }
 
-fn id_in(value: &Value, key: &str) -> Option<u64> {
-   value.get(key).and_then(|id| id.unsigned())
+fn id_in(value: &Tree, key: &str) -> Option<u64> {
+   value.field(key).and_then(|id| id.as_id())
 }
 
 fn applies(affect: Affect, kind: Option<u64>) -> bool {
@@ -101,11 +94,9 @@ fn applies(affect: Affect, kind: Option<u64>) -> bool {
    }
 }
 
-fn mentions_me(message: &Value, me: u64) -> bool {
+fn mentions_me(message: &Tree, me: u64) -> bool {
    message
-      .get("mentions")
-      .map(|mentions| mentions.items())
-      .unwrap_or_default()
+      .list("mentions")
       .iter()
       .any(|user| id_in(user, "id") == Some(me))
 }
@@ -126,30 +117,23 @@ fn first_ping(channel: u64) -> bool {
 struct OnePingPerDm;
 
 #[velacord_sdk::plugin(
-   settings: Options,
+   options: Options,
    tags: Hook,
-   grants: [rewrite, discord_read],
    description: "Pings you only once for unread private messages until you read them",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for OnePingPerDm {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let created = intercept(Hook::Created.into(), Event::MessageCreate.name(), all)?;
-      let acked = subscribe(Hook::Acked.into(), "MESSAGE_ACK", all).ok();
-      let sent = observe(Hook::AckSent.into(), &Route {
-         method:   Some(Method::Post),
-         endpoint: Endpoint::Path(Pattern {
-            prefix: "/channels/".to_owned(),
-            suffix: Some("/ack".to_owned()),
-         }),
-      });
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
+      let created = events::listen_first(Hook::Created, Event::MessageCreate, all)?;
+      let acked = events::listen(Hook::Acked, "MESSAGE_ACK", all).ok();
+      let sent = rest::follow(
+         Hook::AckSent,
+         &Route::to(Target::Around(("/channels/".to_owned(), "/ack".to_owned())))
+            .only(Method::Post),
+      );
       HELD.set(Some(Held {
          _created: created,
          _acked:   acked,
@@ -158,51 +142,46 @@ impl Plugin for OnePingPerDm {
       Ok(())
    }
 
-   fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
+   fn passes(tag: Hook, payload: &Heard) -> bool {
       if tag != Hook::Created || payload.guild().is_some() {
-         return Verdict::Keep;
+         return true;
       }
       let Some(channel) = payload.channel() else {
-         return Verdict::Keep;
+         return true;
       };
-      let me = current_user();
+      let me = app::me();
       if me.is_some() && payload.author() == me {
          mark_read(channel);
-         return Verdict::Keep;
+         return true;
       }
-      let json = payload.json();
+      let json = payload;
       let options = Options::load();
       if !applies(options.affect, id_in(&json, "channel_type")) {
-         return Verdict::Keep;
+         return true;
       }
       let mentioned = me.is_some_and(|me| mentions_me(&json, me));
-      let everyone = json
-         .get("mention_everyone")
-         .and_then(|everyone| everyone.boolean())
-         .unwrap_or(false);
+      let everyone = json.truth("mention_everyone").unwrap_or(false);
       let first = first_ping(channel);
       if first || (options.allow_mentions && mentioned) || (options.allow_everyone && everyone) {
-         return Verdict::Keep;
+         return true;
       }
       if let Some(message) = payload.message() {
-         let _ = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS);
+         let _ = message.set_marks(message.marks() | mark::SILENT);
       }
-      Verdict::Keep
+      true
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       if tag != Hook::Acked {
          return;
       }
-      let channel = payload
-         .channel()
-         .or_else(|| id_in(&payload.json(), "channel_id"));
+      let channel = payload.channel().or_else(|| id_in(payload, "channel_id"));
       if let Some(channel) = channel {
          mark_read(channel);
       }
    }
 
-   async fn discord_response(_tag: Hook, request: Request, status: u16, _body: &Body) {
+   async fn answered(_tag: Hook, request: Request, status: u16, _body: &Tree) {
       if !(200..300).contains(&status) {
          return;
       }
@@ -220,7 +199,7 @@ impl Plugin for OnePingPerDm {
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, _options: Options) {
-      toast("Saved");
+   async fn changed(_key: OptionsKey, _options: Options) {
+      screen::toast("Saved");
    }
 }

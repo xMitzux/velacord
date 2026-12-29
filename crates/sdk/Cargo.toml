@@ -1,14 +1,16 @@
 [package]
-name              = "velacord-sdk"
-description       = "Everything a Velacord wasm plugin depends on"
-edition.workspace = true
-license.workspace = true
+name = "velacord-sdk"
+description = "Everything a Velacord wasm plugin depends on"
 version.workspace = true
+license.workspace = true
+edition.workspace = true
 
 [dependencies]
 velacord-sdk-macros = { path = "../sdk-macros" }
-talc               = "5"
-wit-bindgen        = "0.63"
+wit-bindgen = "0.63"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+talc = "5"
 
 [lints]
 workspace = true

@@ -20,7 +20,7 @@ use phoenix_hook::image::{
 };
 use phoenix_sigs::{
    LIBRARIES,
-   registry::GatewayRegistry,
+   registry::EventTable,
 };
 
 use crate::{
@@ -139,15 +139,17 @@ pub fn first_time(name: &str, value: &str) -> bool {
 }
 
 pub fn refresh_settings() {
-   if let Some(platform) = platform() {
-      platform.refresh();
-   }
+   let Some(shown_on) = platform() else {
+      return;
+   };
+   shown_on.refresh();
 }
 
 pub fn toast(message: &str) {
-   if let Some(platform) = platform() {
-      platform.toast(message);
-   }
+   let Some(shown_on) = platform() else {
+      return;
+   };
+   shown_on.toast(message);
 }
 
 pub struct Plugin {
@@ -182,33 +184,23 @@ pub fn target() -> Result<Image<'static>, Error> {
    Ok(images.swap_remove(found.ok_or(Error::NoTarget)?))
 }
 
-pub fn hook_walked(
+pub fn hook_found(
    image: &Image<'static>,
-   walked: GatewayRegistry,
-) -> Result<&'static GatewayRegistry, Error> {
+   walked: EventTable,
+) -> Result<&'static EventTable, Error> {
    log::info!("gateway registry: {} events", walked.iter().count());
    gateway::swap(image, walked)
 }
 
-pub fn hook(image: &Image<'static>) -> Result<&'static GatewayRegistry, Error> {
-   let walked = GatewayRegistry::locate(image)?;
-   hook_walked(image, walked)
-}
-
-pub fn start(
-   platform: &'static dyn Platform,
-   home: PathBuf,
-   bundled: Vec<Plugin>,
-) -> Result<Started, Error> {
-   let image = target()?;
-   hook(&image)?;
-   start_hooked(platform, image, home, bundled)
+pub fn hook(image: &Image<'static>) -> Result<&'static EventTable, Error> {
+   let walked = EventTable::locate(image)?;
+   hook_found(image, walked)
 }
 
 pub fn start_hooked(
-   platform: &'static dyn Platform,
    image: Image<'static>,
    home: PathBuf,
+   platform: &'static dyn Platform,
    bundled: Vec<Plugin>,
 ) -> Result<Started, Error> {
    set_platform(platform);

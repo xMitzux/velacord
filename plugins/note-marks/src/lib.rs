@@ -6,34 +6,23 @@ use std::{
    collections::BTreeMap,
 };
 
-use velacord::plugin::{
-   discord::get,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      defer,
-      sleep,
-   },
-   json::{
-      Kind,
-      Value,
+use velacord_sdk::{
+   Tree,
+   app,
+   data::Kind,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
    lists::{
-      Mark,
-      Marked,
-      Rules,
-      SideList,
-      abilities,
-      rules_for,
+      self,
+      Label,
+      RuleSet,
+      Which,
    },
-   log::{
-      Level,
-      write,
-   },
+   rest,
 };
 
 const RELOAD_EVERY_MS: u32 = 600_000;
@@ -43,27 +32,27 @@ const NOTE_YELLOW: u32 = 0xFFF5_C26B;
 const NOTE_UPDATE: &str = "USER_NOTE_UPDATE";
 const MOST_MARKS: usize = 5_000;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "preview",
       title = "Show the start of the note",
-      description = "Adds the first few words of your note after the note symbol",
-      default = true
+      about = "Adds the first few words of your note after the note symbol",
+      usual = true
    )]
    preview: bool,
-   #[setting(
+   #[option(
       key = "directMessages",
       title = "Mark in the DM list",
-      description = "Show the note symbol next to people in your DM list",
-      default = true
+      about = "Show the note symbol next to people in your DM list",
+      usual = true
    )]
    direct:  bool,
-   #[setting(
+   #[option(
       key = "members",
       title = "Mark in the member list",
-      description = "Show the note symbol next to people in server member lists",
-      default = true
+      about = "Show the note symbol next to people in server member lists",
+      usual = true
    )]
    members: bool,
 }
@@ -75,8 +64,8 @@ enum Hook {
 }
 
 struct Shelf {
-   rules: Rules,
-   list:  SideList,
+   rules: RuleSet,
+   list:  Which,
    shown: Vec<(u64, String)>,
 }
 
@@ -87,7 +76,7 @@ struct State {
    direct:  bool,
    members: bool,
    shelves: Vec<Shelf>,
-   hooks:   Vec<Subscription>,
+   hooks:   Vec<Listener>,
 }
 
 thread_local! {
@@ -95,30 +84,30 @@ thread_local! {
    static ROUND: Counter<u64> = const { Counter::new(0) };
 }
 
-fn id_of(value: &Value) -> Option<u64> {
+fn id_of(value: &Tree) -> Option<u64> {
    value
-      .text()
+      .as_text()
       .and_then(|text| text.trim().parse().ok())
-      .or_else(|| value.unsigned())
+      .or_else(|| value.as_id())
 }
 
-fn read_notes(body: &Value) -> BTreeMap<u64, String> {
-   match body.kind() {
+fn read_notes(body: &Tree) -> BTreeMap<u64, String> {
+   match body.sort() {
       Kind::Object => {
          body
             .entries()
             .into_iter()
-            .filter_map(|(user, note)| Some((user.trim().parse().ok()?, note.text()?)))
+            .filter_map(|(user, note)| Some((user.trim().parse().ok()?, note.as_text()?)))
             .filter(|(_, note)| !note.trim().is_empty())
             .collect()
       },
-      Kind::Array => {
+      Kind::List => {
          body
             .items()
             .iter()
             .filter_map(|entry| {
-               let user = entry.get("note_user_id").or_else(|| entry.get("id"))?;
-               Some((id_of(&user)?, entry.get("note")?.text()?))
+               let user = entry.at("note_user_id").or_else(|| entry.at("id"))?;
+               Some((id_of(&user)?, entry.text("note")?))
             })
             .filter(|(_, note)| !note.trim().is_empty())
             .collect()
@@ -128,20 +117,20 @@ fn read_notes(body: &Value) -> BTreeMap<u64, String> {
 }
 
 async fn fetch_notes() -> Option<BTreeMap<u64, String>> {
-   match get("/users/@me/notes".to_owned()).await {
+   match rest::get("/users/@me/notes".to_owned()).await {
       Ok(response) if (200..300).contains(&response.status) => {
-         let Some(body) = Value::parse(&response.body) else {
-            write(Level::Warn, "notes answer was not readable");
+         let Some(body) = response.body.tree() else {
+            app::warn("notes answer was not readable");
             return None;
          };
          Some(read_notes(&body))
       },
       Ok(response) => {
-         write(Level::Warn, &format!("loading notes answered HTTP {}", response.status));
+         app::warn(&format!("loading notes answered HTTP {}", response.status));
          None
       },
       Err(err) => {
-         write(Level::Warn, &format!("loading notes: {err:?}"));
+         app::warn(&format!("loading notes: {err:?}"));
          None
       },
    }
@@ -163,14 +152,18 @@ fn publish() {
          .iter()
          .take(MOST_MARKS)
          .map(|(user, note)| {
-            let text = if state.preview { preview_of(note) } else { "📝".to_owned() };
+            let text = if state.preview {
+               preview_of(note)
+            } else {
+               "📝".to_owned()
+            };
             (*user, text)
          })
          .collect::<Vec<_>>();
       for shelf in &mut state.shelves {
          let wanted = match shelf.list {
-            SideList::DirectMessages if state.direct => full.clone(),
-            SideList::Members if state.members => full.clone(),
+            Which::Chats if state.direct => full.clone(),
+            Which::Members if state.members => full.clone(),
             _ => Vec::new(),
          };
          if wanted == shelf.shown {
@@ -179,18 +172,16 @@ fn publish() {
          let marks = wanted
             .iter()
             .map(|(user, text)| {
-               Marked {
-                  id:   *user,
-                  mark: Mark {
-                     text:  text.clone(),
-                     color: Some(NOTE_YELLOW),
-                  },
+               Label {
+                  about: *user,
+                  text:  text.clone(),
+                  color: Some(NOTE_YELLOW),
                }
             })
             .collect::<Vec<_>>();
-         match shelf.rules.mark(&marks) {
+         match shelf.rules.label(&marks) {
             Ok(()) => shelf.shown = wanted,
-            Err(err) => write(Level::Warn, &format!("showing notes: {}", err.name())),
+            Err(err) => app::warn(&format!("showing notes: {}", err.name())),
          }
       }
    });
@@ -205,12 +196,12 @@ async fn reload() -> bool {
    true
 }
 
-fn note_changed(payload: &Payload) {
-   let json = payload.json();
-   let Some(user) = json.get("id").as_ref().and_then(id_of) else {
+fn note_changed(payload: &Heard) {
+   let json = payload;
+   let Some(user) = json.at("id").as_ref().and_then(id_of) else {
       return;
    };
-   let note = json.get("note").and_then(|note| note.text()).unwrap_or_default();
+   let note = json.text("note").unwrap_or_default();
    STATE.with_borrow_mut(|state| {
       if note.trim().is_empty() {
          state.notes.remove(&user);
@@ -233,8 +224,7 @@ struct NoteMarks;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [gateway, discord_read],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Shows a note symbol next to people you wrote a Discord note about, in your DM and member lists",
    version: "1.0.0",
@@ -242,13 +232,13 @@ struct NoteMarks;
    enabled: false,
 )]
 impl Plugin for NoteMarks {
-   async fn init() -> Result<(), String> {
-      let shelves = [SideList::DirectMessages, SideList::Members]
+   async fn start() -> Result<(), String> {
+      let shelves = [Which::Chats, Which::Members]
          .into_iter()
-         .filter(|list| abilities(*list).mark)
+         .filter(|list| lists::powers(*list).mark)
          .filter_map(|list| {
-            rules_for(list)
-               .inspect_err(|err| write(Level::Info, &format!("no list marks: {}", err.name())))
+            lists::rules(list)
+               .inspect_err(|err| app::note(&format!("no list marks: {}", err.name())))
                .ok()
                .map(|rules| {
                   Shelf {
@@ -260,16 +250,12 @@ impl Plugin for NoteMarks {
          })
          .collect::<Vec<_>>();
       if shelves.is_empty() {
-         write(Level::Info, "this Discord build cannot label the DM or member list");
+         app::note("this Discord build cannot label the DM or member list");
          return Ok(());
       }
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let hooks = subscribe(Hook::NoteChanged.into(), NOTE_UPDATE, all)
-         .inspect_err(|err| write(Level::Info, &format!("no {NOTE_UPDATE} events: {err:?}")))
+      let all = Only::ALL;
+      let hooks = events::listen(Hook::NoteChanged, NOTE_UPDATE, all)
+         .inspect_err(|err| app::note(&format!("no {NOTE_UPDATE} events: {err:?}")))
          .ok()
          .into_iter()
          .collect();
@@ -280,26 +266,30 @@ impl Plugin for NoteMarks {
       });
       let round = ROUND.get() + 1;
       ROUND.set(round);
-      defer(Hook::Reload.into(), round);
+      app::later(Hook::Reload, round);
       Ok(())
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       if tag != Hook::Reload {
          return;
       }
       while ROUND.get() == id {
-         let wait = if reload().await { RELOAD_EVERY_MS } else { RETRY_AFTER_MS };
-         sleep(wait).await;
+         let wait = if reload().await {
+            RELOAD_EVERY_MS
+         } else {
+            RETRY_AFTER_MS
+         };
+         app::sleep(wait).await;
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       take_options(&options);
       publish();
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       if tag == Hook::NoteChanged {
          note_changed(payload);
       }

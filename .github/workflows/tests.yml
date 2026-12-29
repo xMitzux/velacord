@@ -6,7 +6,7 @@ on:
     branches: [main]
     paths:
       - "crates/**"
-      - "wit/**"
+      - "api/**"
       - "Cargo.lock"
       - ".github/workflows/tests.yml"
 

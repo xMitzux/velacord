@@ -10,7 +10,7 @@ use iced_x86::{
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Isa,
    },
    one,
@@ -26,7 +26,7 @@ pub struct RailPill {
    pub state: usize,
 }
 
-pub fn pill(ix: &Index<'_>) -> Found<RailPill> {
+pub fn pill(ix: &CodeMap<'_>) -> Found<RailPill> {
    let Isa::X86_64 { win64 } = ix.isa else {
       return Err("the server list's unread marks are only read on x86-64".to_owned());
    };
@@ -37,9 +37,11 @@ pub fn pill(ix: &Index<'_>) -> Found<RailPill> {
       .flat_map(|at| ix.loads_of(at..at + 1))
       .filter_map(|(site, _)| ix.function(site).map(|func| (site, func)))
       .collect::<Vec<_>>();
-   let mut tiles = sites.iter().map(|(_, func)| func.start).collect::<Vec<usize>>();
-   tiles.sort_unstable();
-   tiles.dedup();
+   let mut tiles = sites
+      .iter()
+      .map(|(_, func)| func.start)
+      .collect::<Vec<usize>>();
+   crate::distinct(&mut tiles);
    let mut found = Vec::new();
    for (site, func) in &sites {
       let Some(&(_, build)) = func.calls_at().iter().find(|(at, callee)| {
@@ -52,19 +54,21 @@ pub fn pill(ix: &Index<'_>) -> Found<RailPill> {
       }) else {
          continue;
       };
-      let end = func.calls_at().iter().find_map(|&(at, callee)| (at > *site && callee == build).then_some(at));
+      let end = func
+         .calls_at()
+         .iter()
+         .find_map(|&(at, callee)| (at > *site && callee == build).then_some(at));
       if let Some(state) = end.and_then(|end| state(&decode(ix, *site, end), second)) {
          found.push((build, state));
       }
    }
-   found.sort_unstable();
-   found.dedup();
+   crate::distinct(&mut found);
    let (build, state) = one("the server list's unread mark", &found)?;
    crate::locate::entry_hookable(ix, build)?;
    Ok(RailPill { build, state })
 }
 
-fn decode(ix: &Index<'_>, start: usize, end: usize) -> Vec<Instruction> {
+fn decode(ix: &CodeMap<'_>, start: usize, end: usize) -> Vec<Instruction> {
    let Some(code) = ix.image.read(start, end - start) else {
       return Vec::new();
    };

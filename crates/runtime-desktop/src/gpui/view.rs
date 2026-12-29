@@ -19,13 +19,16 @@ pub enum Tab {
 }
 
 impl Tab {
-   pub(crate) const ALL: [Self; 5] = [
-      Self::General,
-      Self::Plugins,
-      Self::Themes,
-      Self::Catalog,
-      Self::Updater,
-   ];
+   pub(crate) const ALL: [Self; 5] = {
+      use Tab::{
+         Catalog,
+         General,
+         Plugins,
+         Themes,
+         Updater,
+      };
+      [General, Plugins, Themes, Catalog, Updater]
+   };
 
    const fn names(self) -> (&'static str, &'static str) {
       match self {

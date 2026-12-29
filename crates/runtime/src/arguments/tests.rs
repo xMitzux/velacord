@@ -1,16 +1,16 @@
 use super::*;
 
-fn needs(name: &str, kind: ParameterKind) -> Parameter {
-   Parameter {
+fn needs(name: &str, kind: ParameterKind) -> ArgumentRule {
+   ArgumentRule {
       kind,
       name: name.to_owned(),
       required: true,
-      ..Parameter::default()
+      ..ArgumentRule::default()
    }
 }
 
-fn may(name: &str, kind: ParameterKind) -> Parameter {
-   Parameter {
+fn may(name: &str, kind: ParameterKind) -> ArgumentRule {
+   ArgumentRule {
       required: false,
       ..needs(name, kind)
    }
@@ -34,7 +34,7 @@ fn text(words: &str) -> Value {
    Value::Text(words.to_owned())
 }
 
-fn leaf(name: &str, parameters: Vec<Parameter>) -> Subcommand {
+fn leaf(name: &str, parameters: Vec<ArgumentRule>) -> Subcommand {
    Subcommand {
       kind:        SubcommandKind::Leaf(parameters),
       name:        name.to_owned(),
@@ -49,7 +49,7 @@ fn group(name: &str, level: Vec<Subcommand>) -> Subcommand {
    }
 }
 
-fn values(parameters: &[Parameter], line: &str) -> Result<Vec<Value>, String> {
+fn values(parameters: &[ArgumentRule], line: &str) -> Result<Vec<Value>, String> {
    let arguments = parse(parameters, Input::Typed(line))?;
    Ok(arguments
       .into_iter()
@@ -57,7 +57,7 @@ fn values(parameters: &[Parameter], line: &str) -> Result<Vec<Value>, String> {
       .collect())
 }
 
-fn told(parameters: &[Parameter], line: &str) -> String {
+fn told(parameters: &[ArgumentRule], line: &str) -> String {
    values(parameters, line).expect_err(line)
 }
 
@@ -75,7 +75,7 @@ fn every_kind_knows_its_name_and_number() {
 
 #[test]
 fn declared_parameters_are_tidied() {
-   let long = Parameter {
+   let long = ArgumentRule {
       description: format!("  {}", "é".repeat(120)),
       ..may("b", ParameterKind::Text)
    };
@@ -93,7 +93,7 @@ fn what_discord_would_refuse_is_refused() {
       Text,
       User,
    };
-   let with = |kind, change: fn(&mut Parameter)| {
+   let with = |kind, change: fn(&mut ArgumentRule)| {
       let mut parameter = may("a", kind);
       change(&mut parameter);
       vec![parameter]
@@ -134,11 +134,11 @@ fn what_discord_would_refuse_is_refused() {
          "a has more than 25 choices",
       ),
       (
-         with(Text, |p| p.min_value = Some(1.0)),
+         with(Text, |p| p.floor_value = Some(1.0)),
          "a takes text, which has no bounds",
       ),
       (
-         with(Integer, |p| p.max_length = Some(1)),
+         with(Integer, |p| p.max_chars = Some(1)),
          "a takes a whole number, which has no length",
       ),
       (
@@ -151,16 +151,16 @@ fn what_discord_would_refuse_is_refused() {
       ),
       (
          with(Number, |p| {
-            (p.min_value, p.max_value) = (Some(3.0), Some(1.0))
+            (p.floor_value, p.ceiling_value) = (Some(3.0), Some(1.0))
          }),
          "a's bounds are out of order",
       ),
       (
-         with(Number, |p| p.max_value = Some(f64::NAN)),
+         with(Number, |p| p.ceiling_value = Some(f64::NAN)),
          "a's bounds are out of order",
       ),
       (
-         with(Text, |p| (p.min_length, p.max_length) = (Some(3), Some(1))),
+         with(Text, |p| (p.min_chars, p.max_chars) = (Some(3), Some(1))),
          "a's bounds are out of order",
       ),
    ] {
@@ -272,7 +272,7 @@ fn picked_values_follow_the_declared_order() {
 
 #[test]
 fn choices_and_bounds_hold() {
-   let level = Parameter {
+   let level = ArgumentRule {
       choices: vec![
          choice("Low", Value::Integer(1)),
          choice("9", Value::Integer(3)),
@@ -287,14 +287,14 @@ fn choices_and_bounds_hold() {
    assert_eq!(told(&[level], "5"), "level takes one of Low, 9, High");
 
    let bounded = [
-      Parameter {
-         min_value: Some(0.5),
-         max_value: Some(2.0),
+      ArgumentRule {
+         floor_value: Some(0.5),
+         ceiling_value: Some(2.0),
          ..needs("ratio", ParameterKind::Number)
       },
-      Parameter {
-         min_length: Some(2),
-         max_length: Some(3),
+      ArgumentRule {
+         min_chars: Some(2),
+         max_chars: Some(3),
          ..may("tag", ParameterKind::Text)
       },
    ];
@@ -359,7 +359,7 @@ fn a_command_finds_its_leaf() {
          .collect::<Vec<_>>()
    };
    let run = |path: &str, input| {
-      match Run::of(Some(&[]), &notes, &words(path), input) {
+      match Run::of(input, &words(path), Some(&[]), &notes) {
          Ok(Run::Invoked(run)) => Ok((run.path.join(" "), joined(&run.arguments))),
          Ok(Run::Text(text)) => panic!("{text}"),
          Err(err) => Err(err),
@@ -385,11 +385,11 @@ fn a_command_finds_its_leaf() {
    );
 
    assert_eq!(
-      parameters_at(&[], &notes, &words("config set")).map(|found| found.len()),
+      rules_at(&[], &notes, &words("config set")).map(|found| found.len()),
       Some(1)
    );
-   assert_eq!(parameters_at(&[], &notes, &words("config")), None);
-   assert_eq!(parameters_at(&[], &[], &words("x")), None);
+   assert_eq!(rules_at(&[], &notes, &words("config")), None);
+   assert_eq!(rules_at(&[], &[], &words("x")), None);
    assert_eq!(
       split_name(" //Notes  Config show"),
       ("notes".to_owned(), words("config show"))
@@ -400,7 +400,7 @@ fn a_command_finds_its_leaf() {
 #[test]
 fn commands_without_parameters_get_the_text() {
    let of = |parameters, path: &[String], input| {
-      match Run::of(parameters, &[], path, input) {
+      match Run::of(input, path, parameters, &[]) {
          Ok(Run::Text(text)) => text,
          Ok(Run::Invoked(run)) => format!("{run:?}"),
          Err(err) => err,

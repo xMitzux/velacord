@@ -21,13 +21,9 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
-   static _dispatch_main_q: c_void;
-   fn dispatch_async_f(
-      queue: *const c_void,
-      context: *mut c_void,
-      work: extern "C" fn(*mut c_void),
-   );
    fn pthread_main_np() -> i32;
+   fn dispatch_async_f(on: *const c_void, given: *mut c_void, task: extern "C" fn(*mut c_void));
+   static _dispatch_main_q: c_void;
 }
 
 pub fn class(name: &CStr) -> Id {

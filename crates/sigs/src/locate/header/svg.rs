@@ -6,8 +6,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Op,
       flow::Val,
    },
@@ -20,7 +20,7 @@ pub struct NodeSvg {
    pub color: usize,
 }
 
-pub(super) fn node_svg(ix: &Index<'_>, child_node: usize) -> Found<NodeSvg> {
+pub(super) fn node_svg(ix: &CodeMap<'_>, child_node: usize) -> Found<NodeSvg> {
    const REACH: usize = 11;
    let news = ix.text_uses(b"features_ui/partner.svg").filter_map(|site| {
       let steps = ix.function(site)?.flat_steps();
@@ -66,7 +66,7 @@ pub(super) fn node_svg(ix: &Index<'_>, child_node: usize) -> Found<NodeSvg> {
    })
 }
 
-fn zeroed(ix: &Index<'_>, func: usize) -> Vec<usize> {
+fn zeroed(ix: &CodeMap<'_>, func: usize) -> Vec<usize> {
    const HEAD: usize = 24;
    let out = ix.isa.sret();
    let steps = ix.func(func).map(|func| func.head(HEAD));
@@ -79,7 +79,7 @@ fn zeroed(ix: &Index<'_>, func: usize) -> Vec<usize> {
    });
    let path = steps.iter().find_map(|step| {
       match step.op {
-         Op::Offset { reg, base, offset } if [reg, base] == [out; 2] && offset >= 8 => Some(offset),
+         Op::Offset { reg, base, disp } if [reg, base] == [out; 2] && disp >= 8 => Some(disp),
          _ => None,
       }
    });
@@ -88,15 +88,12 @@ fn zeroed(ix: &Index<'_>, func: usize) -> Vec<usize> {
    };
    let stores = steps.iter().filter_map(|step| step.op.store());
    let zeroed = stores.filter(|&(value, into)| {
-      into.base == kept
-         && into.size == 4
-         && (4..path).contains(&into.offset)
-         && ix.isa.is_zero(value)
+      into.base == kept && into.size == 4 && (4..path).contains(&into.disp) && ix.isa.is_zero(value)
    });
    zeroed.filter_map(|(_, into)| into.field()).collect()
 }
 
-fn pushed_leaf(ix: &Index<'_>, body: &Body, site: usize) -> Option<(usize, usize)> {
+fn pushed_leaf(ix: &CodeMap<'_>, body: &Body, site: usize) -> Option<(usize, usize)> {
    const REACH: usize = 24;
    let new = body.line(body.find(site)?)?;
    new.op().callee()?;
@@ -116,7 +113,7 @@ fn pushed_leaf(ix: &Index<'_>, body: &Body, site: usize) -> Option<(usize, usize
    None
 }
 
-fn leaf_size(ix: &Index<'_>, push: &Func<'_>, color: usize, outlined: bool) -> Found<usize> {
+fn leaf_size(ix: &CodeMap<'_>, push: &Func<'_>, color: usize, outlined: bool) -> Found<usize> {
    const LARGEST: usize = 0x100;
    let mut bodies = vec![push.body()];
    bodies.extend(push.call(0).ok().map(|boxer| boxer.body()));
@@ -140,7 +137,7 @@ fn leaf_size(ix: &Index<'_>, push: &Func<'_>, color: usize, outlined: bool) -> F
       .agreed("node SVG leaf size")
 }
 
-fn aligns_words(ix: &Index<'_>, callee: usize) -> bool {
+fn aligns_words(ix: &CodeMap<'_>, callee: usize) -> bool {
    const SHORT: usize = 0x40;
    let short = ix.func(callee).ok().filter(|func| func.size() <= SHORT);
    short.is_some_and(|func| {

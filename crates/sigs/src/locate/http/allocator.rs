@@ -16,8 +16,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Isa,
       Native,
       Op,
@@ -35,7 +35,7 @@ use crate::{
 const WRAPPER: usize = 0x60;
 const COUNTING: usize = 0x40;
 
-pub fn host_allocator(ix: &Index<'_>, alloc_or_oom: usize) -> Found<(usize, usize)> {
+pub fn host_allocator(ix: &CodeMap<'_>, alloc_or_oom: usize) -> Found<(usize, usize)> {
    const THUNK: usize = 12;
    let first_call = |func: Func<'_>, wanted: &dyn Fn(usize) -> bool| {
       let steps = func.flat_steps();
@@ -77,7 +77,7 @@ pub fn host_allocator(ix: &Index<'_>, alloc_or_oom: usize) -> Found<(usize, usiz
    Ok((alloc, dealloc.start))
 }
 
-pub fn frees(ix: &Index<'_>, start: usize, end: usize) -> bool {
+pub fn frees(ix: &CodeMap<'_>, start: usize, end: usize) -> bool {
    let negates = |step: &Step| {
       let Native::Arm64(Insn::Other(word)) = step.native else {
          return false;
@@ -89,12 +89,12 @@ pub fn frees(ix: &Index<'_>, start: usize, end: usize) -> bool {
    op::decode(ix.image, ix.isa, start, end).iter().any(negates) && counts_down(ix, start, end)
 }
 
-fn is_atomic(ix: &Index<'_>, step: &Step) -> bool {
+fn is_atomic(ix: &CodeMap<'_>, step: &Step) -> bool {
    let locked = || ix.x86(step).is_some_and(|insn| insn.has_lock_prefix());
    matches!(step.op, Op::Atomic { .. }) || matches!(step.native, Native::X86(_)) && locked()
 }
 
-fn counts_down(ix: &Index<'_>, start: usize, end: usize) -> bool {
+fn counts_down(ix: &CodeMap<'_>, start: usize, end: usize) -> bool {
    let is_arm = ix.isa == Isa::Aarch64;
    let func = ix.func(start).ok().filter(|_| is_arm);
    let steps = func.map_or_else(
@@ -106,7 +106,7 @@ fn counts_down(ix: &Index<'_>, start: usize, end: usize) -> bool {
    })
 }
 
-fn ends_atomic(ix: &Index<'_>, mut target: usize) -> bool {
+fn ends_atomic(ix: &CodeMap<'_>, mut target: usize) -> bool {
    const HOPS: usize = 3;
    const STUB: usize = 12;
    for _ in 0..HOPS {
@@ -130,17 +130,17 @@ fn ends_atomic(ix: &Index<'_>, mut target: usize) -> bool {
    false
 }
 
-pub(super) fn callees(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
+pub(super) fn callees(ix: &CodeMap<'_>, func: &Func<'_>) -> Vec<usize> {
    let mut callees = func.calls();
    callees.retain(|&callee| ix.image.is_function(callee));
    callees
 }
 
-pub(super) fn small<'ix>(ix: &'ix Index<'ix>, at: usize, largest: usize) -> Option<Func<'ix>> {
+pub(super) fn small<'ix>(ix: &'ix CodeMap<'ix>, at: usize, largest: usize) -> Option<Func<'ix>> {
    ix.function(at).filter(|func| func.size() <= largest)
 }
 
-pub(super) fn x86_allocator(ix: &Index<'_>, send: &Func<'_>, boxer: usize) -> HostHeap {
+pub(super) fn x86_allocator(ix: &CodeMap<'_>, send: &Func<'_>, boxer: usize) -> HostHeap {
    let alloc = x86_alloc(ix, boxer);
    let free = sized_dealloc(ix, send).or_else(|| alloc.and_then(|alloc| dealloc_beside(ix, alloc)));
    if let Some((alloc, free)) = alloc.zip(free) {
@@ -155,7 +155,7 @@ pub(super) fn x86_allocator(ix: &Index<'_>, send: &Func<'_>, boxer: usize) -> Ho
    HostHeap { alloc, free }
 }
 
-fn x86_alloc(ix: &Index<'_>, boxer: usize) -> Option<usize> {
+fn x86_alloc(ix: &CodeMap<'_>, boxer: usize) -> Option<usize> {
    const ALIGN: Val = Val::Imm(8);
    const DEPTH: usize = 3;
    let boxer = ix.function(boxer)?;
@@ -186,12 +186,12 @@ fn x86_alloc(ix: &Index<'_>, boxer: usize) -> Option<usize> {
    None
 }
 
-fn within(ix: &Index<'_>, start: usize, reach: usize) -> usize {
+fn within(ix: &CodeMap<'_>, start: usize, reach: usize) -> usize {
    let end = ix.image.function_bounds(start).map(|(_, end)| end);
    end.unwrap_or(usize::MAX).min(start + reach)
 }
 
-fn is_checked(ix: &Index<'_>, func: usize) -> bool {
+fn is_checked(ix: &CodeMap<'_>, func: usize) -> bool {
    const HEAD: usize = 16;
    const LONGEST_INSN: usize = 15;
    let end = within(ix, func, COUNTING);
@@ -207,7 +207,7 @@ fn is_checked(ix: &Index<'_>, func: usize) -> bool {
    })
 }
 
-fn sized_dealloc(ix: &Index<'_>, send: &Func<'_>) -> Option<usize> {
+fn sized_dealloc(ix: &CodeMap<'_>, send: &Func<'_>) -> Option<usize> {
    const HELPER: usize = 0x400;
    const LEAF: usize = 0x30;
    const TAIL: usize = 8;
@@ -238,7 +238,7 @@ fn sized_dealloc(ix: &Index<'_>, send: &Func<'_>) -> Option<usize> {
    })
 }
 
-fn dealloc_beside(ix: &Index<'_>, alloc: usize) -> Option<usize> {
+fn dealloc_beside(ix: &CodeMap<'_>, alloc: usize) -> Option<usize> {
    const LONGEST_INSN: usize = 15;
    let this = ix.isa.arg(0)?;
    let passes = |site: usize| {
@@ -262,7 +262,7 @@ fn dealloc_beside(ix: &Index<'_>, alloc: usize) -> Option<usize> {
    found.into_iter().lone()
 }
 
-fn frees_given_size(ix: &Index<'_>, func: usize) -> bool {
+fn frees_given_size(ix: &CodeMap<'_>, func: usize) -> bool {
    let Some((func, size)) = small(ix, func, WRAPPER).zip(ix.isa.arg(1)) else {
       return false;
    };
@@ -280,7 +280,7 @@ fn frees_given_size(ix: &Index<'_>, func: usize) -> bool {
    })
 }
 
-fn statics(ix: &Index<'_>, shim: usize) -> Vec<usize> {
+fn statics(ix: &CodeMap<'_>, shim: usize) -> Vec<usize> {
    let end = within(ix, shim, WRAPPER);
    let steps = op::decode(ix.image, ix.isa, shim, end);
    let addresses = steps.iter().filter_map(|step| step.op.address());

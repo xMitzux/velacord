@@ -27,8 +27,8 @@ pub use self::package::managed_version;
 #[cfg(windows)] pub use self::package::replaceable;
 pub use self::{
    builds::{
-      ManifestEntry,
-      ManifestState,
+      CatalogBuild,
+      CatalogState,
       install_manifest,
       install_selected_manifest,
       known_manifests,
@@ -47,7 +47,7 @@ use crate::{
    config,
    discord_pins::{
       self,
-      Pin,
+      PinnedBuild,
       mb,
       parts,
    },
@@ -65,7 +65,7 @@ static STATE: Mutex<State> = Mutex::new(State::Unchecked);
 static CANCELED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone)]
-pub struct Distro {
+pub struct DiscordRelease {
    pub version: String,
    pub label:   String,
    url:         String,
@@ -75,24 +75,24 @@ pub struct Distro {
    switch:      Option<Channel>,
 }
 
-impl Distro {
-   pub fn pinned(pin: Pin, switch: Option<Channel>) -> Self {
+impl DiscordRelease {
+   pub fn pinned(pin: PinnedBuild, switch: Option<Channel>) -> Self {
       Self {
-         label: name(&pin.version),
-         version: pin.version,
-         url: pin.url,
-         sha256: Some(pin.sha256),
-         size: pin.size,
-         manual: false,
          switch,
+         manual: false,
+         label: name(&pin.version),
+         size: pin.size,
+         sha256: Some(pin.sha256),
+         url: pin.url,
+         version: pin.version,
       }
    }
 
    #[cfg(target_os = "linux")]
-   pub fn replacing(pin: Pin) -> Self {
-      let mut distro = Self::pinned(pin, None);
-      distro.manual = true;
-      distro
+   pub fn replacing(pin: PinnedBuild) -> Self {
+      let mut new_discord = Self::pinned(pin, None);
+      new_discord.manual = true;
+      new_discord
    }
 
    pub const fn mb(&self) -> f64 {
@@ -113,13 +113,13 @@ pub enum State {
    Unmanaged,
    #[cfg(windows)]
    ChannelInstall,
-   Available(Distro),
+   Available(DiscordRelease),
    Downloading {
-      distro:  Distro,
-      done:    u64,
-      started: Instant,
+      new_discord: DiscordRelease,
+      done:        u64,
+      started:     Instant,
    },
-   Unpacking(Distro),
+   Unpacking(DiscordRelease),
    Ready(String),
    Failed(String),
 }
@@ -137,9 +137,9 @@ impl State {
       Self::Failed(err)
    }
 
-   fn starting(distro: Distro) -> Self {
+   fn starting(new_discord: DiscordRelease) -> Self {
       Self::Downloading {
-         distro,
+         new_discord,
          done: 0,
          started: Instant::now(),
       }
@@ -194,8 +194,10 @@ pub fn check_here() -> Option<State> {
 
 pub fn offer_on_start() -> bool {
    match check_here() {
-      Some(State::Available(distro)) if config::load().auto_update => discord_prompt::fetch(distro),
-      Some(State::Available(distro)) => discord_prompt::offer(&distro),
+      Some(State::Available(new_discord)) if config::load().auto_update => {
+         discord_prompt::fetch(new_discord)
+      },
+      Some(State::Available(new_discord)) => discord_prompt::offer(&new_discord),
       Some(State::Ready(_)) | None => {},
       Some(_) => return false,
    }
@@ -233,9 +235,9 @@ fn wanted() -> Result<State, String> {
 fn beside_discords_updater() -> State {
    let pins = discord_pins::fetch().unwrap_or_else(|err| {
       log::warn!("discord pins: {err}");
-      discord_pins::Pins::default()
+      discord_pins::BuildList::default()
    });
-   let is_newer = |pin: &Pin| {
+   let is_newer = |pin: &PinnedBuild| {
       let version = parts(&pin.version);
       version.is_some_and(|version| running().is_some_and(|running| running < version))
    };
@@ -249,11 +251,11 @@ fn running() -> Option<Vec<u32>> {
    parts(&discord_version::installed()?)
 }
 
-fn on_offer(pin: Pin) -> State {
+fn on_offer(pin: PinnedBuild) -> State {
    if is_staged(&pin.version) {
       State::Ready(name(&pin.version))
    } else {
-      State::Available(Distro::pinned(pin, None))
+      State::Available(DiscordRelease::pinned(pin, None))
    }
 }
 
@@ -275,15 +277,15 @@ pub fn discard_staged() {
 }
 
 pub fn download() {
-   if let State::Available(distro) = state() {
-      download_distro(distro);
+   if let State::Available(new_discord) = state() {
+      download_release(new_discord);
    }
 }
 
-pub fn download_distro(distro: Distro) -> bool {
-   let started = start(&distro);
+pub fn download_release(new_discord: DiscordRelease) -> bool {
+   let started = start(&new_discord);
    if started {
-      thread::spawn(move || run(distro));
+      thread::spawn(move || run(new_discord));
    }
    started
 }
@@ -293,37 +295,40 @@ pub fn stage_for_loader(step: &dyn Fn(String)) -> Result<(), String> {
       step("Waiting for the Discord download...".to_owned());
       thread::sleep(BUSY_PAUSE);
    }
-   let Some(State::Available(distro)) = check_here() else {
+   let Some(State::Available(new_discord)) = check_here() else {
       return Ok(());
    };
-   let discord = name(&distro.version);
-   step(format!("Downloading {discord} ({:.0} MB)...", distro.mb()));
-   if !start(&distro) {
+   let discord = name(&new_discord.version);
+   step(format!(
+      "Downloading {discord} ({:.0} MB)...",
+      new_discord.mb()
+   ));
+   if !start(&new_discord) {
       return Err("a Discord download started meanwhile, try again once it's done".to_owned());
    }
-   run(distro).map_err(|err| format!("downloading {discord}: {err}"))
+   run(new_discord).map_err(|err| format!("downloading {discord}: {err}"))
 }
 
-fn start(distro: &Distro) -> bool {
-   let started = begin(State::starting(distro.clone()));
+fn start(new_discord: &DiscordRelease) -> bool {
+   let started = begin(State::starting(new_discord.clone()));
    if started {
       refresh_settings();
    }
    started
 }
 
-fn run(distro: Distro) -> Result<(), String> {
-   let result = package::stage(&distro);
+fn run(new_discord: DiscordRelease) -> Result<(), String> {
+   let result = package::stage(&new_discord);
    let canceled = canceled();
-   if let Some(channel) = distro.switch {
-      channel_gate::staged(channel, &distro.version, &result, canceled);
+   if let Some(channel) = new_discord.switch {
+      channel_gate::staged(channel, &new_discord.version, &result, canceled);
    }
-   let switching = distro.switch.is_some();
+   let switching = new_discord.switch.is_some();
    set(match &result {
-      Ok(()) if switching && !is_staged(&distro.version) => look(),
-      Ok(()) => State::Ready(distro.label),
+      Ok(()) if switching && !is_staged(&new_discord.version) => look(),
+      Ok(()) => State::Ready(new_discord.label),
       Err(_) if canceled && switching => look(),
-      Err(_) if canceled => State::Available(distro),
+      Err(_) if canceled => State::Available(new_discord),
       Err(err) => State::failed(err.clone()),
    });
    result
@@ -364,27 +369,27 @@ pub fn describe(state: &State) -> (String, Option<f32>) {
           has tested."
             .to_owned(),
       ),
-      State::Available(distro) => with_summary(format!(
+      State::Available(new_discord) => with_summary(format!(
          "{} is a {:.0} MB download.",
-         name(&distro.version),
-         distro.mb()
+         name(&new_discord.version),
+         new_discord.mb()
       )),
       State::Downloading {
-         distro,
+         new_discord,
          done,
          started,
       } => {
-         let (done, all) = (mb(*done), distro.mb());
+         let (done, all) = (mb(*done), new_discord.mb());
          let speed = done / started.elapsed().as_secs_f64().max(0.1);
          let line = format!(
             "Downloading {}: {done:.1} of {all:.1} MB ({speed:.1} MB/s)",
-            distro.label
+            new_discord.label
          );
          return (line, Some(share(done, all)));
       },
-      State::Unpacking(distro) => {
+      State::Unpacking(new_discord) => {
          return (
-            format!("Checked. Unpacking {}...", distro.label),
+            format!("Checked. Unpacking {}...", new_discord.label),
             Some(1.0),
          );
       },
@@ -407,9 +412,9 @@ fn share(done: f64, all: f64) -> f32 {
 mod tests {
    use super::*;
 
-   fn distro() -> Distro {
-      Distro::pinned(
-         Pin {
+   fn new_discord() -> DiscordRelease {
+      DiscordRelease::pinned(
+         PinnedBuild {
             version:  "2.0.100825".to_owned(),
             url:      "u".to_owned(),
             sha256:   "s".to_owned(),
@@ -424,15 +429,15 @@ mod tests {
    fn only_one_job_runs_at_a_time() {
       for state in [
          State::Checking,
-         State::starting(distro()),
-         State::Unpacking(distro()),
+         State::starting(new_discord()),
+         State::Unpacking(new_discord()),
       ] {
          assert!(state.is_busy());
       }
       for state in [
          State::Unchecked,
          State::Current,
-         State::Available(distro()),
+         State::Available(new_discord()),
          State::Ready(String::new()),
          State::Failed(String::new()),
       ] {
@@ -444,7 +449,7 @@ mod tests {
    fn the_updater_page_says_how_far_a_download_is() {
       let started = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
       let half = State::Downloading {
-         distro: distro(),
+         new_discord: new_discord(),
          done: 100 << 20,
          started,
       };
@@ -458,7 +463,7 @@ mod tests {
       assert!(speed > 5.0 && speed <= 10.0, "{line}");
       assert_eq!(share, Some(0.5));
 
-      let (line, share) = describe(&State::Unpacking(distro()));
+      let (line, share) = describe(&State::Unpacking(new_discord()));
       assert_eq!(line, "Checked. Unpacking Discord 2.0.100825...");
       assert_eq!(share, Some(1.0));
    }
@@ -471,7 +476,8 @@ mod tests {
          line
       };
       assert!(
-         line(&State::Available(distro())).ends_with("Discord 2.0.100825 is a 200 MB download.")
+         line(&State::Available(new_discord()))
+            .ends_with("Discord 2.0.100825 is a 200 MB download.")
       );
       assert_eq!(
          line(&State::Ready("Discord 1".to_owned())),

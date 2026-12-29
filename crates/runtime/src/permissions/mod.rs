@@ -7,8 +7,8 @@ use std::{
 };
 
 pub use links::{
+   LinkHost,
    Links,
-   UrlHost,
    badge_target,
    url_host,
    url_hosts,
@@ -19,13 +19,12 @@ pub use links::{
 pub enum Permission {
    Gateway,
    Rewrite,
-   GatewaySend,
+   Outgoing,
    DiscordRead,
    DiscordWrite,
    Http,
    Messages,
    Hooks,
-   Native,
    Audio,
    Navigation,
    Presence,
@@ -36,7 +35,7 @@ pub enum Permission {
 
 type Words = [&'static str; 3];
 
-const EVERY: [(Permission, Words); 15] = [
+const EVERY: [(Permission, Words); 14] = [
    (Permission::Gateway, [
       "gateway",
       "Gateway events",
@@ -47,7 +46,7 @@ const EVERY: [(Permission, Words); 15] = [
       "Event rewrites",
       "change or drop events",
    ]),
-   (Permission::GatewaySend, [
+   (Permission::Outgoing, [
       "gateway-send",
       "Gateway sends",
       "change or drop what Discord sends, like presence and voice",
@@ -69,11 +68,6 @@ const EVERY: [(Permission, Words); 15] = [
       "read and rewrite",
    ]),
    (Permission::Hooks, ["hooks", "Hooks", "full access"]),
-   (Permission::Native, [
-      "native",
-      "Native code",
-      "runs its own code, unchecked",
-   ]),
    (Permission::Audio, [
       "audio",
       "Sound and speech",
@@ -154,8 +148,7 @@ impl Permissions {
 
    #[must_use]
    pub fn allows(&self, wanted: Permission) -> bool {
-      let by_hooks = wanted != Permission::Native && self.0.contains(&Permission::Hooks);
-      by_hooks || self.0.contains(&wanted)
+      self.0.contains(&Permission::Hooks) || self.0.contains(&wanted)
    }
 
    #[must_use]
@@ -175,10 +168,10 @@ impl Permissions {
       self.points_anywhere() || is_discords(host)
    }
 
-   fn reaches(&self, host: &UrlHost) -> bool {
+   fn reaches(&self, host: &LinkHost) -> bool {
       match host {
-         UrlHost::Named(name) => self.host(name),
-         UrlHost::Unreadable => self.points_anywhere(),
+         LinkHost::Named(name) => self.host(name),
+         LinkHost::Unreadable => self.points_anywhere(),
       }
    }
 
@@ -189,7 +182,7 @@ impl Permissions {
 
    #[must_use]
    pub fn link(&self, url: &str) -> bool {
-      let reaches = |hosts: BTreeSet<UrlHost>| hosts.iter().all(|host| self.reaches(host));
+      let reaches = |hosts: BTreeSet<LinkHost>| hosts.iter().all(|host| self.reaches(host));
       url.starts_with("discord://") || url_hosts(url).is_some_and(reaches)
    }
 
@@ -210,7 +203,7 @@ impl Permissions {
    }
 
    #[must_use]
-   pub fn foreign(&self, links: &Links, known: impl Fn(&str) -> bool) -> Option<UrlHost> {
+   pub fn foreign(&self, links: &Links, known: impl Fn(&str) -> bool) -> Option<LinkHost> {
       let unknown = links.each().filter(|(url, _)| !known(url));
       let mut hosts = unknown.flat_map(|(_, hosts)| hosts);
       hosts.find(|host| !self.reaches(host)).cloned()
@@ -222,7 +215,7 @@ impl Permissions {
       before: &Links,
       after: &Links,
       seen: impl Fn(&str) -> bool,
-   ) -> Option<UrlHost> {
+   ) -> Option<LinkHost> {
       self.foreign(after, |url| before.vouch_for(url) || seen(url))
    }
 }

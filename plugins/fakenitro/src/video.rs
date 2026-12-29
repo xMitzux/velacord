@@ -1,33 +1,25 @@
 use std::cell::RefCell;
 
 use velacord_sdk::{
-   Tweak,
-   stream_height,
-   stream_kilobits,
-   stream_rate,
+   app,
+   looks::{
+      self,
+      Look,
+      LookTrouble,
+   },
+   screen,
+   store,
+   tweaks::{
+      self,
+      Dial,
+      Kept,
+      Tweak,
+   },
 };
 
 use crate::{
    Options,
    Sharpen,
-   velacord::plugin::{
-      appearance::{
-         Look,
-         LookError,
-         pick_picture,
-         set_camera_picture,
-      },
-      log::{
-         Level,
-         write,
-      },
-      storage,
-      tweaks::{
-         Held,
-         take,
-      },
-      ui::toast,
-   },
 };
 
 const LEAST_HEIGHT: f64 = 144.0;
@@ -40,7 +32,7 @@ const KILOBITS: f64 = 1000.0;
 const PICTURE_PREFIX: &str = "background-";
 
 thread_local! {
-   static HELD: RefCell<Vec<Held>> = const { RefCell::new(Vec::new()) };
+   static HELD: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };
    static CAMERA: RefCell<Option<Look>> = const { RefCell::new(None) };
 }
 
@@ -64,9 +56,10 @@ fn wanted(options: &Options) -> Vec<String> {
    let megabits = within(options.stream_megabits, LEAST_MEGABITS, MOST_MEGABITS);
    [
       sharpen.map(|tweak| tweak.name().to_owned()),
-      height.map(|height| stream_height(height.round() as u16)),
-      rate.map(|rate| stream_rate(rate.round() as u16)),
-      megabits.map(|megabits| stream_kilobits((megabits * KILOBITS).round() as u32)),
+      height.map(|height| Dial::StreamHeight(height.round() as u16).to_string()),
+      rate.map(|rate| Dial::StreamRate(rate.round() as u16).to_string()),
+      megabits
+         .map(|megabits| Dial::StreamKilobits((megabits * KILOBITS).round() as u32).to_string()),
    ]
    .into_iter()
    .flatten()
@@ -77,8 +70,8 @@ pub fn apply(options: &Options) {
    let held = wanted(options)
       .into_iter()
       .filter_map(|tweak| {
-         take(&tweak)
-            .inspect_err(|err| write(Level::Warn, &format!("{tweak}: {}", err.name())))
+         tweaks::take(&tweak)
+            .inspect_err(|err| app::warn(&format!("{tweak}: {}", err.name())))
             .ok()
       })
       .collect();
@@ -86,7 +79,7 @@ pub fn apply(options: &Options) {
 }
 
 fn pictures() -> Vec<String> {
-   storage::list_files()
+   store::files()
       .into_iter()
       .filter(|file| file.starts_with(PICTURE_PREFIX))
       .collect()
@@ -97,13 +90,13 @@ pub fn has_camera() -> bool {
 }
 
 fn show(file: &str) -> Result<(), String> {
-   match set_camera_picture(file) {
+   match looks::camera_picture(file) {
       Ok(look) => {
          CAMERA.set(Some(look));
          Ok(())
       },
-      Err(LookError::Failed(why)) => Err(why),
-      Err(LookError::NotOnThisPlatform) => Err("not in this app".to_owned()),
+      Err(LookTrouble::Failed(why)) => Err(why),
+      Err(LookTrouble::OtherSystem) => Err("not in this app".to_owned()),
    }
 }
 
@@ -111,36 +104,36 @@ pub fn restore_camera() {
    if let Some(file) = pictures().first()
       && let Err(why) = show(file)
    {
-      write(Level::Warn, &format!("camera background: {why}"));
+      app::warn(&format!("camera background: {why}"));
    }
 }
 
 pub async fn choose_camera() {
-   let file = match pick_picture().await {
+   let file = match looks::pick_picture().await {
       Ok(Some(file)) => file,
       Ok(None) => return,
-      Err(LookError::Failed(why)) => {
-         write(Level::Warn, &format!("camera background: {why}"));
-         toast("This picture couldn't be used. Try a JPG, PNG or WebP file.");
+      Err(LookTrouble::Failed(why)) => {
+         app::warn(&format!("camera background: {why}"));
+         screen::toast("This picture couldn't be used. Try a JPG, PNG or WebP file.");
          return;
       },
-      Err(LookError::NotOnThisPlatform) => {
-         toast("Your own camera background only works in the desktop app.");
+      Err(LookTrouble::OtherSystem) => {
+         screen::toast("Your own camera background only works in the desktop app.");
          return;
       },
    };
    for old in pictures() {
       if old != file {
-         storage::remove_file(&old);
+         store::delete_file(&old);
       }
    }
    match show(&file) {
       Ok(()) => {
-         toast("Saved. Now pick a video background without a play symbol in Discord.");
+         screen::toast("Saved. Now pick a video background without a play symbol in Discord.");
       },
       Err(why) => {
-         write(Level::Warn, &format!("camera background: {why}"));
-         toast("Your picture is saved, but this Discord version can't show it yet.");
+         app::warn(&format!("camera background: {why}"));
+         screen::toast("Your picture is saved, but this Discord version can't show it yet.");
       },
    }
 }
@@ -148,14 +141,14 @@ pub async fn choose_camera() {
 pub fn forget_camera() {
    let saved = pictures();
    if saved.is_empty() {
-      toast("There is no camera background to remove.");
+      screen::toast("There is no camera background to remove.");
       return;
    }
    for file in saved {
-      storage::remove_file(&file);
+      store::delete_file(&file);
    }
    CAMERA.set(None);
-   toast("Removed. Pick a background in Discord again to see the change.");
+   screen::toast("Removed. Pick a background in Discord again to see the change.");
 }
 
 #[cfg(test)]

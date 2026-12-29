@@ -37,7 +37,7 @@ unsafe fn through_pointer(
    detour: usize,
 ) -> Result<usize, Error> {
    #[cfg(arm64_desktop)]
-   return unsafe { image.hook_sret_entry(target, detour, None) };
+   return unsafe { image.hook_wide_return(target, detour, None) };
    #[cfg(not(arm64_desktop))]
    unsafe {
       image.hook_entry(target, detour)
@@ -132,7 +132,7 @@ impl<F: Copy> Original<F> {
       what: &str,
    ) -> bool {
       self.keep(
-         unsafe { image.hook_sret_entry(target, address_of(detour), Some(argument)) },
+         unsafe { image.hook_wide_return(target, address_of(detour), Some(argument)) },
          what,
       )
    }
@@ -178,11 +178,11 @@ pub fn reported<F: Copy>(hooked: Result<usize, Error>, what: &str) -> Option<F> 
 
 pub unsafe fn hook<F: Copy>(
    image: &Image<'static>,
-   target: usize,
-   detour: usize,
+   entry: usize,
+   ours: usize,
    what: &str,
 ) -> Option<F> {
-   reported(unsafe { image.hook_entry(target, detour) }, what)
+   reported(unsafe { image.hook_entry(entry, ours) }, what)
 }
 
 pub unsafe fn hook_call<F: Copy>(
@@ -196,11 +196,11 @@ pub unsafe fn hook_call<F: Copy>(
 
 pub unsafe fn hook_sret<F: Copy>(
    image: &Image<'static>,
-   target: usize,
-   detour: usize,
+   entry: usize,
+   ours: usize,
    what: &str,
 ) -> Option<F> {
-   reported(unsafe { through_pointer(image, target, detour) }, what)
+   reported(unsafe { through_pointer(image, entry, ours) }, what)
 }
 
 pub fn sret_wrap(address: usize) -> Result<usize, &'static str> {

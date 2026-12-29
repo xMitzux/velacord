@@ -27,26 +27,26 @@ const OWN_LIST: &str = "VELACORD_DISCORD_BUILDS";
 const CHANNEL_SLOT: &str = "{channel}";
 const THIS_COMPUTER: [&str; 2] = ["http://127.0.0.1:", "http://localhost:"];
 
-static LAST: Mutex<Option<Pins>> = Mutex::new(None);
+static LAST: Mutex<Option<BuildList>> = Mutex::new(None);
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct Pin {
-   pub version:  String,
-   pub url:      String,
-   pub sha256:   String,
-   pub size:     u64,
+pub struct PinnedBuild {
    #[serde(default)]
-   pub previous: Option<Previous>,
+   pub previous: Option<OlderBuild>,
+   pub size:     u64,
+   pub sha256:   String,
+   pub url:      String,
+   pub version:  String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct Previous {
+pub struct OlderBuild {
    pub version: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Pins {
-   pub pin:       Option<Pin>,
+pub struct BuildList {
+   pub pin:       Option<PinnedBuild>,
    pub supported: Option<String>,
 }
 
@@ -63,20 +63,20 @@ pub fn parts(version: &str) -> Option<Vec<u32>> {
    numbers.collect::<Result<_, _>>().ok()
 }
 
-impl Pin {
+impl PinnedBuild {
    pub const fn mb(&self) -> f64 {
       mb(self.size)
    }
 }
 
-impl Pins {
+impl BuildList {
    fn parse(list: &[u8]) -> Result<Self, String> {
       #[derive(Deserialize)]
       struct List {
          #[serde(default)]
          desktop: HashMap<String, String>,
          #[serde(default)]
-         distros: HashMap<String, Pin>,
+         distros: HashMap<String, PinnedBuild>,
       }
 
       let mut list: List =
@@ -136,23 +136,23 @@ impl Pins {
    }
 }
 
-pub fn last() -> Option<Pins> {
+pub fn last() -> Option<BuildList> {
    locked(&LAST).clone()
 }
 
-pub fn fetch() -> Result<Pins, String> {
+pub fn fetch() -> Result<BuildList, String> {
    let pins = fetch_for(update::channel())?;
    *locked(&LAST) = Some(pins.clone());
    Ok(pins)
 }
 
-pub fn fetch_for(channel: Channel) -> Result<Pins, String> {
+pub fn fetch_for(channel: Channel) -> Result<BuildList, String> {
    let own = own_list().filter(|list| origin_of(list).is_some());
    let list = own.map_or_else(
       || update::discord_builds_of(channel),
       |list| get(&list.replace(CHANNEL_SLOT, channel.name())),
    );
-   Pins::parse(&list.map_err(|err| err.to_string())?)
+   BuildList::parse(&list.map_err(|err| err.to_string())?)
 }
 
 fn own_list() -> Option<String> {
@@ -199,7 +199,7 @@ mod tests {
    const NEW: &str = "2.0.100825";
    const OLD: &str = "0.1.0.2498";
 
-   fn pins(previous: Option<&str>) -> Pins {
+   fn pins(previous: Option<&str>) -> BuildList {
       let previous =
          previous.map(|version| format!(r#", "previous": {{ "version": "{version}" }}"#));
       let previous = previous.unwrap_or_default();
@@ -213,7 +213,7 @@ mod tests {
             "loaders": {{}}
          }}"#
       );
-      Pins::parse(list.as_bytes()).unwrap()
+      BuildList::parse(list.as_bytes()).unwrap()
    }
 
    #[test]
@@ -226,8 +226,12 @@ mod tests {
       );
       assert_eq!(pins.tested(), [NEW, OLD]);
       assert_eq!(self::pins(None).tested(), [NEW]);
-      assert_eq!(Pins::parse(b"{}").unwrap(), Pins::default());
-      assert!(Pins::parse(b"[").unwrap_err().starts_with("discord.json: "));
+      assert_eq!(BuildList::parse(b"{}").unwrap(), BuildList::default());
+      assert!(
+         BuildList::parse(b"[")
+            .unwrap_err()
+            .starts_with("discord.json: ")
+      );
    }
 
    #[test]
@@ -245,7 +249,7 @@ mod tests {
          assert!(!both.is_tested(other), "{other}");
       }
       assert!(!pins(None).is_tested(OLD));
-      assert!(!Pins::default().is_tested(NEW));
+      assert!(!BuildList::default().is_tested(NEW));
    }
 
    #[test]
@@ -267,7 +271,7 @@ mod tests {
          pins.summary(None),
          format!("{tested} Discord {NEW} and {OLD}.")
       );
-      let nothing = Pins::default();
+      let nothing = BuildList::default();
       assert_eq!(nothing.summary(None), "");
       assert_eq!(
          nothing.summary(Some(OLD)),

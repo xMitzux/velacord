@@ -9,7 +9,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_runtime::IconSpec;
+use phoenix_runtime::IconChoice;
 use phoenix_sigs::locate::svg::asset_load;
 
 use crate::{
@@ -23,7 +23,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -32,7 +32,7 @@ type Load = unsafe extern "C" fn(*mut Parts, *const u8, usize) -> *mut Parts;
 static LOAD: Original<Load> = Original::new();
 static OWN: LazyLock<RwLock<Icons>> = LazyLock::new(RwLock::default);
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    if !gpui::svg_ready() {
       return;
    }
@@ -54,11 +54,11 @@ pub fn ready() -> bool {
    LOAD.is_hooked() && gpui::svg_ready()
 }
 
-pub fn path(icon: &IconSpec) -> Option<&'static str> {
+pub fn path(icon: &IconChoice) -> Option<&'static str> {
    match icon {
-      IconSpec::Url(_) => None,
-      IconSpec::Svg(svg) => register(svg),
-      IconSpec::Mana(name) => {
+      IconChoice::Url(_) => None,
+      IconChoice::Svg(svg) => register(svg),
+      IconChoice::Mana(name) => {
          let name = mana_name(name).filter(|_| ready())?;
          Some(gpui::intern_str(&format!("icons/{name}.svg")))
       },

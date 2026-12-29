@@ -1,34 +1,17 @@
+use velacord_sdk::ToJson as _;
 mod pay;
 
 use std::cell::RefCell;
 
-use exports::velacord::plugin::{
-   composer_handler::PasteVerdict,
-   messages_handler::Verdict,
-};
-use velacord::plugin::{
-   composer::{
-      PasteHook,
-      hook_paste,
-   },
-   host::{
-      defer,
-      now,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
-   messages::{
-      SendHook,
-      hook_send,
-   },
-   storage,
-   types::Place,
-   ui::{
-      insert_composer,
-      toast,
+use velacord_sdk::{
+   Spot,
+   Verdict,
+   app,
+   screen,
+   store,
+   typing::{
+      self,
+      Moment,
    },
 };
 
@@ -56,8 +39,8 @@ struct State {
    known:     Vec<Known>,
    held:      Option<Held>,
    restoring: Option<String>,
-   send:      Option<SendHook>,
-   paste:     Option<PasteHook>,
+   send:      Option<typing::Watch>,
+   paste:     Option<typing::Watch>,
 }
 
 thread_local! {
@@ -65,17 +48,25 @@ thread_local! {
 }
 
 fn load_known() -> Vec<Known> {
-   storage::get(KNOWN).and_then(|text| Vec::<Known>::parse(&text)).unwrap_or_default()
+   store::load::<Vec<Known>>(KNOWN).unwrap_or_default()
 }
 
 fn wallets(text: &str) -> Vec<pay::Detail> {
-   pay::details(text).into_iter().filter(|detail| detail.kind == pay::Kind::Wallet).collect()
+   pay::details(text)
+      .into_iter()
+      .filter(|detail| detail.kind == pay::Kind::Wallet)
+      .collect()
 }
 
 fn lookalike(detail: &pay::Detail) -> bool {
    let (head, tail) = detail.ends();
    let hash = detail.fingerprint();
-   STATE.with_borrow(|state| state.known.iter().any(|known| known.head == head && known.tail == tail && known.hash != hash))
+   STATE.with_borrow(|state| {
+      state
+         .known
+         .iter()
+         .any(|known| known.head == head && known.tail == tail && known.hash != hash)
+   })
 }
 
 fn learn(found: &[pay::Detail]) {
@@ -97,17 +88,18 @@ fn learn(found: &[pay::Detail]) {
       }
       state.known.to_json()
    });
-   if let Err(err) = storage::set(KNOWN, &text) {
-      write(Level::Warn, &format!("wallet-lookalike-guard: saving: {}", err.name()));
+   if let Err(err) = store::write(KNOWN, &text) {
+      app::warn(&format!("wallet-lookalike-guard: saving: {}", err.name()));
    }
 }
 
 fn confirmed(text: &str, channel: Option<u64>) -> bool {
    STATE.with_borrow_mut(|state| {
-      let again = state
-         .held
-         .as_ref()
-         .is_some_and(|held| held.text == text && held.channel == channel && now().saturating_sub(held.at) < CONFIRM_MS);
+      let again = state.held.as_ref().is_some_and(|held| {
+         held.text == text
+            && held.channel == channel
+            && app::clock().saturating_sub(held.at) < CONFIRM_MS
+      });
       if again {
          state.held = None;
       }
@@ -118,7 +110,6 @@ fn confirmed(text: &str, channel: Option<u64>) -> bool {
 struct WalletLookalikeGuard;
 
 #[velacord_sdk::plugin(
-   grants: [messages],
    description: "Stops you from sending a crypto wallet address that starts and ends like one you used before but differs in the middle, the trick behind address poisoning and clipboard stealers",
    warning: "Saves the first and last characters and a fingerprint of up to 500 wallet addresses you sent, on this PC. Nothing is sent anywhere",
    version: "1.0.2",
@@ -126,23 +117,27 @@ struct WalletLookalikeGuard;
    enabled: false,
 )]
 impl Plugin for WalletLookalikeGuard {
-   async fn init() -> Result<(), String> {
-      let paste = match hook_paste(0) {
+   async fn start() -> Result<(), String> {
+      let paste = match typing::follow(0u32, Moment::Paste) {
          Ok(hook) => Some(hook),
          Err(err) => {
-            write(Level::Info, &format!("wallet-lookalike-guard: no paste hook: {}", err.name()));
+            app::note(&format!(
+               "wallet-lookalike-guard: no paste hook: {}",
+               err.name()
+            ));
             None
          },
       };
+      let hook = typing::follow(0u32, Moment::Send)?;
       STATE.with_borrow_mut(|state| {
          state.known = load_known();
-         state.send = Some(hook_send(0));
+         state.send = Some(hook);
          state.paste = paste;
       });
       Ok(())
    }
 
-   fn send(_tag: u32, text: String, place: Place) -> Verdict {
+   fn before_send(_tag: u32, text: String, place: Spot) -> Verdict {
       let found = wallets(&text);
       if found.is_empty() {
          return Verdict::Keep;
@@ -153,35 +148,42 @@ impl Plugin for WalletLookalikeGuard {
       }
       STATE.with_borrow_mut(|state| {
          state.held = Some(Held {
-            text: text.clone(),
+            text:    text.clone(),
             channel: place.channel,
-            at: now(),
+            at:      app::clock(),
          });
          state.restoring = Some(text);
       });
-      defer(RESTORE, 0);
-      toast("Not sent: this wallet address looks like one you used before but is a different one. Check every character, then press Enter again");
+      app::later(RESTORE, 0);
+      screen::toast(
+         "Not sent: this wallet address looks like one you used before but is a different one. Check every character, then press Enter again",
+      );
       Verdict::Drop
    }
 
-   fn composer_paste(_tag: u32, text: String, _place: Place) -> PasteVerdict {
+   fn before_paste(_tag: u32, text: String, _place: Spot) -> Verdict {
       if wallets(&text).iter().any(lookalike) {
-         toast("Careful: the pasted wallet address only looks like one you used before. Something may have swapped it");
+         screen::toast(
+            "Careful: the pasted wallet address only looks like one you used before. Something may have swapped it",
+         );
       }
-      PasteVerdict::Keep
+      Verdict::Keep
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag != RESTORE {
          return;
       }
-      sleep(RESTORE_DELAY_MS).await;
+      app::sleep(RESTORE_DELAY_MS).await;
       let Some(text) = STATE.with_borrow_mut(|state| state.restoring.take()) else {
          return;
       };
-      if let Err(err) = insert_composer(&text) {
-         write(Level::Warn, &format!("wallet-lookalike-guard: putting the text back: {}", err.name()));
-         toast("Your message was held back. Type it again to send it anyway");
+      if let Err(err) = screen::write(&text) {
+         app::warn(&format!(
+            "wallet-lookalike-guard: putting the text back: {}",
+            err.name()
+         ));
+         screen::toast("Your message was held back. Type it again to send it anyway");
       }
    }
 }

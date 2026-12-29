@@ -1,53 +1,45 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::gateway_send_handler::Verdict;
-use velacord::plugin::{
-   gateway_send::{
-      SendHook,
-      intercept,
+use velacord_sdk::{
+   Tree,
+   Verdict,
+   screen,
+   wire::{
+      self,
+      Op,
    },
-   json::Value,
-   ui::toast,
 };
-use velacord_sdk::SendOp;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "tellWhenKept",
       title = "Tell me when I stayed online",
-      description = "Show a short message each time Discord tried to set you idle",
-      default = false
+      about = "Show a short message each time Discord tried to set you idle",
+      usual = false
    )]
    tell_when_kept: bool,
 }
 
 thread_local! {
-   static HOOK: RefCell<Option<SendHook>> = const { RefCell::new(None) };
+   static HOOK: RefCell<Option<wire::Watch>> = const { RefCell::new(None) };
    static CHOSEN: RefCell<String> = RefCell::new("online".to_owned());
 }
 
-fn status_of(presence: &Value) -> Option<String> {
-   presence.get("status").and_then(|status| status.text())
+fn status_of(presence: &Tree) -> Option<String> {
+   presence.text("status")
 }
 
-fn stepped_away(presence: &Value) -> bool {
-   let afk = presence
-      .get("afk")
-      .and_then(|afk| afk.boolean())
-      .unwrap_or(false);
-   let since = presence
-      .get("since")
-      .and_then(|since| since.unsigned())
-      .unwrap_or(0);
+fn stepped_away(presence: &Tree) -> bool {
+   let afk = presence.truth("afk").unwrap_or(false);
+   let since = presence.id("since").unwrap_or(0);
    afk || since > 0
 }
 
 struct CustomIdle;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [gateway_send],
+   options: Options,
    description: "Keeps your chosen status when you step away, instead of letting Discord set you idle",
    warning: "Others do not see that you are away. Discord also treats you as active, so it may not send push messages to your phone while you are away",
    version: "1.0.2",
@@ -55,17 +47,17 @@ struct CustomIdle;
    enabled: false,
 )]
 impl Plugin for CustomIdle {
-   async fn init() -> Result<(), String> {
-      let hook = intercept(0, SendOp::PresenceUpdate.op())?;
+   async fn start() -> Result<(), String> {
+      let hook = wire::follow(0u32, Op::Presence)?;
       HOOK.set(Some(hook));
       Ok(())
    }
 
-   fn gateway_send(_tag: u32, op: u32, d: String) -> Verdict {
-      if op != SendOp::PresenceUpdate.op() {
+   fn leaving(_tag: u32, op: u32, d: String) -> Verdict {
+      if op != Op::Presence.number() {
          return Verdict::Keep;
       }
-      let Some(presence) = Value::parse(&d) else {
+      let Some(presence) = Tree::parse(&d) else {
          return Verdict::Keep;
       };
       let Some(status) = status_of(&presence) else {
@@ -82,23 +74,25 @@ impl Plugin for CustomIdle {
       if chosen == "idle" {
          return Verdict::Keep;
       }
-      let changed = presence.set("status", &format!("\"{chosen}\""))
-         && presence.set("since", "0")
-         && presence.set("afk", "false");
+      let changed = presence.change("status", &format!("\"{chosen}\""))
+         && presence.change("since", "0")
+         && presence.change("afk", "false");
       if !changed {
          return Verdict::Keep;
       }
       if Options::load().tell_when_kept {
-         toast("You stepped away, so Discord tried to set you idle. Your status stays as you chose it.");
+         screen::toast(
+            "You stepped away, so Discord tried to set you idle. Your status stays as you chose it.",
+         );
       }
-      Verdict::Replace(presence.to_text())
+      Verdict::Swap(presence.json(false))
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       if options.tell_when_kept {
-         toast("You will see a message when you are kept online");
+         screen::toast("You will see a message when you are kept online");
       } else {
-         toast("No more messages when you are kept online");
+         screen::toast("No more messages when you are kept online");
       }
    }
 }

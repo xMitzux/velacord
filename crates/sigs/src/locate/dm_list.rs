@@ -1,7 +1,7 @@
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Op,
       flow,
    },
@@ -19,7 +19,7 @@ pub struct DmList {
    pub channels: usize,
 }
 
-pub fn dm_list(ix: &Index<'_>) -> Found<DmList> {
+pub fn dm_list(ix: &CodeMap<'_>) -> Found<DmList> {
    let drawn = ix.source(SOURCE);
    if drawn.is_empty() {
       return Err(format!("nothing is built in {SOURCE}"));
@@ -41,8 +41,7 @@ pub fn dm_list(ix: &Index<'_>) -> Found<DmList> {
             continue;
          }
          let mut inner = func.calls();
-         inner.sort_unstable();
-         inner.dedup();
+         crate::distinct(&mut inner);
          inner.retain(|channels| {
             calls.contains(channels)
                && !inside.contains(channels)
@@ -68,7 +67,7 @@ pub fn dm_list(ix: &Index<'_>) -> Found<DmList> {
    Ok(found)
 }
 
-fn passes_index(ix: &Index<'_>, row: usize, lookup: usize) -> bool {
+fn passes_index(ix: &CodeMap<'_>, row: usize, lookup: usize) -> bool {
    let (Some(index), Some(wanted)) = (ix.isa.slot_arg(2), ix.isa.arg(2)) else {
       return false;
    };

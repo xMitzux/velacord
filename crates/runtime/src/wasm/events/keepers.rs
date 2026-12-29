@@ -9,7 +9,7 @@ use std::{
 use serde_json::Value as Json;
 
 use crate::wasm::{
-   entities::snowflake,
+   data::snowflake,
    lock,
    session::Session,
 };

@@ -1,11 +1,10 @@
-use crate::{
-   FromJson,
-   library::NamedGif,
-   velacord::plugin::{
-      entities::Message,
-      ui::PickedGif,
-   },
+use velacord_sdk::{
+   FromJson as _,
+   Message,
+   menus::Gif,
 };
+
+use crate::library::NamedGif;
 
 #[derive(velacord_sdk::FromJson)]
 struct Contents {
@@ -16,7 +15,7 @@ struct Contents {
 
 #[derive(velacord_sdk::FromJson)]
 struct Embed {
-   #[json(rename = "type")]
+   #[json(name = "type")]
    kind:      Option<String>,
    url:       Option<String>,
    image:     Option<Picture>,
@@ -31,7 +30,11 @@ struct Picture {
 }
 
 fn has_ending(link: &str, endings: &[&str]) -> bool {
-   let page = link.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+   let page = link
+      .split(['?', '#'])
+      .next()
+      .unwrap_or_default()
+      .to_ascii_lowercase();
    endings.iter().any(|ending| page.ends_with(ending))
 }
 
@@ -61,7 +64,10 @@ fn in_embed(embed: Embed) -> Option<NamedGif> {
       .into_iter()
       .flatten()
       .find(|picture| is_gif(&picture.url))?;
-   let link = embed.url.filter(|link| is_gif(link)).unwrap_or_else(|| picture.url.clone());
+   let link = embed
+      .url
+      .filter(|link| is_gif(link))
+      .unwrap_or_else(|| picture.url.clone());
    Some(unnamed(link, Some(picture)))
 }
 
@@ -76,7 +82,7 @@ fn in_text(text: &str) -> Option<NamedGif> {
 }
 
 fn in_part(part: &Message) -> Option<NamedGif> {
-   let contents = Contents::from_json(part.json())?;
+   let contents = Contents::from_tree(part)?;
    let embeds = contents.embeds.unwrap_or_default();
    let files = contents.attachments.unwrap_or_default();
    embeds
@@ -92,10 +98,15 @@ fn in_part(part: &Message) -> Option<NamedGif> {
 }
 
 pub fn in_message(message: &Message) -> Option<NamedGif> {
-   in_part(message).or_else(|| message.snapshots().iter().find_map(in_part))
+   in_part(message).or_else(|| {
+      message
+         .list("message_snapshots/*/message")
+         .iter()
+         .find_map(in_part)
+   })
 }
 
-pub fn in_picker(gif: PickedGif) -> NamedGif {
+pub fn in_picker(gif: Gif) -> NamedGif {
    let preview = gif
       .src
       .filter(|src| !has_ending(src, &[".mp4", ".webm"]))

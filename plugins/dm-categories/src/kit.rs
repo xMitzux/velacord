@@ -1,120 +1,49 @@
-use crate::velacord::plugin::{
-   types::Icon,
-   ui::{
-      Align,
+use velacord_sdk::{
+   Icon,
+   build,
+   view::{
       Button,
-      ButtonStyle,
-      Component,
-      Input,
-      InputStyle,
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
+      Part,
       Scroll,
-      Space,
-      Stack,
-      Text,
-      TextStyle,
    },
 };
 
-pub fn column(tag: u32, gap: Space) -> Option<Node> {
-   Node::create(
-      tag,
-      &Component::Column(Stack {
-         gap,
-         align: Align::Stretch,
-         wrap: false,
-      }),
-   )
-   .ok()
-}
-
-pub fn row(tag: u32, gap: Space) -> Option<Node> {
-   Node::create(
-      tag,
-      &Component::Row(Stack {
-         gap,
-         align: Align::Center,
-         wrap: true,
-      }),
-   )
-   .ok()
-}
-
 pub fn scroll(max_height: u32) -> Option<Node> {
-   Node::create(
+   build::node(
       0,
-      &Component::Scroll(Scroll {
-         max_height: Some(max_height),
-         columns:    1,
+      &Part::Scroll(Scroll {
+         tallest: Some(max_height),
+         columns: 1,
       }),
    )
-   .ok()
 }
 
-pub fn line(value: &str, style: TextStyle, color: Option<u32>) -> Component {
-   Component::Text(Text {
-      value: value.to_owned(),
-      style,
-      color,
-   })
-}
-
-pub fn text(value: &str, style: TextStyle, color: Option<u32>) -> Option<Node> {
-   Node::create(0, &line(value, style, color)).ok()
-}
-
-pub fn look(label: &str, style: ButtonStyle, icon: Option<Icon>) -> Component {
-   Component::Button(Button {
-      label: label.to_owned(),
-      icon,
-      style,
-      active: false,
-      disabled: false,
-   })
-}
-
-pub fn button(tag: u32, label: &str, style: ButtonStyle) -> Option<Node> {
-   Node::create(tag, &look(label, style, None)).ok()
+pub fn text(value: &str, style: Lettering, color: Option<u32>) -> Option<Node> {
+   build::node(0, &build::words(value, style, color))
 }
 
 pub fn ghost(tag: u32, label: &str, icon: Option<Icon>, disabled: bool) -> Option<Node> {
-   Node::create(
+   build::node(
       tag,
-      &Component::Button(Button {
+      &Part::Button(Button {
          label: label.to_owned(),
          icon,
-         style: ButtonStyle::Ghost,
+         look: ButtonLook::Bare,
          active: false,
          disabled,
       }),
    )
-   .ok()
-}
-
-pub fn add(parent: &Node, child: Option<Node>) {
-   if let Some(child) = child {
-      parent.insert(&child, None);
-   }
-}
-
-pub fn field(tag: u32, initial: &str, placeholder: &str, multiline: bool) -> Option<Node> {
-   Node::create(
-      tag,
-      &Component::Input(Input {
-         initial: initial.to_owned(),
-         placeholder: placeholder.to_owned(),
-         style: InputStyle::Plain,
-         multiline,
-      }),
-   )
-   .ok()
 }
 
 pub fn labelled(parent: &Node, label: &str, control: &Node) {
-   let Some(group) = column(0, Space::Xs) else {
+   let Some(group) = build::column(0, Gap::Tiny) else {
       return;
    };
-   add(&group, text(label, TextStyle::Label, None));
-   group.insert(control, None);
-   parent.insert(&group, None);
+   build::add(&group, text(label, Lettering::Label, None));
+   group.put(control, None);
+   parent.put(&group, None);
 }

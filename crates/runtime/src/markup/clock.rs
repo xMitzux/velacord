@@ -4,22 +4,22 @@ use crate::calendar::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TimeStyle {
+pub enum ClockStyle {
    ShortTime,
    LongTime,
    ShortDate,
    LongDate,
-   ShortDateTime,
-   LongDateTime,
+   DateAndTime,
+   DayDateAndTime,
    Relative,
 }
 
-impl TimeStyle {
+impl ClockStyle {
    pub(super) fn of(letter: &str) -> Option<Self> {
       let known = [
          ("R", Self::Relative),
-         ("f", Self::ShortDateTime),
-         ("F", Self::LongDateTime),
+         ("f", Self::DateAndTime),
+         ("F", Self::DayDateAndTime),
          ("d", Self::ShortDate),
          ("D", Self::LongDate),
          ("t", Self::ShortTime),
@@ -57,24 +57,24 @@ const MONTHS: [&str; 12] = [
 
 #[derive(Clone, Copy, Debug)]
 pub struct Clock {
-   pub offset: fn(i64) -> i64,
-   pub hour12: bool,
+   pub offset:   fn(i64) -> i64,
+   pub half_day: bool,
 }
 
 impl Clock {
    #[must_use]
-   pub const fn local(hour12: bool) -> Self {
+   pub const fn local(half_day: bool) -> Self {
       Self {
-         offset: local_offset,
-         hour12,
+         offset: offset_here,
+         half_day,
       }
    }
 
    #[must_use]
-   pub const fn utc(hour12: bool) -> Self {
+   pub const fn utc(half_day: bool) -> Self {
       Self {
          offset: |_| 0,
-         hour12,
+         half_day,
       }
    }
 
@@ -85,7 +85,7 @@ impl Clock {
          String::new()
       };
       let (hour, minute) = (moment.hour, moment.minute);
-      if !self.hour12 {
+      if !self.half_day {
          return format!("{hour:02}:{minute:02}{seconds}");
       }
       let half = if hour < 12 { "AM" } else { "PM" };
@@ -94,7 +94,7 @@ impl Clock {
    }
 
    #[must_use]
-   pub fn format(&self, secs: i64, style: TimeStyle, now: i64) -> String {
+   pub fn format(&self, secs: i64, style: ClockStyle, now: i64) -> String {
       let here = secs.saturating_add((self.offset)(secs));
       let moment = Moment::at(here);
       let Moment {
@@ -102,13 +102,13 @@ impl Clock {
       } = moment;
       let date = || format!("{} {day}, {year}", MONTHS[month - 1]);
       match style {
-         TimeStyle::Relative => distance(secs, now),
-         TimeStyle::ShortTime => self.time(&moment, false),
-         TimeStyle::LongTime => self.time(&moment, true),
-         TimeStyle::ShortDate => format!("{month:02}/{day:02}/{year}"),
-         TimeStyle::LongDate => date(),
-         TimeStyle::ShortDateTime => format!("{} at {}", date(), self.time(&moment, false)),
-         TimeStyle::LongDateTime => {
+         ClockStyle::Relative => distance(secs, now),
+         ClockStyle::ShortTime => self.time(&moment, false),
+         ClockStyle::LongTime => self.time(&moment, true),
+         ClockStyle::ShortDate => format!("{month:02}/{day:02}/{year}"),
+         ClockStyle::LongDate => date(),
+         ClockStyle::DateAndTime => format!("{} at {}", date(), self.time(&moment, false)),
+         ClockStyle::DayDateAndTime => {
             let weekday = usize::try_from(here.div_euclid(DAY).rem_euclid(7));
             let weekday = WEEK_FROM_1970[weekday.expect("a week has seven days")];
             format!("{weekday}, {} at {}", date(), self.time(&moment, false))
@@ -184,7 +184,7 @@ fn distance(secs: i64, now: i64) -> String {
 }
 
 #[must_use]
-pub fn local_offset(secs: i64) -> i64 {
+pub fn offset_here(secs: i64) -> i64 {
    let at = u64::try_from(secs)
       .ok()
       .and_then(|secs| secs.checked_mul(1000));
@@ -197,8 +197,8 @@ pub fn utc_offset(at: u64) -> Option<i32> {
 }
 
 #[must_use]
-pub fn hour12() -> bool {
-   system::hour12()
+pub fn half_day() -> bool {
+   system::half_day()
 }
 
 #[cfg(windows)]
@@ -266,7 +266,7 @@ mod system {
       i32::try_from(local.secs() - secs).ok()
    }
 
-   pub fn hour12() -> bool {
+   pub fn half_day() -> bool {
       let mut text = [0; 80];
       let size = i32::try_from(text.len()).expect("a short text");
       let len = unsafe { GetLocaleInfoEx(ptr::null(), SHOWS_TIMES_AS, text.as_mut_ptr(), size) };
@@ -291,7 +291,7 @@ mod system {
       i32::try_from(local.tm_gmtoff).ok()
    }
 
-   pub fn hour12() -> bool {
+   pub fn half_day() -> bool {
       let set = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
       let mut names = ["LC_ALL", "LC_TIME", "LANG"].into_iter();
       names
@@ -359,8 +359,8 @@ mod tests {
    fn the_clock_of_this_computer_is_plausible() {
       let offset = utc_offset(1_798_351_869_000).expect("this computer has a time zone");
       assert!(offset.abs() <= 14 * 3600 && offset % 900 == 0, "{offset}");
-      assert_eq!(local_offset(1_798_351_869), i64::from(offset));
-      assert_eq!(local_offset(-5), 0);
+      assert_eq!(offset_here(1_798_351_869), i64::from(offset));
+      assert_eq!(offset_here(-5), 0);
       assert!(utc_offset(u64::MAX).is_none_or(|offset| offset.abs() <= 14 * 3600));
    }
 

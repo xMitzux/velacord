@@ -7,15 +7,14 @@ use std::{
    },
 };
 
-use crate::Error;
+use crate::{
+   Error,
+   quiet,
+};
 
 pub fn command(program: &str, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
-   let mut command = Command::new(program);
-   command
-      .args(args)
-      .stdin(Stdio::null())
-      .stdout(Stdio::null())
-      .stderr(Stdio::null());
+   let mut command = quiet(program);
+   command.args(args);
    command
 }
 

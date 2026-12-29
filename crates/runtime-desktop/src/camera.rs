@@ -27,7 +27,7 @@ const UNREADABLE: usize = usize::MAX;
 static ORIGINAL: OnceLock<DecodeFn> = OnceLock::new();
 static PICTURE: Mutex<Option<Arc<[u8]>>> = Mutex::new(None);
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    let target = match crate::located::CAMERA_PICTURE.get(ix) {
       Ok(target) => target,
       Err(err) => return log::warn!("camera background: {err}"),

@@ -1,11 +1,11 @@
-use phoenix_runtime::CommandOutcome;
+use phoenix_runtime::CommandEnd;
 use plugin_harness::with_plugin;
 
 #[test]
 fn works_out_a_sum_with_brackets_and_powers() {
    with_plugin(|app| {
-      assert_eq!(app.command("calc", "12*(3+4)"), CommandOutcome::Nothing);
-      assert_eq!(app.command("calc", "2^10+1000000"), CommandOutcome::Nothing);
+      assert_eq!(app.command("calc", "12*(3+4)"), CommandEnd::Nothing);
+      assert_eq!(app.command("calc", "2^10+1000000"), CommandEnd::Nothing);
 
       let toasts = app.toasts();
       assert_eq!(toasts.len(), 2, "{toasts:?}");
@@ -17,7 +17,7 @@ fn works_out_a_sum_with_brackets_and_powers() {
 #[test]
 fn explains_a_calculation_without_an_answer() {
    with_plugin(|app| {
-      assert_eq!(app.command("calc", "sqrt(-1)"), CommandOutcome::Nothing);
+      assert_eq!(app.command("calc", "sqrt(-1)"), CommandEnd::Nothing);
       assert_eq!(app.toasts(), ["That has no answer in real numbers"]);
    });
 }

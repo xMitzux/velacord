@@ -7,53 +7,44 @@ use std::{
    },
 };
 
-use crate::exports::velacord::plugin::ui_handler::Event;
-use crate::velacord::plugin::{
+use velacord_sdk::{
+   Icon,
+   Tree,
+   app,
    commands::{
+      self,
       Command,
-      register,
+      Form,
    },
-   host::{
-      current_user,
-      defer,
-      local_offset,
-      now,
-      sleep,
+   menus::{
+      self,
+      Choice,
+      On,
    },
-   json::Value,
-   log::{
-      Level,
-      write,
+   screen::{
+      self,
+      Note,
+      Shown,
    },
-   storage,
-   types::Icon,
-   ui::{
-      Action,
+   store,
+   view::{
       Align,
       Badge,
       Button,
-      ButtonStyle,
+      ButtonLook,
       Card,
-      Choice,
-      Component,
+      Gap,
       Input,
-      InputStyle,
-      MenuAction,
-      MenuTarget,
-      Mounted,
+      InputLook,
+      Lettering,
       Node,
+      Offer,
+      Part,
+      Pick,
       Scroll,
-      Select,
-      SelectEntry,
-      Space,
       Stack,
-      Text,
-      TextStyle,
-      add_menu_action,
-      copy,
-      notify,
-      open_page,
-      toast,
+      Touch,
+      Words,
    },
 };
 
@@ -126,7 +117,7 @@ impl Filter {
 }
 
 struct LogsPage {
-   _mounted: Mounted,
+   _mounted: Shown,
    scroll:   Node,
    list:     Node,
    filter:   Filter,
@@ -146,7 +137,7 @@ struct Extras {
    ghosts:  VecDeque<Ghost>,
    ignored: Ignored,
    dms:     HashMap<u64, u64>,
-   menus:   Vec<Action>,
+   menus:   Vec<menus::Entry>,
    command: Option<Command>,
    page:    Option<LogsPage>,
 }
@@ -155,34 +146,37 @@ thread_local! {
    static EXTRAS: RefCell<Extras> = RefCell::default();
 }
 
-const fn target_name(target: MenuTarget) -> &'static str {
+const fn target_name(target: On) -> &'static str {
    match target {
-      MenuTarget::User => "users",
-      MenuTarget::Channel => "channels",
-      MenuTarget::Guild => "guilds",
+      On::Person => "users",
+      On::Channel => "channels",
+      On::Guild => "guilds",
    }
 }
 
-fn load_ignored(target: MenuTarget) -> BTreeSet<u64> {
-   storage::get(&format!("{IGNORED_PREFIX}{}", target_name(target)))
-      .and_then(|text| Value::parse(&text))
-      .map(|list| list.items().iter().filter_map(Value::unsigned).collect())
+fn load_ignored(target: On) -> BTreeSet<u64> {
+   store::load::<Tree>(&format!("{IGNORED_PREFIX}{}", target_name(target)))
+      .map(|list| list.items().iter().filter_map(Tree::as_id).collect())
       .unwrap_or_default()
 }
 
-fn save_ignored(target: MenuTarget, ids: &BTreeSet<u64>) {
-   let list = ids.iter().map(|id| format!("\"{id}\"")).collect::<Vec<_>>().join(",");
+fn save_ignored(target: On, ids: &BTreeSet<u64>) {
+   let list = ids
+      .iter()
+      .map(|id| format!("\"{id}\""))
+      .collect::<Vec<_>>()
+      .join(",");
    let key = format!("{IGNORED_PREFIX}{}", target_name(target));
-   if let Err(err) = storage::set(&key, &format!("[{list}]")) {
-      write(Level::Warn, &format!("saving the skip list: {err:?}"));
+   if let Err(err) = store::write(&key, &format!("[{list}]")) {
+      app::warn(&format!("saving the skip list: {err:?}"));
    }
 }
 
-fn list_mut(ignored: &mut Ignored, target: MenuTarget) -> &mut BTreeSet<u64> {
+fn list_mut(ignored: &mut Ignored, target: On) -> &mut BTreeSet<u64> {
    match target {
-      MenuTarget::User => &mut ignored.users,
-      MenuTarget::Channel => &mut ignored.channels,
-      MenuTarget::Guild => &mut ignored.guilds,
+      On::Person => &mut ignored.users,
+      On::Channel => &mut ignored.channels,
+      On::Guild => &mut ignored.guilds,
    }
 }
 
@@ -199,63 +193,64 @@ pub fn ignores_servers() -> bool {
    EXTRAS.with_borrow(|extras| !extras.ignored.guilds.is_empty())
 }
 
-fn is_ignored(target: MenuTarget, id: u64) -> bool {
+fn is_ignored(target: On, id: u64) -> bool {
    match target {
-      MenuTarget::User => menu_ignored(Some(id), None, None),
-      MenuTarget::Channel => menu_ignored(None, Some(id), None),
-      MenuTarget::Guild => menu_ignored(None, None, Some(id)),
+      On::Person => menu_ignored(Some(id), None, None),
+      On::Channel => menu_ignored(None, Some(id), None),
+      On::Guild => menu_ignored(None, None, Some(id)),
    }
 }
 
-const fn child_label(target: MenuTarget, ignored: bool) -> &'static str {
+const fn child_label(target: On, ignored: bool) -> &'static str {
    match (target, ignored) {
-      (MenuTarget::User, false) => "Don't log this person",
-      (MenuTarget::User, true) => "Log this person again",
-      (MenuTarget::Channel, false) => "Don't log this channel",
-      (MenuTarget::Channel, true) => "Log this channel again",
-      (MenuTarget::Guild, false) => "Don't log this server",
-      (MenuTarget::Guild, true) => "Log this server again",
+      (On::Person, false) => "Don't log this person",
+      (On::Person, true) => "Log this person again",
+      (On::Channel, false) => "Don't log this channel",
+      (On::Channel, true) => "Log this channel again",
+      (On::Guild, false) => "Don't log this server",
+      (On::Guild, true) => "Log this server again",
    }
 }
 
 pub fn start() {
    let mut menus = Vec::new();
    for (hook, target) in [
-      (Hook::UserMenu, MenuTarget::User),
-      (Hook::ChannelMenu, MenuTarget::Channel),
-      (Hook::GuildMenu, MenuTarget::Guild),
+      (Hook::UserMenu, On::Person),
+      (Hook::ChannelMenu, On::Channel),
+      (Hook::GuildMenu, On::Guild),
    ] {
-      let row = MenuAction {
-         row:         Choice {
+      let row = menus::Row {
+         face:       Choice {
             label:  "Message logger".to_owned(),
-            icon:   Some(Icon::Mana("Transcript".to_owned())),
+            icon:   Some(Icon::Named("Transcript".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: false,
-         children:    vec![Choice {
+         order:      0,
+         asks_first: false,
+         children:   vec![Choice {
             label:  child_label(target, false).to_owned(),
             icon:   None,
             danger: false,
          }],
       };
-      match add_menu_action(hook.into(), target, &row) {
+      match menus::add(hook, target, &row) {
          Ok(action) => menus.push(action),
-         Err(err) => write(Level::Info, &format!("no message logger menu row: {}", err.name())),
+         Err(err) => app::note(&format!("no message logger menu row: {}", err.name())),
       }
    }
-   let command = register(
-      Hook::LogsCommand.into(),
+   let command = commands::add(
+      Hook::LogsCommand,
       "messagelogs",
       "Opens the deleted and edited messages Message Logger kept",
       None,
+      &Form::Words,
    )
-   .inspect_err(|err| write(Level::Info, &format!("no /messagelogs: {err:?}")))
+   .inspect_err(|err| app::note(&format!("no /messagelogs: {err:?}")))
    .ok();
    let ignored = Ignored {
-      users:    load_ignored(MenuTarget::User),
-      channels: load_ignored(MenuTarget::Channel),
-      guilds:   load_ignored(MenuTarget::Guild),
+      users:    load_ignored(On::Person),
+      channels: load_ignored(On::Channel),
+      guilds:   load_ignored(On::Guild),
    };
    EXTRAS.with_borrow_mut(|extras| {
       extras.menus = menus;
@@ -265,9 +260,8 @@ pub fn start() {
 }
 
 pub async fn load_dms(wait: u64) {
-   sleep(u32::try_from(wait).unwrap_or(0)).await;
-   let query = "SELECT substr(k, 22), json_extract(CAST(v AS TEXT), '$.recipient_ids[0]') FROM \
-                channels WHERE k LIKE ? AND json_extract(CAST(v AS TEXT), '$.type') = 1";
+   app::sleep(u32::try_from(wait).unwrap_or(0)).await;
+   let query = "SELECT substr(k, 22), json_extract(CAST(v AS TEXT), '$.recipient_ids[0]') FROM channels WHERE k LIKE ? AND json_extract(CAST(v AS TEXT), '$.type') = 1";
    let found = rows(query.to_owned(), vec![DM_KEYS.to_owned()]).await;
    let dms = found
       .iter()
@@ -280,32 +274,35 @@ pub async fn load_dms(wait: u64) {
    EXTRAS.with_borrow_mut(|extras| extras.dms.extend(dms));
 }
 
-fn logged_channels(target: MenuTarget, id: u64) -> BTreeSet<u64> {
+fn logged_channels(target: On, id: u64) -> BTreeSet<u64> {
    read_account();
    let account = STATE.with_borrow(|state| state.account);
    let mut channels = logged_channel_ids();
    EXTRAS.with_borrow(|extras| {
-      let ghosts = extras.ghosts.iter().filter(|ghost| Some(ghost.account) == account);
+      let ghosts = extras
+         .ghosts
+         .iter()
+         .filter(|ghost| Some(ghost.account) == account);
       channels.extend(ghosts.filter_map(|ghost| ghost.channel));
       channels.retain(|channel| {
          match target {
-            MenuTarget::User => extras.dms.get(channel) == Some(&id),
-            MenuTarget::Channel => *channel == id,
-            MenuTarget::Guild => false,
+            On::Person => extras.dms.get(channel) == Some(&id),
+            On::Channel => *channel == id,
+            On::Guild => false,
          }
       });
    });
    channels
 }
 
-const fn place_name(target: MenuTarget) -> &'static str {
+const fn place_name(target: On) -> &'static str {
    match target {
-      MenuTarget::User => "in your DM",
-      MenuTarget::Channel | MenuTarget::Guild => "in this channel",
+      On::Person => "in your DM",
+      On::Channel | On::Guild => "in this channel",
    }
 }
 
-pub fn menu_children(target: MenuTarget, id: u64) -> Vec<Choice> {
+pub fn menu_children(target: On, id: u64) -> Vec<Choice> {
    let mut children = vec![Choice {
       label:  child_label(target, is_ignored(target, id)).to_owned(),
       icon:   None,
@@ -321,7 +318,7 @@ pub fn menu_children(target: MenuTarget, id: u64) -> Vec<Choice> {
    children
 }
 
-pub async fn menu_action(child: Option<u32>, target: MenuTarget, id: u64) {
+pub async fn menu_action(child: Option<u32>, target: On, id: u64) {
    if child == Some(CLEAR_CHILD) {
       clear_place(target, id).await;
    } else {
@@ -329,10 +326,9 @@ pub async fn menu_action(child: Option<u32>, target: MenuTarget, id: u64) {
    }
 }
 
-async fn clear_place(target: MenuTarget, id: u64) {
+async fn clear_place(target: On, id: u64) {
    let place = place_name(target);
-   let body = "Message Logger forgets every deleted message, edit history and ghost ping it kept there, saved ones \
-               included. Other chats keep their logs, and so do other plugins like Message Vault.";
+   let body = "Message Logger forgets every deleted message, edit history and ghost ping it kept there, saved ones included. Other chats keep their logs, and so do other plugins like Message Vault.";
    if !confirm(&format!("Clear the logs {place}?"), body).await {
       return;
    }
@@ -340,15 +336,19 @@ async fn clear_place(target: MenuTarget, id: u64) {
    let channels = logged_channels(target, id);
    clear_channel_logs(&channels);
    EXTRAS.with_borrow_mut(|extras| {
-      extras
-         .ghosts
-         .retain(|ghost| !ghost.channel.is_some_and(|channel| channels.contains(&channel)));
+      extras.ghosts.retain(|ghost| {
+         !ghost
+            .channel
+            .is_some_and(|channel| channels.contains(&channel))
+      });
    });
    refresh_page().await;
-   toast(&format!("Logs {place} cleared. Deleted messages can take a few seconds to disappear"));
+   screen::toast(&format!(
+      "Logs {place} cleared. Deleted messages can take a few seconds to disappear"
+   ));
 }
 
-fn menu_toggle(target: MenuTarget, id: u64) {
+fn menu_toggle(target: On, id: u64) {
    let now_ignored = EXTRAS.with_borrow_mut(|extras| {
       let list = list_mut(&mut extras.ignored, target);
       let ignored = if list.remove(&id) {
@@ -361,7 +361,7 @@ fn menu_toggle(target: MenuTarget, id: u64) {
       ignored
    });
    redraw_all();
-   toast(if now_ignored {
+   screen::toast(if now_ignored {
       "Message Logger will skip this from now on"
    } else {
       "Message Logger will keep logging this"
@@ -370,27 +370,25 @@ fn menu_toggle(target: MenuTarget, id: u64) {
 
 fn mentions_me(entry: &Entry, me: u64) -> bool {
    let plain = [format!("<@{me}>"), format!("<@!{me}>")];
-   if plain.iter().any(|mention| entry.content.contains(mention.as_str())) {
+   if plain
+      .iter()
+      .any(|mention| entry.content.contains(mention.as_str()))
+   {
       return true;
    }
    entry
       .message
       .as_deref()
-      .and_then(Value::parse)
-      .and_then(|snapshot| snapshot.get("mentions"))
-      .is_some_and(|list| {
-         list
-            .items()
-            .iter()
-            .any(|user| user.get("id").and_then(|id| id.unsigned()) == Some(me))
-      })
+      .and_then(Tree::parse)
+      .and_then(|snapshot| snapshot.at("mentions"))
+      .is_some_and(|list| list.items().iter().any(|user| user.id("id") == Some(me)))
 }
 
 pub fn watch_delete(id: u64) {
    if !Options::load().ghost_pings {
       return;
    }
-   let Some(me) = current_user() else {
+   let Some(me) = app::me() else {
       return;
    };
    let known = STATE.with_borrow(|state| {
@@ -400,7 +398,7 @@ pub fn watch_delete(id: u64) {
          .map(|entry| entry.author != Some(me) && entry.message.is_some() && mentions_me(entry, me))
    });
    if known != Some(false) {
-      defer(Hook::GhostPing.into(), id);
+      app::later(Hook::GhostPing, id);
    }
 }
 
@@ -409,7 +407,14 @@ fn snippet(text: &str) -> String {
    if flat.chars().count() <= SNIPPET_CHARS {
       return flat;
    }
-   format!("{}…", flat.chars().take(SNIPPET_CHARS).collect::<String>().trim_end())
+   format!(
+      "{}…",
+      flat
+         .chars()
+         .take(SNIPPET_CHARS)
+         .collect::<String>()
+         .trim_end()
+   )
 }
 
 pub async fn user_names(ids: &[u64]) -> HashMap<u64, String> {
@@ -418,8 +423,7 @@ pub async fn user_names(ids: &[u64]) -> HashMap<u64, String> {
    }
    let marks = vec!["?"; ids.len()].join(",");
    let query = format!(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), \
-       '$.username') FROM users WHERE k IN ({marks})"
+      "SELECT k, json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k IN ({marks})"
    );
    rows(query, ids.iter().map(|id| format!("{id:020}")).collect())
       .await
@@ -434,7 +438,8 @@ pub async fn user_names(ids: &[u64]) -> HashMap<u64, String> {
 pub async fn channel_names(ids: &[u64]) -> HashMap<u64, String> {
    let mut found = HashMap::new();
    for id in ids {
-      let query = "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1";
+      let query =
+         "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1";
       if let Some(name) = rows(query.to_owned(), vec![format!("%:{id:020}")])
          .await
          .first()
@@ -447,15 +452,18 @@ pub async fn channel_names(ids: &[u64]) -> HashMap<u64, String> {
 }
 
 fn author_name(entry: &Entry) -> Option<String> {
-   let snapshot = Value::parse(entry.message.as_deref()?)?;
-   let author = snapshot.get("author")?;
-   ["global_name", "username"]
-      .into_iter()
-      .find_map(|key| author.get(key).and_then(|value| value.text()).filter(|text| !text.is_empty()))
+   let snapshot = Tree::parse(entry.message.as_deref()?)?;
+   let author = snapshot.at("author")?;
+   ["global_name", "username"].into_iter().find_map(|key| {
+      author
+         .field(key)
+         .and_then(|value| value.as_text())
+         .filter(|text| !text.is_empty())
+   })
 }
 
 pub async fn ghost_ping(id: u64) {
-   let Some(me) = current_user() else {
+   let Some(me) = app::me() else {
       return;
    };
    let channel = STATE.with_borrow(|state| state.seen.get(&id).and_then(|entry| entry.channel));
@@ -466,20 +474,30 @@ pub async fn ghost_ping(id: u64) {
    if entry.author == Some(me) || !mentions_me(&entry, me) {
       return;
    }
-   if super::excluded(&Options::load(), entry.author, entry.channel, entry.guild, entry.bot) {
+   if super::excluded(
+      &Options::load(),
+      entry.bot,
+      entry.author,
+      entry.channel,
+      entry.guild,
+   ) {
       return;
    }
    let ghost = Ghost {
       account: me,
       id,
-      at: now(),
+      at: app::clock(),
       author: entry.author,
       channel: entry.channel,
       guild: entry.guild,
       content: entry.content.clone(),
    };
    EXTRAS.with_borrow_mut(|extras| {
-      if extras.ghosts.iter().any(|known| known.id == id && known.account == me) {
+      if extras
+         .ghosts
+         .iter()
+         .any(|known| known.id == id && known.account == me)
+      {
          return;
       }
       if extras.ghosts.len() >= GHOSTS_LIMIT {
@@ -491,7 +509,11 @@ pub async fn ghost_ping(id: u64) {
       Some(name) => name,
       None => {
          let ids = entry.author.into_iter().collect::<Vec<_>>();
-         user_names(&ids).await.into_values().next().unwrap_or_else(|| "Someone".to_owned())
+         user_names(&ids)
+            .await
+            .into_values()
+            .next()
+            .unwrap_or_else(|| "Someone".to_owned())
       },
    };
    let place = match entry.channel {
@@ -509,19 +531,19 @@ pub async fn ghost_ping(id: u64) {
    } else {
       format!("In {place}: {text}")
    };
-   notify(&format!("Ghost ping from {name}"), Some(&body), false);
+   screen::notify(&Note::new(&format!("Ghost ping from {name}"), &body));
    refresh_page().await;
 }
 
 fn local_seconds(at: u64) -> (i64, i64) {
-   let offset = local_offset(at).map_or(0, i64::from);
+   let offset = app::utc_offset(at).map_or(0, i64::from);
    (i64::try_from(at / 1000).unwrap_or(0) + offset, offset)
 }
 
 pub fn clock() -> Clock {
    Clock {
-      now:    now(),
-      offset: local_offset,
+      now:    app::clock(),
+      offset: app::utc_offset,
    }
 }
 
@@ -533,7 +555,7 @@ pub fn time_of_day(at: u64) -> String {
 pub fn when(at: u64) -> String {
    let (seconds, offset) = local_seconds(at);
    let day = seconds.div_euclid(86_400);
-   let today = (i64::try_from(now() / 1000).unwrap_or(0) + offset).div_euclid(86_400);
+   let today = (i64::try_from(app::clock() / 1000).unwrap_or(0) + offset).div_euclid(86_400);
    let clock = time_of_day(at);
    match today - day {
       0 => clock,
@@ -555,7 +577,8 @@ async fn collect(filter: Filter, search: &str) -> Vec<Row> {
    read_saved();
    let search = search.trim().to_lowercase();
    let options = Options::load();
-   let mut picked: Vec<(u64, Option<u64>, Option<u64>, bool, String, Option<String>)> = match filter {
+   let mut picked: Vec<(u64, Option<u64>, Option<u64>, bool, String, Option<String>)> = match filter
+   {
       Filter::Ghosts => {
          let account = STATE.with_borrow(|state| state.account);
          EXTRAS.with_borrow(|extras| {
@@ -564,7 +587,16 @@ async fn collect(filter: Filter, search: &str) -> Vec<Row> {
                .iter()
                .rev()
                .filter(|ghost| Some(ghost.account) == account)
-               .map(|ghost| (ghost.at, ghost.author, ghost.channel, ghost.guild.is_some(), ghost.content.clone(), None))
+               .map(|ghost| {
+                  (
+                     ghost.at,
+                     ghost.author,
+                     ghost.channel,
+                     ghost.guild.is_some(),
+                     ghost.content.clone(),
+                     None,
+                  )
+               })
                .collect()
          })
       },
@@ -595,7 +627,14 @@ async fn collect(filter: Filter, search: &str) -> Vec<Row> {
                         .collect::<Vec<_>>()
                         .join("\n")
                   });
-                  (last_at(entry), entry.author, entry.channel, entry.guild.is_some(), entry.content.clone(), earlier)
+                  (
+                     last_at(entry),
+                     entry.author,
+                     entry.channel,
+                     entry.guild.is_some(),
+                     entry.content.clone(),
+                     earlier,
+                  )
                })
                .collect::<Vec<_>>();
             found.sort_by_key(|row| std::cmp::Reverse(row.0));
@@ -606,14 +645,21 @@ async fn collect(filter: Filter, search: &str) -> Vec<Row> {
    if !search.is_empty() {
       picked.retain(|row| {
          row.4.to_lowercase().contains(&search)
-            || row.5.as_ref().is_some_and(|earlier| earlier.to_lowercase().contains(&search))
+            || row
+               .5
+               .as_ref()
+               .is_some_and(|earlier| earlier.to_lowercase().contains(&search))
       });
    }
    picked.truncate(SHOWN_LIMIT);
    let mut authors = picked.iter().filter_map(|row| row.1).collect::<Vec<_>>();
    authors.sort_unstable();
    authors.dedup();
-   let mut channels = picked.iter().filter(|row| row.3).filter_map(|row| row.2).collect::<Vec<_>>();
+   let mut channels = picked
+      .iter()
+      .filter(|row| row.3)
+      .filter_map(|row| row.2)
+      .collect::<Vec<_>>();
    channels.sort_unstable();
    channels.dedup();
    let names = user_names(&authors).await;
@@ -653,72 +699,78 @@ async fn collect(filter: Filter, search: &str) -> Vec<Row> {
       .collect()
 }
 
-pub fn node(tag: u32, component: &Component) -> Option<Node> {
-   Node::create(tag, component)
-      .inspect_err(|err| write(Level::Warn, &format!("building the logs page: {}", err.name())))
+pub fn node(tag: u32, component: &Part) -> Option<Node> {
+   Node::new(tag, component)
+      .inspect_err(|err| app::warn(&format!("building the logs page: {}", err.name())))
       .ok()
 }
 
-pub fn stack(gap: Space, align: Align) -> Stack {
+pub fn stack(gap: Gap, align: Align) -> Stack {
    Stack {
       gap,
       align,
-      wrap: false,
+      wraps: false,
    }
 }
 
-pub fn text(value: &str, style: TextStyle) -> Option<Node> {
+pub fn text(value: &str, style: Lettering) -> Option<Node> {
    node(
       0,
-      &Component::Text(Text {
-         value: value.to_owned(),
-         style,
-         color: None,
+      &Part::Words(Words {
+         text:      value.to_owned(),
+         lettering: style,
+         color:     None,
       }),
    )
 }
 
-pub fn button(hook: Hook, label: &str, style: ButtonStyle) -> Option<Node> {
+pub fn button(hook: Hook, label: &str, style: ButtonLook) -> Option<Node> {
    node(
       hook.into(),
-      &Component::Button(Button {
-         label: label.to_owned(),
-         icon: None,
-         style,
-         active: false,
+      &Part::Button(Button {
+         label:    label.to_owned(),
+         icon:     None,
+         look:     style,
+         active:   false,
          disabled: false,
       }),
    )
 }
 
 pub fn card(title: Option<&str>, accent: Option<u32>) -> Option<Node> {
-   Node::create_card(0, &Card {
-      title: title.map(str::to_owned),
-      accent,
-   })
+   Node::new(
+      0,
+      &Part::Card(Card {
+         title: title.map(str::to_owned),
+         edge:  accent,
+      }),
+   )
    .ok()
    .or_else(|| {
-      let fallback = node(0, &Component::Column(stack(Space::Sm, Align::Stretch)))?;
+      let fallback = node(0, &Part::Column(stack(Gap::Small, Align::Stretch)))?;
       if let Some(title) = title {
-         fallback.insert(&text(title, TextStyle::Heading)?, None);
+         fallback.put(&text(title, Lettering::Title)?, None);
       }
       Some(fallback)
    })
 }
 
 fn badge(value: &str, color: u32) -> Option<Node> {
-   Node::create_badge(0, &Badge {
-      text:  value.to_owned(),
-      color: Some(color),
-   })
+   Node::new(
+      0,
+      &Part::Badge(Badge {
+         text:  value.to_owned(),
+         color: Some(color),
+      }),
+   )
    .ok()
    .or_else(|| {
       node(
          0,
-         &Component::Text(Text {
-            value: value.to_owned(),
-            style: TextStyle::Label,
-            color: Some(color),
+         &Part::Words(Words {
+            text:      value.to_owned(),
+            lettering: Lettering::Label,
+            color:     Some(color),
          }),
       )
    })
@@ -733,16 +785,31 @@ const fn look(filter: Filter) -> (&'static str, u32) {
 }
 
 fn list_node(rows: &[Row], filter: Filter) -> Option<(Node, String)> {
-   let list = node(0, &Component::Column(stack(Space::Md, Align::Stretch)))?;
+   let list = node(0, &Part::Column(stack(Gap::Medium, Align::Stretch)))?;
    if rows.is_empty() {
       let (title, empty) = match filter {
-         Filter::Deleted => ("No deleted messages yet", "Messages that get deleted around you show up here."),
-         Filter::Edited => ("No edited messages yet", "Messages that get edited around you show up here."),
-         Filter::Ghosts => ("No ghost pings yet", "Deleted messages that mentioned you show up here."),
+         Filter::Deleted => {
+            (
+               "No deleted messages yet",
+               "Messages that get deleted around you show up here.",
+            )
+         },
+         Filter::Edited => {
+            (
+               "No edited messages yet",
+               "Messages that get edited around you show up here.",
+            )
+         },
+         Filter::Ghosts => {
+            (
+               "No ghost pings yet",
+               "Deleted messages that mentioned you show up here.",
+            )
+         },
       };
       let holder = card(Some(title), None)?;
-      holder.insert(&text(empty, TextStyle::Muted)?, None);
-      list.insert(&holder, None);
+      holder.put(&text(empty, Lettering::Quiet)?, None);
+      list.put(&holder, None);
    }
    let (word, color) = look(filter);
    let mut shown = Vec::new();
@@ -750,23 +817,23 @@ fn list_node(rows: &[Row], filter: Filter) -> Option<(Node, String)> {
       let item = card(None, Some(color))?;
       let head = node(
          0,
-         &Component::Row(Stack {
-            gap:   Space::Sm,
-            align: Align::Center,
-            wrap:  true,
+         &Part::Row(Stack {
+            gap:   Gap::Small,
+            align: Align::Middle,
+            wraps: true,
          }),
       )?;
-      head.insert(&text(&row.name, TextStyle::Label)?, None);
+      head.put(&text(&row.name, Lettering::Label)?, None);
       if let Some(tag) = badge(word, color) {
-         head.insert(&tag, None);
+         head.put(&tag, None);
       }
-      item.insert(&head, None);
-      item.insert(&text(&row.meta, TextStyle::Muted)?, None);
-      item.insert(&text(&row.content, TextStyle::Body)?, None);
+      item.put(&head, None);
+      item.put(&text(&row.meta, Lettering::Quiet)?, None);
+      item.put(&text(&row.content, Lettering::Normal)?, None);
       if let Some(earlier) = &row.earlier {
-         item.insert(&text(earlier, TextStyle::Muted)?, None);
+         item.put(&text(earlier, Lettering::Quiet)?, None);
       }
-      list.insert(&item, None);
+      list.put(&item, None);
       shown.push(format!("{}\n{}", row.title, row.body));
    }
    Some((list, shown.join("\n\n")))
@@ -776,53 +843,65 @@ pub async fn open_logs() {
    let filter = Filter::Deleted;
    let rows = collect(filter, "").await;
    let built = (|| {
-      let root = node(Hook::LogsRoot.into(), &Component::Column(stack(Space::Md, Align::Stretch)))?;
-      let select = Node::create_select(Hook::LogsFilter.into(), &Select {
-         entries:  vec![
-            SelectEntry {
-               value: Filter::Deleted.value().to_owned(),
-               label: "Deleted messages".to_owned(),
-            },
-            SelectEntry {
-               value: Filter::Edited.value().to_owned(),
-               label: "Edited messages".to_owned(),
-            },
-            SelectEntry {
-               value: Filter::Ghosts.value().to_owned(),
-               label: "Ghost pings".to_owned(),
-            },
-         ],
-         selected: Some(filter.value().to_owned()),
-      })
+      let root = node(
+         Hook::LogsRoot.into(),
+         &Part::Column(stack(Gap::Medium, Align::Stretch)),
+      )?;
+      let select = Node::new(
+         Hook::LogsFilter.into(),
+         &Part::Dropdown(Pick {
+            offers: vec![
+               Offer {
+                  value: Filter::Deleted.value().to_owned(),
+                  label: "Deleted messages".to_owned(),
+               },
+               Offer {
+                  value: Filter::Edited.value().to_owned(),
+                  label: "Edited messages".to_owned(),
+               },
+               Offer {
+                  value: Filter::Ghosts.value().to_owned(),
+                  label: "Ghost pings".to_owned(),
+               },
+            ],
+            chosen: Some(filter.value().to_owned()),
+         }),
+      )
       .ok()?;
-      root.insert(&select, None);
-      root.insert(
+      root.put(&select, None);
+      root.put(
          &node(
             Hook::LogsSearch.into(),
-            &Component::Input(Input {
-               initial:     String::new(),
-               placeholder: "Search the logs".to_owned(),
-               style:       InputStyle::Search,
-               multiline:   false,
+            &Part::Input(Input {
+               text:       String::new(),
+               hint:       "Search the logs".to_owned(),
+               look:       InputLook::Search,
+               many_lines: false,
             }),
          )?,
          None,
       );
       let scroll = node(
          0,
-         &Component::Scroll(Scroll {
-            max_height: None,
-            columns:    1,
+         &Part::Scroll(Scroll {
+            tallest: None,
+            columns: 1,
          }),
       )?;
       let (list, shown) = list_node(&rows, filter)?;
-      scroll.insert(&list, None);
-      root.insert(&scroll, None);
-      let tools = node(0, &Component::Row(stack(Space::Sm, Align::Center)))?;
-      tools.insert(&button(Hook::LogsCopy, "Copy what is shown", ButtonStyle::Secondary)?, None);
-      tools.insert(&button(Hook::LogsClear, "Clear message logs", ButtonStyle::Danger)?, None);
-      root.insert(&tools, None);
-      let mounted = open_page("Message logs", &root).ok()?;
+      scroll.put(&list, None);
+      root.put(&scroll, None);
+      let tools = node(0, &Part::Row(stack(Gap::Small, Align::Middle)))?;
+      tools.put(
+         &button(Hook::LogsCopy, "Copy what is shown", ButtonLook::Second)?,
+         None,
+      );
+      tools.put(
+         &button(Hook::LogsClear, "Clear message logs", ButtonLook::Danger)?,
+         None,
+      );
+      root.put(&tools, None);
+      let mounted = screen::open_page("Message logs", &root).ok()?;
       Some(LogsPage {
          _mounted: mounted,
          scroll,
@@ -834,14 +913,17 @@ pub async fn open_logs() {
    })();
    match built {
       Some(page) => EXTRAS.with_borrow_mut(|extras| extras.page = Some(page)),
-      None => toast("Couldn't open the message logs"),
+      None => screen::toast("Couldn't open the message logs"),
    }
 }
 
 async fn refresh_page() {
-   let Some((filter, search)) =
-      EXTRAS.with_borrow(|extras| extras.page.as_ref().map(|page| (page.filter, page.search.clone())))
-   else {
+   let Some((filter, search)) = EXTRAS.with_borrow(|extras| {
+      extras
+         .page
+         .as_ref()
+         .map(|page| (page.filter, page.search.clone()))
+   }) else {
       return;
    };
    let rows = collect(filter, &search).await;
@@ -852,17 +934,17 @@ async fn refresh_page() {
       let Some(page) = extras.page.as_mut() else {
          return;
       };
-      page.scroll.remove(&page.list);
-      page.scroll.insert(&list, None);
+      page.scroll.take(&page.list);
+      page.scroll.put(&list, None);
       page.list = list;
       page.shown = shown;
    });
 }
 
-pub async fn ui_event(tag: Hook, event: Event) {
+pub async fn ui_event(tag: Hook, event: Touch) {
    match (tag, event) {
-      (Hook::LogsRoot, Event::Dismissed) => EXTRAS.with_borrow_mut(|extras| extras.page = None),
-      (Hook::LogsFilter, Event::Input(value)) => {
+      (Hook::LogsRoot, Touch::Closed) => EXTRAS.with_borrow_mut(|extras| extras.page = None),
+      (Hook::LogsFilter, Touch::Typed(value)) => {
          EXTRAS.with_borrow_mut(|extras| {
             if let Some(page) = extras.page.as_mut() {
                page.filter = Filter::parse(&value);
@@ -870,7 +952,7 @@ pub async fn ui_event(tag: Hook, event: Event) {
          });
          refresh_page().await;
       },
-      (Hook::LogsSearch, Event::Input(value) | Event::Submit(value)) => {
+      (Hook::LogsSearch, Touch::Typed(value) | Touch::Entered(value)) => {
          EXTRAS.with_borrow_mut(|extras| {
             if let Some(page) = extras.page.as_mut() {
                page.search = value;
@@ -878,17 +960,18 @@ pub async fn ui_event(tag: Hook, event: Event) {
          });
          refresh_page().await;
       },
-      (Hook::LogsCopy, Event::Press) => {
-         let shown = EXTRAS.with_borrow(|extras| extras.page.as_ref().map(|page| page.shown.clone()));
+      (Hook::LogsCopy, Touch::Pressed) => {
+         let shown =
+            EXTRAS.with_borrow(|extras| extras.page.as_ref().map(|page| page.shown.clone()));
          match shown {
             Some(shown) if !shown.is_empty() => {
-               copy(&shown);
-               toast("Copied the logs that are shown");
+               screen::copy(&shown);
+               screen::toast("Copied the logs that are shown");
             },
-            _ => toast("Nothing to copy"),
+            _ => screen::toast("Nothing to copy"),
          }
       },
-      (Hook::LogsClear, Event::Press) => {
+      (Hook::LogsClear, Touch::Pressed) => {
          if confirm_clear().await {
             EXTRAS.with_borrow_mut(|extras| extras.ghosts.clear());
             refresh_page().await;

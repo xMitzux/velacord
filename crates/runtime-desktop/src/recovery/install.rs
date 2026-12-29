@@ -82,7 +82,7 @@ pub fn install_loader(version: &str, update: &Update) -> Result<(), String> {
          ));
       },
    };
-   let bytes = update::download_loader(FILES.loader, FILES.marked, version, update)?;
+   let bytes = update::download_core(update, version, FILES.loader, FILES.marked)?;
    put(loader, &bytes)?;
    let stamp = loader.with_file_name(managed::STAMP);
    fs::write(&stamp, format!("{version}\n")).map_err(|err| failed("write", &stamp, err))?;
@@ -276,10 +276,13 @@ mod tests {
          value("discord").as_deref(),
          Some("/home/a/Apps/it's Discord.AppImage")
       );
-      assert_eq!(value("site").as_deref(), Some("https://assets.velacord.dev"));
+      assert_eq!(
+         value("site").as_deref(),
+         Some("https://assets.velacord.dev")
+      );
       assert_eq!(value("missing"), None);
-      let mac = "#!/bin/sh\ndiscord='/Applications/Discord Phoenix.app'\n\
-                 copy=\"$home/Velacord.app\"\n      source=$discord\n";
+      let mac = "#!/bin/sh\ndiscord='/Applications/Discord \
+                 Phoenix.app'\ncopy=\"$home/Velacord.app\"\n      source=$discord\n";
       assert_eq!(
          script_value(mac, "discord").as_deref(),
          Some("/Applications/Discord Phoenix.app")

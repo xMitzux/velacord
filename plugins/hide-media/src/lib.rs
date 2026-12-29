@@ -6,53 +6,38 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::rewrite_handler::Verdict;
-use velacord::plugin::{
-   discord::{
+use velacord_sdk::{
+   Icon,
+   Message,
+   Tree,
+   app,
+   data::{
+      Kind,
+      MEDIA_HIDDEN,
+   },
+   events::{
       self,
-      Interceptor,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   menus::{
+      self,
+      Choice,
+      Entry,
+      Menu,
+      Row,
+   },
+   rest::{
+      self,
+      Endpoint,
       Method,
       Request,
-      Response,
       Route,
    },
-   discord_write::intercept_responses,
-   entities::{
-      Body,
-      Message,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-   },
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   rewrite::{
-      enqueue,
-      intercept,
-      set_raw_json,
-   },
-   storage,
-   types::Icon,
-   ui::{
-      Action,
-      Choice,
-      MessageAction,
-      add_message_action,
-      toast,
-   },
-};
-use velacord_sdk::{
-   Api,
-   Event,
-   MEDIA_HIDDEN,
+   screen,
+   store,
 };
 
 const HIDDEN_KEY: &str = "hidden";
@@ -72,33 +57,45 @@ enum Hook {
 struct State {
    hidden:       BTreeSet<u64>,
    originals:    HashMap<u64, String>,
-   hooks:        Vec<Subscription>,
-   interceptors: Vec<Interceptor>,
-   actions:      Vec<Action>,
+   hooks:        Vec<Listener>,
+   interceptors: Vec<rest::Watch>,
+   actions:      Vec<Entry>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-fn id_of(value: Option<Value>) -> Option<u64> {
+fn id_of(value: Option<Tree>) -> Option<u64> {
    let value = value?;
-   value.text().and_then(|text| text.parse().ok()).or_else(|| value.unsigned())
+   value
+      .as_text()
+      .and_then(|text| text.parse().ok())
+      .or_else(|| value.as_id())
 }
 
 fn load_hidden() -> BTreeSet<u64> {
-   storage::get(HIDDEN_KEY)
-      .and_then(|text| Value::parse(&text))
-      .map(|list| list.items().into_iter().filter_map(|item| id_of(Some(item))).collect())
+   store::load::<Tree>(HIDDEN_KEY)
+      .map(|list| {
+         list
+            .items()
+            .into_iter()
+            .filter_map(|item| id_of(Some(item)))
+            .collect()
+      })
       .unwrap_or_default()
 }
 
 fn save_hidden(hidden: &BTreeSet<u64>) -> bool {
-   let list = hidden.iter().map(|id| format!("\"{id}\"")).collect::<Vec<_>>().join(",");
-   match storage::set(HIDDEN_KEY, &format!("[{list}]")) {
+   let list = hidden
+      .iter()
+      .map(|id| format!("\"{id}\""))
+      .collect::<Vec<_>>()
+      .join(",");
+   match store::write(HIDDEN_KEY, &format!("[{list}]")) {
       Ok(()) => true,
       Err(err) => {
-         write(Level::Warn, &format!("hide-media: saving failed: {err:?}"));
+         app::warn(&format!("hide-media: saving failed: {err:?}"));
          false
       },
    }
@@ -108,37 +105,38 @@ fn is_hidden(id: u64) -> bool {
    STATE.with_borrow(|state| state.hidden.contains(&id))
 }
 
-fn has_items(message: &Value, key: &str) -> bool {
+fn has_items(message: &Tree, key: &str) -> bool {
    message
-      .get(key)
-      .is_some_and(|list| list.kind() == Kind::Array && !list.items().is_empty())
+      .field(key)
+      .is_some_and(|list| list.sort() == Kind::List && !list.items().is_empty())
 }
 
-fn strip(message: &Value) -> bool {
+fn strip(message: &Tree) -> bool {
    let mut changed = false;
    for key in ["attachments", "embeds"] {
       if has_items(message, key) {
-         message.set(key, "[]");
+         message.change(key, "[]");
          changed = true;
       }
    }
    changed
 }
 
-fn strip_if_hidden(message: &Value) -> bool {
-   id_of(message.get("id")).is_some_and(is_hidden) && strip(message)
+fn strip_if_hidden(message: &Tree) -> bool {
+   id_of(message.at("id")).is_some_and(is_hidden) && strip(message)
 }
 
 fn has_media(message: &Message) -> bool {
-   !message.attachments().is_empty() || !message.embeds().is_empty()
+   !message.list("attachments").is_empty() || !message.list("embeds").is_empty()
 }
 
 fn hide(message: &Message) -> Result<(), &'static str> {
-   let (Some(id), Some(channel)) = (message.id(), message.channel()) else {
+   let (Some(id), Some(channel)) = (message.id("id"), message.channel()) else {
       return Err("Couldn't read this message");
    };
-   let original = message.json().to_text();
-   let emptied = format!(r#"{{"id":"{id}","channel_id":"{channel}","attachments":[],"embeds":[]}}"#);
+   let original = message.json(false);
+   let emptied =
+      format!(r#"{{"id":"{id}","channel_id":"{channel}","attachments":[],"embeds":[]}}"#);
    let saved = STATE.with_borrow_mut(|state| {
       state.hidden.insert(id);
       while state.hidden.len() > MOST_REMEMBERED {
@@ -150,9 +148,11 @@ fn hide(message: &Message) -> Result<(), &'static str> {
       state.originals.insert(id, original);
       save_hidden(&state.hidden)
    });
-   if let Err(err) = enqueue(Event::MessageUpdate.name(), &emptied) {
-      write(Level::Warn, &format!("hide-media: hiding now failed: {err:?}"));
-      return Err("Couldn't hide the media right now. It stays hidden the next time this chat loads");
+   if let Err(err) = events::feed(Event::MessageUpdate, &emptied) {
+      app::warn(&format!("hide-media: hiding now failed: {err:?}"));
+      return Err(
+         "Couldn't hide the media right now. It stays hidden the next time this chat loads",
+      );
    }
    if !saved {
       return Err("Media hidden for now, but it will show again after a restart");
@@ -161,19 +161,23 @@ fn hide(message: &Message) -> Result<(), &'static str> {
 }
 
 async fn fetch_original(channel: u64, id: u64) -> Option<String> {
-   let response = discord::get(format!("/channels/{channel}/messages?around={id}&limit=1")).await.ok()?;
+   let response = rest::get(format!("/channels/{channel}/messages?around={id}&limit=1"))
+      .await
+      .ok()?;
    if !(200..300).contains(&response.status) {
       return None;
    }
-   Value::parse(&response.body)?
+   response
+      .body
+      .tree()?
       .items()
       .into_iter()
-      .find(|message| id_of(message.get("id")) == Some(id))
-      .map(|message| message.to_text())
+      .find(|message| id_of(message.at("id")) == Some(id))
+      .map(|message| message.json(false))
 }
 
 async fn show(message: &Message) -> &'static str {
-   let (Some(id), Some(channel)) = (message.id(), message.channel()) else {
+   let (Some(id), Some(channel)) = (message.id("id"), message.channel()) else {
       return "Couldn't read this message";
    };
    let (saved, original) = STATE.with_borrow_mut(|state| {
@@ -188,8 +192,8 @@ async fn show(message: &Message) -> &'static str {
       None => fetch_original(channel, id).await,
    };
    let shown = original.is_some_and(|original| {
-      enqueue(Event::MessageUpdate.name(), &original)
-         .inspect_err(|err| write(Level::Warn, &format!("hide-media: showing now failed: {err:?}")))
+      events::feed(Event::MessageUpdate, &original)
+         .inspect_err(|err| app::warn(&format!("hide-media: showing now failed: {err:?}")))
          .is_ok()
    });
    if shown {
@@ -199,16 +203,16 @@ async fn show(message: &Message) -> &'static str {
    }
 }
 
-fn row(label: &str, icon: &str) -> MessageAction {
-   MessageAction {
-      row:         Choice {
+fn row(label: &str, icon: &str) -> Row {
+   Row {
+      face:       Choice {
          label:  label.to_owned(),
-         icon:   Some(Icon::Mana(icon.to_owned())),
+         icon:   Some(Icon::Named(icon.to_owned())),
          danger: false,
       },
-      priority:    0,
-      conditional: true,
-      children:    Vec::new(),
+      order:      0,
+      asks_first: true,
+      children:   Vec::new(),
    }
 }
 
@@ -216,32 +220,29 @@ struct HideMedia;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [rewrite, discord_write],
    description: "Hides the pictures, videos, files and link previews of single messages on your screen, from the message menu",
    version: "1.0.2",
    warning: "Saves the IDs of the messages whose media you hide on this PC",
    author: "Velacord",
 )]
 impl Plugin for HideMedia {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let hooks = vec![
-         intercept(Hook::Created.into(), Event::MessageCreate.name(), all)
+         events::listen_first(Hook::Created, Event::MessageCreate, all)
             .map_err(|_| "This Discord version doesn't let plugins change messages".to_owned())?,
-         intercept(Hook::Updated.into(), Event::MessageUpdate.name(), all)
+         events::listen_first(Hook::Updated, Event::MessageUpdate, all)
             .map_err(|_| "This Discord version doesn't let plugins change messages".to_owned())?,
       ];
-      let interceptors = vec![intercept_responses(Hook::History.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Api::Messages.into(),
-      })];
+      let interceptors = vec![rest::hold_answers(
+         Hook::History,
+         &Route::to(Endpoint::Messages).only(Method::Get),
+      )];
       let actions = vec![
-         add_message_action(Hook::Hide.into(), &row("Hide media", "EyeSlash")).map_err(|_| "Couldn't add the Hide media row")?,
-         add_message_action(Hook::Show.into(), &row("Show media", "Eye")).map_err(|_| "Couldn't add the Show media row")?,
+         menus::add(Hook::Hide, Menu::Message, &row("Hide media", "EyeSlash"))
+            .map_err(|_| "Couldn't add the Hide media row")?,
+         menus::add(Hook::Show, Menu::Message, &row("Show media", "Eye"))
+            .map_err(|_| "Couldn't add the Show media row")?,
       ];
       let hidden = load_hidden();
       STATE.with_borrow_mut(|state| {
@@ -253,46 +254,30 @@ impl Plugin for HideMedia {
       Ok(())
    }
 
-   fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
-      if !payload.id().is_some_and(is_hidden) {
-         return Verdict::Keep;
+   fn passes(_tag: Hook, payload: &Heard) -> bool {
+      if !payload.id("id").is_some_and(is_hidden) {
+         return true;
       }
-      let json = payload.json();
-      if strip(&json) {
-         json.set(MEDIA_HIDDEN, "true");
-         let _ = set_raw_json(payload, &json.to_text());
+      if strip(payload) {
+         payload.change(MEDIA_HIDDEN, "true");
       }
-      Verdict::Keep
+      true
    }
 
-   async fn discord_rewrite_response(
-      _tag: Hook,
-      _request: Request,
-      status: u16,
-      body: &Body,
-   ) -> Option<Response> {
+   async fn held(_tag: Hook, _request: Request, status: u16, body: &Tree) -> Option<(u16, String)> {
       if !(200..300).contains(&status) || STATE.with_borrow(|state| state.hidden.is_empty()) {
          return None;
       }
-      let list = Value::parse(&body.text()?)?;
-      if list.kind() != Kind::Array {
-         return None;
-      }
-      let items = list.items();
-      let mut changed = false;
-      for message in &items {
-         changed |= strip_if_hidden(message);
-      }
-      changed.then(|| {
-         Response {
-            status,
-            body: format!("[{}]", items.iter().map(Value::to_text).collect::<Vec<_>>().join(",")),
+      if body.sort() == Kind::List {
+         for message in body.items() {
+            strip_if_hidden(&message);
          }
-      })
+      }
+      None
    }
 
-   fn action_visible(tag: Hook, message: &Message) -> bool {
-      let hidden = message.id().is_some_and(is_hidden);
+   fn message_fits(tag: Hook, message: &Message) -> bool {
+      let hidden = message.id("id").is_some_and(is_hidden);
       match tag {
          Hook::Hide => !hidden && has_media(message),
          Hook::Show => hidden,
@@ -300,19 +285,19 @@ impl Plugin for HideMedia {
       }
    }
 
-   async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(tag: Hook, _child: Option<u32>, message: &Message) {
       match tag {
          Hook::Hide => {
             if !has_media(message) {
-               toast("This message has no media to hide");
+               screen::toast("This message has no media to hide");
                return;
             }
             match hide(message) {
-               Ok(()) => toast("Media hidden on your screen"),
-               Err(reason) => toast(reason),
+               Ok(()) => screen::toast("Media hidden on your screen"),
+               Err(reason) => screen::toast(reason),
             }
          },
-         Hook::Show => toast(show(message).await),
+         Hook::Show => screen::toast(show(message).await),
          _ => {},
       }
    }

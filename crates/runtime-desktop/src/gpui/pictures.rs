@@ -22,7 +22,7 @@ use phoenix_sigs::{
 use super::{
    chrome::Hsla,
    raw::{
-      RawAnyElement,
+      RawElement,
       Scratch,
       W_FULL,
       gpui_px,
@@ -43,13 +43,13 @@ use super::{
 use crate::{
    detour::function_at,
    located::{
-      LazyIndex,
+      LazyMap,
       get,
    },
 };
 
-type RawSvg = Scratch<{ layout::SVG_CAP }>;
-type RawImg = Scratch<{ layout::IMG_CAP }>;
+type RawSvg = Scratch<{ layout::DRAWING_BYTES }>;
+type RawImg = Scratch<{ layout::PICTURE_BYTES }>;
 
 static SVG: OnceLock<SvgBuilders> = OnceLock::new();
 static IMG: OnceLock<ImgBuilders> = OnceLock::new();
@@ -58,7 +58,7 @@ thread_local! {
    static APP: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
 }
 
-pub fn locate_svg(ix: &LazyIndex<'_>) {
+pub fn locate_svg(ix: &LazyMap<'_>) {
    let widget = Widget {
       name:     "Svg",
       without:  "icons fall back to text",
@@ -72,7 +72,7 @@ pub fn locate_svg(ix: &LazyIndex<'_>) {
    widget.keep(&SVG, found.map(Some));
 }
 
-pub fn locate_img(ix: &LazyIndex<'_>) {
+pub fn locate_img(ix: &LazyMap<'_>) {
    let Some(kit) = toolkit() else {
       return;
    };
@@ -96,15 +96,15 @@ fn finished<const N: usize>(
    style_box: usize,
    finish: usize,
    look: impl FnOnce(&Style),
-) -> RawAnyElement {
+) -> RawElement {
    if let Some(style) = Style::over(raw.pointer(style_box)) {
       look(&style);
    }
-   let finish: Make1<RawAnyElement, *mut Scratch<N>> = function_at(finish);
-   RawAnyElement::built(|out| unsafe { finish(out, &raw mut raw) })
+   let finish: Make1<RawElement, *mut Scratch<N>> = function_at(finish);
+   RawElement::built(|out| unsafe { finish(out, &raw mut raw) })
 }
 
-pub fn svg_any(path: &'static str, size: u64, color: Hsla) -> Option<RawAnyElement> {
+pub fn svg_any(path: &'static str, size: u64, color: Hsla) -> Option<RawElement> {
    let (kit, found) = (toolkit()?, SVG.get()?);
    let new: Make1<RawSvg, *const c_void> = function_at(found.element.make);
    let set_path: Make3<RawSvg, *mut RawSvg, *const u8, usize> = function_at(found.path);
@@ -159,13 +159,13 @@ fn new_image(found: &ImgBuilders, source: &str) -> Option<RawImg> {
    Some(RawImg::built(|out| unsafe { new(out, start, len, app) }))
 }
 
-fn image(source: &str, look: impl FnOnce(&Style)) -> Option<RawAnyElement> {
+fn image(source: &str, look: impl FnOnce(&Style)) -> Option<RawElement> {
    let found = image_builders()?;
    let image = new_image(found, source)?;
    Some(finished(image, found.style, found.element.finish, look))
 }
 
-fn covering_image(source: &str, look: impl FnOnce(&Style)) -> Option<RawAnyElement> {
+fn covering_image(source: &str, look: impl FnOnce(&Style)) -> Option<RawElement> {
    const COVER: u8 = 2;
    let found = image_builders()?;
    let fit = found.fit?;
@@ -174,7 +174,7 @@ fn covering_image(source: &str, look: impl FnOnce(&Style)) -> Option<RawAnyEleme
    Some(finished(image, found.style, found.element.finish, look))
 }
 
-pub(super) fn image_sized(source: &str, size: [u64; 2], round: u64) -> Option<RawAnyElement> {
+pub(super) fn image_sized(source: &str, size: [u64; 2], round: u64) -> Option<RawElement> {
    image(source, |s| {
       s.size(size);
       s.lengths(&s.at.border.corners, round);
@@ -182,17 +182,18 @@ pub(super) fn image_sized(source: &str, size: [u64; 2], round: u64) -> Option<Ra
    })
 }
 
-pub fn image_any(source: &str, width: f32, height: f32, round: f32) -> Option<RawAnyElement> {
+pub fn image_any(source: &str, width: f32, height: f32, round: f32) -> Option<RawElement> {
    image_sized(source, [width, height].map(gpui_px), gpui_px(round))
 }
 
+#[cfg(x86_desktop)]
 pub fn image_placed(
    source: &str,
    left: f32,
    top: f32,
    width: f32,
    height: f32,
-) -> Option<RawAnyElement> {
+) -> Option<RawElement> {
    image(source, |s| {
       s.size([width, height].map(gpui_px));
       s.place_at(gpui_px(left), gpui_px(top));
@@ -200,11 +201,11 @@ pub fn image_placed(
    })
 }
 
-pub fn image_behind(source: &str, opacity: f32) -> Option<RawAnyElement> {
+pub fn image_behind(source: &str, opacity: f32) -> Option<RawElement> {
    image_over(source, opacity, [W_FULL; 2], 0.0)
 }
 
-pub fn image_over(source: &str, opacity: f32, size: [u64; 2], round: f32) -> Option<RawAnyElement> {
+pub fn image_over(source: &str, opacity: f32, size: [u64; 2], round: f32) -> Option<RawElement> {
    covering_image(source, |s| {
       s.size(size);
       s.place_at(0, 0);
@@ -218,7 +219,7 @@ pub fn image_within(
    opacity: f32,
    size: [u64; 2],
    [left, top, wide, tall]: [u64; 4],
-) -> Option<RawAnyElement> {
+) -> Option<RawElement> {
    let image = covering_image(source, |s| {
       s.size([wide, tall]);
       s.place_at(left, top);
@@ -233,7 +234,7 @@ pub fn image_within(
    frame.holding(image)?.into_element()
 }
 
-pub fn color_behind(color: Hsla, inset: [f32; 4], round: f32) -> Option<RawAnyElement> {
+pub fn color_behind(color: Hsla, inset: [f32; 4], round: f32) -> Option<RawElement> {
    let sheet = toolkit()?.div().styled(|s| {
       s.place_at(0, 0);
       for (side, inset) in s.at.inset.into_iter().zip(inset) {

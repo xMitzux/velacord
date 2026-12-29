@@ -4,7 +4,7 @@ use serde::{
 };
 
 use crate::{
-   PluginPlatform,
+   PluginSystems,
    permissions::Permission,
 };
 
@@ -12,21 +12,21 @@ use crate::{
 pub struct PluginInfo {
    pub name:        String,
    pub header:      Header,
-   pub state:       PluginState,
+   pub state:       PluginStatus,
    pub permissions: Vec<Permission>,
    pub settings:    Vec<Setting>,
    pub installed:   bool,
 }
 
 #[derive(Clone, Debug)]
-pub enum PluginState {
+pub enum PluginStatus {
    Off,
    On,
    Failed(String),
    Unsupported { requested: bool },
 }
 
-impl PluginState {
+impl PluginStatus {
    #[must_use]
    pub const fn is_on(&self) -> bool {
       match self {
@@ -55,7 +55,7 @@ pub struct Header {
    pub author:       Option<String>,
    pub description:  Option<String>,
    pub min_velacord: Option<String>,
-   pub platform:     PluginPlatform,
+   pub platform:     PluginSystems,
    pub default_off:  bool,
    pub restart:      bool,
 }
@@ -99,10 +99,10 @@ pub enum Control {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Chosen {
-   Switch(bool),
-   Number(f64),
-   Text(String),
    List(Vec<String>),
+   Text(String),
+   Number(f64),
+   Switch(bool),
 }
 
 impl Control {

@@ -15,8 +15,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Isa,
       Line,
       Native,
@@ -93,7 +93,7 @@ pub enum Hint {
    Element { line: usize, area: usize },
 }
 
-pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
+pub fn text_fields(ix: &CodeMap<'_>) -> Found<TextFields> {
    let states = States::find(ix)?;
    let single = NewEntity::around(ix, states.single, states.inner)
       .ok_or("cx.new(FieldState::new) not found")?;
@@ -178,7 +178,7 @@ struct States {
 }
 
 impl States {
-   fn find(ix: &Index<'_>) -> Found<Self> {
+   fn find(ix: &CodeMap<'_>) -> Found<Self> {
       const THUNK: usize = 10;
       let mut thunks = BTreeMap::<usize, [Option<usize>; 2]>::new();
       for thunk in ix.heads(THUNK, |head| state_thunk(ix.isa, head).is_some()) {
@@ -218,7 +218,7 @@ fn state_thunk(isa: Isa, head: &[Step]) -> Option<(bool, usize)> {
    passed.into_iter().all(moves).then_some((multiline, inner))
 }
 
-fn cleared_slots(ix: &Index<'_>, inner: usize) -> Option<[usize; 3]> {
+fn cleared_slots(ix: &CodeMap<'_>, inner: usize) -> Option<[usize; 3]> {
    let last_three = |steps: &[Step]| {
       let stores = none_stores(ix, steps);
       let &[.., (a, first), (b, second), (c, third)] = &stores[..] else {
@@ -233,7 +233,7 @@ fn cleared_slots(ix: &Index<'_>, inner: usize) -> Option<[usize; 3]> {
    })
 }
 
-fn none_stores(ix: &Index<'_>, steps: &[Step]) -> Vec<(Reg, usize)> {
+fn none_stores(ix: &CodeMap<'_>, steps: &[Step]) -> Vec<(Reg, usize)> {
    const NONE: u64 = 0xFF;
    let sp = ix.isa.sp();
    let body = Body::new(ix, steps.to_vec());
@@ -245,15 +245,15 @@ fn none_stores(ix: &Index<'_>, steps: &[Step]) -> Vec<(Reg, usize)> {
          && line.number(value) == Some(NONE)
       {
          let at = match inner.get(&into.base) {
-            Some(&(base, by)) => Some((base, by + into.offset)),
-            None => Some((into.base, into.offset)).filter(|&(base, at)| base != sp && at != 0),
+            Some(&(base, by)) => Some((base, by + into.disp)),
+            None => Some((into.base, into.disp)).filter(|&(base, at)| base != sp && at != 0),
          };
          found.extend(at.and_then(|(base, at)| Some((base, usize::try_from(at).ok()?))));
       }
       inner.retain(|&reg, (base, _)| !line.step.sets(reg) && !line.step.sets(*base));
       match line.op() {
-         Op::Offset { reg, base, offset } if base != sp && base != reg => {
-            inner.insert(reg, (base, offset));
+         Op::Offset { reg, base, disp } if base != sp && base != reg => {
+            inner.insert(reg, (base, disp));
          },
          _ => {},
       }
@@ -269,7 +269,7 @@ struct NewEntity {
 }
 
 impl NewEntity {
-   fn around(ix: &Index<'_>, ctor: usize, inner: usize) -> Option<Self> {
+   fn around(ix: &CodeMap<'_>, ctor: usize, inner: usize) -> Option<Self> {
       const UNSHARED: usize = 0x260;
       let is_arm = ix.isa == Isa::Aarch64;
       let most = match ix.image.format {
@@ -292,7 +292,7 @@ impl NewEntity {
       smallest(most, is_arm).or_else(|| smallest(UNSHARED, false))
    }
 
-   fn read(ix: &Index<'_>, func: &Func<'_>, ctors: [usize; 2]) -> Option<(usize, Self)> {
+   fn read(ix: &CodeMap<'_>, func: &Func<'_>, ctors: [usize; 2]) -> Option<(usize, Self)> {
       const HEAD: usize = 24;
       let [app, window, third] = [0, 1, 2].map(|index| ix.isa.slot_arg(index));
       let (app, window, third) = (app?, window?, third?);
@@ -345,7 +345,7 @@ fn takes(isa: Isa, steps: &[Step], arg: Reg) -> bool {
    })
 }
 
-pub(crate) fn bumps(ix: &Index<'_>, steps: &[Step], app: Reg) -> bool {
+pub(crate) fn bumps(ix: &CodeMap<'_>, steps: &[Step], app: Reg) -> bool {
    const HELPER: usize = 48;
    if counts_up(ix, steps, app) {
       return true;
@@ -355,11 +355,10 @@ pub(crate) fn bumps(ix: &Index<'_>, steps: &[Step], app: Reg) -> bool {
    helper.is_some_and(|func| func.size() <= HELPER && counts_up(ix, &func.steps(), app))
 }
 
-fn counts_up(ix: &Index<'_>, steps: &[Step], app: Reg) -> bool {
+fn counts_up(ix: &CodeMap<'_>, steps: &[Step], app: Reg) -> bool {
    const COUNTERS: isize = 0x100;
    const REACH: usize = 6;
-   let is_counter =
-      |place: &Place| place.base == app && place.size == 8 && place.offset >= COUNTERS;
+   let is_counter = |place: &Place| place.base == app && place.size == 8 && place.disp >= COUNTERS;
    steps.iter().enumerate().any(|(at, step)| {
       if matches!(step.native, Native::X86(Mnemonic::Inc)) {
          return ix.changed(step).as_ref().is_some_and(is_counter);
@@ -375,7 +374,7 @@ fn counts_up(ix: &Index<'_>, steps: &[Step], app: Reg) -> bool {
       let plus_one = Op::Offset {
          reg,
          base: reg,
-         offset: 1,
+         disp: 1,
       };
       add.op == plus_one
          && store.op.store() == Some((Value::Reg(reg), counter))
@@ -383,7 +382,7 @@ fn counts_up(ix: &Index<'_>, steps: &[Step], app: Reg) -> bool {
    })
 }
 
-fn weak_offset(ix: &Index<'_>, downgrade: usize) -> Option<usize> {
+fn weak_offset(ix: &CodeMap<'_>, downgrade: usize) -> Option<usize> {
    const LOADS: usize = 8;
    const REACH: usize = 5;
    let entity = ix.isa.slot_arg(0)?;
@@ -397,27 +396,27 @@ fn weak_offset(ix: &Index<'_>, downgrade: usize) -> Option<usize> {
       };
       let next = head[at + 1..].iter().take(REACH);
       let mut next = next.take_while(|step| !step.sets(reg));
-      let is_weak = weak == Place::word(entity, weak.offset);
-      let offset = weak.field().filter(|offset| offset + 8 <= layout::ENTITY)?;
-      (is_weak && next.any(|step| step.op == dangling)).then_some(offset)
+      let is_weak = weak == Place::word(entity, weak.disp);
+      let disp = weak.field().filter(|disp| disp + 8 <= layout::ENTITY)?;
+      (is_weak && next.any(|step| step.op == dangling)).then_some(disp)
    })
 }
 
-fn rich_text_users<'ix>(ix: &'ix Index<'ix>) -> Vec<Func<'ix>> {
+fn rich_text_users<'ix>(ix: &'ix CodeMap<'ix>) -> Vec<Func<'ix>> {
    let texts = ix.text(RICH_TEXT_STATE).into_iter();
    let loaders = texts.flat_map(|text| ix.flat_loaders(text..text + 1));
    let users = ix.funcs(loaders.map(|func| func.start));
    users.into_iter().collect()
 }
 
-pub(crate) fn entity_map(ix: &Index<'_>) -> Found<(usize, usize)> {
+pub(crate) fn entity_map(ix: &CodeMap<'_>) -> Found<(usize, usize)> {
    let getters = text_getters(ix, &rich_text_users(ix)).into_iter();
    getters
       .filter_map(|(_, getter)| entity_map_call(ix, getter))
       .agreed("App entity map")
 }
 
-fn pick_text_get(ix: &Index<'_>, rich: &[Func<'_>], find: usize) -> Found<(usize, SetValue)> {
+fn pick_text_get(ix: &CodeMap<'_>, rich: &[Func<'_>], find: usize) -> Found<(usize, SetValue)> {
    let getters = text_getters(ix, rich);
    let with_setter = |read: usize| SetValue::pick(ix, rich, read, find).map(|set| (read, set));
    match getters.iter().copied().ahead("FieldState text_get", 2) {
@@ -432,7 +431,7 @@ fn pick_text_get(ix: &Index<'_>, rich: &[Func<'_>], find: usize) -> Found<(usize
    }
 }
 
-fn text_getters(ix: &Index<'_>, rich: &[Func<'_>]) -> Vec<(usize, usize)> {
+fn text_getters(ix: &CodeMap<'_>, rich: &[Func<'_>]) -> Vec<(usize, usize)> {
    const USERS: usize = 3;
    let members = rich.iter().map(|func| func.start).collect::<HashSet<_>>();
    let called = rich.iter().flat_map(|func| {
@@ -446,7 +445,7 @@ fn text_getters(ix: &Index<'_>, rich: &[Func<'_>]) -> Vec<(usize, usize)> {
       .collect()
 }
 
-fn entity_map_call(ix: &Index<'_>, getter: usize) -> Option<(usize, usize)> {
+fn entity_map_call(ix: &CodeMap<'_>, getter: usize) -> Option<(usize, usize)> {
    const HEAD: usize = 16;
    const REACH: usize = 4;
    const LAST: usize = 0x100;
@@ -462,10 +461,10 @@ fn entity_map_call(ix: &Index<'_>, getter: usize) -> Option<(usize, usize)> {
       return None;
    }
    head.iter().enumerate().find_map(|(at, step)| {
-      let Op::Offset { reg, base, offset } = step.op else {
+      let Op::Offset { reg, base, disp } = step.op else {
          return None;
       };
-      let entities = usize::try_from(offset).ok().filter(|&at| at < LAST)?;
+      let entities = usize::try_from(disp).ok().filter(|&at| at < LAST)?;
       let next = &head[at + 1..];
       let decides = |step: &Step| step.op.callee().is_some() || step.sets(map);
       let call = next.iter().take(REACH).position(decides)?;
@@ -485,7 +484,7 @@ struct SetValue {
 }
 
 impl SetValue {
-   fn pick(ix: &Index<'_>, rich: &[Func<'_>], read: usize, find: usize) -> Found<Self> {
+   fn pick(ix: &CodeMap<'_>, rich: &[Func<'_>], read: usize, find: usize) -> Found<Self> {
       let reads = ix.func(read)?.calls();
       let follows_get = |func: &&Func<'_>| {
          match func.calls()[..] {
@@ -507,7 +506,7 @@ impl SetValue {
       Ok(first)
    }
 
-   fn read(ix: &Index<'_>, func: &Func<'_>) -> Option<(bool, Self)> {
+   fn read(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<(bool, Self)> {
       const REACH: usize = 5;
       let steps = func.flat_steps();
       let cleared = none_stores(ix, &steps).into_iter().settled();
@@ -538,11 +537,10 @@ fn releases(step: &Step) -> bool {
    match step.native {
       Native::Arm64(insn) => insn == DMB_ISHLD,
       Native::X86(_) => matches!(step.op, Op::Atomic { .. }),
-      Native::Thumb(_) => false,
    }
 }
 
-fn outlined_drop(ix: &Index<'_>, drop: usize) -> Option<usize> {
+fn outlined_drop(ix: &CodeMap<'_>, drop: usize) -> Option<usize> {
    const DROP: usize = 0x60;
    const THUNK: usize = 0x20;
    let tail = |func: &Func<'_>, steps: &[Step]| {
@@ -564,18 +562,18 @@ fn outlined_drop(ix: &Index<'_>, drop: usize) -> Option<usize> {
    })
 }
 
-fn value_arg(ix: &Index<'_>, set_value: &Func<'_>) -> Option<ValueArg> {
+fn value_arg(ix: &CodeMap<'_>, set_value: &Func<'_>) -> Option<ValueArg> {
    const HEAD: usize = 32;
    let isa = ix.isa;
    let mut steps = set_value.flat_steps();
    steps.truncate(HEAD);
    let along = |index: usize| Some(RegSet::along(isa, &steps, isa.arg(index)?));
-   let reads = |held: &[RegSet], offset: isize| {
+   let reads = |held: &[RegSet], disp: isize| {
       let mut loads = steps
          .iter()
          .zip(held)
          .flat_map(|(step, held)| step.op.loads().map(move |(_, from)| (from, held)));
-      loads.any(|(from, held)| held.has(from.base) && from == Place::word(from.base, offset))
+      loads.any(|(from, held)| held.has(from.base) && from == Place::word(from.base, disp))
    };
    let text = along(1)?;
    let reads_string = reads(&text, 8) && reads(&text, 16);
@@ -590,11 +588,11 @@ fn value_arg(ix: &Index<'_>, set_value: &Func<'_>) -> Option<ValueArg> {
    (passes && reads(&context, 0)).then_some(ValueArg::Promoted)
 }
 
-pub(crate) fn into_any(ix: &Index<'_>, hosted: &str) -> Found<(usize, usize)> {
+pub(crate) fn into_any(ix: &CodeMap<'_>, hosted: &str) -> Found<(usize, usize)> {
    boxed(ix, &hosted_type(ix, hosted), hosted)
 }
 
-pub(crate) fn boxed(ix: &Index<'_>, names: &[usize], what: &str) -> Found<(usize, usize)> {
+pub(crate) fn boxed(ix: &CodeMap<'_>, names: &[usize], what: &str) -> Found<(usize, usize)> {
    const SMALL: usize = 0x100;
    const REACH: usize = 3;
    const SIZES: std::ops::Range<usize> = 0x40..0x2000;
@@ -614,16 +612,16 @@ pub(crate) fn boxed(ix: &Index<'_>, names: &[usize], what: &str) -> Found<(usize
       .filter(|func| func.size() <= SMALL)
       .filter_map(|func| Some((func.start, copied(&func)?)));
    let (func, size) = boxes.agreed(what)?;
-   if size <= layout::SCRATCH_CAP {
+   if size <= layout::SCRATCH_BYTES {
       return Ok((func, size));
    }
    Err(format!(
       "{what} takes {size:#x} bytes, more than the {:#x} set aside",
-      layout::SCRATCH_CAP
+      layout::SCRATCH_BYTES
    ))
 }
 
-fn hint(ix: &Index<'_>, cleared: [usize; 3], waiting: usize, sizes: [usize; 2]) -> Found<Hint> {
+fn hint(ix: &CodeMap<'_>, cleared: [usize; 3], waiting: usize, sizes: [usize; 2]) -> Found<Hint> {
    let others = cleared.into_iter().filter(|&slot| slot != waiting);
    if let [first, second] = others.collect::<Vec<_>>()[..] {
       return Ok(Hint::State([first, second]));
@@ -639,7 +637,7 @@ fn hint(ix: &Index<'_>, cleared: [usize; 3], waiting: usize, sizes: [usize; 2]) 
    }
 }
 
-fn placeholder_slot(ix: &Index<'_>, size: usize) -> Option<usize> {
+fn placeholder_slot(ix: &CodeMap<'_>, size: usize) -> Option<usize> {
    const KEYS: [(&[u8], isize); 2] = [(b"_PLACEHOLDER", 1), (b"_LABEL", -1)];
    const CALLS: usize = 3;
    let mut slots = HashMap::<usize, Option<usize>>::new();
@@ -672,7 +670,7 @@ fn placeholder_slot(ix: &Index<'_>, size: usize) -> Option<usize> {
    votes.ahead("placeholder slot", 2).ok()
 }
 
-fn key_sites(ix: &Index<'_>, key: &[u8]) -> Vec<usize> {
+fn key_sites(ix: &CodeMap<'_>, key: &[u8]) -> Vec<usize> {
    const LONGEST: usize = 0x100;
    let ends = ix.text(key).into_iter();
    let sites = ends.flat_map(|end| {
@@ -684,7 +682,7 @@ fn key_sites(ix: &Index<'_>, key: &[u8]) -> Vec<usize> {
    sites.collect()
 }
 
-fn builder_slot(ix: &Index<'_>, builder: usize, size: usize) -> Option<usize> {
+fn builder_slot(ix: &CodeMap<'_>, builder: usize, size: usize) -> Option<usize> {
    const LONGEST: usize = 0x100;
    const SHARED_STRING: usize = 0x18;
    let func = ix.func(builder).ok()?;
@@ -707,7 +705,7 @@ fn builder_slot(ix: &Index<'_>, builder: usize, size: usize) -> Option<usize> {
    let copies = constants.any(|(_, value)| value == size as u64);
    let slots = steps.iter().filter_map(|step| {
       match step.op {
-         Op::Offset { base, offset, .. } if base != ix.isa.sp() => usize::try_from(offset).ok(),
+         Op::Offset { base, disp, .. } if base != ix.isa.sp() => usize::try_from(disp).ok(),
          _ => None,
       }
    });
@@ -724,13 +722,13 @@ struct HostedNew {
    extent: usize,
 }
 
-fn hosted_news(ix: &Index<'_>, entity_clone: usize) -> Vec<HostedNew> {
+fn hosted_news(ix: &CodeMap<'_>, entity_clone: usize) -> Vec<HostedNew> {
    let sites = ix.call_sites(entity_clone).into_iter();
    sites.filter_map(|site| HostedNew::read(ix, site)).collect()
 }
 
 impl HostedNew {
-   fn read(ix: &Index<'_>, clones: usize) -> Option<Self> {
+   fn read(ix: &CodeMap<'_>, clones: usize) -> Option<Self> {
       const LEAD: usize = 0x20;
       const LONGEST: usize = 320;
       const SETUP: usize = 3;
@@ -742,9 +740,9 @@ impl HostedNew {
       let body = Body::given(ix, up_to_return(func.steps()), &[(out, 0)]);
       let call = body.find(clones)?;
       let setup = &body.steps[call.saturating_sub(SETUP)..call];
-      let (base, offset) = setup.iter().rev().find_map(|step| {
+      let (base, disp) = setup.iter().rev().find_map(|step| {
          match step.op {
-            Op::Offset { reg, base, offset } if reg == out => Some((base, offset)),
+            Op::Offset { reg, base, disp } if reg == out => Some((base, disp)),
             Op::Move { dst, src } if dst == out => Some((src, 0)),
             _ => None,
          }
@@ -757,7 +755,7 @@ impl HostedNew {
          inside.collect::<Vec<_>>()
       };
       let entity = if base == out {
-         offset
+         disp
       } else if base == ix.isa.sp() {
          let moves = body.after(call).filter_map(|line| {
             let first = written(line).first().copied();

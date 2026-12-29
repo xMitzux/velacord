@@ -5,12 +5,12 @@ use std::{
 };
 
 use phoenix_runtime::arguments::{
-   Parameter,
+   ArgumentRule,
    ParameterKind,
    leaves,
 };
 use phoenix_sigs::locate::commands::{
-   BuiltinTable,
+   CommandTable,
    entry,
    option,
 };
@@ -28,11 +28,11 @@ use crate::{
    switches::locked,
 };
 
-const KEY: &str = "VELACORD_PLUGIN_COMMAND";
+const LABEL_KEY: &str = "VELACORD_PLUGIN_COMMAND";
 const LONGEST_WORD: usize = 32;
 const MOST_KEPT: usize = 64;
 
-pub struct Listed {
+pub struct CatalogPlugin {
    pub at:      usize,
    pub command: Entry,
    options:     usize,
@@ -40,11 +40,11 @@ pub struct Listed {
 
 pub struct Listing {
    pub table:    Range<usize>,
-   pub commands: Vec<Listed>,
+   pub commands: Vec<CatalogPlugin>,
 }
 
-impl Listed {
-   fn option(&self, address: usize) -> Option<&Parameter> {
+impl CatalogPlugin {
+   fn option(&self, address: usize) -> Option<&ArgumentRule> {
       let offset = address.checked_sub(self.options)?;
       if !offset.is_multiple_of(option::SIZE) {
          return None;
@@ -54,14 +54,14 @@ impl Listed {
 }
 
 impl Listing {
-   pub fn named(&self, name: &str) -> Option<&Listed> {
+   pub fn named(&self, name: &str) -> Option<&CatalogPlugin> {
       self
          .commands
          .iter()
          .find(|listed| listed.command.name.eq_ignore_ascii_case(name))
    }
 
-   pub fn starting<'a>(&self, line: &'a str) -> Option<(&Listed, &'a str)> {
+   pub fn starting<'a>(&self, line: &'a str) -> Option<(&CatalogPlugin, &'a str)> {
       self.commands.iter().find_map(|listed| {
          let (name, rest) = line.split_at_checked(listed.command.name.len())?;
          let ends = rest.is_empty() || rest.starts_with(char::is_whitespace);
@@ -69,7 +69,7 @@ impl Listing {
       })
    }
 
-   pub fn option(&self, address: usize) -> Option<(&str, &Parameter)> {
+   pub fn option(&self, address: usize) -> Option<(&str, &ArgumentRule)> {
       self.commands.iter().find_map(|listed| {
          let parameter = listed.option(address)?;
          Some((listed.command.name.as_str(), parameter))
@@ -77,13 +77,13 @@ impl Listing {
    }
 }
 
-pub fn shown(parameters: &[Parameter]) -> impl Iterator<Item = &Parameter> {
+pub fn shown(parameters: &[ArgumentRule]) -> impl Iterator<Item = &ArgumentRule> {
    parameters
       .iter()
       .filter(|parameter| parameter.kind != ParameterKind::Attachment)
 }
 
-pub fn suggested(command: &Entry) -> impl Iterator<Item = &Parameter> {
+pub fn suggested(command: &Entry) -> impl Iterator<Item = &ArgumentRule> {
    command
       .parameters
       .iter()
@@ -96,7 +96,7 @@ pub fn latest() -> Option<&'static Listing> {
    locked(&NOW).map(|(_, listing)| listing)
 }
 
-pub fn current(table: &BuiltinTable) -> &'static Listing {
+pub fn current(table: &CommandTable) -> &'static Listing {
    static KEPT: Mutex<Vec<&'static Listing>> = Mutex::new(Vec::new());
    let generation = commands::generation();
    let mut now = locked(&NOW);
@@ -153,11 +153,11 @@ fn split(entry: Entry) -> Vec<Entry> {
    }
    let leaves = leaves(&entry.subcommands).into_iter().map(|leaf| {
       Entry {
-         name:        format!("{} {}", entry.name, leaf.path.join(" ")),
-         description: leaf.description,
-         plugin:      entry.plugin.clone(),
-         parameters:  leaf.parameters,
          subcommands: Vec::new(),
+         parameters:  leaf.parameters,
+         description: leaf.description,
+         name:        format!("{} {}", entry.name, leaf.path.join(" ")),
+         plugin:      entry.plugin.clone(),
       }
    });
    leaves.collect()
@@ -191,7 +191,7 @@ fn put_text(record: &mut [u8], at: usize, text: &str) {
    put_words(record, at, [text.as_ptr().expose_provenance(), text.len()]);
 }
 
-unsafe fn build(table: &BuiltinTable, commands: Vec<Entry>) -> &'static Listing {
+unsafe fn build(table: &CommandTable, commands: Vec<Entry>) -> &'static Listing {
    let own = table.rows.bytes();
    let discord = |at: usize, len: usize| unsafe {
       slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(at), len)
@@ -212,10 +212,10 @@ unsafe fn build(table: &BuiltinTable, commands: Vec<Entry>) -> &'static Listing 
       let field = |word: usize| table.field.key_at + word * WORD;
       record.copy_from_slice(shrug);
       put_text(record, table.field.name_at, &command.name);
-      put_text(record, table.field.key_at, KEY);
-      put_text(record, field(entry::DESCRIPTION), description);
+      put_text(record, table.field.key_at, LABEL_KEY);
+      put_text(record, field(entry::ABOUT), description);
       put_words(record, field(entry::OPTIONS), [options.ptr, options.len]);
-      Listed {
+      CatalogPlugin {
          at: record.as_ptr().expose_provenance(),
          command,
          options: options.ptr,
@@ -227,7 +227,7 @@ unsafe fn build(table: &BuiltinTable, commands: Vec<Entry>) -> &'static Listing 
    }))
 }
 
-fn options(parameters: &[Parameter]) -> Parts {
+fn options(parameters: &[ArgumentRule]) -> Parts {
    let shown = Vec::from_iter(shown(parameters));
    if shown.is_empty() {
       return Parts::empty(WORD);
@@ -240,9 +240,9 @@ fn options(parameters: &[Parameter]) -> Parts {
       .iter_mut();
    for (record, parameter) in records.zip(&shown) {
       put_text(record, option::NAME, &parameter.name);
-      put_text(record, option::KEY, KEY);
-      put_text(record, option::DESCRIPTION, &parameter.description);
-      record[option::REQUIRED] = parameter.required.into();
+      put_text(record, option::LABEL_KEY, LABEL_KEY);
+      put_text(record, option::ABOUT, &parameter.description);
+      record[option::NEEDED] = parameter.required.into();
       record[option::NAMED] = 1;
       let kind = u32::from(parameter.kind.discord_type());
       record[option::TYPE..][..4].copy_from_slice(&kind.to_ne_bytes());
@@ -271,7 +271,7 @@ pub mod tests {
       text_at,
    };
 
-   pub fn command(name: &str, parameters: Vec<Parameter>) -> Entry {
+   pub fn command(name: &str, parameters: Vec<ArgumentRule>) -> Entry {
       Entry {
          name: name.to_owned(),
          description: String::new(),
@@ -281,15 +281,15 @@ pub mod tests {
       }
    }
 
-   pub fn parameter(name: &str, kind: ParameterKind) -> Parameter {
-      Parameter {
+   pub fn parameter(name: &str, kind: ParameterKind) -> ArgumentRule {
+      ArgumentRule {
          name: name.to_owned(),
          kind,
-         ..Parameter::default()
+         ..ArgumentRule::default()
       }
    }
 
-   fn leaf(name: &str, parameters: Vec<Parameter>) -> Subcommand {
+   fn leaf(name: &str, parameters: Vec<ArgumentRule>) -> Subcommand {
       Subcommand {
          name:        name.to_owned(),
          description: name.to_uppercase(),
@@ -341,7 +341,7 @@ pub mod tests {
       const STRIDE: usize = 0x60;
       let theirs = (0..2 * STRIDE / WORD).collect::<Vec<_>>();
       let start = theirs.as_ptr().expose_provenance();
-      let table = BuiltinTable {
+      let table = CommandTable {
          rows:   Rows {
             start,
             count: 2,
@@ -356,7 +356,7 @@ pub mod tests {
          copies: Vec::new(),
       };
       let file = parameter("file", ParameterKind::Attachment);
-      let size = Parameter {
+      let size = ArgumentRule {
          required: true,
          ..parameter("size", ParameterKind::Integer)
       };
@@ -373,7 +373,7 @@ pub mod tests {
       let two = &listing.commands[1];
       assert_eq!(two.at, listing.table.start + 3 * STRIDE);
       assert_eq!(text(two.at), "two");
-      assert_eq!(text(two.at + 0x10), KEY);
+      assert_eq!(text(two.at + 0x10), LABEL_KEY);
       assert_eq!(text(two.at + 0x20), "probe");
       assert_eq!(peek::<2>(two.at + 0x30), Some([two.options, 2]));
       assert_eq!(peek::<1>(two.at + 0x58), Some([theirs[theirs.len() - 1]]));
@@ -390,7 +390,7 @@ pub mod tests {
    #[test]
    fn a_line_starts_with_a_whole_name() {
       let commands = ["calc", "notes add"].map(|name| {
-         Listed {
+         CatalogPlugin {
             at:      0,
             command: command(name, Vec::new()),
             options: 0,

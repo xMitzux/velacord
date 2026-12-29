@@ -10,50 +10,34 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   audio::{
-      AudioError,
-      Sound,
-      play,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-      local_offset,
-      now,
-      sleep,
-   },
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   settings::{
-      Kind,
-      Spec,
-      SwitchSpec,
-      Value as Setting,
-      define,
-      get,
-   },
-   storage,
-   stores::{
-      Cell,
-      sql,
-   },
-   ui::toast,
-};
 use velacord_sdk::{
-   Event,
+   Tree,
+   Trouble,
+   app,
+   data,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   options::{
+      self,
+      Control,
+      OptionRow,
+      Switch,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   screen,
+   sound::{
+      self,
+      Clip,
+   },
+   store,
    tone::{
       SAMPLE_RATE,
       wav,
@@ -143,7 +127,10 @@ fn chime(notes: &[(f32, f32)]) -> Vec<i16> {
    (0..((last + RING_SECONDS) * rate) as usize)
       .map(|index| {
          let at = index as f32 / rate;
-         let mixed = notes.iter().map(|&(hz, start)| bell(hz, at - start)).sum::<f32>();
+         let mixed = notes
+            .iter()
+            .map(|&(hz, start)| bell(hz, at - start))
+            .sum::<f32>();
          (mixed * LOUDNESS * f32::from(i16::MAX)) as i16
       })
       .collect()
@@ -161,7 +148,7 @@ struct State {
    groups:       HashSet<u64>,
    devices:      BTreeSet<String>,
    devices_seen: bool,
-   hooks:        Vec<Subscription>,
+   hooks:        Vec<Listener>,
 }
 
 thread_local! {
@@ -170,20 +157,20 @@ thread_local! {
    static ROUND: Flag<u64> = const { Flag::new(0) };
 }
 
-fn switch(key: &str, title: &str, description: &str) -> Spec {
-   Spec {
-      key:         key.to_owned(),
-      title:       title.to_owned(),
-      description: Some(description.to_owned()),
-      kind:        Kind::Switch(SwitchSpec {
-         default: true,
-         holds:   None,
+fn switch(key: &str, title: &str, description: &str) -> OptionRow {
+   OptionRow {
+      key:     key.to_owned(),
+      title:   title.to_owned(),
+      about:   Some(description.to_owned()),
+      control: Control::Switch(Switch {
+         on:    true,
+         holds: None,
       }),
    }
 }
 
 fn define_settings() {
-   define(&[
+   options::show(&[
       switch(
          ROLES,
          "Your roles change",
@@ -204,23 +191,23 @@ fn define_settings() {
          "A new kind of device signs in",
          "When your account is used on a device type that was not seen before, like a phone or a browser",
       ),
-      Spec {
-         key:         VOLUME.to_owned(),
-         title:       "Volume".to_owned(),
-         description: Some("From 0 to 100".to_owned()),
-         kind:        Kind::Number(f64::from(QUIET)),
+      OptionRow {
+         key:     VOLUME.to_owned(),
+         title:   "Volume".to_owned(),
+         about:   Some("From 0 to 100".to_owned()),
+         control: Control::Number(f64::from(QUIET)),
       },
-      Spec {
-         key:         TEST.to_owned(),
-         title:       "Play test sound".to_owned(),
-         description: Some("Plays the chime you hear when your roles change".to_owned()),
-         kind:        Kind::Button(None),
+      OptionRow {
+         key:     TEST.to_owned(),
+         title:   "Play test sound".to_owned(),
+         about:   Some("Plays the chime you hear when your roles change".to_owned()),
+         control: Control::Button(None),
       },
    ]);
 }
 
 fn wanted(alarm: Alarm) -> bool {
-   !matches!(get(alarm.switch()), Setting::Switch(false))
+   !matches!(options::read(alarm.switch()), options::Value::Switch(false))
 }
 
 #[expect(
@@ -229,19 +216,21 @@ fn wanted(alarm: Alarm) -> bool {
    reason = "clamped to 0..=100 first"
 )]
 fn volume() -> u8 {
-   match get(VOLUME) {
-      Setting::Number(number) if number.is_finite() => number.clamp(0.0, 100.0).round() as u8,
+   match options::read(VOLUME) {
+      options::Value::Number(number) if number.is_finite() => {
+         number.clamp(0.0, 100.0).round() as u8
+      },
       _ => QUIET,
    }
 }
 
 async fn sound(alarm: Alarm) {
-   match play(Sound::Bytes(alarm.sound()), volume()).await {
-      Ok(()) | Err(AudioError::Busy) => {},
+   match sound::play(Clip::Bytes(alarm.sound()), volume()).await {
+      Ok(()) | Err(Trouble::Busy) => {},
       Err(err) => {
-         write(Level::Warn, &format!("security-sounds: play: {}", err.name()));
+         app::warn(&format!("security-sounds: play: {}", err.name()));
          if !WARNED.replace(true) {
-            toast("Security Sounds can't play sounds on this computer");
+            screen::toast("Security Sounds can't play sounds on this computer");
          }
       },
    }
@@ -251,19 +240,21 @@ async fn alert(alarm: Alarm, text: &str) {
    if !wanted(alarm) {
       return;
    }
-   toast(text);
+   screen::toast(text);
    sound(alarm).await;
 }
 
-fn number(value: &Value) -> Option<u64> {
-   value.unsigned().or_else(|| value.text()?.trim().parse().ok())
+fn number(value: &Tree) -> Option<u64> {
+   value
+      .as_id()
+      .or_else(|| value.as_text()?.trim().parse().ok())
 }
 
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
    .filter(|text| !text.trim().is_empty())
@@ -271,7 +262,7 @@ fn cell_text(cell: Option<&Cell>) -> Option<String> {
 
 fn cell_id(cell: Option<&Cell>) -> Option<u64> {
    match cell? {
-      Cell::Integer(number) => u64::try_from(*number).ok(),
+      Cell::Whole(number) => u64::try_from(*number).ok(),
       other => cell_text(Some(other))?.trim().parse().ok(),
    }
 }
@@ -325,20 +316,19 @@ fn parse_time(text: &str) -> Option<u64> {
 }
 
 fn clock(at: u64) -> String {
-   let offset = i64::from(local_offset(at).unwrap_or(0)) * 1000;
+   let offset = i64::from(app::utc_offset(at).unwrap_or(0)) * 1000;
    let local = i64::try_from(at).unwrap_or(0) + offset;
    let ms = local.rem_euclid(DAY_MS);
    format!("{:02}:{:02}", ms / 3_600_000, ms / 60_000 % 60)
 }
 
-fn membership_of(member: &Value) -> Membership {
+fn membership_of(member: &Tree) -> Membership {
    let roles = member
-      .get("roles")
+      .at("roles")
       .map(|roles| roles.items().iter().filter_map(number).collect())
       .unwrap_or_default();
    let timeout_until = member
-      .get("communication_disabled_until")
-      .and_then(|until| until.text())
+      .text("communication_disabled_until")
       .and_then(|until| parse_time(&until));
    Membership {
       roles,
@@ -346,13 +336,13 @@ fn membership_of(member: &Value) -> Membership {
    }
 }
 
-fn device_kind(session: &Value) -> Option<String> {
-   if session.get("session_id").and_then(|id| id.text()).as_deref() == Some("all") {
+fn device_kind(session: &Tree) -> Option<String> {
+   if session.text("session_id").as_deref() == Some("all") {
       return None;
    }
-   let info = session.get("client_info")?;
-   let client = info.get("client").and_then(|client| client.text()).unwrap_or_default();
-   let os = info.get("os").and_then(|os| os.text()).unwrap_or_default();
+   let info = session.at("client_info")?;
+   let client = info.text("client").unwrap_or_default();
+   let os = info.text("os").unwrap_or_default();
    let (client, os) = (client.trim().to_lowercase(), os.trim().to_lowercase());
    if client.is_empty() || client == "unknown" {
       return None;
@@ -360,7 +350,7 @@ fn device_kind(session: &Value) -> Option<String> {
    Some(format!("{client}/{os}"))
 }
 
-fn device_kinds(sessions: &Value) -> BTreeSet<String> {
+fn device_kinds(sessions: &Tree) -> BTreeSet<String> {
    sessions.items().iter().filter_map(device_kind).collect()
 }
 
@@ -390,9 +380,8 @@ fn device_name(kind: &str) -> String {
 }
 
 fn load_known_devices() -> BTreeSet<String> {
-   storage::get(KNOWN_DEVICES)
-      .and_then(|text| Value::parse(&text))
-      .map(|list| list.items().iter().filter_map(Value::text).collect())
+   store::load::<Tree>(KNOWN_DEVICES)
+      .map(|list| list.items().iter().filter_map(Tree::as_text).collect())
       .unwrap_or_default()
 }
 
@@ -402,8 +391,8 @@ fn save_known_devices(devices: &BTreeSet<String>) {
       .map(|kind| format!("\"{}\"", kind.replace(['"', '\\'], "")))
       .collect::<Vec<_>>()
       .join(",");
-   if let Err(err) = storage::set(KNOWN_DEVICES, &format!("[{list}]")) {
-      write(Level::Warn, &format!("security-sounds: saving devices: {}", err.name()));
+   if let Err(err) = store::write(KNOWN_DEVICES, &format!("[{list}]")) {
+      app::warn(&format!("security-sounds: saving devices: {}", err.name()));
    }
 }
 
@@ -423,7 +412,7 @@ fn learn_devices(kinds: BTreeSet<String>) -> Vec<String> {
 }
 
 async fn lookup(query: &str, key: String) -> Option<String> {
-   let rows = sql(query.to_owned(), vec![key]).await.ok()?;
+   let rows = past::ask(query.to_owned(), vec![key]).await.ok()?;
    cell_text(rows.rows.first()?.first())
 }
 
@@ -437,10 +426,13 @@ async fn server_name(guild: u64) -> String {
    .unwrap_or_else(|| "a server".to_owned())
 }
 
-fn person_name(user: &Value) -> Option<String> {
-   ["global_name", "username"]
-      .into_iter()
-      .find_map(|key| user.get(key)?.text().filter(|name| !name.trim().is_empty()))
+fn person_name(user: &Tree) -> Option<String> {
+   ["global_name", "username"].into_iter().find_map(|key| {
+      user
+         .field(key)?
+         .as_text()
+         .filter(|name| !name.trim().is_empty())
+   })
 }
 
 async fn user_name(user: u64) -> String {
@@ -454,7 +446,7 @@ async fn user_name(user: u64) -> String {
 }
 
 async fn learn_from_database(me: u64) {
-   match sql(
+   match past::ask(
       "SELECT k, CAST(v AS TEXT) FROM members WHERE k LIKE ?".to_owned(),
       vec![format!("%:{me:020}")],
    )
@@ -467,7 +459,7 @@ async fn learn_from_database(me: u64) {
             .filter_map(|row| {
                let key = cell_text(row.first())?;
                let guild = key.split(':').next()?.trim().parse::<u64>().ok()?;
-               let member = Value::parse(&cell_text(row.get(1))?)?;
+               let member = Tree::parse(&cell_text(row.get(1))?)?;
                Some((guild, membership_of(&member)))
             })
             .collect::<Vec<_>>();
@@ -477,9 +469,9 @@ async fn learn_from_database(me: u64) {
             }
          });
       },
-      Err(err) => write(Level::Warn, &format!("security-sounds: reading memberships: {err}")),
+      Err(err) => app::warn(&format!("security-sounds: reading memberships: {err}")),
    }
-   match sql(
+   match past::ask(
       "SELECT substr(k, 22) FROM channels WHERE k LIKE ? AND json_extract(CAST(v AS TEXT), \
        '$.type') = 3"
          .to_owned(),
@@ -488,43 +480,45 @@ async fn learn_from_database(me: u64) {
    .await
    {
       Ok(rows) => {
-         let groups = rows.rows.iter().filter_map(|row| cell_id(row.first())).collect::<Vec<_>>();
+         let groups = rows
+            .rows
+            .iter()
+            .filter_map(|row| cell_id(row.first()))
+            .collect::<Vec<_>>();
          STATE.with_borrow_mut(|state| state.groups.extend(groups));
       },
-      Err(err) => write(Level::Warn, &format!("security-sounds: reading groups: {err}")),
+      Err(err) => app::warn(&format!("security-sounds: reading groups: {err}")),
    }
 }
 
-fn learn_from_ready(json: &Value, me: u64) {
-   let guilds = json.get("guilds").map(|list| list.items()).unwrap_or_default();
-   let merged = json.get("merged_members").map(|list| list.items()).unwrap_or_default();
+fn learn_from_ready(json: &Tree, me: u64) {
+   let guilds = json.list("guilds");
+   let merged = json.list("merged_members");
    let mut members = HashMap::new();
    for (guild, entries) in guilds.iter().zip(merged.iter()) {
-      let Some(guild) = guild.get("id").and_then(|id| number(&id)) else {
+      let Some(guild) = guild.at("id").and_then(|id| number(&id)) else {
          continue;
       };
       let mine = entries
          .items()
          .into_iter()
-         .find(|member| member.get("user_id").and_then(|id| number(&id)) == Some(me));
+         .find(|member| member.at("user_id").and_then(|id| number(&id)) == Some(me));
       if let Some(member) = mine {
          members.insert(guild, membership_of(&member));
       }
    }
    let groups = json
-      .get("private_channels")
-      .map(|list| list.items())
-      .unwrap_or_default()
+      .list("private_channels")
       .iter()
-      .filter(|channel| channel.get("type").and_then(|kind| kind.integer()) == Some(3))
-      .filter_map(|channel| channel.get("id").and_then(|id| number(&id)))
+      .filter(|channel| channel.whole("type") == Some(3))
+      .filter_map(|channel| channel.at("id").and_then(|id| number(&id)))
       .collect::<Vec<_>>();
    STATE.with_borrow_mut(|state| {
       state.members = members;
       state.groups.extend(groups);
    });
-   if let Some(sessions) = json.get("sessions")
-      && sessions.kind() == JsonKind::Array
+   if let Some(sessions) = json.at("sessions")
+      && sessions.sort() == data::Kind::List
    {
       let kinds = device_kinds(&sessions);
       STATE.with_borrow_mut(|state| state.devices.extend(kinds));
@@ -541,21 +535,22 @@ fn role_text(gained: usize, lost: usize, server: &str) -> String {
    }
 }
 
-async fn member_updated(json: &Value) {
-   let Some(me) = current_user() else {
+async fn member_updated(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
-   if json.get("user").and_then(|user| number(&user.get("id")?)) != Some(me) {
+   if json.at("user").and_then(|user| number(&user.at("id")?)) != Some(me) {
       return;
    }
-   let Some(guild) = json.get("guild_id").and_then(|id| number(&id)) else {
+   let Some(guild) = json.at("guild_id").and_then(|id| number(&id)) else {
       return;
    };
    let fresh = membership_of(json);
-   let Some(before) = STATE.with_borrow_mut(|state| state.members.insert(guild, fresh.clone())) else {
+   let Some(before) = STATE.with_borrow_mut(|state| state.members.insert(guild, fresh.clone()))
+   else {
       return;
    };
-   let at = now();
+   let at = app::clock();
    let was_timed_out = before.timeout_until.is_some_and(|until| until > at);
    if let Some(until) = fresh.timeout_until.filter(|until| *until > at)
       && !was_timed_out
@@ -575,31 +570,29 @@ async fn member_updated(json: &Value) {
    }
 }
 
-async fn channel_created(json: &Value) {
-   if json.get("type").and_then(|kind| kind.integer()) != Some(3) {
+async fn channel_created(json: &Tree) {
+   if json.whole("type") != Some(3) {
       return;
    }
-   let Some(channel) = json.get("id").and_then(|id| number(&id)) else {
+   let Some(channel) = json.at("id").and_then(|id| number(&id)) else {
       return;
    };
    if !STATE.with_borrow_mut(|state| state.groups.insert(channel)) {
       return;
    }
-   let Some(me) = current_user() else {
+   let Some(me) = app::me() else {
       return;
    };
-   let Some(owner) = json.get("owner_id").and_then(|id| number(&id)) else {
+   let Some(owner) = json.at("owner_id").and_then(|id| number(&id)) else {
       return;
    };
    if owner == me {
       return;
    }
    let from_payload = json
-      .get("recipients")
-      .map(|list| list.items())
-      .unwrap_or_default()
+      .list("recipients")
       .iter()
-      .find(|user| user.get("id").and_then(|id| number(&id)) == Some(owner))
+      .find(|user| user.at("id").and_then(|id| number(&id)) == Some(owner))
       .and_then(person_name);
    let name = match from_payload {
       Some(name) => name,
@@ -608,8 +601,8 @@ async fn channel_created(json: &Value) {
    alert(Alarm::Group, &format!("{name} added you to a group chat")).await;
 }
 
-async fn sessions_replaced(json: &Value) {
-   if json.kind() != JsonKind::Array {
+async fn sessions_replaced(json: &Tree) {
+   if json.sort() != data::Kind::List {
       return;
    }
    let fresh = learn_devices(device_kinds(json));
@@ -625,12 +618,12 @@ async fn sessions_replaced(json: &Value) {
    }
 }
 
-async fn ready(json: &Value) {
-   let Some(me) = current_user() else {
+async fn ready(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
    learn_from_ready(json, me);
-   sleep(SETTLE_MS).await;
+   app::sleep(SETTLE_MS).await;
    learn_from_database(me).await;
 }
 
@@ -638,7 +631,6 @@ struct SecuritySounds;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, audio],
    description: "Plays a soft chime when your roles change, you get timed out, someone adds you to a group or your account signs in on a new kind of device",
    warning: "Saves the kinds of devices your account signed in on, like Windows or Android, on this PC. Nothing is sent anywhere",
    version: "1.0.4",
@@ -647,13 +639,9 @@ struct SecuritySounds;
    enabled: false,
 )]
 impl Plugin for SecuritySounds {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       define_settings();
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for (hook, event) in [
          (Hook::Member, Event::GuildMemberUpdate.name()),
@@ -661,13 +649,13 @@ impl Plugin for SecuritySounds {
          (Hook::Sessions, SESSIONS_REPLACE),
          (Hook::Ready, Event::Ready.name()),
       ] {
-         match subscribe(hook.into(), event, all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
             Err(err) => {
-               write(
-                  Level::Info,
-                  &format!("security-sounds: {event} is not followed: {}", err.name()),
-               );
+               app::note(&format!(
+                  "security-sounds: {event} is not followed: {}",
+                  err.name()
+               ));
             },
          }
       }
@@ -681,11 +669,11 @@ impl Plugin for SecuritySounds {
       });
       let round = ROUND.get() + 1;
       ROUND.set(round);
-      defer(Hook::Learn.into(), round);
+      app::later(Hook::Learn, round);
       Ok(())
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       if tag != Hook::Learn {
          return;
       }
@@ -693,16 +681,16 @@ impl Plugin for SecuritySounds {
          if ROUND.get() != id {
             return;
          }
-         if let Some(me) = current_user() {
+         if let Some(me) = app::me() {
             break me;
          }
-         sleep(NOT_READY_RETRY_MS).await;
+         app::sleep(NOT_READY_RETRY_MS).await;
       };
       learn_from_database(me).await;
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       match tag {
          Hook::Member => member_updated(&json).await,
          Hook::Channel => channel_created(&json).await,
@@ -712,9 +700,9 @@ impl Plugin for SecuritySounds {
       }
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == TEST {
-         toast("This is how Security Sounds alerts sound");
+         screen::toast("This is how Security Sounds alerts sound");
          sound(Alarm::Roles).await;
       }
    }
@@ -728,17 +716,32 @@ mod tests {
    fn chimes_start_softly_and_never_clip() {
       for alarm in [Alarm::Roles, Alarm::Timeout, Alarm::Group, Alarm::Device] {
          let samples = chime(alarm.notes());
-         let peak = samples.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0);
+         let peak = samples
+            .iter()
+            .map(|sample| sample.unsigned_abs())
+            .max()
+            .unwrap_or(0);
          assert!((8_000..28_000).contains(&peak), "{alarm:?} peaks at {peak}");
-         assert!(samples[..40].iter().all(|sample| sample.unsigned_abs() < 600));
-         assert!(samples[samples.len() - 20..].iter().all(|sample| sample.unsigned_abs() < 200));
+         assert!(
+            samples[..40]
+               .iter()
+               .all(|sample| sample.unsigned_abs() < 600)
+         );
+         assert!(
+            samples[samples.len() - 20..]
+               .iter()
+               .all(|sample| sample.unsigned_abs() < 200)
+         );
       }
    }
 
    #[test]
    fn reads_discord_timestamps() {
       assert_eq!(parse_time("1970-01-01T00:01:00+00:00"), Some(60_000));
-      assert_eq!(parse_time("2024-05-31T12:00:00.000000+02:00"), Some(1_717_149_600_000));
+      assert_eq!(
+         parse_time("2024-05-31T12:00:00.000000+02:00"),
+         Some(1_717_149_600_000)
+      );
       assert_eq!(parse_time("nonsense"), None);
    }
 

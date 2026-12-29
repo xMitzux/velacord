@@ -107,7 +107,7 @@ pub fn pick(pick: &Pick, save_as: Option<&str>) -> Option<PathBuf> {
       pick.patterns(";"),
    ));
    let title = wide(pick.title);
-   let ending = wide(pick.extensions.first().unwrap_or(&""));
+   let ending = wide(pick.suffixes.first().unwrap_or(&""));
    let mut dialog = OPENFILENAMEW {
       lStructSize: size_of::<OPENFILENAMEW>() as u32,
       lpstrFilter: filter.as_ptr(),

@@ -1,6 +1,9 @@
+use velacord_sdk::{
+   ToJson as _,
+   build,
+};
 mod cache;
 mod clock;
-mod kit;
 mod opts;
 mod page;
 mod voice;
@@ -13,59 +16,45 @@ use std::{
    collections::HashSet,
 };
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   ui_handler::Event,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   Icon,
+   Spot,
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      register,
+      Form,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      defer,
-      now,
-      sleep,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
    lists::{
-      Mark,
-      Marked,
-      Rules,
-      SideList,
-      abilities,
-      rules_for,
+      self,
+      Label,
+      RuleSet,
+      Which,
    },
-   log::{
-      Level,
-      write,
-   },
-   navigation::open_channel,
-   settings::{
-      Value as SettingValue,
-      define,
-   },
-   storage,
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      ButtonStyle,
+   menus::{
+      self,
       Choice,
-      MenuAction,
-      MenuTarget,
+      Entry,
+      On,
+      Row,
+   },
+   options,
+   screen,
+   store,
+   travel,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      add_menu_action,
-      toast,
+      Touch,
    },
 };
 
@@ -94,14 +83,14 @@ struct Favorite {
 
 #[derive(Default)]
 struct State {
-   hooks:         Vec<Subscription>,
-   menus:         Vec<Action>,
-   command:       Option<Command>,
-   rules:         Option<Rules>,
-   favorites:     Vec<Favorite>,
-   voice_rooms:   HashSet<u64>,
-   shown_marks:   Vec<(u64, String)>,
-   marks_on:      bool,
+   hooks:       Vec<Listener>,
+   menus:       Vec<Entry>,
+   command:     Option<Command>,
+   rules:       Option<RuleSet>,
+   favorites:   Vec<Favorite>,
+   voice_rooms: HashSet<u64>,
+   shown_marks: Vec<(u64, String)>,
+   marks_on:    bool,
 }
 
 thread_local! {
@@ -110,22 +99,25 @@ thread_local! {
 }
 
 fn load_favorites() {
-   let saved = storage::get(KEY)
-      .and_then(|text| Vec::<Favorite>::parse(&text))
-      .unwrap_or_default();
+   let saved = store::load::<Vec<Favorite>>(KEY).unwrap_or_default();
    STATE.with_borrow_mut(|state| state.favorites = saved);
 }
 
 fn save_favorites() {
    let json = STATE.with_borrow(|state| state.favorites.to_json());
-   if let Err(err) = storage::set(KEY, &json) {
-      write(Level::Warn, &format!("saving voice favorites: {}", err.name()));
-      toast("Couldn't save your voice favorites");
+   if let Err(err) = store::write(KEY, &json) {
+      app::warn(&format!("saving voice favorites: {}", err.name()));
+      screen::toast("Couldn't save your voice favorites");
    }
 }
 
 fn is_favorite(channel: u64) -> bool {
-   STATE.with_borrow(|state| state.favorites.iter().any(|favorite| favorite.channel == channel))
+   STATE.with_borrow(|state| {
+      state
+         .favorites
+         .iter()
+         .any(|favorite| favorite.channel == channel)
+   })
 }
 
 async fn learn_voice_rooms() {
@@ -135,20 +127,26 @@ async fn learn_voice_rooms() {
    )
    .await
    .iter()
-   .filter_map(|row| cache::cell_text(row.first())?.rsplit(':').next()?.parse::<u64>().ok())
+   .filter_map(|row| {
+      cache::cell_text(row.first())?
+         .rsplit(':')
+         .next()?
+         .parse::<u64>()
+         .ok()
+   })
    .collect::<HashSet<_>>();
    STATE.with_borrow_mut(|state| state.voice_rooms.extend(found));
 }
 
-fn learn_channel(payload: &Payload) {
-   let json = payload.json();
+fn learn_channel(payload: &Heard) {
+   let json = payload;
    let Some(channel) = cache::id(&json, "id") else {
       return;
    };
    cache::forget_channel(channel);
-   let kind = json.get("type").and_then(|kind| kind.integer());
+   let kind = json.whole("type");
    STATE.with_borrow_mut(|state| {
-      if payload.event() == "CHANNEL_DELETE" {
+      if payload.name.clone() == "CHANNEL_DELETE" {
          state.voice_rooms.remove(&channel);
       } else if matches!(kind, Some(2 | 13)) {
          state.voice_rooms.insert(channel);
@@ -171,7 +169,7 @@ fn apply_marks() {
       };
       if !state.marks_on {
          if !state.shown_marks.is_empty() {
-            rules.clear();
+            rules.reset();
             state.shown_marks.clear();
          }
          return;
@@ -179,7 +177,12 @@ fn apply_marks() {
       let wanted = state
          .favorites
          .iter()
-         .map(|favorite| (favorite.channel, mark_text(voice::count_in(favorite.channel))))
+         .map(|favorite| {
+            (
+               favorite.channel,
+               mark_text(voice::count_in(favorite.channel)),
+            )
+         })
          .collect::<Vec<_>>();
       if wanted == state.shown_marks {
          return;
@@ -187,37 +190,39 @@ fn apply_marks() {
       let marks = wanted
          .iter()
          .map(|(channel, text)| {
-            Marked {
-               id:   *channel,
-               mark: Mark {
-                  text:  text.clone(),
-                  color: Some(GOLD),
-               },
+            Label {
+               about: *channel,
+               text:  text.clone(),
+               color: Some(GOLD),
             }
          })
          .collect::<Vec<_>>();
-      match rules.mark(&marks) {
+      match rules.label(&marks) {
          Ok(()) => state.shown_marks = wanted,
-         Err(err) => write(Level::Info, &format!("marking voice favorites: {}", err.name())),
+         Err(err) => app::note(&format!("marking voice favorites: {}", err.name())),
       }
    });
 }
 
 fn marks_soon() {
    if !MARKING.replace(true) {
-      defer(HOOK_MARKS, 0);
+      app::later(HOOK_MARKS, 0);
    }
 }
 
 async fn add_favorite(channel: u64) {
    if STATE.with_borrow(|state| state.favorites.len()) >= FAVORITE_LIMIT {
-      toast("You already have 50 voice favorites. Remove one first");
+      screen::toast("You already have 50 voice favorites. Remove one first");
       return;
    }
    let info = cache::channel_info(channel).await;
    let name = cache::place_label(channel, info.guild).await;
    STATE.with_borrow_mut(|state| {
-      if !state.favorites.iter().any(|favorite| favorite.channel == channel) {
+      if !state
+         .favorites
+         .iter()
+         .any(|favorite| favorite.channel == channel)
+      {
          state.favorites.push(Favorite {
             channel,
             guild: info.guild,
@@ -227,13 +232,16 @@ async fn add_favorite(channel: u64) {
    });
    save_favorites();
    apply_marks();
-   toast(&format!("Added {name} to your voice favorites"));
+   screen::toast(&format!("Added {name} to your voice favorites"));
    refresh().await;
 }
 
 async fn remove_favorite(channel: u64) {
    let removed = STATE.with_borrow_mut(|state| {
-      let at = state.favorites.iter().position(|favorite| favorite.channel == channel)?;
+      let at = state
+         .favorites
+         .iter()
+         .position(|favorite| favorite.channel == channel)?;
       Some(state.favorites.remove(at))
    });
    let Some(removed) = removed else {
@@ -241,19 +249,22 @@ async fn remove_favorite(channel: u64) {
    };
    save_favorites();
    apply_marks();
-   toast(&format!("Removed {} from your voice favorites", removed.name));
+   screen::toast(&format!(
+      "Removed {} from your voice favorites",
+      removed.name
+   ));
    refresh().await;
 }
 
 async fn build() -> Option<Node> {
-   let column = kit::column(0, Space::Md)?;
+   let column = build::column(0, Gap::Medium)?;
    let favorites = STATE.with_borrow(|state| state.favorites.clone());
    if favorites.is_empty() {
-      kit::add(
+      build::add(
          &column,
-         kit::text(
+         build::text(
             "No voice favorites yet. Right-click a voice channel and pick Add to voice favorites.",
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
       return Some(column);
@@ -262,12 +273,12 @@ async fn build() -> Option<Node> {
    ordered.sort_by_key(|(_, favorite)| std::cmp::Reverse(voice::count_in(favorite.channel)));
    for (index, favorite) in ordered {
       let inside = voice::in_channel(favorite.channel);
-      let card = kit::card(
+      let card = build::card(
          Some(&favorite.name),
          Some(if inside.is_empty() { VIOLET } else { GREEN }),
       )?;
       if inside.is_empty() {
-         kit::add(&card, kit::text("Empty right now", TextStyle::Muted));
+         build::add(&card, build::text("Empty right now", Lettering::Quiet));
       } else {
          let mut names = Vec::new();
          for (user, state) in inside.iter().take(15) {
@@ -282,35 +293,47 @@ async fn build() -> Option<Node> {
          if more > 0 {
             text.push_str(&format!(" and {more} more"));
          }
-         kit::add(
+         build::add(
             &card,
-            kit::text(
-               &format!("{} inside: {text}", cache::plural(inside.len() as u64, "person", "people")),
-               TextStyle::Body,
+            build::text(
+               &format!(
+                  "{} inside: {text}",
+                  cache::plural(inside.len() as u64, "person", "people")
+               ),
+               Lettering::Normal,
             ),
          );
          if let Some(first) = inside.first() {
-            kit::add(
+            build::add(
                &card,
-               kit::text(
-                  &format!("Busy for {}", clock::span(now().saturating_sub(first.1.since))),
-                  TextStyle::Muted,
+               build::text(
+                  &format!(
+                     "Busy for {}",
+                     clock::span(app::clock().saturating_sub(first.1.since))
+                  ),
+                  Lettering::Quiet,
                ),
             );
          }
       }
-      let buttons = kit::row(0, Space::Sm)?;
+      let buttons = build::row(0, Gap::Small)?;
       let index = u32::try_from(index).unwrap_or(0);
-      kit::add(&buttons, kit::button(OPEN_ROWS + index, "Open", ButtonStyle::Secondary));
-      kit::add(&buttons, kit::button(DROP_ROWS + index, "Remove", ButtonStyle::Ghost));
-      card.insert(&buttons, None);
-      column.insert(&card, None);
+      build::add(
+         &buttons,
+         build::button(OPEN_ROWS + index, "Open", ButtonLook::Second),
+      );
+      build::add(
+         &buttons,
+         build::button(DROP_ROWS + index, "Remove", ButtonLook::Bare),
+      );
+      card.put(&buttons, None);
+      column.put(&card, None);
    }
-   kit::add(
+   build::add(
       &column,
-      kit::text(
+      build::text(
          "Who is inside is learned while Discord is open. Opening a channel shows it, it does not join the call.",
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
    Some(column)
@@ -332,72 +355,80 @@ fn favorite_at(index: u32) -> Option<Favorite> {
    STATE.with_borrow(|state| state.favorites.get(index as usize).cloned())
 }
 
-fn menu_row(label: &str) -> MenuAction {
-   MenuAction {
-      row:         Choice {
-         label: label.to_owned(),
-         icon:  Some(Icon::Mana("Star".to_owned())),
+fn menu_row(label: &str) -> Row {
+   Row {
+      face:       Choice {
+         label:  label.to_owned(),
+         icon:   Some(Icon::Named("Star".to_owned())),
          danger: false,
       },
-      priority:    0,
-      conditional: true,
-      children:    Vec::new(),
+      order:      0,
+      asks_first: true,
+      children:   Vec::new(),
    }
 }
 
 struct VoiceFavorites;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, navigation],
    description: "Lets you star voice channels from their menu, marks them in the channel list with how many people are inside and lists them all with /voicefav",
    version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for VoiceFavorites {
-   async fn init() -> Result<(), String> {
-      define(&[
+   async fn start() -> Result<(), String> {
+      options::show(&[
          opts::switch(
             "marks",
             "Star in the channel list",
             "Show a star and the number of people inside next to your favorite voice channels",
             true,
          ),
-         opts::button("open", "Open voice favorites", "Shows your favorite voice channels and who is inside"),
+         opts::button(
+            "open",
+            "Open voice favorites",
+            "Shows your favorite voice channels and who is inside",
+         ),
       ]);
       load_favorites();
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for event in voice::EVENTS {
-         match subscribe(HOOK_VOICE, event, all) {
+         match events::listen(HOOK_VOICE, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("{event} is not followed: {err:?}")),
+            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
          }
       }
       for event in ["CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE"] {
-         if let Ok(hook) = subscribe(HOOK_CHANNELS, event, all) {
+         if let Ok(hook) = events::listen(HOOK_CHANNELS, event, all) {
             hooks.push(hook);
          }
       }
       let mut menus = Vec::new();
-      for (tag, label) in [(MENU_ADD, "Add to voice favorites"), (MENU_REMOVE, "Remove from voice favorites")] {
-         match add_menu_action(tag, MenuTarget::Channel, &menu_row(label)) {
+      for (tag, label) in [
+         (MENU_ADD, "Add to voice favorites"),
+         (MENU_REMOVE, "Remove from voice favorites"),
+      ] {
+         match menus::add(tag, On::Channel, &menu_row(label)) {
             Ok(action) => menus.push(action),
-            Err(err) => write(Level::Info, &format!("no channel menu row: {}", err.name())),
+            Err(err) => app::note(&format!("no channel menu row: {}", err.name())),
          }
       }
-      let rules = if abilities(SideList::Channels).mark {
-         rules_for(SideList::Channels).ok()
+      let rules = if lists::powers(Which::Channels).mark {
+         lists::rules(Which::Channels).ok()
       } else {
          None
       };
-      let command = register(COMMAND, "voicefav", "Show your favorite voice channels and who is inside", None)
-         .inspect_err(|err| write(Level::Info, &format!("no /voicefav: {err:?}")))
-         .ok();
+      let command = commands::add(
+         COMMAND,
+         "voicefav",
+         "Show your favorite voice channels and who is inside",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("no /voicefav: {err:?}")))
+      .ok();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.menus = menus;
@@ -410,12 +441,12 @@ impl Plugin for VoiceFavorites {
       Ok(())
    }
 
-   async fn gateway_event(tag: u32, payload: &Payload) {
+   async fn heard(tag: u32, payload: &Heard) {
       if tag == HOOK_CHANNELS {
          learn_channel(payload);
          return;
       }
-      let changes = voice::handle(&payload.event(), &payload.json());
+      let changes = voice::handle(&payload.name.clone(), payload);
       let touches = changes.iter().any(|change| {
          [change.before, change.after]
             .iter()
@@ -427,16 +458,16 @@ impl Plugin for VoiceFavorites {
       }
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag == HOOK_MARKS {
-         sleep(MARK_DELAY_MS).await;
+         app::sleep(MARK_DELAY_MS).await;
          MARKING.set(false);
          apply_marks();
          refresh().await;
       }
    }
 
-   fn menu_action_visible(tag: u32, _target: MenuTarget, id: u64) -> bool {
+   fn row_fits(tag: u32, _target: On, id: u64) -> bool {
       let voice_room = STATE.with_borrow(|state| state.voice_rooms.contains(&id));
       match tag {
          MENU_ADD => voice_room && !is_favorite(id),
@@ -445,7 +476,7 @@ impl Plugin for VoiceFavorites {
       }
    }
 
-   async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(tag: u32, _child: Option<u32>, _target: On, id: u64) {
       match tag {
          MENU_ADD => add_favorite(id).await,
          MENU_REMOVE => remove_favorite(id).await,
@@ -453,37 +484,37 @@ impl Plugin for VoiceFavorites {
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open().await;
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn setting_changed(key: String, _value: SettingValue) {
+   async fn changed(key: String, _value: options::Value) {
       if key == "marks" {
          STATE.with_borrow_mut(|state| state.marks_on = opts::flag("marks", true));
          apply_marks();
       }
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == "open" {
          open().await;
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => page::close(),
-         (tag, Event::Press) if tag >= DROP_ROWS => {
+         (PAGE_ROOT, Touch::Closed) => page::close(),
+         (tag, Touch::Pressed) if tag >= DROP_ROWS => {
             if let Some(favorite) = favorite_at(tag - DROP_ROWS) {
                remove_favorite(favorite.channel).await;
             }
          },
-         (tag, Event::Press) if tag >= OPEN_ROWS => {
+         (tag, Touch::Pressed) if tag >= OPEN_ROWS => {
             if let Some(favorite) = favorite_at(tag - OPEN_ROWS)
-               && open_channel(favorite.guild, favorite.channel).is_err()
+               && travel::to_channel(favorite.guild, favorite.channel).is_err()
             {
-               toast("Couldn't open that channel");
+               screen::toast("Couldn't open that channel");
             }
          },
          _ => {},

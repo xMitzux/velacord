@@ -7,7 +7,7 @@ use super::{
    },
    images,
    spec::{
-      ModalButton,
+      DialogButton,
       ModalRow,
    },
    windows::Windows,
@@ -15,13 +15,13 @@ use super::{
 use crate::gpui::{
    self,
    BtnSize,
+   ClosureTable,
    Handler,
-   RawAnyElement,
    RawButton,
    RawDiv,
-   RcFnVtbl,
-   SharedString,
+   RawElement,
    Style,
+   TextRef,
    W_FULL,
    argb_to_hsla,
    chrome::{
@@ -91,7 +91,7 @@ pub fn plate(s: &Style, line: Hsla, fill: Hsla) {
 }
 
 pub fn mono(s: &Style) {
-   s.shared_string(s.at.text.family, SharedString::from_static(MONO));
+   s.shared_string(s.at.text.family, TextRef::from_static(MONO));
 }
 
 pub fn mono_line(s: &Style) {
@@ -106,21 +106,21 @@ impl Canvas {
       self.ui.kit.div()
    }
 
-   pub fn handler(&self, table: &'static RcFnVtbl, action: Action) -> Handler {
+   pub fn handler(&self, table: &'static ClosureTable, action: Action) -> Handler {
       Handler::new(self.ui.kit, table, action.keep())
    }
 
-   pub fn wide(&self, element: RawAnyElement) -> Option<RawDiv> {
+   pub fn wide(&self, element: RawElement) -> Option<RawDiv> {
       self.div().styled(full).holding(element)
    }
 
-   pub fn beside(&self, element: RawAnyElement) -> Option<RawDiv> {
+   pub fn beside(&self, element: RawElement) -> Option<RawDiv> {
       self.ui.row(0.0).holding(element)
    }
 
    pub fn line(
       &self,
-      text: RawAnyElement,
+      text: RawElement,
       color: Option<Hsla>,
       size: f32,
       weight: Option<f32>,
@@ -169,13 +169,13 @@ impl Canvas {
       text.lines().filter_map(|line| self.words(line, None, 13.5))
    }
 
-   pub fn button(&self, id: &str, button: &ModalButton, size: BtnSize) -> RawButton {
+   pub fn button(&self, id: &str, button: &DialogButton, size: BtnSize) -> RawButton {
       let on_click = self.handler(&CLICKED, Action::Press(button.on_press.clone()));
       let look = (button.variant(), size);
       self.ui.kit.button(id, &button.label, look, on_click)
    }
 
-   pub fn small_buttons(&self, row: RawDiv, id: &str, buttons: &[ModalButton]) -> RawDiv {
+   pub fn small_buttons(&self, row: RawDiv, id: &str, buttons: &[DialogButton]) -> RawDiv {
       buttons.iter().enumerate().fold(row, |row, (at, button)| {
          row.with_button(self.button(&format!("{id}-{at}"), button, BtnSize::Small))
       })

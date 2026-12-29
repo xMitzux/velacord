@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       Reg,
@@ -19,8 +19,8 @@ use crate::{
    pick::Pick,
 };
 
-pub const FRIENDS_BADGE: &[u8] = b"dm-friends-badge";
 pub const MESSAGE_REQUESTS_BADGE: &[u8] = b"dm-message-requests-badge";
+pub const FRIENDS_BADGE: &[u8] = b"dm-friends-badge";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PendingCounts {
@@ -49,7 +49,7 @@ impl Badges {
       }
    }
 
-   fn named(ix: &Index<'_>, rows: ByRow) -> Found<Self> {
+   fn named(ix: &CodeMap<'_>, rows: ByRow) -> Found<Self> {
       let ByRow { friends, requests } = rows;
       if friends == requests {
          return Ok(Self::ById(vec![friends]));
@@ -70,7 +70,7 @@ struct Row<'ix> {
 }
 
 impl<'ix> Row<'ix> {
-   fn list(ix: &'ix Index<'ix>, id: &[u8]) -> Found<(Func<'ix>, usize)> {
+   fn list(ix: &'ix CodeMap<'ix>, id: &[u8]) -> Found<(Func<'ix>, usize)> {
       let name = String::from_utf8_lossy(id);
       let load = ix.text_uses(id).single(&format!("{name} load"))?;
       let list = ix.function(load);
@@ -78,7 +78,7 @@ impl<'ix> Row<'ix> {
       Ok((list, load))
    }
 
-   fn with_badge_id(ix: &'ix Index<'ix>, id: &[u8]) -> Found<Self> {
+   fn with_badge_id(ix: &'ix CodeMap<'ix>, id: &[u8]) -> Found<Self> {
       const REACH: usize = 0x40;
       let (list, load) = Self::list(ix, id)?;
       let mut calls = list.calls_at().into_iter();
@@ -89,7 +89,7 @@ impl<'ix> Row<'ix> {
       Ok(Self { list, call, badge })
    }
 
-   fn with_label(ix: &'ix Index<'ix>, link: &[u8], label: &[u8]) -> Found<Self> {
+   fn with_label(ix: &'ix CodeMap<'ix>, link: &[u8], label: &[u8]) -> Found<Self> {
       let (list, _) = Self::list(ix, link)?;
       let labelled = ix.text_users(label);
       let calls = list.calls_at().into_iter();
@@ -100,7 +100,7 @@ impl<'ix> Row<'ix> {
       Ok(Self { list, call, badge })
    }
 
-   fn counter(&self, ix: &Index<'_>, position: usize) -> Found<usize> {
+   fn counter(&self, ix: &CodeMap<'_>, position: usize) -> Found<usize> {
       let count = ix.isa.takes_after_slot(position)?;
       let body = self.list.body();
       let drawn = body.find(self.call);
@@ -110,7 +110,7 @@ impl<'ix> Row<'ix> {
    }
 }
 
-pub fn pending_counts(ix: &Index<'_>) -> Found<PendingCounts> {
+pub fn pending_counts(ix: &CodeMap<'_>) -> Found<PendingCounts> {
    let has_ids = !ix.text(FRIENDS_BADGE).is_empty();
    let (friends, requests) = if has_ids {
       let friends = Row::with_badge_id(ix, FRIENDS_BADGE)?;
@@ -143,7 +143,7 @@ pub fn pending_counts(ix: &Index<'_>) -> Found<PendingCounts> {
    Ok(PendingCounts { badges, counters })
 }
 
-fn is_copy(ix: &Index<'_>, first: usize, second: usize) -> bool {
+fn is_copy(ix: &CodeMap<'_>, first: usize, second: usize) -> bool {
    let (Ok(first), Ok(second)) = (ix.func(first), ix.func(second)) else {
       return false;
    };
@@ -163,13 +163,24 @@ fn is_copy(ix: &Index<'_>, first: usize, second: usize) -> bool {
 }
 
 const fn unplaced(op: Op) -> Op {
+   const NOWHERE: usize = 0;
    match op {
-      Op::Call(_) => Op::Call(0),
-      Op::Jump(_) => Op::Jump(0),
-      Op::Branch(_) => Op::Branch(0),
-      Op::Addr { reg, .. } => Op::Addr { reg, target: 0 },
-      Op::Global { store, .. } => Op::Global { target: 0, store },
-      _ => op,
+      Op::Addr { reg, .. } => {
+         Op::Addr {
+            reg,
+            target: NOWHERE,
+         }
+      },
+      Op::Global { store, .. } => {
+         Op::Global {
+            store,
+            target: NOWHERE,
+         }
+      },
+      Op::Fork(_) => Op::Fork(NOWHERE),
+      Op::Jump(_) => Op::Jump(NOWHERE),
+      Op::Call(_) => Op::Call(NOWHERE),
+      other => other,
    }
 }
 
@@ -196,7 +207,7 @@ pub struct Home {
    pub calls_counter: bool,
 }
 
-pub fn home_count(ix: &Index<'_>, found: &PendingCounts) -> Found<Home> {
+pub fn home_count(ix: &CodeMap<'_>, found: &PendingCounts) -> Found<Home> {
    let plain = |func: &Func<'_>| {
       let takes_more = [1, 2]
          .into_iter()
@@ -212,7 +223,7 @@ pub fn home_count(ix: &Index<'_>, found: &PendingCounts) -> Found<Home> {
    home.find(ix, found.counters.friends)
 }
 
-pub fn home_badge(ix: &Index<'_>, found: &PendingCounts) -> Found<Home> {
+pub fn home_badge(ix: &CodeMap<'_>, found: &PendingCounts) -> Found<Home> {
    let badge = |func: &Func<'_>| returns_badge(ix, func);
    let home = HomeShape {
       what:    "Home badge",
@@ -231,7 +242,7 @@ struct HomeShape<'f> {
 }
 
 impl HomeShape<'_> {
-   fn find(&self, ix: &Index<'_>, friend_requests: usize) -> Found<Home> {
+   fn find(&self, ix: &CodeMap<'_>, friend_requests: usize) -> Found<Home> {
       let counter = ix.func(friend_requests)?;
       if let Some(tally) = called_tallies(ix, &counter).first() {
          let sources = counter.calls();
@@ -274,7 +285,7 @@ impl HomeShape<'_> {
    }
 }
 
-fn store_calls(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
+fn store_calls(ix: &CodeMap<'_>, func: &Func<'_>) -> Vec<usize> {
    let Some(store) = ix.isa.arg(0) else {
       return Vec::new();
    };
@@ -284,7 +295,7 @@ fn store_calls(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
    passed.filter_map(|(step, _)| step.op.callee()).collect()
 }
 
-fn reads_arg(ix: &Index<'_>, func: &Func<'_>, position: usize) -> bool {
+fn reads_arg(ix: &CodeMap<'_>, func: &Func<'_>, position: usize) -> bool {
    let Some(arg) = ix.isa.arg(position) else {
       return false;
    };
@@ -309,7 +320,7 @@ const TAB_WORDS: u8 = 0b1_1111;
 
 pub const TALLIES: usize = 2;
 
-pub fn relationship_counts(ix: &Index<'_>) -> Found<Vec<usize>> {
+pub fn relationship_counts(ix: &CodeMap<'_>) -> Found<Vec<usize>> {
    const DEPTH: usize = 4;
    let pages = [
       ix.literal(b"FRIENDS_SECTION_PENDING"),
@@ -343,15 +354,15 @@ pub fn relationship_counts(ix: &Index<'_>) -> Found<Vec<usize>> {
    }
    let can_hook = |tally: &usize| entry_hookable(ix, *tally).is_ok();
    let (hookable, refused) = tallies.into_iter().partition::<Vec<_>, _>(can_hook);
+   let why = || format!("no tally can be hooked, {refused:x?} set x16 and x17 as they open");
    if hookable.is_empty() {
-      return Err(format!(
-         "no tally can be hooked, {refused:x?} set x16 and x17 as they open"
-      ));
+      Err(why())
+   } else {
+      Ok(hookable)
    }
-   Ok(hookable)
 }
 
-fn tallies_among(ix: &Index<'_>, level: &[Func<'_>], tells: fn(&Func<'_>) -> bool) -> Vec<usize> {
+fn tallies_among(ix: &CodeMap<'_>, level: &[Func<'_>], tells: fn(&Func<'_>) -> bool) -> Vec<usize> {
    let tellers = level.iter().filter(|func| tells(func));
    let filled = tellers.map(|func| (func.start, filled_words(ix, func)));
    let filled = filled.collect::<Vec<_>>();
@@ -363,7 +374,7 @@ fn tallies_among(ix: &Index<'_>, level: &[Func<'_>], tells: fn(&Func<'_>) -> boo
    tallies.map(|(func, _)| func).settled()
 }
 
-fn called_tallies<'ix>(ix: &'ix Index<'ix>, counter: &Func<'_>) -> Vec<Func<'ix>> {
+fn called_tallies<'ix>(ix: &'ix CodeMap<'ix>, counter: &Func<'_>) -> Vec<Func<'ix>> {
    let callees = counter.calls().into_iter().settled().into_iter();
    let tallies = callees
       .filter_map(|callee| ix.func(callee).ok())
@@ -399,12 +410,12 @@ fn switches_types(func: &Func<'_>) -> bool {
          return false;
       };
       let picks_entry =
-         |step: &Step| matches!(step.op, Op::LoadIndexed { index, scale: 4, .. } if index == reg);
+         |step: &Step| matches!(step.op, Op::LoadAt { index, scale: 4, .. } if index == reg);
       window[1].op.is_branch() && window[2..].iter().any(picks_entry)
    })
 }
 
-fn filled_words(ix: &Index<'_>, func: &Func<'_>) -> u8 {
+fn filled_words(ix: &CodeMap<'_>, func: &Func<'_>) -> u8 {
    let Some(slot) = ix.isa.slot() else {
       return 0;
    };
@@ -415,7 +426,7 @@ fn filled_words(ix: &Index<'_>, func: &Func<'_>) -> u8 {
       stores.filter(move |place| held.has(place.base) && place.size == 8)
    });
    (0..8).zip(0_u8..).fold(0, |words, (word, bit)| {
-      let filled = stores.clone().any(|place| place.offset == word * 8);
+      let filled = stores.clone().any(|place| place.disp == word * 8);
       words | u8::from(filled) << bit
    })
 }
@@ -436,14 +447,10 @@ fn counts_incoming(func: &Func<'_>) -> bool {
    })
 }
 
-fn returns_badge(ix: &Index<'_>, func: &Func<'_>) -> bool {
+fn returns_badge(ix: &CodeMap<'_>, func: &Func<'_>) -> bool {
    const SHOWN: u64 = 2;
    let ret = ix.isa.ret();
-   let count = match ix.isa {
-      Isa::X86_64 { .. } => 2,
-      Isa::Aarch64 => 1,
-      Isa::Thumb2 => return false,
-   };
+   let count = if ix.isa == Isa::Aarch64 { 1 } else { 2 };
    let steps = func.steps();
    let mut returned = RegSet::of(ret);
    for step in &steps {

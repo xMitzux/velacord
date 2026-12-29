@@ -1,4 +1,4 @@
-use phoenix_runtime::MountSlot;
+use phoenix_runtime::ButtonSpot;
 use plugin_harness::{
    App,
    Bond,
@@ -15,8 +15,8 @@ fn counts_online_friends() {
    with_plugin(|app| {
       befriend(app);
       befriend(app);
-      app.button(MountSlot::ServerList).press();
-      assert_eq!(app.button(MountSlot::ServerList).label(), "2 on");
+      app.button(ButtonSpot::ServerList).press();
+      assert_eq!(app.button(ButtonSpot::ServerList).label(), "2 on");
    });
 }
 
@@ -26,6 +26,6 @@ fn counts_servers_when_set_to() {
       app.world().add_server();
       befriend(app);
       app.set("mode", "both");
-      assert_eq!(app.button(MountSlot::ServerList).label(), "1 srv");
+      assert_eq!(app.button(ButtonSpot::ServerList).label(), "1 srv");
    });
 }

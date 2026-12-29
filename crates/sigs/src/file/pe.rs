@@ -13,8 +13,8 @@ use phoenix_hook::image::{
    Format,
    FunctionTable,
    Image,
+   MappedPart,
    Pdata,
-   Segment,
 };
 
 use super::{
@@ -56,10 +56,10 @@ pub(super) fn read<'a>(path: &str, data: &'a [u8]) -> Result<Binary<'a>, Fault> 
       }
       let bytes = section.pe_data(data)?;
       let size = u64::from(section.virtual_size.get(LittleEndian));
-      image.segments.push(Segment {
+      image.segments.push(MappedPart {
          addr:       base + section.virtual_address.get(LittleEndian) as usize,
          bytes:      filled_up(bytes, size.max(bytes.len() as u64))?,
-         executable: allows(pe::IMAGE_SCN_MEM_EXECUTE),
+         holds_code: allows(pe::IMAGE_SCN_MEM_EXECUTE),
          writable:   allows(pe::IMAGE_SCN_MEM_WRITE),
       });
    }

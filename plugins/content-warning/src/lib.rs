@@ -1,80 +1,65 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::rewrite_handler::Verdict;
-use velacord::plugin::{
-   discord::{
-      Interceptor,
+use velacord_sdk::{
+   Tree,
+   app,
+   data::Kind,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   pattern::{
+      Matcher,
+      Mode,
+   },
+   rest::{
+      self,
+      Endpoint,
       Method,
       Request,
-      Response,
       Route,
    },
-   discord_write::intercept_responses,
-   entities::Body,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-   },
-   host::current_user,
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   regex::{
-      Pattern,
-      PatternFlags,
-   },
-   rewrite::{
-      intercept,
-      set_raw_json,
-   },
-   ui::toast,
-};
-use velacord_sdk::{
-   Api,
-   Event,
+   screen,
 };
 
 const SPOILER_FLAG: u64 = 1 << 3;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
 enum Cover {
    #[default]
-   #[choice(value = "message", label = "The whole message")]
+   #[offer(value = "message", label = "The whole message")]
    Message,
-   #[choice(value = "words", label = "Only the trigger words")]
+   #[offer(value = "words", label = "Only the trigger words")]
    Words,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "flagged",
       title = "Trigger words",
-      description = "Words or phrases, one per line or separated by commas. Upper and lower case don't matter",
-      default = "",
-      multiline
+      about = "Words or phrases, one per line or separated by commas. Upper and lower case don't matter",
+      usual = "",
+      lines
    )]
-   words:       String,
-   #[setting(
+   words:      String,
+   #[option(
       key = "cover",
       title = "What to blur",
-      description = "Blur the whole message or only the words that matched",
-      default = Cover::Message
+      about = "Blur the whole message or only the words that matched",
+      usual = Cover::Message
    )]
-   cover:       Cover,
-   #[setting(
+   cover:      Cover,
+   #[option(
       key = "blurMedia",
       title = "Also blur pictures and files",
-      description = "Mark the attachments of a matching message as spoilers too",
-      default = true
+      about = "Mark the attachments of a matching message as spoilers too",
+      usual = true
    )]
-   blur_media:  bool,
+   blur_media: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -86,9 +71,9 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   pattern:      Option<Pattern>,
-   hooks:        Vec<Subscription>,
-   interceptors: Vec<Interceptor>,
+   pattern:      Option<Matcher>,
+   hooks:        Vec<Listener>,
+   interceptors: Vec<rest::Watch>,
 }
 
 thread_local! {
@@ -115,20 +100,21 @@ fn words_in(text: &str) -> Vec<String> {
       .collect()
 }
 
-fn build(options: &Options) -> Option<Pattern> {
+fn build(options: &Options) -> Option<Matcher> {
    let words = words_in(&options.words);
    if words.is_empty() {
       return None;
    }
-   let source = words.iter().map(|word| escape(word)).collect::<Vec<_>>().join("|");
-   match Pattern::parse(
-      &source,
-      PatternFlags::GLOBAL | PatternFlags::IGNORE_CASE | PatternFlags::UNICODE,
-   ) {
+   let source = words
+      .iter()
+      .map(|word| escape(word))
+      .collect::<Vec<_>>()
+      .join("|");
+   match Matcher::new(&source, Mode::EVERY | Mode::ANY_CASE | Mode::UNICODE) {
       Ok(pattern) => Some(pattern),
       Err(err) => {
-         write(Level::Warn, &format!("trigger words don't form a pattern: {err}"));
-         toast("Content Warning couldn't read one of your trigger words");
+         app::warn(&format!("trigger words don't form a pattern: {err}"));
+         screen::toast("Content Warning couldn't read one of your trigger words");
          None
       },
    }
@@ -145,7 +131,7 @@ fn spans(content: &str) -> Vec<(usize, usize)> {
          return Vec::new();
       };
       pattern
-         .find(content)
+         .hits(content)
          .into_iter()
          .filter_map(|found| {
             let start = usize::try_from(found.whole.start).ok()?;
@@ -198,8 +184,8 @@ fn quoted(text: &str) -> String {
    out + rest + "\""
 }
 
-fn blur_attachments(message: &Value) {
-   let Some(attachments) = message.get("attachments") else {
+fn blur_attachments(message: &Tree) {
+   let Some(attachments) = message.at("attachments") else {
       return;
    };
    let items = attachments.items();
@@ -207,19 +193,26 @@ fn blur_attachments(message: &Value) {
       return;
    }
    for attachment in &items {
-      let flags = attachment.get("flags").and_then(|flags| flags.unsigned()).unwrap_or(0);
-      attachment.set("flags", &(flags | SPOILER_FLAG).to_string());
+      let flags = attachment.id("flags").unwrap_or(0);
+      attachment.change("flags", &(flags | SPOILER_FLAG).to_string());
    }
-   let list = format!("[{}]", items.iter().map(Value::to_text).collect::<Vec<_>>().join(","));
-   message.set("attachments", &list);
+   let list = format!(
+      "[{}]",
+      items
+         .iter()
+         .map(|it| it.json(false))
+         .collect::<Vec<_>>()
+         .join(",")
+   );
+   message.change("attachments", &list);
 }
 
-fn warn(message: &Value) -> bool {
-   let author = message.get("author").and_then(|author| author.get("id")).and_then(|id| id.unsigned());
-   if author.is_some() && author == current_user() {
+fn warn(message: &Tree) -> bool {
+   let author = message.id("author/id");
+   if author.is_some() && author == app::me() {
       return false;
    }
-   let Some(content) = message.get("content").and_then(|content| content.text()) else {
+   let Some(content) = message.text("content") else {
       return false;
    };
    if content.is_empty() {
@@ -230,7 +223,10 @@ fn warn(message: &Value) -> bool {
       return false;
    }
    let options = Options::load();
-   message.set("content", &quoted(&covered(&content, &found, options.cover)));
+   message.change(
+      "content",
+      &quoted(&covered(&content, &found, options.cover)),
+   );
    if options.blur_media {
       blur_attachments(message);
    }
@@ -240,8 +236,7 @@ fn warn(message: &Value) -> bool {
 struct ContentWarning;
 
 #[velacord_sdk::plugin(
-   grants: [rewrite, discord_write],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Blurs messages that contain words you pick until you click them",
    version: "1.0.2",
@@ -249,22 +244,18 @@ struct ContentWarning;
    enabled: false,
 )]
 impl Plugin for ContentWarning {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let hooks = vec![
-         intercept(Hook::Created.into(), Event::MessageCreate.name(), all)
+         events::listen_first(Hook::Created, Event::MessageCreate, all)
             .map_err(|err| format!("no message events: {err:?}"))?,
-         intercept(Hook::Updated.into(), Event::MessageUpdate.name(), all)
+         events::listen_first(Hook::Updated, Event::MessageUpdate, all)
             .map_err(|err| format!("no message events: {err:?}"))?,
       ];
-      let interceptors = vec![intercept_responses(Hook::MessagesGet.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Api::Messages.into(),
-      })];
+      let interceptors = vec![rest::hold_answers(
+         Hook::MessagesGet,
+         &Route::to(Endpoint::Messages).only(Method::Get),
+      )];
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.interceptors = interceptors;
@@ -273,49 +264,31 @@ impl Plugin for ContentWarning {
       Ok(())
    }
 
-   fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
-      let json = payload.json();
-      if warn(&json)
-         && let Err(err) = set_raw_json(payload, &json.to_text())
-      {
-         write(Level::Warn, &format!("a message was not blurred: {err:?}"));
-      }
-      Verdict::Keep
+   fn passes(_tag: Hook, payload: &Heard) -> bool {
+      warn(payload);
+      true
    }
 
-   async fn discord_rewrite_response(
-      _tag: Hook,
-      _request: Request,
-      status: u16,
-      body: &Body,
-   ) -> Option<Response> {
+   async fn held(_tag: Hook, _request: Request, status: u16, body: &Tree) -> Option<(u16, String)> {
       if !(200..300).contains(&status) || STATE.with_borrow(|state| state.pattern.is_none()) {
          return None;
       }
-      let list = Value::parse(&body.text()?)?;
-      if list.kind() != Kind::Array {
-         return None;
+      if body.sort() == Kind::List {
+         for message in body.items() {
+            warn(&message);
+         }
       }
-      let items = list.items();
-      let mut changed = false;
-      for message in &items {
-         changed |= warn(message);
-      }
-      if !changed {
-         return None;
-      }
-      Some(Response {
-         status,
-         body: format!("[{}]", items.iter().map(Value::to_text).collect::<Vec<_>>().join(",")),
-      })
+      None
    }
 
-   async fn setting_changed(key: OptionsKey, _options: Options) {
+   async fn changed(key: OptionsKey, _options: Options) {
       if key == OptionsKey::Words {
          reload();
          let count = words_in(&Options::load().words).len();
          if count > 0 {
-            toast(&format!("Watching for {count} trigger words. New messages will be blurred"));
+            screen::toast(&format!(
+               "Watching for {count} trigger words. New messages will be blurred"
+            ));
          }
       }
    }

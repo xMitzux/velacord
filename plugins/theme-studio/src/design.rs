@@ -455,7 +455,9 @@ pub struct Preset {
 const DISCORD: Preset = Preset {
    name:   "Discord",
    by:     None,
-   colors: [0x12_1214, 0x1A_1A1E, 0x20_2024, 0x22_2327, 0x58_65F2, 0xEF_EFF0],
+   colors: [
+      0x12_1214, 0x1A_1A1E, 0x20_2024, 0x22_2327, 0x58_65F2, 0xEF_EFF0,
+   ],
    round:  ROUND_USUAL,
    gap:    0.0,
    wide:   false,
@@ -465,7 +467,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "Velacord Night",
       by:     None,
-      colors: [0x0E_0A1A, 0x15_1024, 0x1D_1633, 0x22_1A3B, 0x8B_5CF6, 0xEC_E8F8],
+      colors: [
+         0x0E_0A1A, 0x15_1024, 0x1D_1633, 0x22_1A3B, 0x8B_5CF6, 0xEC_E8F8,
+      ],
       round:  120.0,
       gap:    0.0,
       wide:   false,
@@ -473,7 +477,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "Bottom Bar, made for your own picture",
       by:     None,
-      colors: [0x0B_0C10, 0x12_141A, 0x1B_1E27, 0x1B_1E27, 0x5B_8CFF, 0xF2_F4F8],
+      colors: [
+         0x0B_0C10, 0x12_141A, 0x1B_1E27, 0x1B_1E27, 0x5B_8CFF, 0xF2_F4F8,
+      ],
       round:  120.0,
       gap:    0.0,
       wide:   true,
@@ -481,7 +487,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "Crimson",
       by:     None,
-      colors: [0x0A_0607, 0x12_0A0C, 0x1B_0E11, 0x22_1216, 0xE1_1D2E, 0xF6_ECEC],
+      colors: [
+         0x0A_0607, 0x12_0A0C, 0x1B_0E11, 0x22_1216, 0xE1_1D2E, 0xF6_ECEC,
+      ],
       round:  100.0,
       gap:    0.0,
       wide:   false,
@@ -489,7 +497,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "Black and Red, floating",
       by:     None,
-      colors: [0x00_0000, 0x0D_0D0E, 0x15_1416, 0x1C_1A1D, 0xE2_012D, 0xF4_F2F3],
+      colors: [
+         0x00_0000, 0x0D_0D0E, 0x15_1416, 0x1C_1A1D, 0xE2_012D, 0xF4_F2F3,
+      ],
       round:  80.0,
       gap:    10.0,
       wide:   false,
@@ -497,7 +507,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "Deep Sea",
       by:     None,
-      colors: [0x07_1118, 0x0B_1923, 0x10_2430, 0x15_2D3B, 0x22_B8CF, 0xE3_F2F5],
+      colors: [
+         0x07_1118, 0x0B_1923, 0x10_2430, 0x15_2D3B, 0x22_B8CF, 0xE3_F2F5,
+      ],
       round:  140.0,
       gap:    0.0,
       wide:   false,
@@ -505,7 +517,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "Pine",
       by:     None,
-      colors: [0x0A_120D, 0x10_1B14, 0x17_261C, 0x1C_2F23, 0x3F_B86B, 0xE8_F3EB],
+      colors: [
+         0x0A_120D, 0x10_1B14, 0x17_261C, 0x1C_2F23, 0x3F_B86B, 0xE8_F3EB,
+      ],
       round:  100.0,
       gap:    0.0,
       wide:   false,
@@ -513,7 +527,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "Graphite",
       by:     None,
-      colors: [0x11_1111, 0x18_1818, 0x20_2020, 0x28_2828, 0x7A_8CA6, 0xED_EDED],
+      colors: [
+         0x11_1111, 0x18_1818, 0x20_2020, 0x28_2828, 0x7A_8CA6, 0xED_EDED,
+      ],
       round:  60.0,
       gap:    0.0,
       wide:   false,
@@ -521,7 +537,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "Paper",
       by:     None,
-      colors: [0xE4_DFD5, 0xF4_F0E8, 0xEC_E7DC, 0xFF_FDF8, 0xB4_5309, 0x2B_2620],
+      colors: [
+         0xE4_DFD5, 0xF4_F0E8, 0xEC_E7DC, 0xFF_FDF8, 0xB4_5309, 0x2B_2620,
+      ],
       round:  100.0,
       gap:    0.0,
       wide:   false,
@@ -529,7 +547,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "Tokyo Night",
       by:     Some("Dyzean"),
-      colors: [0x16_161E, 0x1A_1B26, 0x17_1722, 0x1E_1E29, 0x7A_A2F7, 0xB1_BAE6],
+      colors: [
+         0x16_161E, 0x1A_1B26, 0x17_1722, 0x1E_1E29, 0x7A_A2F7, 0xB1_BAE6,
+      ],
       round:  100.0,
       gap:    0.0,
       wide:   false,
@@ -537,7 +557,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "Midnight",
       by:     Some("refact0r"),
-      colors: [0x16_181D, 0x1C_1F26, 0x23_272F, 0x23_272F, 0x46_AEC5, 0xED_F0F8],
+      colors: [
+         0x16_181D, 0x1C_1F26, 0x23_272F, 0x23_272F, 0x46_AEC5, 0xED_F0F8,
+      ],
       round:  120.0,
       gap:    12.0,
       wide:   false,
@@ -545,7 +567,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "system24",
       by:     Some("refact0r"),
-      colors: [0x14_1414, 0x1D_1D1D, 0x26_2626, 0x26_2626, 0xB5_89D6, 0xCE_CECE],
+      colors: [
+         0x14_1414, 0x1D_1D1D, 0x26_2626, 0x26_2626, 0xB5_89D6, 0xCE_CECE,
+      ],
       round:  0.0,
       gap:    12.0,
       wide:   false,
@@ -553,7 +577,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "GitHub Dark Remastered",
       by:     Some("Itz-Hyperz"),
-      colors: [0x07_0A10, 0x0D_1117, 0x16_1B22, 0x16_1B22, 0x58_A6FF, 0xC9_D1D9],
+      colors: [
+         0x07_0A10, 0x0D_1117, 0x16_1B22, 0x16_1B22, 0x58_A6FF, 0xC9_D1D9,
+      ],
       round:  80.0,
       gap:    0.0,
       wide:   false,
@@ -561,7 +587,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "LilyPichu",
       by:     Some("NYRI4"),
-      colors: [0x49_292F, 0x5E_3640, 0x3B_1D24, 0x49_292F, 0xC5_536C, 0xF8_E1E5],
+      colors: [
+         0x49_292F, 0x5E_3640, 0x3B_1D24, 0x49_292F, 0xC5_536C, 0xF8_E1E5,
+      ],
       round:  140.0,
       gap:    0.0,
       wide:   false,
@@ -569,7 +597,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "Couve",
       by:     Some("NYRI4"),
-      colors: [0x1E_2337, 0x25_2A3E, 0x1B_1D31, 0x21_2332, 0x41_9E85, 0xFF_FFFF],
+      colors: [
+         0x1E_2337, 0x25_2A3E, 0x1B_1D31, 0x21_2332, 0x41_9E85, 0xFF_FFFF,
+      ],
       round:  100.0,
       gap:    0.0,
       wide:   false,
@@ -577,7 +607,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "Comfy",
       by:     Some("Comfy-Themes"),
-      colors: [0x1E_2233, 0x23_283D, 0x19_1F2E, 0x1E_2233, 0x72_89DA, 0xFF_FFFF],
+      colors: [
+         0x1E_2233, 0x23_283D, 0x19_1F2E, 0x1E_2233, 0x72_89DA, 0xFF_FFFF,
+      ],
       round:  120.0,
       gap:    10.0,
       wide:   false,
@@ -585,7 +617,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "Materialistic",
       by:     Some("booglesmcgee"),
-      colors: [0x13_1313, 0x21_2121, 0x19_1919, 0x2B_2B2B, 0xB2_88E6, 0xCF_CFCF],
+      colors: [
+         0x13_1313, 0x21_2121, 0x19_1919, 0x2B_2B2B, 0xB2_88E6, 0xCF_CFCF,
+      ],
       round:  60.0,
       gap:    0.0,
       wide:   false,
@@ -593,7 +627,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "Dark Matter",
       by:     Some("DiscordStyles"),
-      colors: [0x0C_0E12, 0x16_1921, 0x10_1218, 0x10_1218, 0x25_ACE8, 0xDC_DDDE],
+      colors: [
+         0x0C_0E12, 0x16_1921, 0x10_1218, 0x10_1218, 0x25_ACE8, 0xDC_DDDE,
+      ],
       round:  100.0,
       gap:    0.0,
       wide:   false,
@@ -601,7 +637,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "Quiet",
       by:     Some("squee666"),
-      colors: [0x12_1213, 0x19_191B, 0x12_1213, 0x19_191B, 0xCC_1444, 0xDC_DDDE],
+      colors: [
+         0x12_1213, 0x19_191B, 0x12_1213, 0x19_191B, 0xCC_1444, 0xDC_DDDE,
+      ],
       round:  100.0,
       gap:    0.0,
       wide:   false,
@@ -609,7 +647,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "OperaGX",
       by:     Some("L-Ratio"),
-      colors: [0x08_050E, 0x12_1019, 0x12_1019, 0x08_050E, 0xDE_4364, 0xC9_CBCE],
+      colors: [
+         0x08_050E, 0x12_1019, 0x12_1019, 0x08_050E, 0xDE_4364, 0xC9_CBCE,
+      ],
       round:  60.0,
       gap:    0.0,
       wide:   false,
@@ -617,7 +657,9 @@ pub const PRESETS: [Preset; 20] = [
    Preset {
       name:   "Ryoku",
       by:     Some("niqqudim"),
-      colors: [0x0A_0A0A, 0x11_1111, 0x1C_1C1C, 0x1C_1C1C, 0xE2_342A, 0xCD_C4BA],
+      colors: [
+         0x0A_0A0A, 0x11_1111, 0x1C_1C1C, 0x1C_1C1C, 0xE2_342A, 0xCD_C4BA,
+      ],
       round:  40.0,
       gap:    0.0,
       wide:   false,
@@ -639,7 +681,11 @@ impl Preset {
       let design = Design {
          own:            Area::ALL.map(|area| area != Area::Soundboard),
          colors:         [
-            if floats { mix(lists, BLACK, 0.4) } else { lists },
+            if floats {
+               mix(lists, BLACK, 0.4)
+            } else {
+               lists
+            },
             bars,
             bars,
             chat,
@@ -649,7 +695,11 @@ impl Preset {
             mix(panel, text, 0.05),
             panel,
             panel,
-            if contrast(WHITE, lists) < READABLE { text } else { lists },
+            if contrast(WHITE, lists) < READABLE {
+               text
+            } else {
+               lists
+            },
             BLACK,
             accent,
             text,
@@ -729,7 +779,9 @@ impl Design {
    }
 
    fn owns_behind_windows(&self) -> bool {
-      Area::BEHIND_WINDOWS.into_iter().all(|area| self.is_own(area))
+      Area::BEHIND_WINDOWS
+         .into_iter()
+         .all(|area| self.is_own(area))
    }
 
    pub fn dress_like(&mut self, preset: &Preset) {
@@ -771,7 +823,13 @@ impl Design {
    fn wide(mut self) -> Self {
       self.servers = Servers::WIDE;
       self.panel_on_top = true;
-      for area in [Area::Servers, Area::Channels, Area::Chat, Area::Members, Area::Panel] {
+      for area in [
+         Area::Servers,
+         Area::Channels,
+         Area::Chat,
+         Area::Members,
+         Area::Panel,
+      ] {
          self.set_solid(area, 0.0);
       }
       self.set_solid(Area::Box, 60.0);
@@ -838,7 +896,12 @@ impl Design {
       let mut files = self
          .background
          .iter()
-         .chain(self.pieces.iter().filter_map(|piece| piece.picture.as_ref()))
+         .chain(
+            self
+               .pieces
+               .iter()
+               .filter_map(|piece| piece.picture.as_ref()),
+         )
          .map(|picture| picture.file.clone())
          .collect::<Vec<_>>();
       files.sort_unstable();
@@ -914,7 +977,13 @@ impl Design {
             .filter(|area| area.can_be_clear() && !matches!(area, Area::Frame | Area::Soundboard))
             .all(|area| self.solid(area) > 99.0);
          if untouched {
-            for area in [Area::Servers, Area::Channels, Area::Chat, Area::Members, Area::Box] {
+            for area in [
+               Area::Servers,
+               Area::Channels,
+               Area::Chat,
+               Area::Members,
+               Area::Box,
+            ] {
                self.set_solid(area, 70.0);
             }
          }
@@ -1001,7 +1070,11 @@ impl Design {
       };
       let lines = [
          (Area::Menus, "background-surface-high", menus),
-         (Area::Menus, "background-surface-higher", one_step_off(menus)),
+         (
+            Area::Menus,
+            "background-surface-higher",
+            one_step_off(menus),
+         ),
          (Area::Menus, "background-surface-highest", highest),
          (Area::Settings, "modal-background", settings),
          (Area::Settings, "modal-footer-background", settings),
@@ -1012,11 +1085,19 @@ impl Design {
          (Area::Profile, "user-profile-container-background", profile),
          (Area::Profile, "user-profile-overlay-background", on_profile),
          (Area::Profile, "user-profile-toolbar-background", on_profile),
-         (Area::Profile, "user-profile-activity-toolbar-background", on_profile),
+         (
+            Area::Profile,
+            "user-profile-activity-toolbar-background",
+            on_profile,
+         ),
          (Area::Call, "voice-video-video-tile-background", call),
          (Area::Call, "voice-video-video-tile-blur-fallback", call),
          (Area::Accent, "slider-indicator-background", accent),
-         (Area::Menus, "slider-track-background", mix(menus, text, 0.2)),
+         (
+            Area::Menus,
+            "slider-track-background",
+            mix(menus, text, 0.2),
+         ),
          (Area::Accent, "accent-color", accent),
          (Area::Text, "reaction-text-reacted-default", text),
          (Area::Text, "text-normal", text),
@@ -1025,9 +1106,17 @@ impl Design {
          (Area::Text, "input-placeholder-text-default", quiet),
          (Area::Text, "input-icon-default", quiet),
          (Area::Menus, "text-feedback-critical", danger),
-         (Area::Menus, "control-critical-secondary-text-default", danger),
+         (
+            Area::Menus,
+            "control-critical-secondary-text-default",
+            danger,
+         ),
          (Area::Menus, "control-critical-secondary-text-hover", danger),
-         (Area::Menus, "control-critical-secondary-text-active", danger),
+         (
+            Area::Menus,
+            "control-critical-secondary-text-active",
+            danger,
+         ),
       ];
       let clear = [
          (CARDS, Area::Panel),
@@ -1035,19 +1124,28 @@ impl Design {
          ("channeltextarea-background", Area::Box),
       ];
       let pressed = mix(accent, BLACK, 0.2);
-      let mut css = String::from(match (self.is_own(Area::Chat) && self.is_own(Area::Text), self.light()) {
-         (false, _) => ":root {",
-         (true, true) => "/* @mode light */ :root {",
-         (true, false) => "/* @mode dark */ :root {",
-      });
+      let mut css = String::from(
+         match (
+            self.is_own(Area::Chat) && self.is_own(Area::Text),
+            self.light(),
+         ) {
+            (false, _) => ":root {",
+            (true, true) => "/* @mode light */ :root {",
+            (true, false) => "/* @mode dark */ :root {",
+         },
+      );
       if !self.is_own(Area::Frame) {
          css.push_str(&format!(" --{OVER_GRADIENT}: #000000;"));
       }
-      for button in Button::ALL.into_iter().filter(|button| self.servers.is_bare(*button)) {
+      for button in Button::ALL
+         .into_iter()
+         .filter(|button| self.servers.is_bare(*button))
+      {
          css.push_str(&format!(" --{}: #00000000;", button.token()));
       }
       if self.light() && self.is_own(Area::Chat) && self.is_own(Area::Text) {
-         let [text, quiet, page, raised] = [text, quiet, chat, card].map(|color| hex(not_black(color)));
+         let [text, quiet, page, raised] =
+            [text, quiet, chat, card].map(|color| hex(not_black(color)));
          let rest = OnLight {
             text:   &text,
             quiet:  &quiet,
@@ -1064,7 +1162,10 @@ impl Design {
       for name in SEE_THROUGH {
          add(Area::Frame, name, "#00000000".to_owned());
       }
-      for name in SOLID_IN_WINDOWS.into_iter().filter(|_| self.owns_behind_windows()) {
+      for name in SOLID_IN_WINDOWS
+         .into_iter()
+         .filter(|_| self.owns_behind_windows())
+      {
          let color = if name == PAGE && self.covers_everything() {
             format!("{}{NEARLY_SOLID}", hex(chat))
          } else {
@@ -1076,7 +1177,11 @@ impl Design {
          add(area, name, hex(not_black(color)));
       }
       if self.owns_behind_windows() {
-         add(Area::Menus, "ui-border-color", hex(not_black(mix(menus, text, 0.14))));
+         add(
+            Area::Menus,
+            "ui-border-color",
+            hex(not_black(mix(menus, text, 0.14))),
+         );
       }
       for name in IN_ACCENT {
          add(Area::Accent, name, hex(not_black(accent)));
@@ -1149,13 +1254,9 @@ impl Design {
          .iter()
          .position(|place| *place == self.servers.place)
          .unwrap_or(0);
-      let sides = [
-         self.channels_right,
-         self.members_left,
-         self.panel_on_top,
-      ]
-      .map(|moved| if moved { "1" } else { "0" })
-      .concat();
+      let sides = [self.channels_right, self.members_left, self.panel_on_top]
+         .map(|moved| if moved { "1" } else { "0" })
+         .concat();
       let bar = self.servers.code();
       format!(
          "{CODE_START}-{colors}-{solid}-{:.0}-{:.0}-{:.0}-{:.0}-{place}{sides}{bar}-{}",
@@ -1210,7 +1311,10 @@ impl Design {
          }
          Some(())
       };
-      for area in Area::ALL.into_iter().filter(|area| *area != Area::Soundboard) {
+      for area in Area::ALL
+         .into_iter()
+         .filter(|area| *area != Area::Soundboard)
+      {
          let part = parts.next()?;
          match part.split_once(BOARD_MARK).filter(|_| area == Area::Call) {
             Some((call, board)) if board != NOT_OWN => {
@@ -1302,7 +1406,12 @@ mod tests {
       for preset in &PRESETS {
          let design = preset.design();
          assert_eq!(design.hard_to_read(), None, "{}", preset.name);
-         assert_eq!(Design::from_code(&design.code()), Some(design), "{}", preset.name);
+         assert_eq!(
+            Design::from_code(&design.code()),
+            Some(design),
+            "{}",
+            preset.name
+         );
       }
    }
 
@@ -1330,7 +1439,10 @@ mod tests {
          zoom: 150.0,
          ..Background::new("background-0a1b2c3d.jpg".to_owned())
       });
-      assert_eq!(Design::from_code(&design.code_with_background()), Some(design.clone()));
+      assert_eq!(
+         Design::from_code(&design.code_with_background()),
+         Some(design.clone())
+      );
       let shared = Design::from_code(&design.code());
       assert_eq!(shared.and_then(|shared| shared.background), None);
    }
@@ -1343,11 +1455,17 @@ mod tests {
             let mut design = Design::stock();
             design.servers.search = search;
             for button in Button::ALL {
-               design.servers.set_bare(button, choice & 1 << button as u8 != 0);
+               design
+                  .servers
+                  .set_bare(button, choice & 1 << button as u8 != 0);
             }
             let css = design.css().unwrap_or_default();
             for button in Button::ALL {
-               assert_eq!(css.contains(&format!("--{}: #00000000;", button.token())), design.servers.is_bare(button), "{css}");
+               assert_eq!(
+                  css.contains(&format!("--{}: #00000000;", button.token())),
+                  design.servers.is_bare(button),
+                  "{css}"
+               );
             }
             assert_eq!(Design::from_code(&design.code()), Some(design));
          }
@@ -1358,7 +1476,13 @@ mod tests {
    fn codes_from_before_the_buttons_still_work() {
       let before = |switches: &str| Servers::from_code(Place::Left, &format!(".100.10.{switches}"));
       assert_eq!(before("00"), Some(Servers::USUAL));
-      assert_eq!(before("001"), Some(Servers { search: true, ..Servers::USUAL }));
+      assert_eq!(
+         before("001"),
+         Some(Servers {
+            search: true,
+            ..Servers::USUAL
+         })
+      );
       assert_eq!(before("0"), None);
    }
 
@@ -1404,9 +1528,15 @@ mod tests {
       assert_eq!(design.pieces.len(), 5);
       assert_eq!(design.servers.place, Place::Left);
       assert_eq!(design.servers_place(), Place::Top);
-      assert_eq!(Design::from_code(&design.code_with_background()), Some(design.clone()));
+      assert_eq!(
+         Design::from_code(&design.code_with_background()),
+         Some(design.clone())
+      );
       design.background = Some(Background::new("background-22222222.jpg".to_owned()));
-      assert_eq!(Design::from_code(&design.code_with_background()), Some(design.clone()));
+      assert_eq!(
+         Design::from_code(&design.code_with_background()),
+         Some(design.clone())
+      );
       let shared = Design::from_code(&design.code()).expect("a shared code");
       assert!(shared.picture_files().is_empty());
       assert_eq!(shared.pieces.len(), 5);
@@ -1416,11 +1546,21 @@ mod tests {
    #[test]
    fn cards_let_the_picture_through_like_the_chat() {
       let mut design = Design::stock();
-      assert!(!design.css().unwrap_or_default().contains("--background-base-low:"));
+      assert!(
+         !design
+            .css()
+            .unwrap_or_default()
+            .contains("--background-base-low:")
+      );
       design.background = Some(Background::new("background-22222222.jpg".to_owned()));
       design.let_picture_through(None);
       let cards = with_alpha(design.color(Area::Panel), design.solid(Area::Chat));
-      assert!(design.css().unwrap_or_default().contains(&format!("--background-base-low: {cards};")));
+      assert!(
+         design
+            .css()
+            .unwrap_or_default()
+            .contains(&format!("--background-base-low: {cards};"))
+      );
       design.set_color(Area::Panel, 0x10_3040);
       let css = design.css().unwrap_or_default();
       assert_eq!(css.matches("--background-base-low:").count(), 1);
@@ -1444,7 +1584,11 @@ mod tests {
          ("|=", "|=|="),
       ] {
          assert!(good.contains(old), "{old} in {good}");
-         assert_eq!(Design::from_code(&good.replacen(old, new, 1)), None, "{new}");
+         assert_eq!(
+            Design::from_code(&good.replacen(old, new, 1)),
+            None,
+            "{new}"
+         );
       }
    }
 
@@ -1485,18 +1629,34 @@ mod tests {
       ("bar shape", |design| design.servers.round = true),
       ("bar middle", |design| design.servers.centered = true),
       ("bar search", |design| design.servers.search = true),
-      ("bar discord", |design| design.servers.set_bare(Button::Discord, true)),
-      ("bar plus", |design| design.servers.set_bare(Button::Plus, true)),
-      ("bar compass", |design| design.servers.set_bare(Button::Compass, true)),
+      ("bar discord", |design| {
+         design.servers.set_bare(Button::Discord, true)
+      }),
+      ("bar plus", |design| {
+         design.servers.set_bare(Button::Plus, true)
+      }),
+      ("bar compass", |design| {
+         design.servers.set_bare(Button::Compass, true)
+      }),
       ("channels right", |design| design.channels_right = true),
       ("members left", |design| design.members_left = true),
       ("panel on top", |design| design.panel_on_top = true),
       ("font", |design| design.font = "Sans".to_owned()),
-      ("picture", |design| design.background = Some(Background::new("a.jpg".to_owned()))),
-      ("moved bar", |design| dock(design, Part::Servers, Place::Bottom)),
-      ("moved channels", |design| dock(design, Part::Channels, Place::Right)),
-      ("hidden members", |design| design.change_piece(Part::Members, |piece| piece.hidden = true)),
-      ("round panel", |design| design.change_piece(Part::Panel, |piece| piece.round = Some(20.0))),
+      ("picture", |design| {
+         design.background = Some(Background::new("a.jpg".to_owned()))
+      }),
+      ("moved bar", |design| {
+         dock(design, Part::Servers, Place::Bottom)
+      }),
+      ("moved channels", |design| {
+         dock(design, Part::Channels, Place::Right)
+      }),
+      ("hidden members", |design| {
+         design.change_piece(Part::Members, |piece| piece.hidden = true)
+      }),
+      ("round panel", |design| {
+         design.change_piece(Part::Panel, |piece| piece.round = Some(20.0))
+      }),
    ];
 
    fn dock(design: &mut Design, part: Part, edge: Place) {
@@ -1524,7 +1684,11 @@ mod tests {
             let mut again = design.clone();
             one(&mut again);
             assert_eq!(again, design, "{first} after {second}");
-            assert_eq!(Design::from_code(&design.code_with_background()), Some(design), "{first} and {second}");
+            assert_eq!(
+               Design::from_code(&design.code_with_background()),
+               Some(design),
+               "{first} and {second}"
+            );
          }
       }
    }
@@ -1536,31 +1700,63 @@ mod tests {
          change(&mut design);
          assert!(!design.changes_nothing(), "{name}");
          assert!(!design.own.contains(&true), "{name}");
-         assert!(Area::ALL.into_iter().all(|area| design.paint(area) == 0), "{name}");
-         assert_eq!(design.css().is_some(), ["round", "bar discord", "bar plus", "bar compass"].contains(name), "{name}");
+         assert!(
+            Area::ALL.into_iter().all(|area| design.paint(area) == 0),
+            "{name}"
+         );
+         assert_eq!(
+            design.css().is_some(),
+            ["round", "bar discord", "bar plus", "bar compass"].contains(name),
+            "{name}"
+         );
       }
       let mut design = Design::stock();
       design.set_color(Area::Accent, 0xE1_1D2E);
       let css = design.css().unwrap_or_default();
-      assert!(css.contains("--accent-color: #E11D2E") || css.contains("--accent-color: #e11d2e"), "{css}");
+      assert!(
+         css.contains("--accent-color: #E11D2E") || css.contains("--accent-color: #e11d2e"),
+         "{css}"
+      );
       assert!(css.contains(OVER_GRADIENT));
       design.set_color(Area::Frame, 0x10_2030);
       assert!(!design.css().unwrap_or_default().contains(OVER_GRADIENT));
-      for untouched in ["@mode", "text-normal", "background-base", "app-frame", "modal-background"] {
+      for untouched in [
+         "@mode",
+         "text-normal",
+         "background-base",
+         "app-frame",
+         "modal-background",
+      ] {
          assert!(!css.contains(untouched), "{untouched} in {css}");
       }
    }
 
    #[test]
    fn menus_windows_cards_and_calls_leave_everything_else_alone() {
-      for area in [Area::Menus, Area::Settings, Area::Profile, Area::Call, Area::Soundboard] {
+      for area in [
+         Area::Menus,
+         Area::Settings,
+         Area::Profile,
+         Area::Call,
+         Area::Soundboard,
+      ] {
          let mut design = Design::stock();
          design.set_color(area, 0x10_2030);
-         let owned = Area::ALL.into_iter().filter(|area| design.is_own(*area)).collect::<Vec<_>>();
+         let owned = Area::ALL
+            .into_iter()
+            .filter(|area| design.is_own(*area))
+            .collect::<Vec<_>>();
          assert_eq!(owned, [area]);
          let css = design.css().unwrap_or_default();
          assert!(css.contains(OVER_GRADIENT), "{css}");
-         for untouched in ["@mode", "text-normal", "background-base", "app-frame", "accent-color", "border"] {
+         for untouched in [
+            "@mode",
+            "text-normal",
+            "background-base",
+            "app-frame",
+            "accent-color",
+            "border",
+         ] {
             assert!(!css.contains(untouched), "{untouched} in {css}");
          }
          assert_eq!(Design::from_code(&design.code()), Some(design));
@@ -1592,7 +1788,11 @@ mod tests {
 
    #[test]
    fn another_preset_keeps_what_was_moved() {
-      for (name, change) in CHANGES.into_iter().skip(6).filter(|(name, _)| !name.starts_with("bar")) {
+      for (name, change) in CHANGES
+         .into_iter()
+         .skip(6)
+         .filter(|(name, _)| !name.starts_with("bar"))
+      {
          let mut design = Design::stock();
          change(&mut design);
          let before = design.clone();
@@ -1603,7 +1803,11 @@ mod tests {
          assert_eq!(design.width, before.width, "{name}");
          assert_eq!(design.servers, before.servers, "{name}");
          assert_eq!(design.panel_on_top, before.panel_on_top, "{name}");
-         assert_eq!(design.color(Area::Accent), PRESETS[2].design().color(Area::Accent), "{name}");
+         assert_eq!(
+            design.color(Area::Accent),
+            PRESETS[2].design().color(Area::Accent),
+            "{name}"
+         );
       }
       let mut design = Design::stock();
       design.dress_like(&PRESETS[1]);
@@ -1615,7 +1819,9 @@ mod tests {
    #[test]
    fn the_order_of_moved_areas_stays() {
       let mut design = Design::stock();
-      let mut pieces = [Part::Members, Part::TitleBar, Part::Servers, Part::Channels].map(Piece::new).to_vec();
+      let mut pieces = [Part::Members, Part::TitleBar, Part::Servers, Part::Channels]
+         .map(Piece::new)
+         .to_vec();
       pieces[0].position = Position::Docked {
          edge:   Place::Left,
          hold:   Hold::Fill,
@@ -1632,7 +1838,10 @@ mod tests {
    #[test]
    fn pictures_from_a_file_get_their_new_names() {
       let mut design = moved();
-      design.rename_pictures(&[("background-0a1b2c3d.jpg".to_owned(), "background-new.jpg".to_owned())]);
+      design.rename_pictures(&[(
+         "background-0a1b2c3d.jpg".to_owned(),
+         "background-new.jpg".to_owned(),
+      )]);
       assert_eq!(design.picture_files(), ["background-new.jpg"]);
       assert_eq!(design.piece(Part::Chat).picture, None);
    }
@@ -1655,7 +1864,12 @@ mod tests {
       let mut design = preset("Velacord Night");
       let code = design.code();
       assert!(code.contains("-0000-"));
-      for (digit, place) in [('0', Place::Left), ('1', Place::Right), ('2', Place::Top), ('3', Place::Bottom)] {
+      for (digit, place) in [
+         ('0', Place::Left),
+         ('1', Place::Right),
+         ('2', Place::Top),
+         ('3', Place::Bottom),
+      ] {
          design.servers.place = place;
          let shared = code.replace("-0000-", &format!("-{digit}000-"));
          assert_eq!(design.code(), shared);
@@ -1750,8 +1964,19 @@ mod tests {
       let code = design.code();
       assert!(code.contains("-x+12121499-"), "{code}");
       assert_eq!(Design::from_code(&code), Some(design));
-      for wrong in ["-x+-", "-x+x-", "-x+12121-", "-x+121214ZZ-", "-x+121214+121214-", "-+121214-"] {
-         assert_eq!(Design::from_code(&code.replace("-x+12121499-", wrong)), None, "{wrong}");
+      for wrong in [
+         "-x+-",
+         "-x+x-",
+         "-x+12121-",
+         "-x+121214ZZ-",
+         "-x+121214+121214-",
+         "-+121214-",
+      ] {
+         assert_eq!(
+            Design::from_code(&code.replace("-x+12121499-", wrong)),
+            None,
+            "{wrong}"
+         );
       }
    }
 
@@ -1776,14 +2001,26 @@ mod tests {
          .collect::<Vec<_>>();
       assert!(written.len() > 20, "{css}");
       for (name, color) in written {
-         assert!(contrast(color, design.color(Area::Chat)) >= READABLE, "{name}");
+         assert!(
+            contrast(color, design.color(Area::Chat)) >= READABLE,
+            "{name}"
+         );
       }
-      assert!(!preset("Crimson").css().unwrap_or_default().contains("text-code"));
+      assert!(
+         !preset("Crimson")
+            .css()
+            .unwrap_or_default()
+            .contains("text-code")
+      );
    }
 
    #[test]
    fn light_designs_ask_for_the_light_mode() {
-      assert!(preset("Paper").css().is_some_and(|css| css.contains("@mode light")));
+      assert!(
+         preset("Paper")
+            .css()
+            .is_some_and(|css| css.contains("@mode light"))
+      );
       let crimson = preset("Crimson").css().unwrap_or_default();
       assert!(crimson.contains("@mode dark"));
       assert!(crimson.contains("--radius-scale: 1.00;"));

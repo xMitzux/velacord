@@ -7,44 +7,40 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::composer_handler::PasteVerdict;
-use velacord::plugin::{
-   composer::{
-      PasteHook,
-      hook_paste,
+use velacord_sdk::{
+   Spot,
+   Verdict,
+   app,
+   screen,
+   typing::{
+      self,
+      Moment,
    },
-   host::now,
-   log::{
-      Level,
-      write,
-   },
-   types::Place,
-   ui::toast,
 };
 
 const CONFIRM_MS: u64 = 15_000;
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "tokens",
       title = "Login tokens",
-      description = "Discord tokens and other login tokens that let someone into an account",
-      default = true
+      about = "Discord tokens and other login tokens that let someone into an account",
+      usual = true
    )]
    tokens:   bool,
-   #[setting(
+   #[option(
       key = "keys",
       title = "Private and API keys",
-      description = "Private key blocks and keys for services like GitHub, AWS, Stripe, Slack or Google",
-      default = true
+      about = "Private key blocks and keys for services like GitHub, AWS, Stripe, Slack or Google",
+      usual = true
    )]
    keys:     bool,
-   #[setting(
+   #[option(
       key = "webhooks",
       title = "Webhook links",
-      description = "A Discord webhook link lets anyone post into that channel",
-      default = true
+      about = "A Discord webhook link lets anyone post into that channel",
+      usual = true
    )]
    webhooks: bool,
 }
@@ -80,7 +76,7 @@ impl Secret {
 
 thread_local! {
    static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<PasteHook>> = const { RefCell::new(None) };
+   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
    static HELD: RefCell<Option<(u64, u64)>> = const { RefCell::new(None) };
 }
 
@@ -139,7 +135,8 @@ fn discord_token(word: &str) -> bool {
    if !(16..=32).contains(&user.len()) || !(5..=8).contains(&stamp.len()) || signature.len() < 25 {
       return false;
    }
-   decode_base64(user).is_some_and(|id| (17..=20).contains(&id.len()) && id.iter().all(u8::is_ascii_digit))
+   decode_base64(user)
+      .is_some_and(|id| (17..=20).contains(&id.len()) && id.iter().all(u8::is_ascii_digit))
 }
 
 fn legacy_token(word: &str) -> bool {
@@ -158,7 +155,9 @@ fn json_web_token(word: &str) -> bool {
       && head.len() >= 10
       && body.len() >= 10
       && signature.len() >= 20
-      && [head, body, signature].iter().all(|part| all_url_safe(part))
+      && [head, body, signature]
+         .iter()
+         .all(|part| all_url_safe(part))
 }
 
 fn tail_is(rest: &str, least: usize, allowed: fn(u8) -> bool) -> bool {
@@ -243,7 +242,8 @@ fn scan(text: &str) -> Vec<Secret> {
    if webhook(text) {
       note(Secret::Webhook);
    }
-   let words = text.split(|letter: char| !(letter.is_ascii_alphanumeric() || "-_.".contains(letter)));
+   let words =
+      text.split(|letter: char| !(letter.is_ascii_alphanumeric() || "-_.".contains(letter)));
    for word in words {
       let word = word.trim_matches('.');
       if word.len() < 20 {
@@ -262,7 +262,8 @@ fn scan(text: &str) -> Vec<Secret> {
 
 fn confirmed(print: u64, at: u64) -> bool {
    HELD.with_borrow_mut(|held| {
-      let again = held.is_some_and(|(last, when)| last == print && at.saturating_sub(when) <= CONFIRM_MS);
+      let again =
+         held.is_some_and(|(last, when)| last == print && at.saturating_sub(when) <= CONFIRM_MS);
       if again {
          *held = None;
       }
@@ -274,46 +275,50 @@ struct PasteGuard;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [messages],
-   settings: Options,
+   options: Options,
    description: "Stops you from pasting a login token, private key or webhook link into a chat by accident",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for PasteGuard {
-   async fn init() -> Result<(), String> {
-      match hook_paste(0) {
+   async fn start() -> Result<(), String> {
+      match typing::follow(0u32, Moment::Paste) {
          Ok(hook) => HOOK.set(Some(hook)),
-         Err(err) => write(Level::Info, &format!("paste-guard: no paste hook in this build: {}", err.name())),
+         Err(err) => {
+            app::note(&format!(
+               "paste-guard: no paste hook in this build: {}",
+               err.name()
+            ))
+         },
       }
       Ok(())
    }
 
-   fn composer_paste(_tag: u32, text: String, _place: Place) -> PasteVerdict {
+   fn before_paste(_tag: u32, text: String, _place: Spot) -> Verdict {
       let options = options();
       let found = scan(&text)
          .into_iter()
          .filter(|secret| secret.wanted(&options))
          .collect::<Vec<_>>();
       let Some(first) = found.first() else {
-         return PasteVerdict::Keep;
+         return Verdict::Keep;
       };
       let print = fingerprint(&text);
-      let at = now();
+      let at = app::clock();
       if confirmed(print, at) {
-         toast("Pasted anyway");
-         return PasteVerdict::Keep;
+         screen::toast("Pasted anyway");
+         return Verdict::Keep;
       }
       HELD.set(Some((print, at)));
-      toast(&format!(
+      screen::toast(&format!(
          "Paste stopped: that looks like {}. Paste again within 15 seconds to paste it anyway",
          first.words()
       ));
-      PasteVerdict::Drop
+      Verdict::Drop
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       OPTIONS.set(Some(options));
    }
 }
@@ -325,7 +330,9 @@ mod tests {
    #[test]
    fn finds_a_discord_token() {
       let token = "MTIzNDU2Nzg5MDEyMzQ1Njc4.GabcdE.abcdefghijklmnopqrstuvwxyz0123456789AB";
-      assert_eq!(scan(&format!("my token {token} ok")), vec![Secret::DiscordToken]);
+      assert_eq!(scan(&format!("my token {token} ok")), vec![
+         Secret::DiscordToken
+      ]);
    }
 
    #[test]
@@ -338,7 +345,9 @@ mod tests {
    #[test]
    fn finds_keys_and_webhooks() {
       assert_eq!(scan("AKIAABCDEFGHIJKLMNOP"), vec![Secret::ServiceKey]);
-      assert_eq!(scan("-----BEGIN OPENSSH PRIVATE KEY-----\nabc"), vec![Secret::PrivateKey]);
+      assert_eq!(scan("-----BEGIN OPENSSH PRIVATE KEY-----\nabc"), vec![
+         Secret::PrivateKey
+      ]);
       let hook = "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
       assert_eq!(scan(hook), vec![Secret::Webhook]);
    }

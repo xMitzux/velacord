@@ -1,34 +1,33 @@
 use std::cell::RefCell;
 
-use crate::{
-   exports::velacord::plugin::ui_handler::Event,
-   velacord::plugin::{
-      host::now,
-      settings::{
-         self,
-         Value,
-      },
-      ui::{
-         Align,
-         ButtonStyle,
-         Component,
-         Dialog,
-         DialogSize,
-         Input,
-         InputStyle,
-         Mounted,
-         Node,
-         Scroll,
-         Select,
-         SelectEntry,
-         Space,
-         Text,
-         TextStyle,
-         Toggle,
-         UiError,
-         open_dialog,
-         toast,
-      },
+use velacord_sdk::{
+   Trouble,
+   app,
+   options::{
+      self,
+      Value,
+   },
+   screen::{
+      self,
+      Dialog,
+      DialogSize,
+      Shown,
+   },
+   view::{
+      self,
+      Align,
+      ButtonLook,
+      Check,
+      Gap,
+      Input,
+      InputLook,
+      Lettering,
+      Node,
+      Offer,
+      Pick,
+      Scroll,
+      Touch,
+      Words,
    },
 };
 
@@ -146,8 +145,8 @@ struct Preview {
 
 impl Preview {
    fn new(shown: Node) -> Option<Self> {
-      let place = node(0, &Component::Column(stack(Space::None, Align::Stretch)))?;
-      place.insert(&shown, None);
+      let place = node(0, &view::Part::Column(stack(Gap::None, Align::Stretch)))?;
+      place.put(&shown, None);
       Some(Self { place, shown })
    }
 
@@ -155,14 +154,14 @@ impl Preview {
       let Some(fresh) = fresh else {
          return;
       };
-      self.place.remove(&self.shown);
-      self.place.insert(&fresh, None);
+      self.place.take(&self.shown);
+      self.place.put(&fresh, None);
       self.shown = fresh;
    }
 }
 
 struct Window {
-   _mounted: Mounted,
+   _mounted: Shown,
    deleted:  Preview,
    edited:   Preview,
    time:     Node,
@@ -202,58 +201,58 @@ pub(super) const fn shows_time(wanted: bool, look: Look, has_text: bool) -> bool
    wanted || (matches!(look, Look::Text) && !has_text)
 }
 
-fn color_rows(part: Part, code: &str) -> Select {
+fn color_rows(part: Part, code: &str) -> Pick {
    let picked = part.row_of(code);
    let own = (picked == OWN).then_some((OWN, "Your own color"));
-   Select {
-      entries:  part
+   Pick {
+      offers: part
          .rows()
          .into_iter()
          .chain(own)
          .map(|(value, label)| {
-            SelectEntry {
+            Offer {
                value: value.to_owned(),
                label: label.to_owned(),
             }
          })
          .collect(),
-      selected: Some(picked.to_owned()),
+      chosen: Some(picked.to_owned()),
    }
 }
 
-fn time_switch(options: &Options) -> Component {
-   Component::Toggle(Toggle {
+fn time_switch(options: &Options) -> view::Part {
+   view::Part::Toggle(Check {
       label: "Show when it was deleted".to_owned(),
       on:    options.deleted_time,
    })
 }
 
-fn chat_switch(options: &Options) -> Component {
-   Component::Toggle(Toggle {
+fn chat_switch(options: &Options) -> view::Part {
+   view::Part::Toggle(Check {
       label: "Show earlier versions in the chat".to_owned(),
       on:    options.keep_edits,
    })
 }
 
-fn colored(value: &str, style: TextStyle, color: Option<u32>) -> Option<Node> {
+fn colored(value: &str, style: Lettering, color: Option<u32>) -> Option<Node> {
    node(
       0,
-      &Component::Text(Text {
-         value: value.to_owned(),
-         style,
-         color: color.map(|color| color & !OPAQUE),
+      &view::Part::Words(Words {
+         text:      value.to_owned(),
+         lettering: style,
+         color:     color.map(|color| color & !OPAQUE),
       }),
    )
 }
 
 fn sample(name: &str, accent: Option<u32>, lines: &[Option<Node>]) -> Option<Node> {
    let holder = card(None, accent.map(|color| color & !OPAQUE))?;
-   let message = node(0, &Component::Column(stack(Space::Xs, Align::Stretch)))?;
-   message.insert(&colored(name, TextStyle::Label, accent)?, None);
+   let message = node(0, &view::Part::Column(stack(Gap::Tiny, Align::Stretch)))?;
+   message.put(&colored(name, Lettering::Label, accent)?, None);
    for line in lines.iter().flatten() {
-      message.insert(line, None);
+      message.put(line, None);
    }
-   holder.insert(&message, None);
+   holder.put(&message, None);
    Some(holder)
 }
 
@@ -266,33 +265,33 @@ const fn look_hook(style: Look) -> Hook {
 
 fn look_option(style: Look, options: &Options) -> Option<Node> {
    let color = deleted_color(options);
-   let time = when(now());
+   let time = when(app::clock());
    let used = look(options) == style;
-   let column = node(0, &Component::Column(stack(Space::Sm, Align::Stretch)))?;
+   let column = node(0, &view::Part::Column(stack(Gap::Small, Align::Stretch)))?;
    let deleted = sample("Ada", (style == Look::Background).then_some(color), &[
-      colored("A deleted message", TextStyle::Body, Some(color)),
+      colored("A deleted message", Lettering::Normal, Some(color)),
       options
          .deleted_time
-         .then(|| colored(&format!("Deleted · {time}"), TextStyle::Muted, Some(color)))
+         .then(|| colored(&format!("Deleted · {time}"), Lettering::Quiet, Some(color)))
          .flatten(),
    ])?;
-   column.insert(&deleted, None);
+   column.put(&deleted, None);
    let (label, button_style) = match (style, used) {
-      (Look::Background, true) => ("Background · in use", ButtonStyle::Primary),
-      (Look::Text, true) => ("Only the text · in use", ButtonStyle::Primary),
-      (Look::Background, false) => ("Color the background", ButtonStyle::Secondary),
-      (Look::Text, false) => ("Color only the text", ButtonStyle::Secondary),
+      (Look::Background, true) => ("Background · in use", ButtonLook::Main),
+      (Look::Text, true) => ("Only the text · in use", ButtonLook::Main),
+      (Look::Background, false) => ("Color the background", ButtonLook::Second),
+      (Look::Text, false) => ("Color only the text", ButtonLook::Second),
    };
-   column.insert(&button(look_hook(style), label, button_style)?, None);
+   column.put(&button(look_hook(style), label, button_style)?, None);
    Some(column)
 }
 
 fn side_by_side() -> Option<Node> {
    node(
       0,
-      &Component::Scroll(Scroll {
-         max_height: None,
-         columns:    2,
+      &view::Part::Scroll(Scroll {
+         tallest: None,
+         columns: 2,
       }),
    )
 }
@@ -300,7 +299,7 @@ fn side_by_side() -> Option<Node> {
 fn deleted_preview(options: &Options) -> Option<Node> {
    let grid = side_by_side()?;
    for style in [Look::Background, Look::Text] {
-      grid.insert(&look_option(style, options)?, None);
+      grid.put(&look_option(style, options)?, None);
    }
    Some(grid)
 }
@@ -314,44 +313,44 @@ const fn place_hook(place: Spot) -> Hook {
 
 fn place_option(place: Spot, options: &Options) -> Option<Node> {
    let used = (place == Spot::Above) == SHOWN_ABOVE.get();
-   let column = node(0, &Component::Column(stack(Space::Sm, Align::Stretch)))?;
-   let current = text("See you at 8", TextStyle::Body);
+   let column = node(0, &view::Part::Column(stack(Gap::Small, Align::Stretch)))?;
+   let current = text("See you at 8", Lettering::Normal);
    let earlier = colored(
-      &format!("See you at 7 · edited {}", when(now())),
-      TextStyle::Muted,
+      &format!("See you at 7 · edited {}", when(app::clock())),
+      Lettering::Quiet,
       edited_color(options),
    );
    let lines = match place {
       Spot::Below => [current, earlier],
       Spot::Above => [earlier, current],
    };
-   column.insert(&sample("Ben", None, &lines)?, None);
+   column.put(&sample("Ben", None, &lines)?, None);
    let (label, button_style) = match (place, used) {
-      (Spot::Below, true) => ("Below the message · in use", ButtonStyle::Primary),
-      (Spot::Above, true) => ("Above the message · in use", ButtonStyle::Primary),
-      (Spot::Below, false) => ("Show it below the message", ButtonStyle::Secondary),
-      (Spot::Above, false) => ("Show it above the message", ButtonStyle::Secondary),
+      (Spot::Below, true) => ("Below the message · in use", ButtonLook::Main),
+      (Spot::Above, true) => ("Above the message · in use", ButtonLook::Main),
+      (Spot::Below, false) => ("Show it below the message", ButtonLook::Second),
+      (Spot::Above, false) => ("Show it above the message", ButtonLook::Second),
    };
-   column.insert(&button(place_hook(place), label, button_style)?, None);
+   column.put(&button(place_hook(place), label, button_style)?, None);
    Some(column)
 }
 
 fn edited_preview(options: &Options) -> Option<Node> {
    if !options.keep_edits {
-      return sample("Ben", None, &[text("See you at 8", TextStyle::Body)]);
+      return sample("Ben", None, &[text("See you at 8", Lettering::Normal)]);
    }
    let grid = side_by_side()?;
    for place in [Spot::Below, Spot::Above] {
-      grid.insert(&place_option(place, options)?, None);
+      grid.put(&place_option(place, options)?, None);
    }
    Some(grid)
 }
 
 fn labelled(label: &str, fields: &[&Node]) -> Option<Node> {
-   let group = node(0, &Component::Column(stack(Space::Sm, Align::Stretch)))?;
-   group.insert(&text(label, TextStyle::Label)?, None);
+   let group = node(0, &view::Part::Column(stack(Gap::Small, Align::Stretch)))?;
+   group.put(&text(label, Lettering::Label)?, None);
    for field in fields {
-      group.insert(field, None);
+      group.put(field, None);
    }
    Some(group)
 }
@@ -359,22 +358,26 @@ fn labelled(label: &str, fields: &[&Node]) -> Option<Node> {
 fn code_input(part: Part, code: &str) -> Option<Node> {
    node(
       part.code_hook().into(),
-      &Component::Input(Input {
-         initial:     code.to_owned(),
-         placeholder: "Or a code like #f23f43".to_owned(),
-         style:       InputStyle::Plain,
-         multiline:   false,
+      &view::Part::Input(Input {
+         text:       code.to_owned(),
+         hint:       "Or a code like #f23f43".to_owned(),
+         look:       InputLook::Normal,
+         many_lines: false,
       }),
    )
 }
 
 fn color_field(part: Part, options: &Options) -> Option<ColorField> {
    let code = part.saved(options);
-   let pick = Node::create_select(part.pick_hook().into(), &color_rows(part, code)).ok()?;
+   let pick = Node::new(
+      part.pick_hook().into(),
+      &view::Part::Dropdown(color_rows(part, code)),
+   )
+   .ok()?;
    let code = code_input(part, code)?;
    let both = side_by_side()?;
-   both.insert(&pick, None);
-   both.insert(&code, None);
+   both.put(&pick, None);
+   both.put(&code, None);
    Some(ColorField {
       part,
       both,
@@ -386,29 +389,47 @@ fn color_field(part: Part, options: &Options) -> Option<ColorField> {
 pub fn open() {
    let options = Options::load();
    let built = (|| {
-      let root = node(Hook::LookRoot.into(), &Component::Column(stack(Space::Lg, Align::Stretch)))?;
+      let root = node(
+         Hook::LookRoot.into(),
+         &view::Part::Column(stack(Gap::Large, Align::Stretch)),
+      )?;
       let deleted_shown = Preview::new(deleted_preview(&options)?)?;
       let edited_shown = Preview::new(edited_preview(&options)?)?;
       let time = node(Hook::LookTime.into(), &time_switch(&options))?;
       let in_chat = node(Hook::LookInChat.into(), &chat_switch(&options))?;
       let deleted = color_field(Part::Deleted, &options)?;
       let edited = color_field(Part::Edited, &options)?;
-      root.insert(
-         &labelled("Deleted messages", &[&deleted_shown.place, &deleted.both, &time])?,
+      root.put(
+         &labelled("Deleted messages", &[
+            &deleted_shown.place,
+            &deleted.both,
+            &time,
+         ])?,
          None,
       );
-      root.insert(
-         &labelled("Edited messages", &[&edited_shown.place, &edited.both, &in_chat])?,
+      root.put(
+         &labelled("Edited messages", &[
+            &edited_shown.place,
+            &edited.both,
+            &in_chat,
+         ])?,
          None,
       );
-      let footer = node(0, &Component::Row(stack(Space::Sm, Align::Center)))?;
-      footer.insert(&button(Hook::LookReset, "Back to the normal style", ButtonStyle::Secondary)?, None);
+      let footer = node(0, &view::Part::Row(stack(Gap::Small, Align::Middle)))?;
+      footer.put(
+         &button(
+            Hook::LookReset,
+            "Back to the normal style",
+            ButtonLook::Second,
+         )?,
+         None,
+      );
       let dialog = Dialog {
          title:    "Message Logger style".to_owned(),
          subtitle: Some("Only for deleted and edited messages. Changes show right away".to_owned()),
          size:     DialogSize::Medium,
       };
-      let mounted = open_dialog(&dialog, &root, Some(&footer)).ok()?;
+      let mounted = screen::open_dialog(&dialog, &root, Some(&footer)).ok()?;
       Some(Window {
          _mounted: mounted,
          deleted: deleted_shown,
@@ -420,14 +441,14 @@ pub fn open() {
    })();
    match built {
       Some(window) => WINDOW.set(Some(window)),
-      None => toast("Couldn't open the style window"),
+      None => screen::toast("Couldn't open the style window"),
    }
 }
 
 fn save(key: &str, value: &Value) -> bool {
-   let saved = settings::set(key, value);
+   let saved = options::change(key, value);
    if !saved {
-      toast("Couldn't save this setting");
+      screen::toast("Couldn't save this setting");
    }
    saved
 }
@@ -454,12 +475,14 @@ fn show_color(part: Part, typed: bool) {
       };
       let options = Options::load();
       let code = part.saved(&options);
-      report(field.pick.update_select(&color_rows(part, code)));
-      if !typed
-         && let Some(fresh) = code_input(part, code)
-      {
-         field.both.remove(&field.code);
-         field.both.insert(&fresh, None);
+      report(
+         field
+            .pick
+            .change(&view::Part::Dropdown(color_rows(part, code))),
+      );
+      if !typed && let Some(fresh) = code_input(part, code) {
+         field.both.take(&field.code);
+         field.both.put(&fresh, None);
          field.code = fresh;
       }
    });
@@ -471,30 +494,30 @@ fn show_switches() {
          return;
       };
       let options = Options::load();
-      report(window.time.update(&time_switch(&options)));
-      report(window.in_chat.update(&chat_switch(&options)));
+      report(window.time.change(&time_switch(&options)));
+      report(window.in_chat.change(&chat_switch(&options)));
    });
 }
 
-fn report(outcome: Result<(), UiError>) {
+fn report(outcome: Result<(), Trouble>) {
    if outcome.is_err() {
-      toast("Couldn't update this window, open it again to see the current style");
+      screen::toast("Couldn't update this window, open it again to see the current style");
    }
 }
 
 fn pick_look(style: Look) {
-   if save(LOOK, &Value::Text(style.as_str().to_owned())) {
+   if save(LOOK, &Value::Text(style.name().to_owned())) {
       show_preview();
    }
 }
 
 fn pick_place(place: Spot) {
-   if !save(PLACE, &Value::Text(place.as_str().to_owned())) {
+   if !save(PLACE, &Value::Text(place.name().to_owned())) {
       return;
    }
    move_history(place);
    if place == Spot::Above && !SHOWN_ABOVE.get() {
-      toast("This needs the newest Velacord. Restart Discord to get it");
+      screen::toast("This needs the newest Velacord. Restart Discord to get it");
    }
    show_preview();
 }
@@ -523,16 +546,16 @@ fn type_color(part: Part, code: &str) {
 }
 
 fn reset() {
-   let done = save(LOOK, &Value::Text(Look::Background.as_str().to_owned()))
+   let done = save(LOOK, &Value::Text(Look::Background.name().to_owned()))
       && save(TIME, &Value::Switch(true))
       && save(IN_CHAT, &Value::Switch(true))
-      && save(PLACE, &Value::Text(Spot::Below.as_str().to_owned()))
+      && save(PLACE, &Value::Text(Spot::Below.name().to_owned()))
       && [Part::Deleted, Part::Edited]
          .into_iter()
          .all(|part| save(part.key(), &Value::Text(part.normal().to_owned())));
    move_history(Options::load().earlier_place);
    if done {
-      toast("Back to the normal style");
+      screen::toast("Back to the normal style");
    }
    show_switches();
    show_color(Part::Deleted, false);
@@ -540,30 +563,34 @@ fn reset() {
    show_preview();
 }
 
-pub fn ui_event(tag: Hook, event: Event) {
+pub fn ui_event(tag: Hook, event: Touch) {
    match (tag, event) {
-      (Hook::LookRoot, Event::Dismissed) => WINDOW.set(None),
-      (Hook::LookBackground, Event::Press) => pick_look(Look::Background),
-      (Hook::LookText, Event::Press) => pick_look(Look::Text),
-      (Hook::LookBelow, Event::Press) => pick_place(Spot::Below),
-      (Hook::LookAbove, Event::Press) => pick_place(Spot::Above),
-      (Hook::LookTime, Event::Toggled(on)) => {
+      (Hook::LookRoot, Touch::Closed) => WINDOW.set(None),
+      (Hook::LookBackground, Touch::Pressed) => pick_look(Look::Background),
+      (Hook::LookText, Touch::Pressed) => pick_look(Look::Text),
+      (Hook::LookBelow, Touch::Pressed) => pick_place(Spot::Below),
+      (Hook::LookAbove, Touch::Pressed) => pick_place(Spot::Above),
+      (Hook::LookTime, Touch::Switched(on)) => {
          if save(TIME, &Value::Switch(on)) {
             show_preview();
          }
          show_switches();
       },
-      (Hook::LookInChat, Event::Toggled(on)) => {
+      (Hook::LookInChat, Touch::Switched(on)) => {
          if save(IN_CHAT, &Value::Switch(on)) {
             show_preview();
          }
          show_switches();
       },
-      (Hook::LookDeletedColor, Event::Input(row)) => pick_color(Part::Deleted, &row),
-      (Hook::LookEditedColor, Event::Input(row)) => pick_color(Part::Edited, &row),
-      (Hook::LookDeletedCode, Event::Input(code) | Event::Submit(code)) => type_color(Part::Deleted, &code),
-      (Hook::LookEditedCode, Event::Input(code) | Event::Submit(code)) => type_color(Part::Edited, &code),
-      (Hook::LookReset, Event::Press) => reset(),
+      (Hook::LookDeletedColor, Touch::Typed(row)) => pick_color(Part::Deleted, &row),
+      (Hook::LookEditedColor, Touch::Typed(row)) => pick_color(Part::Edited, &row),
+      (Hook::LookDeletedCode, Touch::Typed(code) | Touch::Entered(code)) => {
+         type_color(Part::Deleted, &code)
+      },
+      (Hook::LookEditedCode, Touch::Typed(code) | Touch::Entered(code)) => {
+         type_color(Part::Edited, &code)
+      },
+      (Hook::LookReset, Touch::Pressed) => reset(),
       _ => {},
    }
 }
@@ -592,9 +619,14 @@ mod tests {
       for part in [Part::Deleted, Part::Edited] {
          let plain = color_rows(part, part.normal());
          let own = color_rows(part, "#123456");
-         assert_eq!(own.selected.as_deref(), Some(OWN));
-         assert_eq!(own.entries.len(), plain.entries.len() + 1);
-         assert!(plain.entries.iter().any(|entry| Some(&entry.value) == plain.selected.as_ref()));
+         assert_eq!(own.chosen.as_deref(), Some(OWN));
+         assert_eq!(own.offers.len(), plain.offers.len() + 1);
+         assert!(
+            plain
+               .offers
+               .iter()
+               .any(|entry| Some(&entry.value) == plain.chosen.as_ref())
+         );
       }
    }
 
@@ -602,7 +634,10 @@ mod tests {
    fn a_deleted_picture_is_always_marked() {
       assert!(shows_time(true, Look::Text, true));
       assert!(!shows_time(false, Look::Text, true));
-      assert!(shows_time(false, Look::Text, false), "nothing else would show it was deleted");
+      assert!(
+         shows_time(false, Look::Text, false),
+         "nothing else would show it was deleted"
+      );
       assert!(!shows_time(false, Look::Background, false));
    }
 }

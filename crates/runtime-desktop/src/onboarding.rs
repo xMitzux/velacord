@@ -18,14 +18,14 @@ use phoenix_runtime::discord;
 use crate::{
    config::{
       self,
-      LauncherConfig,
+      StarterConfig,
    },
    health,
    modal::{
       self,
-      ModalButton,
-      ModalSection,
-      PageModalSpec,
+      DialogButton,
+      DialogSection,
+      PageDialogSpec,
    },
    recovery,
    switches::Flag,
@@ -121,7 +121,7 @@ fn close() {
 
 fn answered() {
    ANSWERED.turn(true);
-   config::update(|config| config.onboarded = true);
+   config::update(|config| config.welcomed = true);
    config::save_or_report();
 }
 
@@ -129,8 +129,8 @@ fn switch(
    name: &str,
    [label, description]: [&str; 2],
    checked: bool,
-   set: fn(&mut LauncherConfig, bool),
-) -> ModalSection {
+   set: fn(&mut StarterConfig, bool),
+) -> DialogSection {
    let on_toggle = move |on| {
       config::update(|config| set(config, on));
       if !modal::replace_page(WELCOME.load(Ordering::Acquire), page()) {
@@ -138,7 +138,7 @@ fn switch(
          show();
       }
    };
-   ModalSection::Switch {
+   DialogSection::Switch {
       id: format!("velacord-onboard-{name}"),
       label: label.to_owned(),
       description: Some(description.to_owned()),
@@ -147,21 +147,21 @@ fn switch(
    }
 }
 
-fn page() -> PageModalSpec {
+fn page() -> PageDialogSpec {
    let now = config::load();
    let intro = "Velacord is running inside Discord. Choose how it starts; you can change this any \
                 time in Discord's settings under Velacord.";
-   let done = ModalButton {
-      label:    "Save & Continue".to_owned(),
-      danger:   false,
-      primary:  true,
+   let done = DialogButton {
       on_press: Arc::new(|| {
          close();
          answered();
       }),
+      primary:  true,
+      danger:   false,
+      label:    "Save & Continue".to_owned(),
    };
    let sections = vec![
-      ModalSection::Text {
+      DialogSection::Text {
          title: None,
          text:  intro.to_owned(),
       },
@@ -183,12 +183,12 @@ fn page() -> PageModalSpec {
          now.auto_update,
          |config, on| config.auto_update = on,
       ),
-      ModalSection::Buttons {
+      DialogSection::Buttons {
          title:   None,
          buttons: vec![done],
       },
    ];
-   PageModalSpec {
+   PageDialogSpec {
       title: "Welcome to Velacord".to_owned(),
       sections,
    }

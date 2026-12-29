@@ -1,15 +1,14 @@
-use crate::velacord::plugin::{
-   http::{
-      FetchError,
-      Request,
-      fetch,
+use velacord_sdk::{
+   Tree,
+   web::{
+      self,
+      WebTrouble,
    },
-   json::Value,
 };
 
 pub struct Answer {
    pub status: u16,
-   pub json:   Option<Value>,
+   pub json:   Option<Tree>,
 }
 
 pub fn escaped(text: &str) -> String {
@@ -24,18 +23,18 @@ pub fn escaped(text: &str) -> String {
    out
 }
 
-pub async fn ask(request: Request) -> Result<Answer, String> {
-   match fetch(request).await {
+pub async fn ask(request: web::Request) -> Result<Answer, String> {
+   match web::fetch(request).await {
       Ok(response) => {
          let text = String::from_utf8_lossy(&response.body);
          Ok(Answer {
             status: response.status,
-            json:   Value::parse(&text),
+            json:   Tree::parse(&text),
          })
       },
-      Err(FetchError::BadUrl) => Err("the address was refused".to_owned()),
-      Err(FetchError::Timeout) => Err("no answer in time".to_owned()),
-      Err(FetchError::TooLarge) => Err("the answer was too large".to_owned()),
-      Err(FetchError::Network(_)) => Err("no connection".to_owned()),
+      Err(WebTrouble::BadUrl) => Err("the address was refused".to_owned()),
+      Err(WebTrouble::TooSlow) => Err("no answer in time".to_owned()),
+      Err(WebTrouble::TooBig) => Err("the answer was too large".to_owned()),
+      Err(WebTrouble::Broken(_)) => Err("no connection".to_owned()),
    }
 }

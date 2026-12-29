@@ -1,18 +1,16 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
+use velacord_sdk::{
    commands::{
+      self,
+      Call,
       Command,
-      CommandOption,
-      CommandShape,
-      Invocation,
-      OptionKind,
-      OptionValue,
-      Outcome,
-      declare_command,
+      Field,
+      Form,
+      Given,
+      Takes,
    },
-   types::Place,
-   ui::toast,
+   screen,
 };
 
 const LONGEST_INPUT: u32 = 300;
@@ -50,22 +48,33 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
          index += 1;
          continue;
       }
-      if letter.is_ascii_digit() || (letter == '.' && chars.get(index + 1).is_some_and(char::is_ascii_digit)) {
+      if letter.is_ascii_digit()
+         || (letter == '.' && chars.get(index + 1).is_some_and(char::is_ascii_digit))
+      {
          let start = index;
-         while index < chars.len() && (chars[index].is_ascii_digit() || chars[index] == '.' || chars[index] == '_') {
+         while index < chars.len()
+            && (chars[index].is_ascii_digit() || chars[index] == '.' || chars[index] == '_')
+         {
             index += 1;
          }
          if index < chars.len()
             && (chars[index] == 'e' || chars[index] == 'E')
-            && chars.get(index + 1).is_some_and(|next| next.is_ascii_digit() || *next == '-' || *next == '+')
+            && chars
+               .get(index + 1)
+               .is_some_and(|next| next.is_ascii_digit() || *next == '-' || *next == '+')
          {
             index += 2;
             while index < chars.len() && chars[index].is_ascii_digit() {
                index += 1;
             }
          }
-         let written: String = chars[start..index].iter().filter(|letter| **letter != '_').collect();
-         let number = written.parse::<f64>().map_err(|_| format!("{written} is not a number"))?;
+         let written: String = chars[start..index]
+            .iter()
+            .filter(|letter| **letter != '_')
+            .collect();
+         let number = written
+            .parse::<f64>()
+            .map_err(|_| format!("{written} is not a number"))?;
          tokens.push(Token::Number(number));
          continue;
       }
@@ -74,7 +83,12 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
          while index < chars.len() && (chars[index].is_alphanumeric() || chars[index] == 'π') {
             index += 1;
          }
-         tokens.push(Token::Name(chars[start..index].iter().collect::<String>().to_lowercase()));
+         tokens.push(Token::Name(
+            chars[start..index]
+               .iter()
+               .collect::<String>()
+               .to_lowercase(),
+         ));
          continue;
       }
       let token = match letter {
@@ -121,7 +135,11 @@ impl Parser {
 
    fn deeper(&mut self) -> Result<(), String> {
       self.depth += 1;
-      if self.depth > DEEPEST { Err("That calculation is nested too deeply".to_owned()) } else { Ok(()) }
+      if self.depth > DEEPEST {
+         Err("That calculation is nested too deeply".to_owned())
+      } else {
+         Ok(())
+      }
    }
 
    fn expression(&mut self) -> Result<f64, String> {
@@ -149,7 +167,8 @@ impl Parser {
    fn term_or_percent(&mut self, base: f64) -> Result<f64, String> {
       let start = self.position;
       let value = self.term()?;
-      let ends_in_percent = self.position > start && self.tokens.get(self.position - 1) == Some(&Token::Percent);
+      let ends_in_percent =
+         self.position > start && self.tokens.get(self.position - 1) == Some(&Token::Percent);
       Ok(if ends_in_percent { base * value } else { value })
    }
 
@@ -272,7 +291,11 @@ impl Parser {
       }
       let values = self.arguments()?;
       let one = || {
-         if values.len() == 1 { Ok(values[0]) } else { Err(format!("{name} takes one number")) }
+         if values.len() == 1 {
+            Ok(values[0])
+         } else {
+            Err(format!("{name} takes one number"))
+         }
       };
       let result = match name {
          "sqrt" => one()?.sqrt(),
@@ -283,7 +306,11 @@ impl Parser {
          "ceil" => one()?.ceil(),
          "ln" => one()?.ln(),
          "log" | "lg" => {
-            if values.len() == 2 { values[0].ln() / values[1].ln() } else { one()?.log10() }
+            if values.len() == 2 {
+               values[0].ln() / values[1].ln()
+            } else {
+               one()?.log10()
+            }
          },
          "log2" => one()?.log2(),
          "exp" => one()?.exp(),
@@ -356,45 +383,49 @@ fn shown(value: f64) -> String {
    }
    let rounded = format!("{value:.10}");
    let trimmed = rounded.trim_end_matches('0').trim_end_matches('.');
-   let (sign, body) = trimmed.strip_prefix('-').map_or(("", trimmed), |body| ("-", body));
-   let (whole, fraction) = body.split_once('.').map_or((body, None), |(whole, fraction)| (whole, Some(fraction)));
+   let (sign, body) = trimmed
+      .strip_prefix('-')
+      .map_or(("", trimmed), |body| ("-", body));
+   let (whole, fraction) = body
+      .split_once('.')
+      .map_or((body, None), |(whole, fraction)| (whole, Some(fraction)));
    match fraction {
       Some(fraction) => format!("{sign}{}.{fraction}", group(whole)),
       None => format!("{sign}{}", group(whole)),
    }
 }
 
-fn option_text(invocation: &Invocation, name: &str) -> Option<String> {
-   invocation.arguments.iter().find_map(|argument| {
-      match &argument.value {
-         OptionValue::Text(text) if argument.name == name => Some(text.trim().to_owned()),
+fn option_text(invocation: &Call, name: &str) -> Option<String> {
+   invocation.given.iter().find_map(|argument| {
+      match &argument.1 {
+         Given::Text(text) if argument.0 == name => Some(text.trim().to_owned()),
          _ => None,
       }
    })
 }
 
-fn option_flag(invocation: &Invocation, name: &str) -> bool {
+fn option_flag(invocation: &Call, name: &str) -> bool {
    invocation
-      .arguments
+      .given
       .iter()
-      .any(|argument| argument.name == name && matches!(argument.value, OptionValue::Boolean(true)))
+      .any(|argument| argument.0 == name && matches!(argument.1, Given::Truth(true)))
 }
 
-fn shape() -> CommandShape {
-   CommandShape::Options(vec![
-      CommandOption {
+fn shape() -> Form {
+   Form::Fields(vec![
+      Field {
          name: "calculation".to_owned(),
-         description: "Like 12 * (3 + 4), 2^10, sqrt(2), 15% or 80 + 19%".to_owned(),
-         kind: OptionKind::Text,
-         required: true,
-         max_length: Some(LONGEST_INPUT),
+         about: "Like 12 * (3 + 4), 2^10, sqrt(2), 15% or 80 + 19%".to_owned(),
+         takes: Takes::Text,
+         needed: true,
+         longest: Some(LONGEST_INPUT),
          ..Default::default()
       },
-      CommandOption {
+      Field {
          name: "send".to_owned(),
-         description: "Send the result into the chat instead of only showing it to you".to_owned(),
-         kind: OptionKind::Boolean,
-         required: false,
+         about: "Send the result into the chat instead of only showing it to you".to_owned(),
+         takes: Takes::Truth,
+         needed: false,
          ..Default::default()
       },
    ])
@@ -403,23 +434,23 @@ fn shape() -> CommandShape {
 struct Calc;
 
 #[velacord_sdk::plugin(
-   grants: [],
    description: "Works out calculations with /calc, from simple sums to powers, roots, percentages and angles, and shows the result only to you unless you choose to send it",
    version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for Calc {
-   async fn init() -> Result<(), String> {
-      let command = declare_command(0, "calc", "Work out a calculation", None, &shape())
+   async fn start() -> Result<(), String> {
+      let command = commands::add(0u32, "calc", "Work out a calculation", None, &shape())
          .map_err(|err| format!("no /calc: {err:?}"))?;
       COMMAND.set(Some(command));
       Ok(())
    }
 
-   async fn invoked(_tag: u32, invocation: Invocation, _place: Place) -> Outcome {
-      let Some(text) = option_text(&invocation, "calculation").filter(|text| !text.is_empty()) else {
-         toast("Type a calculation, like 12 * (3 + 4)");
-         return Outcome::None;
+   async fn run(_tag: u32, invocation: Call) -> commands::Answer {
+      let Some(text) = option_text(&invocation, "calculation").filter(|text| !text.is_empty())
+      else {
+         screen::toast("Type a calculation, like 12 * (3 + 4)");
+         return commands::Answer::Nothing;
       };
       let last = LAST.with_borrow(|last| *last);
       match evaluate(&text, last) {
@@ -427,14 +458,14 @@ impl Plugin for Calc {
             LAST.set(Some(value));
             let result = shown(value);
             if option_flag(&invocation, "send") {
-               Outcome::Send(format!("{text} = {result}"))
+               commands::Answer::Send(format!("{text} = {result}"))
             } else {
-               Outcome::Reply(format!("`{text}` = **{result}**"))
+               commands::Answer::Reply(format!("`{text}` = **{result}**"))
             }
          },
          Err(reason) => {
-            toast(&reason);
-            Outcome::None
+            screen::toast(&reason);
+            commands::Answer::Nothing
          },
       }
    }

@@ -23,10 +23,10 @@ use crate::{
    detour::guarded,
    gpui::{
       self,
+      ClosureTable,
       Kept,
       RawDiv,
-      RcFnVtbl,
-      SharedString,
+      TextRef,
       shared_str,
    },
 };
@@ -64,10 +64,10 @@ pub fn forget_all() {
    ACTIONS.forget_all();
 }
 
-pub static CLICKED: RcFnVtbl = RcFnVtbl::for_u64(clicked as *const c_void);
-pub static TURNED: RcFnVtbl = RcFnVtbl::for_u64(turned as *const c_void);
-pub static CHOSEN: RcFnVtbl = RcFnVtbl::for_u64(chosen as *const c_void);
-pub static CLOSED: RcFnVtbl = RcFnVtbl::for_u64(closed as *const c_void);
+pub static CLICKED: ClosureTable = ClosureTable::for_u64(clicked as *const c_void);
+pub static TURNED: ClosureTable = ClosureTable::for_u64(turned as *const c_void);
+pub static CHOSEN: ClosureTable = ClosureTable::for_u64(chosen as *const c_void);
+pub static CLOSED: ClosureTable = ClosureTable::for_u64(closed as *const c_void);
 
 unsafe extern "C" fn clicked(
    held: *const u64,
@@ -91,12 +91,7 @@ unsafe fn turned(held: *const u64, on: u8, _window: *mut c_void, _app: *mut c_vo
    });
 }
 
-unsafe fn chosen(
-   held: *const u64,
-   value: *const SharedString,
-   _window: *mut c_void,
-   _app: *mut c_void,
-) {
+unsafe fn chosen(held: *const u64, value: *const TextRef, _window: *mut c_void, _app: *mut c_void) {
    guarded(|| {
       let (action, value) = unsafe { (ACTIONS.held(held), shared_str(value)) };
       let at = value.and_then(|value| value.parse::<usize>().ok());
@@ -116,7 +111,7 @@ pub fn numbered(press: &Press) -> Option<Action> {
    ACTIONS.numbered(press.data.addr() as u64)
 }
 
-pub fn listen(div: &mut RawDiv, action: Action, table: &'static RcFnVtbl) -> bool {
+pub fn listen(div: &mut RawDiv, action: Action, table: &'static ClosureTable) -> bool {
    let number = usize::try_from(action.keep()).unwrap_or(0);
    gpui::pointing(div);
    listen_mouse_down(div, ptr::without_provenance_mut(number), table)
@@ -136,6 +131,6 @@ impl Hears for Pressed {
 }
 
 pub fn pressable(div: &mut RawDiv, run: OnPress) -> bool {
-   static PRESSED: RcFnVtbl = listener::<Pressed>();
+   static PRESSED: ClosureTable = listener::<Pressed>();
    listen(div, Action::Press(run), &PRESSED)
 }

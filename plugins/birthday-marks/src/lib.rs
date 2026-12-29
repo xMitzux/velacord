@@ -6,59 +6,48 @@ use std::{
    collections::BTreeMap,
 };
 
-use exports::velacord::plugin::ui_handler::Event as UiEvent;
-use velacord::plugin::{
-   host::{
-      current_user,
-      defer,
-      local_offset,
-      now,
-      sleep,
-   },
-   json::Value,
+use velacord_sdk::{
+   Icon,
+   Spot,
+   Tree,
+   Trouble,
+   app,
    lists::{
-      Mark,
-      Marked,
-      Rules,
-      SideList,
-      abilities,
-      rules_for,
+      self,
+      Label,
+      RuleSet,
+      Which,
    },
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   stores::{
-      Cell,
-      sql,
-   },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      Align,
-      Button,
-      ButtonStyle,
+   menus::{
+      self,
       Choice,
-      Component,
+      Entry,
+      On,
+      Row,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   screen::{
+      self,
       Dialog,
       DialogSize,
+      Note,
+      Shown,
+   },
+   store,
+   view::{
+      self,
+      Align,
+      Button,
+      ButtonLook,
+      Gap,
       Input,
-      InputStyle,
-      MenuAction,
-      MenuTarget,
-      Mounted,
+      InputLook,
       Node,
-      Space,
+      Part,
       Stack,
-      UiError,
-      add_menu_action,
-      notify,
-      open_dialog,
-      toast,
    },
 };
 
@@ -82,14 +71,14 @@ const MONTHS: [&str; 12] = [
    "December",
 ];
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
 enum Ahead {
-   #[choice(value = "0", label = "Only on the day")]
+   #[offer(value = "0", label = "Only on the day")]
    OnTheDay,
    #[default]
-   #[choice(value = "3", label = "Up to 3 days before")]
+   #[offer(value = "3", label = "Up to 3 days before")]
    ThreeDays,
-   #[choice(value = "7", label = "Up to 7 days before")]
+   #[offer(value = "7", label = "Up to 7 days before")]
    Week,
 }
 
@@ -103,20 +92,20 @@ impl Ahead {
    }
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "ahead",
       title = "Show the cake",
-      description = "How many days before a birthday the cake appears",
-      default = Ahead::ThreeDays
+      about = "How many days before a birthday the cake appears",
+      usual = Ahead::ThreeDays
    )]
    ahead:  Ahead,
-   #[setting(
+   #[option(
       key = "remind",
       title = "Remind me on the day",
-      description = "Send one notification on each birthday",
-      default = true
+      about = "Send one notification on each birthday",
+      usual = true
    )]
    remind: bool,
 }
@@ -141,7 +130,7 @@ struct Editing {
    user:     u64,
    draft:    String,
    _nodes:   Vec<Node>,
-   _mounted: Mounted,
+   _mounted: Shown,
 }
 
 #[derive(Default)]
@@ -150,8 +139,8 @@ struct State {
    ahead:     i64,
    remind:    bool,
    today:     i64,
-   lists:     Vec<Rules>,
-   menu:      Option<Action>,
+   lists:     Vec<RuleSet>,
+   menu:      Option<Entry>,
    shown:     Vec<(u64, String)>,
 }
 
@@ -194,8 +183,8 @@ const fn longest_day(month: i64) -> i64 {
 }
 
 fn local_today() -> i64 {
-   let at = now();
-   let offset_ms = local_offset(at).map_or(0, |seconds| i64::from(seconds) * 1000);
+   let at = app::clock();
+   let offset_ms = app::utc_offset(at).map_or(0, |seconds| i64::from(seconds) * 1000);
    (i64::try_from(at).unwrap_or(i64::MAX) + offset_ms).div_euclid(DAY_MS)
 }
 
@@ -243,13 +232,12 @@ fn written(birthday: Birthday) -> String {
 }
 
 fn load_birthdays() -> BTreeMap<u64, Birthday> {
-   storage::get(BIRTHDAYS)
-      .and_then(|text| Value::parse(&text))
+   store::load::<Tree>(BIRTHDAYS)
       .map(|saved| {
          saved
             .entries()
             .into_iter()
-            .filter_map(|(user, day)| Some((user.parse().ok()?, parse_day(&day.text()?)?)))
+            .filter_map(|(user, day)| Some((user.parse().ok()?, parse_day(&day.as_text()?)?)))
             .collect()
       })
       .unwrap_or_default()
@@ -261,29 +249,29 @@ fn save_birthdays(birthdays: &BTreeMap<u64, Birthday>) -> bool {
       .map(|(user, birthday)| format!("\"{user}\":\"{}\"", written(*birthday)))
       .collect::<Vec<_>>()
       .join(",");
-   match storage::set(BIRTHDAYS, &format!("{{{body}}}")) {
+   match store::write(BIRTHDAYS, &format!("{{{body}}}")) {
       Ok(()) => true,
       Err(err) => {
-         write(Level::Warn, &format!("saving birthdays: {}", err.name()));
+         app::warn(&format!("saving birthdays: {}", err.name()));
          false
       },
    }
 }
 
 fn greeted_today(today: i64) -> Vec<u64> {
-   let Some(saved) = storage::get(GREETED).and_then(|text| Value::parse(&text)) else {
+   let Some(saved) = store::load::<Tree>(GREETED) else {
       return Vec::new();
    };
-   if saved.get("day").and_then(|day| day.integer()) != Some(today) {
+   if saved.whole("day") != Some(today) {
       return Vec::new();
    }
    saved
-      .get("people")
+      .at("people")
       .map(|people| {
          people
             .items()
             .iter()
-            .filter_map(|user| user.text()?.parse().ok())
+            .filter_map(|user| user.as_text()?.parse().ok())
             .collect()
       })
       .unwrap_or_default()
@@ -295,8 +283,8 @@ fn remember_greeted(today: i64, people: &[u64]) {
       .map(|user| format!("\"{user}\""))
       .collect::<Vec<_>>()
       .join(",");
-   if let Err(err) = storage::set(GREETED, &format!("{{\"day\":{today},\"people\":[{list}]}}")) {
-      write(Level::Warn, &format!("saving birthday reminders: {}", err.name()));
+   if let Err(err) = store::write(GREETED, &format!("{{\"day\":{today},\"people\":[{list}]}}")) {
+      app::warn(&format!("saving birthday reminders: {}", err.name()));
    }
 }
 
@@ -312,7 +300,7 @@ fn mark_greeted(user: u64) {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
       _ => None,
    }
 }
@@ -320,7 +308,7 @@ fn cell_text(cell: Option<&Cell>) -> Option<String> {
 async fn name_of(user: u64) -> String {
    let query = "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), \
                 json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k = ? LIMIT 1";
-   match sql(query.to_owned(), vec![format!("{user:020}")]).await {
+   match past::ask(query.to_owned(), vec![format!("{user:020}")]).await {
       Ok(rows) => {
          rows
             .rows
@@ -333,7 +321,7 @@ async fn name_of(user: u64) -> String {
             .unwrap_or_else(|| "Someone you saved".to_owned())
       },
       Err(err) => {
-         write(Level::Warn, &format!("reading a name: {err}"));
+         app::warn(&format!("reading a name: {err}"));
          "Someone you saved".to_owned()
       },
    }
@@ -367,19 +355,17 @@ fn publish() {
       let marks = wanted
          .iter()
          .map(|(user, text)| {
-            Marked {
-               id:   *user,
-               mark: Mark {
-                  text:  text.clone(),
-                  color: Some(CAKE_PINK),
-               },
+            Label {
+               about: *user,
+               text:  text.clone(),
+               color: Some(CAKE_PINK),
             }
          })
          .collect::<Vec<_>>();
       let mut all_shown = true;
       for rules in &state.lists {
-         if let Err(err) = rules.mark(&marks) {
-            write(Level::Warn, &format!("showing birthdays: {}", err.name()));
+         if let Err(err) = rules.label(&marks) {
+            app::warn(&format!("showing birthdays: {}", err.name()));
             all_shown = false;
          }
       }
@@ -408,7 +394,10 @@ async fn greet() {
    remember_greeted(today, &greeted);
    for user in due {
       let name = name_of(user).await;
-      notify("Birthday today 🎂", Some(&format!("It's {name}'s birthday today")), false);
+      screen::notify(&Note::new(
+         "Birthday today 🎂",
+         &format!("It's {name}'s birthday today"),
+      ));
    }
 }
 
@@ -421,52 +410,60 @@ async fn look() {
    }
 }
 
-fn node(tag: Hook, component: &Component) -> Result<Node, UiError> {
-   Node::create(tag.into(), component)
+fn node(tag: Hook, component: &Part) -> Result<Node, Trouble> {
+   Node::new(tag.into(), component)
 }
 
-fn button(tag: Hook, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
-   node(tag, &Component::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      style,
-      active: false,
-      disabled: false,
-   }))
+fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
+   node(
+      tag,
+      &Part::Button(Button {
+         label:    label.to_owned(),
+         icon:     None,
+         look:     style,
+         active:   false,
+         disabled: false,
+      }),
+   )
 }
 
-fn open_editor(user: u64, name: &str) -> Result<(), UiError> {
+fn open_editor(user: u64, name: &str) -> Result<(), Trouble> {
    let current = STATE.with_borrow(|state| state.birthdays.get(&user).copied());
    let initial = current.map(written).unwrap_or_default();
    let stack = |align| {
       Stack {
-         gap: Space::Sm,
+         gap: Gap::Small,
          align,
-         wrap: false,
+         wraps: false,
       }
    };
-   let root = node(Hook::Part, &Component::Column(stack(Align::Stretch)))?;
-   let field = node(Hook::Field, &Component::Input(Input {
-      initial:     initial.clone(),
-      placeholder: "Day and month, like 24.12".to_owned(),
-      style:       InputStyle::Plain,
-      multiline:   false,
-   }))?;
-   root.insert(&field, None);
-   let footer = node(Hook::Part, &Component::Row(stack(Align::End)))?;
+   let root = node(Hook::Part, &Part::Column(stack(Align::Stretch)))?;
+   let field = node(
+      Hook::Field,
+      &Part::Input(Input {
+         text:       initial.clone(),
+         hint:       "Day and month, like 24.12".to_owned(),
+         look:       InputLook::Normal,
+         many_lines: false,
+      }),
+   )?;
+   root.put(&field, None);
+   let footer = node(Hook::Part, &Part::Row(stack(Align::End)))?;
    let mut nodes = Vec::new();
    if current.is_some() {
-      let remove = button(Hook::Remove, "Remove birthday", ButtonStyle::Danger)?;
-      footer.insert(&remove, None);
+      let remove = button(Hook::Remove, "Remove birthday", ButtonLook::Danger)?;
+      footer.put(&remove, None);
       nodes.push(remove);
    }
-   let save = button(Hook::Save, "Save birthday", ButtonStyle::Primary)?;
-   footer.insert(&save, None);
+   let save = button(Hook::Save, "Save birthday", ButtonLook::Main)?;
+   footer.put(&save, None);
    nodes.push(save);
-   let mounted = open_dialog(
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    "Set birthday".to_owned(),
-         subtitle: Some(format!("{name} · Only you see this. The year is not needed.")),
+         subtitle: Some(format!(
+            "{name} · Only you see this. The year is not needed."
+         )),
          size:     DialogSize::Small,
       },
       &root,
@@ -489,7 +486,7 @@ fn finish_saving() {
       return;
    };
    let Some(birthday) = parse_day(&draft) else {
-      toast("Type the day and month like 24.12");
+      screen::toast("Type the day and month like 24.12");
       return;
    };
    EDITING.take();
@@ -505,14 +502,14 @@ fn finish_saving() {
       saved
    });
    if !saved {
-      toast("Could not save the birthday, please try again");
+      screen::toast("Could not save the birthday, please try again");
       return;
    }
    if days_until(local_today(), birthday) == 0 {
       mark_greeted(user);
    }
    publish();
-   toast(&format!("Birthday saved: {}", spoken(birthday)));
+   screen::toast(&format!("Birthday saved: {}", spoken(birthday)));
 }
 
 fn finish_removing() {
@@ -530,19 +527,18 @@ fn finish_removing() {
       saved
    });
    if !saved {
-      toast("Could not remove the birthday, please try again");
+      screen::toast("Could not remove the birthday, please try again");
       return;
    }
    publish();
-   toast("Birthday removed");
+   screen::toast("Birthday removed");
 }
 
 struct BirthdayMarks;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Save birthdays with a right click and see a cake next to people in your DM and member lists when the day comes",
    version: "1.0.3",
@@ -551,30 +547,30 @@ struct BirthdayMarks;
    enabled: false,
 )]
 impl Plugin for BirthdayMarks {
-   async fn init() -> Result<(), String> {
-      let lists = [SideList::DirectMessages, SideList::Members]
+   async fn start() -> Result<(), String> {
+      let lists = [Which::Chats, Which::Members]
          .into_iter()
-         .filter(|list| abilities(*list).mark)
+         .filter(|list| lists::powers(*list).mark)
          .filter_map(|list| {
-            rules_for(list)
-               .inspect_err(|err| write(Level::Info, &format!("no list marks: {}", err.name())))
+            lists::rules(list)
+               .inspect_err(|err| app::note(&format!("no list marks: {}", err.name())))
                .ok()
          })
          .collect::<Vec<_>>();
       if lists.is_empty() {
-         write(Level::Info, "this Discord build cannot label the DM or member list");
+         app::note("this Discord build cannot label the DM or member list");
       }
-      let menu = add_menu_action(Hook::Menu.into(), MenuTarget::User, &MenuAction {
-         row:         Choice {
+      let menu = menus::add(Hook::Menu, On::Person, &Row {
+         face:       Choice {
             label:  "Set birthday".to_owned(),
-            icon:   Some(Icon::Mana("Gift".to_owned())),
+            icon:   Some(Icon::Named("Gift".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       })
-      .inspect_err(|err| write(Level::Info, &format!("no user menu row: {}", err.name())))
+      .inspect_err(|err| app::note(&format!("no user menu row: {}", err.name())))
       .ok();
       let options = Options::load();
       STATE.with_borrow_mut(|state| {
@@ -588,21 +584,21 @@ impl Plugin for BirthdayMarks {
       });
       let round = ROUND.get() + 1;
       ROUND.set(round);
-      defer(Hook::Watch.into(), round);
+      app::later(Hook::Watch, round);
       Ok(())
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       if tag != Hook::Watch {
          return;
       }
       while ROUND.get() == id {
          look().await;
-         sleep(LOOK_EVERY_MS).await;
+         app::sleep(LOOK_EVERY_MS).await;
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| {
          state.ahead = options.ahead.days();
          state.remind = options.remind;
@@ -610,31 +606,31 @@ impl Plugin for BirthdayMarks {
       publish();
    }
 
-   fn menu_action_visible(_tag: Hook, target: MenuTarget, id: u64) -> bool {
-      target == MenuTarget::User && current_user() != Some(id)
+   fn row_fits(_tag: Hook, target: On, id: u64) -> bool {
+      target == On::Person && app::me() != Some(id)
    }
 
-   async fn menu_action(_tag: Hook, _child: Option<u32>, target: MenuTarget, id: u64) {
-      if target != MenuTarget::User {
+   async fn row_chosen(_tag: Hook, _child: Option<u32>, target: On, id: u64) {
+      if target != On::Person {
          return;
       }
       let name = name_of(id).await;
       if let Err(err) = open_editor(id, &name) {
-         write(Level::Warn, &format!("opening the birthday dialog: {}", err.name()));
-         toast("Could not open the birthday window");
+         app::warn(&format!("opening the birthday dialog: {}", err.name()));
+         screen::toast("Could not open the birthday window");
       }
    }
 
-   async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
+   async fn touched(tag: Hook, event: view::Touch, _place: Spot) {
       match (tag, event) {
-         (Hook::Field, UiEvent::Input(text)) => {
+         (Hook::Field, view::Touch::Typed(text)) => {
             EDITING.with_borrow_mut(|editing| {
                if let Some(open) = editing {
                   open.draft = text;
                }
             });
          },
-         (Hook::Field, UiEvent::Submit(text)) => {
+         (Hook::Field, view::Touch::Entered(text)) => {
             EDITING.with_borrow_mut(|editing| {
                if let Some(open) = editing {
                   open.draft = text;
@@ -642,9 +638,9 @@ impl Plugin for BirthdayMarks {
             });
             finish_saving();
          },
-         (Hook::Save, UiEvent::Press) => finish_saving(),
-         (Hook::Remove, UiEvent::Press) => finish_removing(),
-         (_, UiEvent::Dismissed) => {
+         (Hook::Save, view::Touch::Pressed) => finish_saving(),
+         (Hook::Remove, view::Touch::Pressed) => finish_removing(),
+         (_, view::Touch::Closed) => {
             EDITING.take();
          },
          _ => {},

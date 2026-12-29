@@ -38,11 +38,11 @@ use super::{
 use crate::{
    modal::{
       self,
-      ModalButton,
+      DialogButton,
+      DialogSection,
       ModalRow,
-      ModalSection,
       OnPress,
-      PageModalSpec,
+      PageDialogSpec,
       SettingField,
    },
    switches::locked,
@@ -128,8 +128,8 @@ fn find(name: &str) -> Option<PluginInfo> {
    all.into_iter().find(|plugin| plugin.name == name)
 }
 
-fn button(label: &str, on_press: impl Fn() + Send + Sync + 'static) -> ModalButton {
-   ModalButton {
+fn button(label: &str, on_press: impl Fn() + Send + Sync + 'static) -> DialogButton {
+   DialogButton {
       label:    label.to_owned(),
       danger:   false,
       primary:  false,
@@ -137,7 +137,7 @@ fn button(label: &str, on_press: impl Fn() + Send + Sync + 'static) -> ModalButt
    }
 }
 
-impl ModalButton {
+impl DialogButton {
    const fn main(mut self) -> Self {
       self.primary = true;
       self
@@ -149,20 +149,20 @@ impl ModalButton {
    }
 }
 
-fn copy_button(label: &str, text: String, done: String) -> ModalButton {
+fn copy_button(label: &str, text: String, done: String) -> DialogButton {
    button(label, move || commands::copy(&text, &done))
 }
 
-fn notice(title: &str, text: &str) -> ModalSection {
-   ModalSection::Notice {
+fn notice(title: &str, text: &str) -> DialogSection {
+   DialogSection::Notice {
       title:  title.to_owned(),
       text:   text.to_owned(),
       danger: false,
    }
 }
 
-fn paragraph(title: &str, text: String) -> ModalSection {
-   ModalSection::Text {
+fn paragraph(title: &str, text: String) -> DialogSection {
+   DialogSection::Text {
       title: Some(title.to_owned()),
       text,
    }
@@ -172,18 +172,18 @@ fn given(text: Option<&String>) -> Option<&str> {
    text.map(String::as_str).filter(|text| !text.is_empty())
 }
 
-fn spec(name: &str) -> Option<PageModalSpec> {
+fn spec(name: &str) -> Option<PageDialogSpec> {
    let all = phoenix_runtime::plugins();
    let plugin = all.iter().find(|plugin| plugin.name == name)?;
    let facts = Context::gather(&all).facts(plugin);
    let about = given(plugin.header.description.as_ref()).map(|about| {
-      ModalSection::Text {
+      DialogSection::Text {
          title: None,
          text:  about.to_owned(),
       }
    });
    let problem = facts.problem.as_deref();
-   let mut sections = vec![ModalSection::Badges(badges(plugin, &facts))];
+   let mut sections = vec![DialogSection::Badges(badges(plugin, &facts))];
    sections.extend(plugin.state.supported().then(|| main_switch(plugin)));
    sections.extend(about);
    sections.extend(problem.map(|problem| trouble(problem, plugin.state.error())));
@@ -193,7 +193,7 @@ fn spec(name: &str) -> Option<PageModalSpec> {
          thread::spawn(commands::restart_discord);
       });
       sections.push(notice("Restart needed", text));
-      sections.push(ModalSection::Buttons {
+      sections.push(DialogSection::Buttons {
          title:   None,
          buttons: vec![restart.main()],
       });
@@ -203,14 +203,14 @@ fn spec(name: &str) -> Option<PageModalSpec> {
    sections.push(paragraph("What it can do", reach(plugin)));
    let peak = phoenix_runtime::memory_peak(name);
    sections.extend(peak.map(|peak| paragraph("Memory", memory(peak))));
-   sections.push(ModalSection::Footer(footer(plugin, &facts)));
-   Some(PageModalSpec {
+   sections.push(DialogSection::Footer(footer(plugin, &facts)));
+   Some(PageDialogSpec {
       title: display_name(name),
       sections,
    })
 }
 
-fn main_switch(plugin: &PluginInfo) -> ModalSection {
+fn main_switch(plugin: &PluginInfo) -> DialogSection {
    let name = plugin.name.clone();
    let checked = plugin.state.is_on();
    let about = if checked {
@@ -218,7 +218,7 @@ fn main_switch(plugin: &PluginInfo) -> ModalSection {
    } else {
       "It is off. Turn it on to use it."
    };
-   ModalSection::Switch {
+   DialogSection::Switch {
       id: format!("velacord-page-toggle-{name}"),
       label: "Use this plugin".to_owned(),
       description: Some(about.to_owned()),
@@ -230,12 +230,12 @@ fn main_switch(plugin: &PluginInfo) -> ModalSection {
    }
 }
 
-fn trouble(problem: &str, error: Option<&str>) -> ModalSection {
+fn trouble(problem: &str, error: Option<&str>) -> DialogSection {
    let stop = if problem.ends_with('.') { "" } else { "." };
    let details = error
       .and_then(words::error_details)
       .map(|details| format!("\nDetails: {details}"));
-   ModalSection::Notice {
+   DialogSection::Notice {
       title:  "This plugin is not working right now".to_owned(),
       text:   format!("{problem}{stop}{}", details.unwrap_or_default()),
       danger: true,
@@ -272,7 +272,7 @@ fn badges(plugin: &PluginInfo, facts: &Facts) -> Vec<(String, Option<u32>)> {
       .collect()
 }
 
-fn made_by(plugin: &PluginInfo, facts: &Facts) -> ModalSection {
+fn made_by(plugin: &PluginInfo, facts: &Facts) -> DialogSection {
    let author = plugin.header.author.as_deref().map(str::trim);
    let author = author.filter(|author| !author.is_empty());
    let someone = |title: &str, detail: &str| {
@@ -298,7 +298,7 @@ fn made_by(plugin: &PluginInfo, facts: &Facts) -> ModalSection {
          (Some(format!("The {}", people::TEAM_NAME)), team.collect())
       },
    };
-   ModalSection::Rows {
+   DialogSection::Rows {
       title: Some("Made by".to_owned()),
       description,
       rows,
@@ -356,7 +356,7 @@ fn reach(plugin: &PluginInfo) -> String {
    }
 }
 
-fn footer(plugin: &PluginInfo, facts: &Facts) -> Vec<ModalButton> {
+fn footer(plugin: &PluginInfo, facts: &Facts) -> Vec<DialogButton> {
    let reload = (plugin.state.is_on() && plugin.installed).then(|| {
       let name = plugin.name.clone();
       button("Reload", move || {
@@ -377,7 +377,7 @@ fn footer(plugin: &PluginInfo, facts: &Facts) -> Vec<ModalButton> {
    reload.into_iter().chain(uninstall).collect()
 }
 
-fn settings(plugin: &PluginInfo) -> Vec<ModalSection> {
+fn settings(plugin: &PluginInfo) -> Vec<DialogSection> {
    if plugin.settings.is_empty() {
       return Vec::new();
    }
@@ -416,19 +416,19 @@ impl Entry {
       refresh(&self.plugin);
    }
 
-   fn sections(self, setting: &Setting) -> Vec<ModalSection> {
+   fn sections(self, setting: &Setting) -> Vec<DialogSection> {
       match (&setting.control, setting.ids) {
          (Control::Text(text), Some(kind)) => self.id_list(setting, &split_ids(text), kind),
          _ => vec![self.section(setting)],
       }
    }
 
-   fn section(self, setting: &Setting) -> ModalSection {
+   fn section(self, setting: &Setting) -> DialogSection {
       let title = setting.title.clone();
       let description = setting.description.clone();
       match &setting.control {
          Control::Switch(checked) => {
-            ModalSection::Switch {
+            DialogSection::Switch {
                id: self.id("set"),
                label: title,
                description,
@@ -449,7 +449,7 @@ impl Entry {
          },
          Control::Text(text) => {
             let (id, multiline) = (self.id("set"), setting.multiline);
-            ModalSection::Field {
+            DialogSection::Field {
                id,
                label: title,
                description,
@@ -459,7 +459,7 @@ impl Entry {
             }
          },
          Control::Number(number) => {
-            ModalSection::Field {
+            DialogSection::Field {
                id: self.id("set"),
                label: title,
                description,
@@ -473,7 +473,7 @@ impl Entry {
             }
          },
          Control::Button => {
-            ModalSection::Buttons {
+            DialogSection::Buttons {
                title:   description,
                buttons: vec![button(&title, move || {
                   phoenix_runtime::press(&self.plugin, &self.key);
@@ -481,7 +481,7 @@ impl Entry {
             }
          },
          Control::Notice { danger } => {
-            ModalSection::Notice {
+            DialogSection::Notice {
                title,
                text: description.unwrap_or_default(),
                danger: *danger,
@@ -491,7 +491,7 @@ impl Entry {
       }
    }
 
-   fn secret(self, setting: &Setting, secret: &str) -> ModalSection {
+   fn secret(self, setting: &Setting, secret: &str) -> DialogSection {
       let state = if secret.is_empty() { "not set" } else { "set" };
       let about = given(setting.description.as_ref());
       let title: Vec<&str> = [Some(setting.title.as_str()), about, Some(state)]
@@ -506,7 +506,7 @@ impl Entry {
          title:  setting.title.clone(),
          then:   Some(Arc::new(move || edited.refresh())),
       };
-      ModalSection::Buttons {
+      DialogSection::Buttons {
          title:   Some(title),
          buttons: vec![button("Edit", move || {
             modal::open_setting_editor(field.clone());
@@ -514,7 +514,7 @@ impl Entry {
       }
    }
 
-   fn menu(self, setting: &Setting, options: &[Choice], picked: Picked<'_>) -> ModalSection {
+   fn menu(self, setting: &Setting, options: &[Choice], picked: Picked<'_>) -> DialogSection {
       let (opening, open) = {
          let page = locked(&PAGE);
          (page.opening, page.menu.as_ref() == Some(&self))
@@ -525,7 +525,7 @@ impl Entry {
          let pick: OnPress = Arc::new(move || entry.pick(&value, checks));
          (option.label.clone(), picked.has(&option.value), pick)
       };
-      ModalSection::Select {
+      DialogSection::Select {
          id: self.id("set"),
          label: setting.title.clone(),
          description: setting.description.clone(),
@@ -569,7 +569,7 @@ impl Entry {
       self.refresh();
    }
 
-   fn id_list(self, setting: &Setting, ids: &[String], kind: IdKind) -> Vec<ModalSection> {
+   fn id_list(self, setting: &Setting, ids: &[String], kind: IdKind) -> Vec<DialogSection> {
       let (empty, placeholder) = match kind {
          IdKind::Users => ("No users added yet.", "Paste a user ID"),
          IdKind::Channels => ("No channels added yet.", "Paste a channel ID"),
@@ -577,7 +577,7 @@ impl Entry {
          IdKind::Any => ("Nothing added yet.", "Paste an ID"),
       };
       let rows = ids.iter().map(|id| self.id_row(id, ids, kind)).collect();
-      let list = ModalSection::Rows {
+      let list = DialogSection::Rows {
          title: Some(setting.title.clone()),
          description: setting.description.clone(),
          rows,
@@ -585,7 +585,7 @@ impl Entry {
       };
       let id = self.id("ids");
       let field = id.clone();
-      let add = ModalSection::AddField {
+      let add = DialogSection::AddField {
          id: id.clone(),
          placeholder,
          on_change: Arc::new(move |text| {
@@ -663,8 +663,8 @@ fn with_new_ids(kept: &str, new: Vec<String>) -> Option<String> {
 
 #[derive(Clone, Copy)]
 enum Picked<'a> {
-   One(&'a str),
    Many(&'a [String]),
+   One(&'a str),
 }
 
 impl Picked<'_> {
@@ -748,7 +748,7 @@ mod tests {
    #[test]
    fn a_problem_ends_like_a_sentence() {
       for problem in ["It broke", "It broke."] {
-         let ModalSection::Notice { text, danger, .. } = trouble(problem, None) else {
+         let DialogSection::Notice { text, danger, .. } = trouble(problem, None) else {
             panic!("not a notice");
          };
          assert!(danger);

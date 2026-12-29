@@ -111,7 +111,12 @@ impl Permissions {
 
       let of_roles = own_roles
          .iter()
-         .filter_map(|role| Some((find(Target::Role, role.id)?, format!("overwrite for {}", role.name))))
+         .filter_map(|role| {
+            Some((
+               find(Target::Role, role.id)?,
+               format!("overwrite for {}", role.name),
+            ))
+         })
          .collect::<Vec<_>>();
       let changes = |mask: fn(&Overwrite) -> u64| {
          of_roles
@@ -124,7 +129,10 @@ impl Permissions {
             })
             .collect::<Vec<_>>()
       };
-      self.step(&changes(|overwrite| overwrite.deny), &changes(|overwrite| overwrite.allow));
+      self.step(
+         &changes(|overwrite| overwrite.deny),
+         &changes(|overwrite| overwrite.allow),
+      );
 
       if let Some(own) = find(Target::Member, asked.user) {
          self.step_one(own, "overwrite for this member");
@@ -164,7 +172,11 @@ impl Permissions {
          roles.push(EVERYONE);
       }
       let more = self.roles.len().saturating_sub(SHOWN_ROLES);
-      let rest = if more > 0 { format!(" · +{more}") } else { String::new() };
+      let rest = if more > 0 {
+         format!(" · +{more}")
+      } else {
+         String::new()
+      };
       let may = match &self.all {
          Some(all) => all.clone(),
          None => {
@@ -228,8 +240,12 @@ pub fn work_out(asked: &Asked<'_>) -> Permissions {
    permissions.in_channel(asked, &own_roles);
    permissions.timed_out = asked.timeout.is_some_and(|until| until > asked.now);
    if permissions.timed_out {
-      permissions.server.retain(|bit, _| STILL_ALLOWED.contains(bit));
-      permissions.channel.retain(|bit, _| STILL_ALLOWED.contains(bit));
+      permissions
+         .server
+         .retain(|bit, _| STILL_ALLOWED.contains(bit));
+      permissions
+         .channel
+         .retain(|bit, _| STILL_ALLOWED.contains(bit));
    }
    permissions
 }
@@ -287,7 +303,10 @@ pub mod tests {
    }
 
    fn list(reasons: &Reasons) -> Vec<(u32, &str)> {
-      reasons.iter().map(|(bit, reason)| (*bit, reason.as_str())).collect()
+      reasons
+         .iter()
+         .map(|(bit, reason)| (*bit, reason.as_str()))
+         .collect()
    }
 
    #[test]
@@ -295,7 +314,12 @@ pub mod tests {
       let roles = roles();
       let found = work_out(&asked(&roles, &[]));
       assert_eq!(found.roles, ["Mod", "Helper"]);
-      assert_eq!(list(&found.server), [(1, "Mod"), (10, "@everyone"), (11, "@everyone"), (16, "@everyone")]);
+      assert_eq!(list(&found.server), [
+         (1, "Mod"),
+         (10, "@everyone"),
+         (11, "@everyone"),
+         (16, "@everyone")
+      ]);
       assert_eq!(found.server, found.channel);
       assert!(found.denied.is_empty() && !found.timed_out);
    }
@@ -392,19 +416,30 @@ pub mod tests {
          Permissions {
             roles: roles.iter().map(|name| (*name).to_owned()).collect(),
             all: all.map(str::to_owned),
-            server: Reasons::from([(10, String::new()), (11, String::new()), (63, String::new())]),
+            server: Reasons::from([
+               (10, String::new()),
+               (11, String::new()),
+               (63, String::new()),
+            ]),
             ..Permissions::default()
          }
          .summary()
       };
       assert_eq!(line(&[], None), "@everyone · 2 permissions");
       assert_eq!(line(&["A", "B", "C"], None), "A · B · C · 2 permissions");
-      assert_eq!(line(&["A", "B", "C", "D"], Some("Server owner")), "A · B · C · +1 · Server owner");
+      assert_eq!(
+         line(&["A", "B", "C", "D"], Some("Server owner")),
+         "A · B · C · +1 · Server owner"
+      );
    }
 
    #[test]
    fn the_order_is_the_one_people_know() {
-      let reasons = Reasons::from([(11, "x".to_owned()), (3, "y".to_owned()), (10, "z".to_owned())]);
+      let reasons = Reasons::from([
+         (11, "x".to_owned()),
+         (3, "y".to_owned()),
+         (10, "z".to_owned()),
+      ]);
       let order = named(&reasons).map(|(name, _)| name).collect::<Vec<_>>();
       assert_eq!(order, ["View Channels", "Administrator", "Send Messages"]);
    }

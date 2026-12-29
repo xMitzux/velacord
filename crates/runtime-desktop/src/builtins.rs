@@ -16,12 +16,12 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::{
    Found,
    locate::commands::{
-      BuiltinChoices,
-      BuiltinCode,
-      BuiltinSections,
-      BuiltinTable,
       Callee,
       Clear,
+      CommandChoices,
+      CommandCode,
+      CommandSections,
+      CommandTable,
       LOOKUP_ARGS,
       LOOKUP_EXTRA_ARGS,
       OptionLayout,
@@ -32,7 +32,7 @@ use phoenix_sigs::{
 
 use self::{
    listing::{
-      Listed,
+      CatalogPlugin,
       Listing,
       suggested,
    },
@@ -57,7 +57,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -67,11 +67,11 @@ type ConvertFn = unsafe extern "C" fn(*mut u8, Word, Word, Word, Word, Word) -> 
 type LookupFn = unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, Word) -> *mut u8;
 type LookupExtraFn =
    unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, u8, Word, Word) -> *mut u8;
-type SubmitFn = unsafe extern "C" fn(*mut u8, Word, u64, *const u8, usize, Word) -> *mut u8;
-type ExecuteFn =
+type SendCommandFn = unsafe extern "C" fn(*mut u8, Word, u64, *const u8, usize, Word) -> *mut u8;
+type RunCommandFn =
    unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, *mut u8) -> *mut u8;
-type RunnerFn = unsafe extern "C" fn(Word, Word, *const u8, usize, Word, Word) -> Word;
-type ClearFn = unsafe extern "C" fn(Word, Word, Word) -> Word;
+type PickRunnerFn = unsafe extern "C" fn(Word, Word, *const u8, usize, Word, Word) -> Word;
+type ClearInputFn = unsafe extern "C" fn(Word, Word, Word) -> Word;
 type HandlersFn = unsafe extern "C" fn(*mut usize, usize) -> Word;
 type NameFn = unsafe fn(*const u8) -> Slice;
 type TypedFn = unsafe fn(*mut u8) -> Slice;
@@ -96,9 +96,9 @@ static COLLECT: Original<CollectFn> = Original::new();
 static MATCHER: Original<LookupFn> = Original::new();
 static MATCHER_EXTRA: Original<LookupExtraFn> = Original::new();
 static BY_ID: Original<LookupFn> = Original::new();
-static SUBMIT: Original<SubmitFn> = Original::new();
-static EXECUTE: Original<ExecuteFn> = Original::new();
-static RUNNER: Original<RunnerFn> = Original::new();
+static SUBMIT: Original<SendCommandFn> = Original::new();
+static EXECUTE: Original<RunCommandFn> = Original::new();
+static RUNNER: Original<PickRunnerFn> = Original::new();
 static NAME: Original<NameFn> = Original::new();
 static TYPED: Original<TypedFn> = Original::new();
 static BROWSE: Original<BrowseFn> = Original::new();
@@ -114,18 +114,18 @@ thread_local! {
 }
 
 struct Setup {
-   table:    BuiltinTable,
-   code:     BuiltinCode,
-   choices:  Option<BuiltinChoices>,
+   table:    CommandTable,
+   code:     CommandCode,
+   choices:  Option<CommandChoices>,
    layout:   Option<OptionLayout>,
-   sections: Option<BuiltinSections>,
+   sections: Option<CommandSections>,
    convert:  ConvertFn,
    clear:    ClearDraft,
    ok_tag:   Option<usize>,
    shrug:    String,
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    match start(image, ix) {
       Ok(setup) => {
          SETUP.get_or_init(|| setup);
@@ -134,7 +134,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    }
 }
 
-fn start(image: &Image<'static>, ix: &LazyIndex<'_>) -> Found<Setup> {
+fn start(image: &Image<'static>, ix: &LazyMap<'_>) -> Found<Setup> {
    let table = located::BUILTIN_TABLE.get(ix)?;
    let code = located::BUILTIN_CODE.get(ix)?;
    let submit = located::SUBMIT.get(ix)?;
@@ -253,7 +253,7 @@ unsafe fn hook<F: Copy>(
 
 #[derive(Clone, Copy)]
 enum ClearDraft {
-   Direct(ClearFn),
+   Direct(ClearInputFn),
    Handler {
       handlers: HandlersFn,
       set_at:   usize,
@@ -326,7 +326,7 @@ impl Setup {
       unsafe { self.id(command) }.is_some_and(|id| id.starts_with(ID))
    }
 
-   unsafe fn give_id(&self, heap: Heap, command: *mut u8, listed: &Listed) -> bool {
+   unsafe fn give_id(&self, heap: Heap, command: *mut u8, listed: &CatalogPlugin) -> bool {
       let id = format!("{ID}{}", listed.command.name);
       unsafe { heap.replace_text(command.add(self.code.command.id_at), &id) }
    }
@@ -377,7 +377,7 @@ impl Setup {
       &self,
       heap: Heap,
       out: *mut u8,
-      listed: &Listed,
+      listed: &CatalogPlugin,
       state: Word,
       [intl, intl_table]: [Word; 2],
    ) {
@@ -557,19 +557,19 @@ unsafe extern "C" fn execute(
    out: *mut u8,
    a: Word,
    b: Word,
-   name: *const u8,
+   letters: *const u8,
    len: usize,
-   matched: Word,
+   entry: Word,
    options: *mut u8,
 ) -> *mut u8 {
    let called = guarded(|| {
       let (setup, _) = ready()?;
-      let name = unsafe { text_at(name, len) }?;
+      let name = unsafe { text_at(letters, len) }?;
       let command = &listing::current(&setup.table).named(name)?.command;
       let given = options::given(options.expose_provenance());
       Some((setup, command, run::meant(&command.name, given)))
    });
-   let result = unsafe { (EXECUTE.function())(out, a, b, name, len, matched, options) };
+   let result = unsafe { (EXECUTE.function())(out, a, b, letters, len, entry, options) };
    if let Some((setup, command, arguments)) = called.flatten() {
       let answered = guarded(|| {
          let done = run::run(command, arguments);

@@ -28,30 +28,26 @@ use crate::{
    gpui::{
       self,
       Piece,
-      RawAnyElement,
+      RawElement,
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    members::MIN_SNOWFLAKE,
 };
 
 type Rows = Vec<Vec<Piece>>;
 
-type Render = unsafe extern "C" fn(
-   *mut RawAnyElement,
-   *const u8,
-   *mut c_void,
-   *mut c_void,
-) -> *mut RawAnyElement;
+type Render =
+   unsafe extern "C" fn(*mut RawElement, *const u8, *mut c_void, *mut c_void) -> *mut RawElement;
 
 static RENDER: Original<Render> = Original::new();
 static SERVER: OnceLock<isize> = OnceLock::new();
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static ROWS: Answers<Rows, 4096> = Answers::new("velacord-server-tooltips", find_rows);
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    if !gpui::supports_accessories() {
       log::warn!("server tooltip: GPUI text/push primitives unavailable, skipping");
       return;
@@ -176,11 +172,11 @@ fn short_rows(row: Vec<Piece>) -> Rows {
 }
 
 unsafe extern "C" fn render(
-   out: *mut RawAnyElement,
+   out: *mut RawElement,
    tooltip: *const u8,
    window: *mut c_void,
    app: *mut c_void,
-) -> *mut RawAnyElement {
+) -> *mut RawElement {
    const FONT_PX: f32 = 16.0;
    const FONT_WEIGHT: f32 = 600.0;
 

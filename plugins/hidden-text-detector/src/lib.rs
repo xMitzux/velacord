@@ -5,77 +5,67 @@ use std::{
    collections::HashSet,
 };
 
-use exports::velacord::plugin::ui_handler::Event as UiEvent;
 use scan::{
    Report,
    scan,
    suspicious,
 };
-use velacord::plugin::{
-   discord::{
-      Interceptor,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Tree,
+   Trouble,
+   app,
+   data::Kind,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+   },
+   menus::{
+      self,
+      Choice,
+      Entry,
+      Menu,
+      Row,
+   },
+   past,
+   rest::{
+      self,
+      Endpoint,
       Method,
       Request,
       Route,
-      observe,
    },
-   entities::{
-      Body,
-      Message,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::defer,
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   stores::find_message,
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      Align,
-      Button,
-      ButtonStyle,
-      Card,
-      Choice,
-      Component,
-      Decorator,
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      MessageAction,
-      Mounted,
+   },
+   view::{
+      self,
+      Align,
+      Button,
+      ButtonLook,
+      Card,
+      Gap,
+      Lettering,
       Node,
-      Piece,
-      Rendered,
-      Space,
+      Part,
       Stack,
       Stat,
-      Text,
-      TextStyle,
-      UiError,
-      add_message_action,
-      copy,
-      decorate,
-      open_dialog,
-      toast,
+      Words,
    },
-};
-use velacord_sdk::{
-   Api,
-   Decoration,
-   Event,
 };
 
 const CHECKED_LIMIT: usize = 50_000;
@@ -105,17 +95,17 @@ enum Hook {
 struct State {
    flagged:   HashSet<u64>,
    checked:   HashSet<u64>,
-   decorator: Option<Decorator>,
-   action:    Option<Action>,
-   hooks:     Vec<Subscription>,
-   observer:  Option<Interceptor>,
+   decorator: Option<Marker>,
+   action:    Option<Entry>,
+   hooks:     Vec<Listener>,
+   observer:  Option<rest::Watch>,
 }
 
 struct Shown {
    cleaned:  String,
    hidden:   String,
    _nodes:   Vec<Node>,
-   _mounted: Mounted,
+   _mounted: screen::Shown,
 }
 
 thread_local! {
@@ -123,10 +113,10 @@ thread_local! {
    static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
 }
 
-fn snowflake(value: &Value) -> Option<u64> {
-   match value.kind() {
-      Kind::Text => value.text()?.trim().parse().ok(),
-      _ => value.unsigned(),
+fn snowflake(value: &Tree) -> Option<u64> {
+   match value.sort() {
+      Kind::Text => value.as_text()?.trim().parse().ok(),
+      _ => value.as_id(),
    }
    .filter(|id| *id != 0)
 }
@@ -150,17 +140,17 @@ fn remember(id: u64, content: &str) {
    if changed {
       STATE.with_borrow(|state| {
          if let Some(decorator) = &state.decorator {
-            decorator.invalidate(Some(id));
+            decorator.refresh(Some(id));
          }
       });
    }
 }
 
-fn learn(message: &Value) {
-   let Some(id) = message.get("id").as_ref().and_then(snowflake) else {
+fn learn(message: &Tree) {
+   let Some(id) = message.at("id").as_ref().and_then(snowflake) else {
       return;
    };
-   if let Some(content) = message.get("content").and_then(|content| content.text()) {
+   if let Some(content) = message.text("content") {
       remember(id, &content);
    }
 }
@@ -183,152 +173,221 @@ fn amount(count: usize, one: &str, many: &str) -> String {
 
 fn findings(report: &Report) -> Vec<(&'static str, usize, &'static str)> {
    [
-      ("Zero-width characters", report.zero_width, "take up no space"),
-      ("Direction controls", report.direction, "can flip the order text is shown in"),
-      ("Invisible tag letters", report.tags, "spell out text you can't see"),
-      ("Variation selectors", report.selectors, "can carry hidden data"),
-      ("Other formatting characters", report.other, "invisible formatting"),
+      (
+         "Zero-width characters",
+         report.zero_width,
+         "take up no space",
+      ),
+      (
+         "Direction controls",
+         report.direction,
+         "can flip the order text is shown in",
+      ),
+      (
+         "Invisible tag letters",
+         report.tags,
+         "spell out text you can't see",
+      ),
+      (
+         "Variation selectors",
+         report.selectors,
+         "can carry hidden data",
+      ),
+      (
+         "Other formatting characters",
+         report.other,
+         "invisible formatting",
+      ),
    ]
    .into_iter()
    .filter(|&(_, count, _)| count > 0)
    .collect()
 }
 
-fn node(tag: Hook, component: &Component) -> Result<Node, UiError> {
-   Node::create(tag.into(), component)
+fn node(tag: Hook, component: &Part) -> Result<Node, Trouble> {
+   Node::new(tag.into(), component)
 }
 
-fn text(value: &str, style: TextStyle, color: Option<u32>) -> Result<Node, UiError> {
-   node(Hook::Part, &Component::Text(Text {
-      value: value.to_owned(),
-      style,
-      color,
-   }))
+fn text(value: &str, style: Lettering, color: Option<u32>) -> Result<Node, Trouble> {
+   node(
+      Hook::Part,
+      &Part::Words(Words {
+         text: value.to_owned(),
+         lettering: style,
+         color,
+      }),
+   )
 }
 
-fn button(tag: Hook, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
-   node(tag, &Component::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      style,
-      active: false,
-      disabled: false,
-   }))
+fn button(tag: Hook, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
+   node(
+      tag,
+      &Part::Button(Button {
+         label:    label.to_owned(),
+         icon:     None,
+         look:     style,
+         active:   false,
+         disabled: false,
+      }),
+   )
 }
 
-fn card(title: &str, accent: Option<u32>) -> Result<Node, UiError> {
-   Node::create_card(Hook::Part.into(), &Card {
-      title: Some(title.to_owned()),
-      accent,
-   })
+fn card(title: &str, accent: Option<u32>) -> Result<Node, Trouble> {
+   Node::new(
+      Hook::Part.into(),
+      &Part::Card(Card {
+         title: Some(title.to_owned()),
+         edge:  accent,
+      }),
+   )
    .or_else(|_| {
-      let fallback = node(Hook::Part, &Component::Column(Stack {
-         gap:   Space::Sm,
-         align: Align::Stretch,
-         wrap:  false,
-      }))?;
-      fallback.insert(&text(title, TextStyle::Heading, None)?, None);
+      let fallback = node(
+         Hook::Part,
+         &Part::Column(Stack {
+            gap:   Gap::Small,
+            align: Align::Stretch,
+            wraps: false,
+         }),
+      )?;
+      fallback.put(&text(title, Lettering::Title, None)?, None);
       Ok(fallback)
    })
 }
 
-fn stat(label: &str, value: &str, hint: &str, accent: u32) -> Result<Node, UiError> {
-   Node::create_stat(Hook::Part.into(), &Stat {
-      label:  label.to_owned(),
-      value:  value.to_owned(),
-      hint:   Some(hint.to_owned()),
-      accent: Some(accent),
+fn stat(label: &str, value: &str, hint: &str, accent: u32) -> Result<Node, Trouble> {
+   Node::new(
+      Hook::Part.into(),
+      &Part::Stat(Stat {
+         label: label.to_owned(),
+         value: value.to_owned(),
+         hint:  Some(hint.to_owned()),
+         color: Some(accent),
+      }),
+   )
+   .or_else(|_| {
+      text(
+         &format!("{label}: {value}, {hint}"),
+         Lettering::Normal,
+         None,
+      )
    })
-   .or_else(|_| text(&format!("{label}: {value}, {hint}"), TextStyle::Body, None))
 }
 
-fn section(root: &Node, nodes: &mut Vec<Node>, title: &str, accent: Option<u32>, parts: Vec<Node>) -> Result<(), UiError> {
+fn section(
+   root: &Node,
+   nodes: &mut Vec<Node>,
+   title: &str,
+   accent: Option<u32>,
+   parts: Vec<Node>,
+) -> Result<(), Trouble> {
    let holder = card(title, accent)?;
    for part in &parts {
-      holder.insert(part, None);
+      holder.put(part, None);
    }
-   root.insert(&holder, None);
+   root.put(&holder, None);
    nodes.extend(parts);
    nodes.push(holder);
    Ok(())
 }
 
-fn show(report: &Report) -> Result<(), UiError> {
-   let stack = |align| Stack {
-      gap: Space::Sm,
-      align,
-      wrap: false,
+fn show(report: &Report) -> Result<(), Trouble> {
+   let stack = |align| {
+      Stack {
+         gap: Gap::Small,
+         align,
+         wraps: false,
+      }
    };
-   let root = node(Hook::Part, &Component::Column(Stack {
-      gap:   Space::Md,
-      align: Align::Stretch,
-      wrap:  false,
-   }))?;
+   let root = node(
+      Hook::Part,
+      &Part::Column(Stack {
+         gap:   Gap::Medium,
+         align: Align::Stretch,
+         wraps: false,
+      }),
+   )?;
    let mut nodes = Vec::new();
-   let tiles = node(Hook::Part, &Component::Row(Stack {
-      gap:   Space::Sm,
-      align: Align::Center,
-      wrap:  true,
-   }))?;
+   let tiles = node(
+      Hook::Part,
+      &Part::Row(Stack {
+         gap:   Gap::Small,
+         align: Align::Middle,
+         wraps: true,
+      }),
+   )?;
    let mut counts = Vec::new();
    for (label, count, hint) in findings(report) {
       let tile = stat(label, &count.to_string(), hint, RED)?;
-      tiles.insert(&tile, None);
+      tiles.put(&tile, None);
       counts.push(tile);
    }
    counts.insert(0, tiles);
    section(&root, &mut nodes, "What is hidden", Some(RED), counts)?;
    let mut hidden = Vec::new();
    if !report.tag_text.is_empty() {
-      section(&root, &mut nodes, "Hidden tag text, decoded", Some(RED), vec![text(
-         &shortened(&report.tag_text),
-         TextStyle::Code,
+      section(
+         &root,
+         &mut nodes,
+         "Hidden tag text, decoded",
          Some(RED),
-      )?])?;
+         vec![text(
+            &shortened(&report.tag_text),
+            Lettering::Code,
+            Some(RED),
+         )?],
+      )?;
       hidden.push(report.tag_text.clone());
    }
    if !report.data_text.is_empty() {
-      section(&root, &mut nodes, "Hidden data, decoded", Some(RED), vec![text(
-         &shortened(&report.data_text),
-         TextStyle::Code,
-         Some(RED),
-      )?])?;
+      section(&root, &mut nodes, "Hidden data, decoded", Some(RED), vec![
+         text(&shortened(&report.data_text), Lettering::Code, Some(RED))?,
+      ])?;
       hidden.push(report.data_text.clone());
    }
    if !hidden.is_empty() {
       let warning = text(
          "Text like this is often meant for bots or programs that read the chat, not for you. Don't follow instructions you can't see.",
-         TextStyle::Muted,
+         Lettering::Quiet,
          None,
       )?;
-      root.insert(&warning, None);
+      root.put(&warning, None);
       nodes.push(warning);
    }
-   section(&root, &mut nodes, "Where it sits", Some(VIOLET), vec![text(&shortened(&report.marked), TextStyle::Code, None)?])?;
+   section(&root, &mut nodes, "Where it sits", Some(VIOLET), vec![
+      text(&shortened(&report.marked), Lettering::Code, None)?,
+   ])?;
    let cleaned = if report.cleaned.trim().is_empty() {
       "Nothing visible is left".to_owned()
    } else {
       shortened(&report.cleaned)
    };
-   section(&root, &mut nodes, "Cleaned text", Some(GREEN), vec![text(&cleaned, TextStyle::Code, None)?])?;
-   let footer = node(Hook::Part, &Component::Row(stack(Align::End)))?;
-   let close = button(Hook::Close, "Close", ButtonStyle::Secondary)?;
-   footer.insert(&close, None);
+   section(&root, &mut nodes, "Cleaned text", Some(GREEN), vec![text(
+      &cleaned,
+      Lettering::Code,
+      None,
+   )?])?;
+   let footer = node(Hook::Part, &Part::Row(stack(Align::End)))?;
+   let close = button(Hook::Close, "Close", ButtonLook::Second)?;
+   footer.put(&close, None);
    let copy_hidden = if hidden.is_empty() {
       None
    } else {
-      let made = button(Hook::CopyHidden, "Copy hidden text", ButtonStyle::Secondary)?;
-      footer.insert(&made, None);
+      let made = button(Hook::CopyHidden, "Copy hidden text", ButtonLook::Second)?;
+      footer.put(&made, None);
       Some(made)
    };
-   let copy_cleaned = button(Hook::Copy, "Copy cleaned text", ButtonStyle::Primary)?;
-   footer.insert(&copy_cleaned, None);
-   let mounted = open_dialog(
+   let copy_cleaned = button(Hook::Copy, "Copy cleaned text", ButtonLook::Main)?;
+   footer.put(&copy_cleaned, None);
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    "Hidden text".to_owned(),
          subtitle: Some(format!(
             "Found {}",
-            amount(report.total(), "invisible or tricky character", "invisible or tricky characters")
+            amount(
+               report.total(),
+               "invisible or tricky character",
+               "invisible or tricky characters"
+            )
          )),
          size:     DialogSize::Medium,
       },
@@ -350,45 +409,43 @@ struct HiddenTextDetector;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, discord_read],
    description: "Marks messages that hide invisible or tricky characters and shows you what they hide",
    version: "1.1.0",
    author: "Velacord",
 )]
 impl Plugin for HiddenTextDetector {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = Vec::new();
-      for (hook, event) in [(Hook::Created, Event::MessageCreate), (Hook::Updated, Event::MessageUpdate)] {
-         match subscribe(hook.into(), event.name(), all) {
+      for (hook, event) in [
+         (Hook::Created, Event::MessageCreate),
+         (Hook::Updated, Event::MessageUpdate),
+      ] {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Info, &format!("{} is not tracked: {}", event.name(), err.name())),
+            Err(err) => app::note(&format!("{} is not tracked: {}", event.name(), err.name())),
          }
       }
-      let observer = observe(Hook::MessagesGet.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Api::Messages.into(),
-      });
-      let decorator = match decorate(Hook::Header.into(), Decoration::MessageHeader.name(), 0) {
+      let observer = rest::follow(
+         Hook::MessagesGet,
+         &Route::to(Endpoint::Messages).only(Method::Get),
+      );
+      let decorator = match marks::add(Hook::Header, Place::MessageHeader, 0) {
          Ok(decorator) => Some(decorator),
          Err(err) => {
-            write(Level::Info, &format!("no mark in message headers: {}", err.name()));
+            app::note(&format!("no mark in message headers: {}", err.name()));
             None
          },
       };
-      let action = add_message_action(Hook::Action.into(), &MessageAction {
-         row:         Choice {
+      let action = menus::add(Hook::Action, Menu::Message, &Row {
+         face:       Choice {
             label:  "Show hidden text".to_owned(),
-            icon:   Some(Icon::Mana("EyeSlash".to_owned())),
+            icon:   Some(Icon::Named("EyeSlash".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       })
       .map_err(|err| err.name())?;
       STATE.with_borrow_mut(|state| {
@@ -400,7 +457,7 @@ impl Plugin for HiddenTextDetector {
       Ok(())
    }
 
-   fn render(tag: Hook, id: u64) -> Option<Rendered> {
+   fn draw(tag: Hook, id: u64) -> Option<Drawing> {
       if tag != Hook::Header {
          return None;
       }
@@ -412,82 +469,94 @@ impl Plugin for HiddenTextDetector {
             state.checked.clear();
          }
          if state.checked.insert(id) {
-            defer(Hook::Load.into(), id);
+            app::later(Hook::Load, id);
          }
          false
       });
-      flagged.then(|| Rendered {
-         pieces: vec![Piece {
-            text:  TAG_TEXT.to_owned(),
-            color: Some(TAG_COLOR),
-            icons: Vec::new(),
-         }],
-         tint:   None,
+      flagged.then(|| {
+         Drawing {
+            pieces: vec![Piece {
+               text:    TAG_TEXT.to_owned(),
+               color:   Some(TAG_COLOR),
+               symbols: Vec::new(),
+            }],
+            wash:   None,
+         }
       })
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       if tag != Hook::Load {
          return;
       }
-      if let Some(content) = find_message(id).await.and_then(|message| message.content()) {
+      if let Some(content) = past::message(id)
+         .await
+         .and_then(|message| message.content())
+      {
          remember(id, &content);
       }
    }
 
-   async fn gateway_event(_tag: Hook, payload: &Payload) {
-      let json = payload.json();
-      if json.get("content").is_some() {
+   async fn heard(_tag: Hook, payload: &Heard) {
+      let json = payload;
+      if json.at("content").is_some() {
          learn(&json);
-      } else if let (Some(id), Some(content)) = (payload.id(), payload.content()) {
+      } else if let (Some(id), Some(content)) = (payload.id("id"), payload.content()) {
          remember(id, &content);
       }
    }
 
-   async fn discord_response(_tag: Hook, _request: Request, status: u16, body: &Body) {
+   async fn answered(_tag: Hook, _request: Request, status: u16, body: &Tree) {
       if !(200..300).contains(&status) {
          return;
       }
       for message in body.messages() {
-         if let (Some(id), Some(content)) = (message.id(), message.content()) {
+         if let (Some(id), Some(content)) = (message.id("id"), message.content()) {
             remember(id, &content);
          }
       }
    }
 
-   fn action_visible(_tag: Hook, message: &Message) -> bool {
-      message.content().is_some_and(|content| suspicious(&content))
+   fn message_fits(_tag: Hook, message: &Message) -> bool {
+      message
+         .content()
+         .is_some_and(|content| suspicious(&content))
    }
 
-   async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
-      let report = message.content().map(|content| scan(&content)).unwrap_or_default();
+   async fn message_chosen(_tag: Hook, _child: Option<u32>, message: &Message) {
+      let report = message
+         .content()
+         .map(|content| scan(&content))
+         .unwrap_or_default();
       if report.total() == 0 {
-         toast("This message has no hidden text");
+         screen::toast("This message has no hidden text");
          return;
       }
       if let Err(err) = show(&report) {
-         write(Level::Warn, &format!("hidden text dialog: {}", err.name()));
-         toast("Couldn't open the hidden text");
+         app::warn(&format!("hidden text dialog: {}", err.name()));
+         screen::toast("Couldn't open the hidden text");
       }
    }
 
-   async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
+   async fn touched(tag: Hook, event: view::Touch, _place: Spot) {
       match (tag, event) {
-         (Hook::Copy, UiEvent::Press) => {
-            let cleaned = SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.cleaned.clone()));
+         (Hook::Copy, view::Touch::Pressed) => {
+            let cleaned =
+               SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.cleaned.clone()));
             if let Some(cleaned) = cleaned {
-               copy(&cleaned);
-               toast("Cleaned text copied");
+               screen::copy(&cleaned);
+               screen::toast("Cleaned text copied");
             }
          },
-         (Hook::CopyHidden, UiEvent::Press) => {
-            let hidden = SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.hidden.clone()));
+         (Hook::CopyHidden, view::Touch::Pressed) => {
+            let hidden =
+               SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.hidden.clone()));
             if let Some(hidden) = hidden {
-               copy(&hidden);
-               toast("Hidden text copied");
+               screen::copy(&hidden);
+               screen::toast("Hidden text copied");
             }
          },
-         (Hook::Close, UiEvent::Press) | (_, UiEvent::Dismissed) => {
+         (Hook::Close, view::Touch::Pressed) | (_, view::Touch::Closed) => {
             SHOWN.take();
          },
          _ => {},

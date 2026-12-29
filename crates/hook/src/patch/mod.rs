@@ -15,7 +15,7 @@ pub use x86::*;
 use crate::{
    Error,
    Inline,
-   Observed,
+   HookWatch,
    image::Image,
 };
 
@@ -34,7 +34,7 @@ impl Image<'static> {
 
    pub unsafe fn hook_entry(&self, addr: usize, detour: usize) -> Result<usize, Error> {
       let [target, detour] = self.ends(addr, detour)?;
-      let hook = unsafe { Inline::attach(target, detour) }?;
+      let hook = unsafe { Inline::attach_in(Some(self), target, detour, None) }?;
       Ok(hook.original().addr().get())
    }
 }
@@ -44,11 +44,11 @@ pub unsafe fn observe(
    addr: usize,
    observer: Observer,
    ctx: usize,
-) -> Result<Observed, Error> {
+) -> Result<HookWatch, Error> {
    let (stub, original) = observing(observer, ctx).ok_or_else(|| refused(addr, "there is no memory for the stub"))?;
    let [target, stub] = image.ends(addr, stub)?;
-   let hook = unsafe { Inline::attach_into(target, stub, original) }?;
-   Ok(Observed { addr, hook })
+   let hook = unsafe { Inline::attach_in(Some(image), target, stub, Some(original)) }?;
+   Ok(HookWatch { addr, hook })
 }
 
 #[cfg(test)]
@@ -75,7 +75,7 @@ mod tests {
       total + black_box((a + c) as f64)
    }
 
-   extern "C" fn note(ctx: usize, regs: &Regs) {
+   extern "C" fn note(ctx: usize, regs: &HeldRegs) {
       let numbers = regs.args();
       for (slot, value) in SEEN.iter().zip([ctx as u64, numbers[0], numbers[1], numbers[2], regs.ret]) {
          slot.store(value, Ordering::Relaxed);

@@ -7,8 +7,8 @@ use crate::{
    index::{
       BlockCopy,
       Body,
+      CodeMap,
       Func,
-      Index,
       Line,
       Op,
       Value,
@@ -29,7 +29,7 @@ pub(super) struct Push {
    pub item:  usize,
 }
 
-pub(super) fn copied_item(ix: &Index<'_>, push: &Func<'_>) -> Option<usize> {
+pub(super) fn copied_item(ix: &CodeMap<'_>, push: &Func<'_>) -> Option<usize> {
    let body = push.flat_body();
    let mut sizes = body.copies(ix).map(|copy| copy.len);
    sizes.find(|&len| len >= SMALLEST_ITEM)
@@ -44,7 +44,11 @@ fn until_ret(func: &Func<'_>) -> Body {
    Body::new(func.index(), steps)
 }
 
-pub(super) fn grower<'ix>(ix: &'ix Index<'ix>, push: &Func<'_>, item: usize) -> Option<Func<'ix>> {
+pub(super) fn grower<'ix>(
+   ix: &'ix CodeMap<'ix>,
+   push: &Func<'_>,
+   item: usize,
+) -> Option<Func<'ix>> {
    let body = until_ret(push);
    let first = body.lines().find(|line| flow::calls(line.step))?;
    let grow = first.op().callee()?;
@@ -63,7 +67,7 @@ fn grows_by(grow: &Func<'_>, item: usize) -> bool {
 }
 
 pub(super) fn inlined_push(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    body: &Body,
    after: Option<usize>,
    least: usize,
@@ -114,7 +118,7 @@ pub(super) fn inlined_push(
    alike.then_some(Push { start, item })
 }
 
-fn optional_pushes(ix: &Index<'_>, item: usize) -> Vec<usize> {
+fn optional_pushes(ix: &CodeMap<'_>, item: usize) -> Vec<usize> {
    const HEAD: usize = 40;
    const LONGEST: usize = 0xC0;
    const TAG: usize = 8;
@@ -132,7 +136,7 @@ fn optional_pushes(ix: &Index<'_>, item: usize) -> Vec<usize> {
    pushes.starts()
 }
 
-fn pushes_optional(ix: &Index<'_>, body: &Body, item: usize, rest: usize) -> bool {
+fn pushes_optional(ix: &CodeMap<'_>, body: &Body, item: usize, rest: usize) -> bool {
    const ABSENT: i64 = -2;
    let calls = any_calls(body);
    let [reserve, copy] = calls[..] else {
@@ -147,7 +151,7 @@ fn pushes_optional(ix: &Index<'_>, body: &Body, item: usize, rest: usize) -> boo
       step
          .op
          .loads_word()
-         .is_some_and(|(_, from)| Some(from.base) == ix.isa.arg(1) && from.offset == 0)
+         .is_some_and(|(_, from)| Some(from.base) == ix.isa.arg(1) && from.disp == 0)
    });
    let checks_absent = before.iter().filter_map(|step| ix.x86(step)).any(|insn| {
       insn.mnemonic() == Mnemonic::Cmp
@@ -161,7 +165,7 @@ fn pushes_optional(ix: &Index<'_>, body: &Body, item: usize, rest: usize) -> boo
       step
          .op
          .stores_word()
-         .is_some_and(|(_, into)| into.offset == -8)
+         .is_some_and(|(_, into)| into.disp == -8)
    });
    (at, len) == (copy.at, rest) && reads_tag && checks_absent && strides && stores_tag
 }

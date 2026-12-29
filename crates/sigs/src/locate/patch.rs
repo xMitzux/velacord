@@ -3,7 +3,7 @@ use phoenix_hook::image::Image;
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Native,
       Op,
       Step,
@@ -22,7 +22,7 @@ pub struct CodePatch {
 }
 
 impl CodePatch {
-   pub(crate) fn at(ix: &Index<'_>, site: usize, code: &[u8]) -> Found<Self> {
+   pub(crate) fn at(ix: &CodeMap<'_>, site: usize, code: &[u8]) -> Found<Self> {
       let now = ix
          .image
          .read(site, code.len())
@@ -40,11 +40,10 @@ impl CodePatch {
       })
    }
 
-   #[cfg(desktop_locators)]
-   pub(crate) fn always(ix: &Index<'_>, branch: &Step) -> Found<Self> {
+   pub(crate) fn always(ix: &CodeMap<'_>, branch: &Step) -> Found<Self> {
       const JMP_SHORT: [u8; 1] = [0xEB];
       const NOP_JMP_NEAR: [u8; 2] = [0x90, 0xE9];
-      let Op::Branch(target) = branch.op else {
+      let Op::Fork(target) = branch.op else {
          return Err(format!("no branch at {:#x}", branch.at));
       };
       if let Native::Arm64(_) = branch.native {
@@ -62,7 +61,6 @@ impl CodePatch {
    }
 }
 
-#[cfg(desktop_locators)]
 pub(super) fn arm64_b(site: usize, target: usize) -> Found<u32> {
    const B: u32 = 0x1400_0000;
    const OFFSET_BITS: u32 = 26;
@@ -78,7 +76,7 @@ pub(super) fn arm64_b(site: usize, target: usize) -> Found<u32> {
 }
 
 #[cfg(any(unix, windows))]
-pub unsafe fn apply_all(
+pub unsafe fn apply_patches(
    image: &Image<'static>,
    patches: &[CodePatch],
    on: bool,
@@ -98,7 +96,7 @@ pub unsafe fn apply_all(
    Ok(())
 }
 
-#[cfg(all(test, desktop_locators))]
+#[cfg(test)]
 mod tests {
    use super::arm64_b;
 

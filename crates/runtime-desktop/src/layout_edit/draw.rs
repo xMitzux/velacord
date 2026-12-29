@@ -19,8 +19,8 @@ use crate::{
    edge_scroll,
    gpui::{
       self,
+      ClosureTable,
       RawDiv,
-      RcFnVtbl,
       W_FULL,
       gpui_px,
    },
@@ -40,8 +40,8 @@ const NOWRAP: u8 = 1;
 const LEFT_BUTTON: u8 = 2;
 const BUTTON: usize = 0x10;
 
-static PRESS: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
-static MOVE: RcFnVtbl = RcFnVtbl::zst(moved as *const c_void);
+static PRESS: ClosureTable = ClosureTable::zst(press as *const c_void);
+static MOVE: ClosureTable = ClosureTable::zst(moved as *const c_void);
 
 fn on_accent(accent: Color) -> Color {
    let light = 0.114f32.mul_add(
@@ -60,7 +60,7 @@ fn color(tone: Tone) -> [f32; 4] {
    let (color, alpha) = match tone {
       Tone::None => return [0.0; 4],
       Tone::Shade => return [0.0, 0.0, 0.0, 0.12],
-      Tone::Card => (palette.bg_surface, 1.0),
+      Tone::Card => (palette.raised_back, 1.0),
       Tone::Button => (palette.text, 0.09),
       Tone::Hover => (palette.text, 0.2),
       Tone::Border => (palette.text, 0.2),
@@ -69,7 +69,7 @@ fn color(tone: Tone) -> [f32; 4] {
       Tone::AccentFaint => (palette.accent, 0.1),
       Tone::OnAccent => (on_accent(palette.accent), 1.0),
       Tone::Text => (palette.text, 1.0),
-      Tone::Muted => (palette.text_muted, 1.0),
+      Tone::Muted => (palette.quiet_text, 1.0),
    };
    color_to_hsla(color, Some(alpha))
 }
@@ -167,12 +167,12 @@ unsafe fn press(
    data: *const u8,
    event: *const u8,
    phase: u8,
-   hitbox: *const c_void,
+   hit_area: *const c_void,
    window: *const c_void,
    app: *mut u8,
 ) {
    let handled = std::panic::catch_unwind(|| {
-      if phase != modal::PHASE_BUBBLE || event.is_null() || !modal::hovered(hitbox, window) {
+      if phase != modal::PHASE_BUBBLE || event.is_null() || !modal::hovered(hit_area, window) {
          return;
       }
       unsafe { modal::stop_propagation(app) };

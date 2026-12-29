@@ -1,7 +1,7 @@
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Op,
       Value,
    },
@@ -14,7 +14,7 @@ const WIDE: u64 = 0x500;
 const TALL: u64 = 0x2D0;
 const NEAR_STEPS: usize = 12;
 
-pub fn picture_decoder(ix: &Index<'_>) -> Found<usize> {
+pub fn picture_decoder(ix: &CodeMap<'_>) -> Found<usize> {
    let task = ix
       .literal(TASK)
       .and(&ix.literal(TASK_TOO))
@@ -33,14 +33,13 @@ pub fn picture_decoder(ix: &Index<'_>) -> Found<usize> {
             .iter()
             .rposition(|step| matches!(step.op, Op::Call(_)))
             .map_or(before, |last| &before[last + 1..]);
-         let wide = since
-            .iter()
-            .any(|step| matches!(step.op, Op::Imm { reg, value } if reg == wide_arg && value == WIDE));
+         let wide = since.iter().any(
+            |step| matches!(step.op, Op::Imm { reg, value } if reg == wide_arg && value == WIDE),
+         );
          (wide && since.iter().any(|step| holds(step.op, TALL))).then_some(target)
       })
       .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
+   crate::distinct(&mut found);
    let decoder = one("camera background decoder", &found)?;
    match ix.call_sites(decoder).len() {
       1 => Ok(decoder),

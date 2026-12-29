@@ -1,8 +1,8 @@
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
    },
    pick::Pick,
 };
@@ -20,7 +20,7 @@ fn wrapper_calls(func: &Func<'_>) -> Option<Vec<usize>> {
    (func.size() <= LARGEST && calls.len() <= MOST).then_some(calls)
 }
 
-pub fn tokio_context(ix: &Index<'_>) -> Found<TokioContext> {
+pub fn tokio_context(ix: &CodeMap<'_>) -> Found<TokioContext> {
    let setters = ix.literal(b"reached max `enter` depth");
    let wrapped = setters.iter().flat_map(|setter| {
       setter.callers().into_iter().filter_map(|wrapper| {

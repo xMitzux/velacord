@@ -1,6 +1,4 @@
-use crate::velacord::plugin::host::{
-   now,
-};
+use velacord_sdk::app;
 
 pub const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 
@@ -38,7 +36,7 @@ pub fn span(ms: u64) -> String {
 }
 
 pub fn ago(at: u64) -> String {
-   let current = now();
+   let current = app::clock();
    if at >= current {
       return "just now".to_owned();
    }

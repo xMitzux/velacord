@@ -2,8 +2,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       RegSet,
@@ -51,7 +51,6 @@ impl FolderGrid {
          Isa::X86_64 { win64: true } => Some(10),
          Isa::X86_64 { win64: false } => Some(9),
          Isa::Aarch64 => self.takes_name.then_some(8),
-         Isa::Thumb2 => return Err("no folder grid on Thumb-2".to_owned()),
       };
       let args = unnamed.map(|args| args + if self.takes_name { 2 } else { 0 });
       if self.arity != args {
@@ -71,7 +70,7 @@ impl FolderGrid {
    }
 }
 
-pub fn folder_grid(ix: &Index<'_>) -> Found<FolderGrid> {
+pub fn folder_grid(ix: &CodeMap<'_>) -> Found<FolderGrid> {
    let folders = ix.func(rail::loader(ix, rail::FOLDER)?)?;
    let (grid, takes_name) = grid(ix, &folders)?;
    entry_hookable(ix, grid.start)?;
@@ -95,7 +94,7 @@ pub fn folder_grid(ix: &Index<'_>) -> Found<FolderGrid> {
    })
 }
 
-fn grid<'ix>(ix: &'ix Index<'ix>, folders: &Func<'_>) -> Found<(Func<'ix>, bool)> {
+fn grid<'ix>(ix: &'ix CodeMap<'ix>, folders: &Func<'_>) -> Found<(Func<'ix>, bool)> {
    const STUB: usize = 12;
    const NAME_REACH: usize = 0x80;
    const PLACES: usize = 2;
@@ -145,12 +144,12 @@ const fn stacked(value: Val) -> Option<isize> {
    }
 }
 
-fn is_folder(ix: &Index<'_>, text: Val, len: Val) -> bool {
+fn is_folder(ix: &CodeMap<'_>, text: Val, len: Val) -> bool {
    let named = |at: usize| ix.image.read(at, FOLDER.len()) == Some(FOLDER);
    len == Val::Imm(FOLDER.len() as u64) && matches!(text, Val::Addr(at) if named(at))
 }
 
-fn id_constructor(ix: &Index<'_>, folders: &Func<'_>, grid: usize) -> Found<usize> {
+fn id_constructor(ix: &CodeMap<'_>, folders: &Func<'_>, grid: usize) -> Found<usize> {
    let body = folders.flat_body();
    let ids = body.calls().filter(|&(_, callee)| callee == grid);
    let ids = ids
@@ -165,18 +164,14 @@ fn id_constructor(ix: &Index<'_>, folders: &Func<'_>, grid: usize) -> Found<usiz
       .agreed("the folder id the grid is named with")
 }
 
-fn built_id(ix: &Index<'_>, ctor: usize) -> Found<ElementId> {
+fn built_id(ix: &CodeMap<'_>, ctor: usize) -> Found<ElementId> {
    let out = Term::Arg(ix.isa.returns_through()?);
    let (mut tags, mut hashes) = (Vec::new(), Vec::new());
    evaluate(ix, &ix.func(ctor)?.flat_steps(), |now| {
       let Some((value, place)) = now.step.op.store() else {
          return;
       };
-      let Some(at) = now
-         .reg(place.base)
-         .past(&out)
-         .map(|past| past + place.offset)
-      else {
+      let Some(at) = now.reg(place.base).past(&out).map(|past| past + place.disp) else {
          return;
       };
       match (now.value(value), place.size) {
@@ -220,7 +215,7 @@ struct InlinedId {
 }
 
 impl InlinedId {
-   fn find(ix: &Index<'_>, folders: &Func<'_>, grid: usize) -> Found<ElementId> {
+   fn find(ix: &CodeMap<'_>, folders: &Func<'_>, grid: usize) -> Found<ElementId> {
       let body = folders.flat_body();
       let grids = body.calls().filter(|&(_, callee)| callee == grid);
       let ids = grids.filter_map(|(line, _)| Some((stacked(line.after_slot(0))?, line.at)));
@@ -234,7 +229,7 @@ impl InlinedId {
          stores.filter_map(move |(value, place)| {
             Some(Kept {
                line: line.at,
-               at: stacked(line.reg(place.base))? + place.offset,
+               at: stacked(line.reg(place.base))? + place.disp,
                size: place.size,
                value,
                held: line.value(value),
@@ -259,7 +254,7 @@ impl InlinedId {
    fn field(&self, at: isize, size: u8) -> Option<Val> {
       let kept = self.last(self.named, self.id + at, size)?;
       match kept.held {
-         Val::Spilled { slot, bias: 0 } => {
+         Val::Parked { slot, shift_by: 0 } => {
             Some(
                self
                   .last(kept.line, slot, size)
@@ -270,7 +265,7 @@ impl InlinedId {
       }
    }
 
-   fn layout(&self, ix: &Index<'_>) -> Found<ElementId> {
+   fn layout(&self, ix: &CodeMap<'_>) -> Found<ElementId> {
       const LAST: isize = (ID_BYTES - 16).cast_signed();
       let mut texts = (8..=LAST).step_by(8);
       let is_name = |&at: &isize| {
@@ -297,7 +292,7 @@ impl InlinedId {
       })
    }
 
-   fn is_hash(&self, ix: &Index<'_>, at: isize) -> bool {
+   fn is_hash(&self, ix: &CodeMap<'_>, at: isize) -> bool {
       let Some(kept) = self.last(self.named, self.id + at, 8) else {
          return false;
       };
@@ -320,13 +315,13 @@ impl InlinedId {
       between.any(|line| {
          let load = line.op().load().filter(|(_, place)| place.size == 8);
          let from = load.filter(|&(into, _)| kept.value == Value::Reg(into));
-         let from = from.and_then(|(_, place)| Some(stacked(line.reg(place.base))? + place.offset));
+         let from = from.and_then(|(_, place)| Some(stacked(line.reg(place.base))? + place.disp));
          from.is_some_and(|from| starts_empty(from) && keeps_one_word(ix, write, from - hasher))
       })
    }
 }
 
-fn keeps_one_word(ix: &Index<'_>, write: usize, state: isize) -> bool {
+fn keeps_one_word(ix: &CodeMap<'_>, write: usize, state: isize) -> bool {
    const SMALL: usize = 0x100;
    let (Some(this), Some(word)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
       return false;
@@ -342,15 +337,15 @@ fn keeps_one_word(ix: &Index<'_>, write: usize, state: isize) -> bool {
          Op::Store {
             value,
             base,
-            offset,
+            disp,
             size: 8,
-         } => keeps |= offset == state && hasher.has(base) && word.holds(value),
+         } => keeps |= disp == state && hasher.has(base) && word.holds(value),
          Op::Load {
             base,
-            offset,
+            disp,
             size: 4,
             ..
-         } => counts |= offset == state + 8 && hasher.has(base),
+         } => counts |= disp == state + 8 && hasher.has(base),
          _ => {},
       }
    }

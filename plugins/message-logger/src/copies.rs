@@ -1,29 +1,30 @@
-use velacord_sdk::MEDIA_HIDDEN;
-
-use crate::{
-   velacord::plugin::json::{
+use velacord_sdk::{
+   Tree,
+   data::{
       Kind,
-      Value,
+      MEDIA_HIDDEN,
+      Sweep,
    },
-   versions::written_at,
 };
 
+use crate::versions::written_at;
+
 const EXTRA_WEIGHT: [&str; 15] = [
-   "member",
-   "reactions",
+   "activity",
+   "application",
+   "avatar_decoration_data",
+   "call",
+   "clan",
+   "collectibles",
+   "components",
+   "display_name_styles",
    "interaction",
    "interaction_metadata",
-   "components",
+   "member",
+   "primary_guild",
+   "reactions",
    "resolved",
    "thread",
-   "application",
-   "activity",
-   "call",
-   "avatar_decoration_data",
-   "collectibles",
-   "clan",
-   "primary_guild",
-   "display_name_styles",
 ];
 pub const FILES: &str = "attachments";
 const MEDIA: [&str; 2] = [FILES, "embeds"];
@@ -35,76 +36,75 @@ pub struct About {
    pub bot:    bool,
 }
 
-fn describe(copy: &Value) -> Option<About> {
-   copy.get("timestamp").and_then(|time| time.text())?;
-   let author = copy.get("author")?;
+fn describe(copy: &Tree) -> Option<About> {
+   copy.text("timestamp")?;
+   let author = copy.at("author")?;
    Some(About {
-      id:     copy.get("id").and_then(|id| id.unsigned()),
-      author: author.get("id").and_then(|id| id.unsigned())?,
-      bot:    author.get("bot").and_then(|bot| bot.boolean()).unwrap_or(false),
+      id:     copy.id("id"),
+      author: author.id("id")?,
+      bot:    author.truth("bot").unwrap_or(false),
    })
 }
 
 pub fn about(copy: &str) -> Option<About> {
-   describe(&Value::parse(copy)?)
+   describe(&Tree::parse(copy)?)
 }
 
-pub fn hides_media(message: &Value) -> bool {
-   message.get(MEDIA_HIDDEN).is_some()
+pub fn hides_media(message: &Tree) -> bool {
+   message.at(MEDIA_HIDDEN).is_some()
 }
 
-pub fn of(message: &Value, before: Option<&str>) -> Option<String> {
+pub fn of(message: &Tree, before: Option<&str>) -> Option<String> {
    let hidden = hides_media(message);
-   let copy = match before.and_then(Value::parse) {
+   let copy = match before.and_then(Tree::parse) {
       Some(copy) => {
          for (key, value) in message.entries() {
             if !(hidden && (key == MEDIA_HIDDEN || MEDIA.contains(&key.as_str()))) {
-               copy.set(&key, &value.to_text());
+               copy.change(&key, &value.json(false));
             }
          }
          copy
       },
       None => {
-         let copy = Value::parse(&message.to_text())?;
+         let copy = message.copy()?;
          if hidden {
-            copy.remove(MEDIA_HIDDEN);
+            copy.leave_out(MEDIA_HIDDEN);
             for key in MEDIA {
-               copy.set(key, "[]");
+               copy.change(key, "[]");
             }
          }
          copy
       },
    };
-   copy.remove_deep(&EXTRA_WEIGHT.map(str::to_owned), None);
+   copy.sweep(&EXTRA_WEIGHT.map(str::to_owned), Sweep::Remove, None);
    describe(&copy)?;
-   Some(copy.to_text())
+   Some(copy.json(false))
 }
 
 pub fn is_newer(id: u64, fresh: &str, known: &str) -> bool {
    written_at(id, fresh) > written_at(id, known)
 }
 
-pub fn files_in(copy: &str, wanted: &[u64]) -> Vec<Value> {
-   Value::parse(copy)
-      .and_then(|copy| copy.get(FILES))
+pub fn files_in(copy: &str, wanted: &[u64]) -> Vec<Tree> {
+   Tree::parse(copy)
+      .and_then(|copy| copy.at(FILES))
       .map(|files| files.items())
       .unwrap_or_default()
       .into_iter()
-      .filter(|file| {
-         file
-            .get("id")
-            .and_then(|id| id.unsigned())
-            .is_some_and(|id| wanted.contains(&id))
-      })
+      .filter(|file| file.id("id").is_some_and(|id| wanted.contains(&id)))
       .collect()
 }
 
-pub fn add_files(message: &Value, files: &[Value]) -> bool {
+pub fn add_files(message: &Tree, files: &[Tree]) -> bool {
    let there = message
-      .get(FILES)
-      .filter(|there| there.kind() == Kind::Array)
+      .at(FILES)
+      .filter(|there| there.sort() == Kind::List)
       .map(|there| there.items())
       .unwrap_or_default();
-   let all = there.iter().chain(files).map(Value::to_text).collect::<Vec<_>>();
-   message.set(FILES, &format!("[{}]", all.join(",")))
+   let all = there
+      .iter()
+      .chain(files)
+      .map(|it| it.json(false))
+      .collect::<Vec<_>>();
+   message.change(FILES, &format!("[{}]", all.join(",")))
 }

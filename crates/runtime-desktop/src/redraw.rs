@@ -43,7 +43,7 @@ use crate::{
    host::peek,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    switches::{
       Flag,
@@ -68,7 +68,7 @@ fn with_queue<T>(work: impl FnOnce(&mut Queue) -> T) -> T {
       reason = "only Linux wakes Discord through its own code"
    )
 )]
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let view = located::VIEW_NOTIFY.get(ix);
    let places = view.and_then(|view| Ok(Places::new(view, located::APP_BORROW.get(ix)?)));
    match places {
@@ -250,12 +250,14 @@ pub fn invalidate_all() {
    }
 }
 
+#[cfg(x86_desktop)]
 pub fn retry_soon() {
    if let Some(wake) = WAKE.get() {
       wake.later();
    }
 }
 
+#[cfg(x86_desktop)]
 pub fn kick() -> bool {
    let Some(wake) = WAKE.get() else {
       return false;

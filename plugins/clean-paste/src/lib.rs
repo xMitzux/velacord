@@ -1,49 +1,46 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::composer_handler::PasteVerdict;
-use velacord::plugin::{
-   composer::{
-      PasteHook,
-      hook_paste,
+use velacord_sdk::{
+   Spot,
+   Verdict,
+   app,
+   screen,
+   typing::{
+      self,
+      Moment,
    },
-   log::{
-      Level,
-      write,
-   },
-   types::Place,
-   ui::toast,
 };
 
 const BLACK_FLAG: char = '\u{1F3F4}';
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "direction",
       title = "Remove text direction tricks",
-      description = "Hidden direction marks can make text look different from what it says",
-      default = true
+      about = "Hidden direction marks can make text look different from what it says",
+      usual = true
    )]
    direction: bool,
-   #[setting(
+   #[option(
       key = "trailing",
       title = "Trim spaces at line ends",
-      description = "Also removes spaces and tabs left at the end of each line",
-      default = false
+      about = "Also removes spaces and tabs left at the end of each line",
+      usual = false
    )]
    trailing:  bool,
-   #[setting(
+   #[option(
       key = "quiet",
       title = "Stay quiet",
-      description = "Clean pasted text without showing a message",
-      default = false
+      about = "Clean pasted text without showing a message",
+      usual = false
    )]
    quiet:     bool,
 }
 
 thread_local! {
    static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<PasteHook>> = const { RefCell::new(None) };
+   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
 }
 
 fn options() -> Options {
@@ -51,7 +48,10 @@ fn options() -> Options {
 }
 
 const fn invisible(letter: char) -> bool {
-   matches!(letter, '\u{200B}' | '\u{2060}' | '\u{FEFF}' | '\u{180E}' | '\u{2061}'..='\u{2064}' | '\u{00AD}')
+   matches!(
+      letter,
+      '\u{200B}' | '\u{2060}' | '\u{FEFF}' | '\u{180E}' | '\u{2061}'..='\u{2064}' | '\u{00AD}'
+   )
 }
 
 const fn direction_trick(letter: char) -> bool {
@@ -94,56 +94,59 @@ fn clean(text: &str, options: &Options) -> Cleaned {
          .join("\n");
       out = trimmed;
    }
-   Cleaned {
-      text: out,
-      removed,
-   }
+   Cleaned { text: out, removed }
 }
 
 struct CleanPaste;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [messages],
-   settings: Options,
+   options: Options,
    description: "Removes invisible characters from text you paste, which can carry hidden tracking marks or disguise what a text says",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for CleanPaste {
-   async fn init() -> Result<(), String> {
-      match hook_paste(0) {
+   async fn start() -> Result<(), String> {
+      match typing::follow(0u32, Moment::Paste) {
          Ok(hook) => HOOK.set(Some(hook)),
-         Err(err) => write(Level::Info, &format!("clean-paste: no paste hook in this build: {}", err.name())),
+         Err(err) => {
+            app::note(&format!(
+               "clean-paste: no paste hook in this build: {}",
+               err.name()
+            ))
+         },
       }
       Ok(())
    }
 
-   fn composer_paste(_tag: u32, text: String, _place: Place) -> PasteVerdict {
+   fn before_paste(_tag: u32, text: String, _place: Spot) -> Verdict {
       let options = options();
       let cleaned = clean(&text, &options);
       if cleaned.removed == 0 || cleaned.text == text {
-         return PasteVerdict::Keep;
+         return Verdict::Keep;
       }
       if cleaned.text.trim().is_empty() {
          if !options.quiet {
-            toast("Nothing but hidden characters, so nothing was pasted");
+            screen::toast("Nothing but hidden characters, so nothing was pasted");
          }
-         return PasteVerdict::Drop;
+         return Verdict::Drop;
       }
       if !options.quiet {
          let count = cleaned.removed;
          if count == 1 {
-            toast("Removed 1 hidden character from what you pasted");
+            screen::toast("Removed 1 hidden character from what you pasted");
          } else {
-            toast(&format!("Removed {count} hidden characters from what you pasted"));
+            screen::toast(&format!(
+               "Removed {count} hidden characters from what you pasted"
+            ));
          }
       }
-      PasteVerdict::Replace(cleaned.text)
+      Verdict::Swap(cleaned.text)
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       OPTIONS.set(Some(options));
    }
 }

@@ -10,9 +10,9 @@ use phoenix_hook::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Funcs,
-      Index,
+      FuncList,
       Isa,
       Native,
       Op,
@@ -30,7 +30,7 @@ mod icons;
 mod sidebar;
 
 pub use delete::{
-   DeleteIds,
+   DeleteShape,
    OptimisticDelete,
    optimistic_delete,
    optimistic_delete_of,
@@ -66,7 +66,7 @@ pub struct LabelId {
    pub brand: usize,
 }
 
-pub fn settings_label(ix: &Index<'_>) -> Found<SettingsLabel> {
+pub fn settings_label(ix: &CodeMap<'_>) -> Found<SettingsLabel> {
    const NAME: &[u8] = b"Phoenix";
    const NAME_DEV: &[u8] = b"Phoenix Dev";
    const PREFIX: &[u8] = b"DESKTOP_";
@@ -145,7 +145,7 @@ impl VisibilityGuard {
    }
 }
 
-pub fn settings_visibility(ix: &Index<'_>) -> Found<Vec<VisibilityGuard>> {
+pub fn settings_visibility(ix: &CodeMap<'_>) -> Found<Vec<VisibilityGuard>> {
    const FRAME: usize = 2;
    const HEAD: usize = 32;
    const PAGES: std::ops::RangeInclusive<u64> = 21..=33;
@@ -190,7 +190,7 @@ fn page_span(step: &Step) -> Option<(Reg, u8)> {
    Some((reg, span.filter(|span| SPANS.contains(span))?))
 }
 
-fn gated_guard(ix: &Index<'_>, head: &[Step]) -> Option<VisibilityGuard> {
+fn gated_guard(ix: &CodeMap<'_>, head: &[Step]) -> Option<VisibilityGuard> {
    const TABLE: usize = 8;
    const BEFORE: usize = 2;
    let mut compares = head.iter().enumerate().take(GATE_REACH).skip(1);
@@ -283,7 +283,7 @@ fn compared_guard(steps: &[Step]) -> Option<VisibilityGuard> {
    })
 }
 
-fn subtracted(ix: &Index<'_>, step: &Step) -> Option<(Reg, u64)> {
+fn subtracted(ix: &CodeMap<'_>, step: &Step) -> Option<(Reg, u64)> {
    match step.native {
       Native::X86(Mnemonic::Lea) => {
          let insn = ix.x86(step)?;
@@ -313,18 +313,18 @@ pub enum SectionArgs {
    Captured,
 }
 
-fn active_page(ix: &Index<'_>, steps: &[Step], this: Reg) -> Option<usize> {
+fn active_page(ix: &CodeMap<'_>, steps: &[Step], this: Reg) -> Option<usize> {
    const PAGES: std::ops::Range<isize> = 0x100..0x2000;
    let held = RegSet::along(ix.isa, steps, this);
    steps.iter().zip(held).find_map(|(step, held)| {
       let loaded = step.op.load().map(|(_, from)| from);
       let page = loaded.or_else(|| Some(step.op.compares()?.0))?;
-      let is_page = page.size == 1 && held.has(page.base) && PAGES.contains(&page.offset);
+      let is_page = page.size == 1 && held.has(page.base) && PAGES.contains(&page.disp);
       page.field().filter(|_| is_page)
    })
 }
 
-fn word_loads(ix: &Index<'_>, steps: &[Step], from: Reg) -> Vec<(isize, usize, Reg)> {
+fn word_loads(ix: &CodeMap<'_>, steps: &[Step], from: Reg) -> Vec<(isize, usize, Reg)> {
    let held = RegSet::along(ix.isa, steps, from);
    let loads = steps
       .iter()
@@ -332,26 +332,26 @@ fn word_loads(ix: &Index<'_>, steps: &[Step], from: Reg) -> Vec<(isize, usize, R
       .enumerate()
       .filter_map(|(at, (step, held))| {
          let (reg, from) = step.op.loads_word()?;
-         held.has(from.base).then_some((from.offset, at + 1, reg))
+         held.has(from.base).then_some((from.disp, at + 1, reg))
       });
    loads.collect()
 }
 
-fn captured_page(ix: &Index<'_>, steps: &[Step]) -> Option<usize> {
+fn captured_page(ix: &CodeMap<'_>, steps: &[Step]) -> Option<usize> {
    const WORD: isize = size_of::<usize>() as isize;
 
    let fields = word_loads(ix, steps, ix.isa.slot_arg(1)?);
    let field = |index: isize| {
       fields
          .iter()
-         .find(|&&(offset, ..)| offset == index * WORD)
+         .find(|&&(disp, ..)| disp == index * WORD)
          .map(|&(_, at, reg)| (at, reg))
    };
    let [(state, this), _, _, (shown, window), (context, cx)] =
       [field(0)?, field(1)?, field(2)?, field(3)?, field(4)?];
    let (_, at, app) = word_loads(ix, &steps[context..], cx)
       .into_iter()
-      .find(|&(offset, ..)| offset == 0)?;
+      .find(|&(disp, ..)| disp == 0)?;
    let (first, second) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
    let passed = |from: usize, reg: Reg, arg: Reg| {
       let held = RegSet::along(ix.isa, &steps[from..], reg);
@@ -366,7 +366,7 @@ fn captured_page(ix: &Index<'_>, steps: &[Step]) -> Option<usize> {
       .then(|| active_page(ix, &steps[state..], this))?
 }
 
-pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
+pub fn settings_section(ix: &CodeMap<'_>) -> Found<Section> {
    const HEAD: usize = 96;
    const IDS: [&[u8]; 8] = [
       b"privacy-loading",
@@ -436,7 +436,7 @@ fn page_base(step: &Step, page_offset: usize) -> Option<Reg> {
    (from.size == 1 && from.field() == Some(page_offset)).then_some(from.base)
 }
 
-pub fn settings_title(ix: &Index<'_>, page_offset: usize) -> Found<SettingsTitle> {
+pub fn settings_title(ix: &CodeMap<'_>, page_offset: usize) -> Found<SettingsTitle> {
    const HEAD: usize = 40;
    const WINDOWS_ARM_HEAD: usize = 64;
    let name = ix.func(settings_label(ix)?.loader)?;
@@ -483,7 +483,7 @@ pub fn settings_title(ix: &Index<'_>, page_offset: usize) -> Found<SettingsTitle
    })
 }
 
-fn translate_call(ix: &Index<'_>, name: &Func<'_>) -> Found<usize> {
+fn translate_call(ix: &CodeMap<'_>, name: &Func<'_>) -> Found<usize> {
    const SETUP: usize = 8;
    const STUB: usize = 12;
    let hash = ix.isa.takes_after_slot(2)?;
@@ -505,7 +505,7 @@ fn translate_call(ix: &Index<'_>, name: &Func<'_>) -> Found<usize> {
    ))
 }
 
-fn state_arg(ix: &Index<'_>, header: &Func<'_>, page_offset: usize) -> Found<usize> {
+fn state_arg(ix: &CodeMap<'_>, header: &Func<'_>, page_offset: usize) -> Found<usize> {
    const HEAD: usize = 64;
    const ARGS: usize = 4;
    let mut steps = header.flat_steps();
@@ -521,9 +521,9 @@ fn state_arg(ix: &Index<'_>, header: &Func<'_>, page_offset: usize) -> Found<usi
 }
 
 fn title_helper<'ix>(
-   ix: &Index<'ix>,
+   ix: &CodeMap<'ix>,
    name: usize,
-   callers: Funcs<'ix>,
+   callers: FuncList<'ix>,
 ) -> Found<(Func<'ix>, usize)> {
    let page = ix.isa.takes_after_slot(0)?;
    let position = ix.isa.position(page);
@@ -542,7 +542,7 @@ fn title_helper<'ix>(
    Ok((helper, position.ok_or("the page register is no argument")?))
 }
 
-pub fn settings_page_changed(ix: &Index<'_>, page_offset: usize) -> Found<usize> {
+pub fn page_switched(ix: &CodeMap<'_>, page_offset: usize) -> Found<usize> {
    const HEAD: usize = 64;
    const REACH: usize = 16;
    const SETTERS: usize = 3;
@@ -580,7 +580,7 @@ fn stores_page(step: &Step, page_offset: usize) -> bool {
    stored.is_some_and(|(_, into)| into.size == 1 && into.field() == Some(page_offset))
 }
 
-fn is_page_setter(ix: &Index<'_>, callee: usize, page_offset: usize) -> bool {
+fn is_page_setter(ix: &CodeMap<'_>, callee: usize, page_offset: usize) -> bool {
    const LARGEST: usize = 0x400;
    ix.func(callee).is_ok_and(|func| {
       let mut steps = func.steps().into_iter();
@@ -594,11 +594,7 @@ pub struct PageSelect {
    pub click_row: usize,
 }
 
-pub fn settings_page_select(
-   ix: &Index<'_>,
-   page_offset: usize,
-   changed: usize,
-) -> Found<PageSelect> {
+pub fn page_select(ix: &CodeMap<'_>, page_offset: usize, changed: usize) -> Found<PageSelect> {
    const HEAD: usize = 16;
    let (state, page) = (ix.isa.takes(0)?, ix.isa.takes(1)?);
    let sets_given_page = |func: &Func<'_>| {
@@ -655,7 +651,7 @@ fn page_selects(setter: &Func<'_>) -> Vec<usize> {
    selects
 }
 
-pub fn settings_layer(ix: &Index<'_>) -> Found<usize> {
+pub fn settings_layer(ix: &CodeMap<'_>) -> Found<usize> {
    const LAYER: &[u8] = b"settings-layer";
    let names_layer = |func: &Func<'_>| {
       let mut texts = func.loads().into_iter();

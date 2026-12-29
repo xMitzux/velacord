@@ -1,6 +1,7 @@
+use velacord_sdk::ToJson as _;
+
 use crate::{
    Badge,
-   ToJson as _,
    art,
 };
 
@@ -17,15 +18,15 @@ struct OnProfile {
 #[derive(velacord_sdk::ToJson)]
 struct InDirectory {
    badge_id:                  u64,
-   name:                      String,
-   description:               String,
    rarity:                    u32,
-   simple_icon_url:           String,
-   simple_icon_raster_url:    String,
+   description:               String,
+   name:                      String,
    complex_icon_static_url:   String,
-   #[json(skip_if_none)]
+   simple_icon_raster_url:    String,
+   simple_icon_url:           String,
+   #[json(leave_out)]
    complex_icon_animated_url: Option<String>,
-   #[json(skip_if_none)]
+   #[json(leave_out)]
    info_label:                Option<String>,
    is_earnable:               bool,
    owned:                     bool,
@@ -78,7 +79,10 @@ pub fn in_front(ours: &str, theirs: &str) -> String {
       let inside = list.trim().strip_prefix('[')?.strip_suffix(']')?.trim();
       (!inside.is_empty()).then(|| inside.to_owned())
    };
-   let all = [ours, theirs].into_iter().filter_map(inside).collect::<Vec<_>>();
+   let all = [ours, theirs]
+      .into_iter()
+      .filter_map(inside)
+      .collect::<Vec<_>>();
    format!("[{}]", all.join(","))
 }
 
@@ -110,7 +114,10 @@ mod tests {
    #[test]
    fn a_profile_gets_the_packed_picture() {
       let json = for_profile(&[badge(true, "Developer", None, "a")]);
-      assert!(json.contains(r#""description":"Velacord Developer""#), "{json}");
+      assert!(
+         json.contains(r#""description":"Velacord Developer""#),
+         "{json}"
+      );
       assert!(json.contains(r#""icon":"phx_u_61""#), "{json}");
       assert!(json.contains(r#""simple_icon_url":"a""#), "{json}");
       assert!(json.contains(r#""id":""#), "{json}");
@@ -120,9 +127,15 @@ mod tests {
    fn the_directory_says_where_a_badge_comes_from() {
       let badges = [badge(false, "Contributor", None, "a.gif")];
       let named = for_directory(&badges, true);
-      assert!(named.contains(r#""description":"Community badge.""#), "{named}");
+      assert!(
+         named.contains(r#""description":"Community badge.""#),
+         "{named}"
+      );
       assert!(named.contains(r#""info_label":"Community""#), "{named}");
-      assert!(named.contains(r#""complex_icon_animated_url":"https://"#), "{named}");
+      assert!(
+         named.contains(r#""complex_icon_animated_url":"https://"#),
+         "{named}"
+      );
       let bare = for_directory(&badges, false);
       assert!(bare.contains(r#""description":"""#), "{bare}");
       assert!(!bare.contains("info_label"), "{bare}");
@@ -137,6 +150,9 @@ mod tests {
          assert!(!json.contains("complex_icon_animated_url"), "{json}");
       }
       let plain = for_directory(&[badge(true, "Owner", None, "a")], true);
-      assert!(plain.contains(r#""description":"Velacord badge.""#), "{plain}");
+      assert!(
+         plain.contains(r#""description":"Velacord badge.""#),
+         "{plain}"
+      );
    }
 }

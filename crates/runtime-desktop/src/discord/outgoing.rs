@@ -3,7 +3,6 @@ mod shared;
 
 use std::{
    ffi::c_void,
-   mem::MaybeUninit,
    ptr,
    slice,
    sync::{
@@ -16,12 +15,11 @@ use std::{
          Ordering,
       },
    },
-   time::Duration,
 };
 
 use phoenix_runtime::{
    discord::{
-      DiscordError,
+      ApiFault,
       api_path,
    },
    fetch::{
@@ -34,8 +32,8 @@ use phoenix_sigs::{
    locate::http::{
       self,
       HttpTransport,
-      RequestExtras,
       RequestLayout,
+      RequestOptions,
    },
 };
 
@@ -56,7 +54,7 @@ use super::{
    memory::{
       Blocks,
       ObjectTable,
-      RawVec,
+      VecParts,
    },
    replies::{
       self,
@@ -77,7 +75,7 @@ use crate::{
    gpui,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    switches::locked,
 };
@@ -88,7 +86,7 @@ type DropReplyFn = unsafe fn(*mut Streamed);
 type Handle = [usize; 2];
 
 #[repr(C)]
-struct Entered([MaybeUninit<usize>; 3]);
+struct Entered([std::mem::MaybeUninit<usize>; 3]);
 
 impl Entered {
    const NO_RUNTIME: usize = 2;
@@ -107,15 +105,15 @@ struct Transport {
    status:     usize,
    table:      usize,
    layout:     RequestLayout,
-   extras:     RequestExtras,
+   extras:     RequestOptions,
 }
 
 #[derive(Clone, Copy)]
 struct Copied {
-   redirect: [usize; 3],
-   timeouts: [usize; 6],
-   ids:      [usize; 3],
-   flags:    usize,
+   redirect:  [usize; 3],
+   limits_at: [usize; 6],
+   ids:       [usize; 3],
+   flags:     usize,
 }
 
 struct Example {
@@ -128,7 +126,7 @@ struct Example {
 
 const MOST_EXAMPLES: usize = 16;
 const FIRST_NUMBER: usize = 1 << 48;
-const START_PATIENCE: Duration = Duration::from_secs(15);
+const START_PATIENCE: std::time::Duration = std::time::Duration::from_secs(15);
 
 static TRANSPORT: OnceLock<Result<Transport, String>> = OnceLock::new();
 static STOPPED: OnceLock<String> = OnceLock::new();
@@ -137,7 +135,7 @@ static EXAMPLES: Mutex<Vec<Example>> = Mutex::new(Vec::new());
 static NEW_EXAMPLE: Condvar = Condvar::new();
 static NUMBER: AtomicUsize = AtomicUsize::new(FIRST_NUMBER);
 
-pub fn install(ix: &LazyIndex<'_>, found: &HttpTransport) {
+pub fn install(ix: &LazyMap<'_>, found: &HttpTransport) {
    let transport = Transport::find(ix, found);
    if let Err(why) = &transport {
       log::warn!("discord desktop: plugin requests fail: {why}");
@@ -146,7 +144,7 @@ pub fn install(ix: &LazyIndex<'_>, found: &HttpTransport) {
 }
 
 impl Transport {
-   fn find(ix: &LazyIndex<'_>, found: &HttpTransport) -> Found<Self> {
+   fn find(ix: &LazyMap<'_>, found: &HttpTransport) -> Found<Self> {
       let Some(Replies::Streamed { poll, status }) = replies::known() else {
          return Err("its responses are not read as streamed".to_owned());
       };
@@ -206,7 +204,7 @@ fn credential(headers: &Headers) -> Option<&str> {
 }
 
 impl Copied {
-   unsafe fn from(request: *const c_void, extras: RequestExtras) -> Self {
+   unsafe fn from(request: *const c_void, extras: RequestOptions) -> Self {
       unsafe fn words<const N: usize>(request: *const c_void, at: usize) -> [usize; N] {
          unsafe { request.byte_add(at).cast::<[usize; N]>().read_unaligned() }
       }
@@ -214,7 +212,7 @@ impl Copied {
          let [flags] = words(request, extras.flags);
          Self {
             redirect: words(request, extras.redirect),
-            timeouts: words(request, extras.timeouts),
+            limits_at: words(request, extras.limits_at),
             ids: words(request, extras.ids),
             flags,
          }
@@ -307,16 +305,16 @@ pub fn send(
    url: &str,
    headers: Headers,
    body: Vec<u8>,
-) -> Result<Response, DiscordError> {
+) -> Result<Response, ApiFault> {
    let path = api_path(url).unwrap_or(url).to_owned();
    let failed = |message: String| {
-      DiscordError::Network {
+      ApiFault::Network {
          path: path.clone(),
          message,
       }
    };
    let transport = Transport::known().map_err(|why| {
-      DiscordError::Network {
+      ApiFault::Network {
          path:    String::new(),
          message: format!("Discord's API transport is unavailable to plugins: {why}"),
       }
@@ -326,9 +324,7 @@ pub fn send(
       let why = "sent from one of Discord's own threads, which must never wait on it";
       return Err(failed(why.to_owned()));
    }
-   let own = credential(&headers)
-      .ok_or(DiscordError::NoSession)?
-      .to_owned();
+   let own = credential(&headers).ok_or(ApiFault::NoSession)?.to_owned();
    let find = |examples: &[Example]| {
       let mut examples = examples.iter();
       examples.position(|example| example.credential == own)
@@ -341,12 +337,12 @@ pub fn send(
       let why = "Discord's runtime hasn't sent a request of its own yet";
       return Err(failed(why.to_owned()));
    }
-   let example = find(&examples).ok_or(DiscordError::NoSession)?;
+   let example = find(&examples).ok_or(ApiFault::NoSession)?;
    let outgoing = Outgoing::like(&examples[example], method, url, headers, body);
    drop(examples);
    flights::fly(outgoing.map_err(failed)?).map_err(|failure| {
       match failure {
-         Failure::Timeout => DiscordError::Timeout { path: path.clone() },
+         Failure::Timeout => ApiFault::Timeout { path: path.clone() },
          Failure::Other(why) => failed(why),
       }
    })
@@ -386,9 +382,9 @@ impl Outgoing {
       let number = METHODS
          .iter()
          .position(|known| known.eq_ignore_ascii_case(method));
-      let method = number
-         .and_then(|number| u8::try_from(number).ok())
-         .ok_or_else(|| format!("{method} is not a method Discord's client sends"))?;
+      let Some(method) = number.and_then(|number| u8::try_from(number).ok()) else {
+         return Err(format!("{method} is not a method Discord's client sends"));
+      };
       let path = api_path(url).ok_or("not an API URL")?.to_owned();
       if body.len() > LIMIT {
          return Err(format!("the body is larger than {LIMIT} bytes"));
@@ -442,7 +438,7 @@ impl Outgoing {
          }
       };
       words(extras.redirect, &self.copied.redirect);
-      words(extras.timeouts, &self.copied.timeouts);
+      words(extras.limits_at, &self.copied.limits_at);
       words(extras.ids, &self.copied.ids);
       words(extras.flags, &[self.copied.flags]);
       words(extras.route, &[
@@ -454,7 +450,7 @@ impl Outgoing {
       } else {
          Body::new(layout.body.filled(), Bytes::new(self.body.clone()))
       };
-      let url = RawVec {
+      let url = VecParts {
          cap: self.url.len(),
          ptr: url,
          len: self.url.len(),
@@ -462,7 +458,7 @@ impl Outgoing {
       unsafe {
          place.cast::<HeaderMap>().write(map);
          place.byte_add(layout.body.at).cast::<Body>().write(body);
-         place.byte_add(layout.url).cast::<RawVec>().write(url);
+         place.byte_add(layout.url).cast::<VecParts>().write(url);
          let method = Method::known(self.method);
          place.byte_add(layout.method).cast::<Method>().write(method);
       }
@@ -522,10 +518,10 @@ mod tests {
          client:     client(),
          policy:     None,
          copied:     Copied {
-            redirect: [1, 2, 3],
-            timeouts: [4, 5, 6, 7, 8, 9],
-            ids:      [10, 11, 12],
-            flags:    13,
+            redirect:  [1, 2, 3],
+            limits_at: [4, 5, 6, 7, 8, 9],
+            ids:       [10, 11, 12],
+            flags:     13,
          },
          sensitive:  vec!["authorization".to_owned()],
       }
@@ -561,7 +557,7 @@ mod tests {
       assert_eq!(unsafe { request.headers.sensitive() }, ["authorization"]);
       let copied = unsafe { Copied::from(place, extras) };
       assert_eq!(
-         (copied.redirect, copied.timeouts),
+         (copied.redirect, copied.limits_at),
          ([1, 2, 3], [4, 5, 6, 7, 8, 9])
       );
       assert_eq!((copied.ids[0], copied.ids[2], copied.flags), (10, 12, 13));
@@ -711,7 +707,7 @@ mod tests {
       let copied = |redirect| {
          Copied {
             redirect,
-            timeouts: [0; 6],
+            limits_at: [0; 6],
             ids: [0; 3],
             flags: 0,
          }

@@ -6,11 +6,11 @@ use std::ffi::c_void;
 
 use super::{
    raw::{
+      ClosureTable,
       Handler,
-      RawAnyElement,
       RawButton,
       RawDiv,
-      RcFnVtbl,
+      RawElement,
       gpui_px,
    },
    style::{
@@ -21,7 +21,7 @@ use super::{
    },
    toolkit::{
       BtnSize,
-      BtnVariant,
+      ButtonKind,
       Toolkit,
       toolkit,
    },
@@ -46,7 +46,7 @@ impl RawDiv {
       }
    }
 
-   pub fn holding(mut self, mut element: RawAnyElement) -> Option<Self> {
+   pub fn holding(mut self, mut element: RawElement) -> Option<Self> {
       push_any(&mut self, &mut element).then_some(self)
    }
 
@@ -55,7 +55,7 @@ impl RawDiv {
       self
    }
 
-   pub fn into_element(self) -> Option<RawAnyElement> {
+   pub fn into_element(self) -> Option<RawElement> {
       toolkit().map(|kit| kit.element(self))
    }
 }
@@ -101,15 +101,15 @@ pub fn push_raw_button(parent: RawDiv, button: RawButton) -> RawDiv {
    parent.with_button(button)
 }
 
-pub fn push_any(parent: &mut RawDiv, child: &mut RawAnyElement) -> bool {
+pub fn push_any(parent: &mut RawDiv, child: &mut RawElement) -> bool {
    toolkit().is_some_and(|kit| unsafe { kit.push(parent, child) })
 }
 
-pub fn push_child(list: *mut c_void, child: &mut RawAnyElement) -> bool {
+pub fn push_child(list: *mut c_void, child: &mut RawElement) -> bool {
    toolkit().is_some_and(|kit| unsafe { kit.push_into(list, child) })
 }
 
-pub fn str_to_any(text: &str) -> Option<RawAnyElement> {
+pub fn str_to_any(text: &str) -> Option<RawElement> {
    toolkit()?.text(text)
 }
 
@@ -117,22 +117,22 @@ pub fn text_block(title: &str, text: &str) -> Option<RawDiv> {
    toolkit().map(|kit| kit.text_block(title, text))
 }
 
-pub fn write_any(div: RawDiv, out: *mut RawAnyElement) {
+pub fn write_any(div: RawDiv, out: *mut RawElement) {
    if let Some(kit) = toolkit() {
       unsafe { kit.finish(div, out) };
    }
 }
 
-pub fn div_any(div: RawDiv) -> Option<RawAnyElement> {
+pub fn div_any(div: RawDiv) -> Option<RawElement> {
    div.into_element()
 }
 
 pub fn build_raw_button(
    id: &str,
    label: &str,
-   variant: BtnVariant,
+   variant: ButtonKind,
    size: BtnSize,
-   on_click: *const RcFnVtbl,
+   on_click: *const ClosureTable,
    value: u64,
 ) -> Option<RawButton> {
    let kit = toolkit()?;

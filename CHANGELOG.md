@@ -2,6 +2,36 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 41
+
+The last part of the big rewrite. Velacord should look and feel like before, and your plugins, settings and saved data stay as they are. If something behaves differently than you're used to, post it in #bug-reports.
+
+### The rewrite
+- **The interface between Velacord and its plugins** is new and written from scratch. Every plugin in the catalog has been moved to it.
+- **Hooking into Discord:** this used an outside library with more than 20,000 lines of C code. Velacord has its own for that now, and it is much smaller.
+- **That was the last part.** The core, the plugin interface, the installers and all plugins are Velacord's own code now. The README says so, and the NOTICE file says how the project started.
+- The downloads on GitHub come with the license and the NOTICE file.
+
+### Your plugins get their new version by themselves
+- Plugins need a new version for the new interface. Velacord gets it for the plugins you have when Discord starts. What's on stays on, and your settings and saved data stay too.
+- If you turned off automatic updates, Velacord shows you which plugins need their new version and gets them when you press the button.
+- **You wrote a plugin yourself, or have one from somewhere else?** It has to be built again with the new kit. Until then it doesn't run, and Velacord tells you once which ones that are. The guide on velacord.dev shows the new kit.
+
+### Faster
+- **Plugins read data faster:** going through the data of 20,000 members takes about half as long as before. Loading a saved list takes about a fifth of the time.
+- **Hooking into Discord** at the start takes about a quarter less time. That is only a few hundredths of a second, so the whole start takes as long as before. Memory use is the same too.
+- **A bit smaller:** Velacord's main file for Windows went from 32.2 to 31.3 MB.
+
+### Fixed along the way
+- **GIF picker:** the buttons of plugins like GIF Shuffle and GIF Provider Switcher didn't show up. They are back, on the right next to the tabs.
+- **RAM Saver** also counted programs you opened from Discord. If a link started your browser, the browser's memory was added to the number. Now it only counts Discord.
+- **Message Vault:** if you sent a message on a server and deleted it right after, it was saved even if you hadn't picked that server. Now it isn't. All of it was on your PC only. What it saved before stays until you delete it.
+- **Fix Images Quality** works for pinned messages too.
+
+### If you write plugins
+- The interface is described in the `api` folder, and the Rust kit for it is in `crates/sdk`.
+- You don't list permissions anymore. Velacord reads from the finished file what a plugin uses and shows that before it gets installed.
+
 ## Beta, Update 40
 
 The second half of the big rewrite. Like Update 39, this is mostly work on the inside: Velacord should look and feel like before, and your plugins, settings and saved data stay as they are. If something behaves differently than you're used to, post it in #bug-reports.

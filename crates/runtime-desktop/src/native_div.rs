@@ -8,8 +8,8 @@ use phoenix_hook::image::Image;
 
 use crate::gpui::{
    self,
-   RawAnyElement,
    RawDiv,
+   RawElement,
 };
 
 const WORD: usize = size_of::<usize>();
@@ -28,15 +28,22 @@ struct Shape {
 static TABLES: OnceLock<Vec<Range<usize>>> = OnceLock::new();
 
 pub fn install(image: &Image<'static>) {
-   let constant = image.segments.iter().filter(|segment| !segment.executable && !segment.writable);
-   TABLES.get_or_init(|| constant.map(|segment| segment.addr..segment.end()).collect());
+   let constant = image
+      .segments
+      .iter()
+      .filter(|segment| !segment.holds_code && !segment.writable);
+   TABLES.get_or_init(|| {
+      constant
+         .map(|segment| segment.addr..segment.end())
+         .collect()
+   });
 }
 
 unsafe fn word(at: usize) -> usize {
    unsafe { ptr::with_exposed_provenance::<usize>(at).read() }
 }
 
-fn halves(element: *const RawAnyElement) -> [usize; 2] {
+fn halves(element: *const RawElement) -> [usize; 2] {
    let words = element.cast::<usize>();
    [DATA, TABLE].map(|at| unsafe { words.add(at).read_unaligned() })
 }
@@ -54,15 +61,22 @@ fn learn() -> Option<Shape> {
    let before = div.bytes()[..gpui::layout()?.div.bytes].to_vec();
    let made = gpui::div_any(div)?;
    let [data, table] = halves(&raw const made);
-   let is_table = |known: &Range<usize>| known.contains(&table) && known.contains(&(table + TABLE_WORDS * WORD));
-   if data == 0 || !data.is_multiple_of(WORD) || !table.is_multiple_of(WORD) || !TABLES.get()?.iter().any(is_table) {
+   let is_table = |known: &Range<usize>| {
+      known.contains(&table) && known.contains(&(table + TABLE_WORDS * WORD))
+   };
+   if data == 0
+      || !data.is_multiple_of(WORD)
+      || !table.is_multiple_of(WORD)
+      || !TABLES.get()?.iter().any(is_table)
+   {
       return None;
    }
    let [size, align] = [1, 2].map(|at| unsafe { word(table + at * WORD) });
    if size > MOST_BYTES || align != WORD {
       return None;
    }
-   let bytes = unsafe { std::slice::from_raw_parts(ptr::with_exposed_provenance::<u8>(data), size) };
+   let bytes =
+      unsafe { std::slice::from_raw_parts(ptr::with_exposed_provenance::<u8>(data), size) };
    place_in(bytes, &before).map(|at| Shape { table, at })
 }
 
@@ -71,25 +85,37 @@ fn shape() -> Option<Shape> {
    *SHAPE.get_or_init(|| {
       let shape = learn();
       if shape.is_none() {
-         log::warn!("native div: this Discord packs its elements differently, they stay as they are");
+         log::warn!(
+            "native div: this Discord packs its elements differently, they stay as they are"
+         );
       }
       shape
    })
 }
 
-pub unsafe fn div_in(element: *const RawAnyElement) -> Option<*mut RawDiv> {
+pub unsafe fn div_in(element: *const RawElement) -> Option<*mut RawDiv> {
    let shape = shape()?;
    let [data, table] = halves(element);
    (table == shape.table && data != 0).then(|| ptr::with_exposed_provenance_mut(data + shape.at))
 }
 
-pub unsafe fn first_child(div: *mut RawDiv) -> Option<*mut RawAnyElement> {
+pub unsafe fn first_child(div: *mut RawDiv) -> Option<*mut RawElement> {
    let layout = &gpui::layout()?.div;
    let children = unsafe { div.cast::<u8>().add(layout.children) };
-   let room = (layout.bytes - layout.children - WORD) / size_of::<RawAnyElement>();
-   let held = unsafe { children.add(room * size_of::<RawAnyElement>()).cast::<usize>().read() };
+   let room = (layout.bytes - layout.children - WORD) / size_of::<RawElement>();
+   let held = unsafe {
+      children
+         .add(room * size_of::<RawElement>())
+         .cast::<usize>()
+         .read()
+   };
    let (first, count) = if held > room {
-      unsafe { (children.cast::<*mut u8>().read(), children.add(WORD).cast::<usize>().read()) }
+      unsafe {
+         (
+            children.cast::<*mut u8>().read(),
+            children.add(WORD).cast::<usize>().read(),
+         )
+      }
    } else {
       (children, held)
    };

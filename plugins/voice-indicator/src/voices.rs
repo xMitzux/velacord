@@ -3,7 +3,7 @@ use std::collections::{
    HashSet,
 };
 
-use crate::velacord::plugin::json::Value;
+use velacord_sdk::Tree;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Sound {
@@ -26,21 +26,22 @@ pub struct Voices {
    touched: HashSet<u64>,
 }
 
-pub fn number(json: &Value, key: &str) -> Option<u64> {
-   json.get(key)?.unsigned()
+pub fn number(json: &Tree, key: &str) -> Option<u64> {
+   json.field(key)?.as_id()
 }
 
-pub fn list(json: &Value, key: &str) -> Vec<Value> {
-   json.get(key).map(|list| list.items()).unwrap_or_default()
+pub fn list(json: &Tree, key: &str) -> Vec<Tree> {
+   json.field(key).map(|list| list.items()).unwrap_or_default()
 }
 
-fn yes(json: &Value, key: &str) -> bool {
-   json.get(key)
-      .and_then(|value| value.boolean())
+fn yes(json: &Tree, key: &str) -> bool {
+   json
+      .field(key)
+      .and_then(|value| value.as_truth())
       .unwrap_or(false)
 }
 
-fn sound_of(voice: &Value) -> Sound {
+fn sound_of(voice: &Tree) -> Sound {
    if yes(voice, "self_deaf") || yes(voice, "deaf") {
       Sound::Deafened
    } else if yes(voice, "self_mute") || yes(voice, "mute") {
@@ -67,7 +68,7 @@ impl Voices {
       });
    }
 
-   pub fn read(&mut self, voice: &Value, server: Option<u64>) {
+   pub fn read(&mut self, voice: &Tree, server: Option<u64>) {
       let Some(user) = number(voice, "user_id") else {
          return;
       };
@@ -92,9 +93,9 @@ impl Voices {
       }
    }
 
-   pub fn read_server(&mut self, guild: &Value) {
+   pub fn read_server(&mut self, guild: &Tree) {
       let server = number(guild, "id");
-      if server.is_none() || guild.get("voice_states").is_none() {
+      if server.is_none() || guild.at("voice_states").is_none() {
          return;
       }
       self.leave(|seat| seat.server == server);

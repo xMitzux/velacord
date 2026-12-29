@@ -6,35 +6,23 @@ use std::{
    collections::HashMap,
 };
 
-use velacord::plugin::{
-   audio::{
-      AudioError,
-      Sound,
-      play,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-      sleep,
-   },
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   ui::toast,
-};
 use velacord_sdk::{
-   Event,
+   Tree,
+   Trouble,
+   app,
+   data,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   screen,
+   sound::{
+      self,
+      Clip,
+   },
    tone::{
       Note,
       melody,
@@ -53,20 +41,20 @@ enum Hook {
    Remind,
 }
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "reminder",
       title = "Remind me every few minutes",
-      description = "Minutes between reminders while you stay alone. 0 turns reminders off",
-      default = 0.0
+      about = "Minutes between reminders while you stay alone. 0 turns reminders off",
+      usual = 0.0
    )]
    reminder: f64,
-   #[setting(
+   #[option(
       key = "volume",
       title = "Volume",
-      description = "From 0 to 100",
-      default = 50.0
+      about = "From 0 to 100",
+      usual = 50.0
    )]
    volume:   f64,
 }
@@ -74,7 +62,7 @@ struct Options {
 thread_local! {
    static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
    static WHERE: RefCell<HashMap<u64, u64>> = RefCell::default();
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    static ROUND: Flag<u64> = const { Flag::new(0) };
    static WARNED: Flag<bool> = const { Flag::new(false) };
 }
@@ -126,20 +114,20 @@ fn remember(user: u64, channel: Option<u64>) -> Option<u64> {
    })
 }
 
-fn learn(json: &Value) {
-   match json.kind() {
-      JsonKind::Array => {
+fn learn(json: &Tree) {
+   match json.sort() {
+      data::Kind::List => {
          for item in json.items() {
             learn(&item);
          }
       },
-      JsonKind::Object => {
-         if let Some(user) = json.get("user_id").and_then(|id| id.unsigned()) {
-            remember(user, json.get("channel_id").and_then(|id| id.unsigned()));
+      data::Kind::Object => {
+         if let Some(user) = json.id("user_id") {
+            remember(user, json.id("channel_id"));
             return;
          }
          for key in ["voice_states", "updated_voice_states", "guilds"] {
-            if let Some(list) = json.get(key) {
+            if let Some(list) = json.field(key) {
                learn(&list);
             }
          }
@@ -166,31 +154,37 @@ fn alone_in(channel: u64, me: u64) -> bool {
 }
 
 async fn chime(options: &Options) {
-   match play(Sound::Bytes(soft_tone()), volume(options)).await {
-      Ok(()) | Err(AudioError::Busy) => {},
+   match sound::play(Clip::Bytes(soft_tone()), volume(options)).await {
+      Ok(()) | Err(Trouble::Busy) => {},
       Err(err) => {
-         write(Level::Warn, &format!("alone-in-voice: play: {}", err.name()));
+         app::warn(&format!("alone-in-voice: play: {}", err.name()));
          if !WARNED.replace(true) {
-            toast("Alone in Voice can't play sounds on this computer");
+            screen::toast("Alone in Voice can't play sounds on this computer");
          }
       },
    }
 }
 
-fn left_you_alone(me: u64, mine: Option<u64>, user: u64, before: Option<u64>, after: Option<u64>) -> Option<u64> {
+fn left_you_alone(
+   me: u64,
+   mine: Option<u64>,
+   user: u64,
+   before: Option<u64>,
+   after: Option<u64>,
+) -> Option<u64> {
    let mine = mine?;
    (user != me && before == Some(mine) && after != Some(mine)).then_some(mine)
 }
 
-async fn live(json: &Value) {
-   let Some(me) = current_user() else {
+async fn live(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
-   let Some(user) = json.get("user_id").and_then(|id| id.unsigned()) else {
+   let Some(user) = json.id("user_id") else {
       learn(json);
       return;
    };
-   let after = json.get("channel_id").and_then(|id| id.unsigned());
+   let after = json.id("channel_id");
    let mine = my_channel(me);
    let before = remember(user, after);
    if before == after {
@@ -207,14 +201,14 @@ async fn live(json: &Value) {
       return;
    }
    let round = next_round();
-   sleep(SETTLE_MS).await;
+   app::sleep(SETTLE_MS).await;
    if ROUND.get() != round || !alone_in(channel, me) {
       return;
    }
-   toast("Everyone left, you are alone in voice");
+   screen::toast("Everyone left, you are alone in voice");
    chime(&options()).await;
    if reminder_ms(&options()).is_some() {
-      defer(Hook::Remind.into(), round);
+      app::later(Hook::Remind, round);
    }
 }
 
@@ -223,15 +217,15 @@ async fn remind(round: u64) {
       let Some(wait) = reminder_ms(&options()) else {
          return;
       };
-      sleep(wait).await;
-      let Some(me) = current_user() else {
+      app::sleep(wait).await;
+      let Some(me) = app::me() else {
          return;
       };
       let still_alone = my_channel(me).is_some_and(|channel| alone_in(channel, me));
       if ROUND.get() != round || !still_alone {
          return;
       }
-      toast("You are still alone in voice");
+      screen::toast("You are still alone in voice");
       chime(&options()).await;
    }
 }
@@ -240,8 +234,7 @@ struct AloneInVoice;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, audio],
-   settings: Options,
+   options: Options,
    description: "Plays a soft tone when the last other person leaves the voice channel you are in",
    version: "1.0.0",
    author: "Velacord",
@@ -249,26 +242,23 @@ struct AloneInVoice;
    enabled: false,
 )]
 impl Plugin for AloneInVoice {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let mut hooks = vec![subscribe(Hook::Live.into(), Event::VoiceStateUpdate.name(), all)?];
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
+      let mut hooks = vec![events::listen(Hook::Live, Event::VoiceStateUpdate, all)?];
       for (hook, event) in [
          (Hook::Bulk, Event::GuildCreate),
          (Hook::Bulk, Event::ReadySupplemental),
          (Hook::Bulk, Event::CallCreate),
          (Hook::Passive, Event::PassiveUpdateV2),
       ] {
-         match subscribe(hook.into(), event.name(), all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
             Err(err) => {
-               write(
-                  Level::Info,
-                  &format!("alone-in-voice: {} is not followed: {}", event.name(), err.name()),
-               );
+               app::note(&format!(
+                  "alone-in-voice: {} is not followed: {}",
+                  event.name(),
+                  err.name()
+               ));
             },
          }
       }
@@ -276,14 +266,14 @@ impl Plugin for AloneInVoice {
       Ok(())
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       if tag == Hook::Remind {
          remind(id).await;
       }
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       match tag {
          Hook::Live => live(&json).await,
          Hook::Bulk | Hook::Passive => learn(&json),
@@ -291,7 +281,7 @@ impl Plugin for AloneInVoice {
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       OPTIONS.set(Some(options));
    }
 }

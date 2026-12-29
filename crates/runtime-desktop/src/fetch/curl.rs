@@ -262,7 +262,7 @@ pub(super) fn exchange(request: &Request) -> Result<Response, Trouble> {
    for (option, value) in [
       (option::PROTOCOLS, HTTP | HTTPS),
       (option::REDIR_PROTOCOLS, HTTPS),
-      (option::FOLLOWLOCATION, request.follow_redirects.into()),
+      (option::FOLLOWLOCATION, request.redirects.into()),
       (option::MAXREDIRS, MOST_REDIRECTS),
       (option::NOSIGNAL, 1),
       (option::CONNECTTIMEOUT_MS, TIMEOUT_MS.into()),

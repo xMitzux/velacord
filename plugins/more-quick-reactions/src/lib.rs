@@ -1,40 +1,37 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   log::{
-      Level,
-      write,
-   },
+use velacord_sdk::{
+   Trouble,
+   app,
    tweaks::{
-      Held,
-      take,
+      self,
+      Dial,
+      Kept,
    },
-   ui::UiError,
 };
-use velacord_sdk::quick_reactions;
 
 const FEWEST: u8 = 1;
 const MOST: u8 = 20;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "count",
       title = "Quick reactions",
-      description = "How many emojis you can click right away when you point at a message, from 1 to 20",
-      default = 5.0
+      about = "How many emojis you can click right away when you point at a message, from 1 to 20",
+      usual = 5.0
    )]
    count: f64,
 }
 
 thread_local! {
-   static ROW: RefCell<Option<Held>> = const { RefCell::new(None) };
+   static ROW: RefCell<Option<Kept>> = const { RefCell::new(None) };
 }
 
-fn apply(options: &Options) -> Result<(), UiError> {
+fn apply(options: &Options) -> Result<(), Trouble> {
    let count = (options.count.round() as u8).clamp(FEWEST, MOST);
    ROW.set(None);
-   let held = take(&quick_reactions(count))?;
+   let held = tweaks::turn(Dial::QuickReactions(count))?;
    ROW.set(Some(held));
    Ok(())
 }
@@ -43,22 +40,28 @@ struct MoreQuickReactions;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   settings: Options,
-   grants: [],
+   options: Options,
    description: "Puts up to 20 of your most used emojis into the bar that shows when you point at a message",
    version: "0.1.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for MoreQuickReactions {
-   async fn init() -> Result<(), String> {
-      apply(&Options::load())
-         .map_err(|err| format!("The row of quick reactions can't be changed in this Discord: {}", err.name()))
+   async fn start() -> Result<(), String> {
+      apply(&Options::load()).map_err(|err| {
+         format!(
+            "The row of quick reactions can't be changed in this Discord: {}",
+            err.name()
+         )
+      })
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       if let Err(err) = apply(&options) {
-         write(Level::Warn, &format!("more-quick-reactions: the new number was not taken: {}", err.name()));
+         app::warn(&format!(
+            "more-quick-reactions: the new number was not taken: {}",
+            err.name()
+         ));
       }
    }
 }

@@ -15,8 +15,8 @@ use super::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Native,
       Op,
@@ -56,49 +56,49 @@ pub enum Recipient {
 }
 
 struct Render<'ix> {
-   row:      Func<'ix>,
-   name_box: Func<'ix>,
-   boxes:    Vec<usize>,
-   status:   Vec<usize>,
+   row:        Func<'ix>,
+   name_frame: Func<'ix>,
+   boxes:      Vec<usize>,
+   status:     Vec<usize>,
 }
 
 impl<'ix> Render<'ix> {
-   fn find(ix: &'ix Index<'ix>) -> Found<Self> {
+   fn find(ix: &'ix CodeMap<'ix>) -> Found<Self> {
       let boxes = ix.text(DM_NAME_BOX);
-      let name_box = users(ix, &boxes).one("DM name box")?;
+      let name_frame = users(ix, &boxes).one("DM name box")?;
       let status = ix.text_uses(DM_STATUS).collect::<Vec<_>>();
       let shows_status = |func: &Func<'_>| status.iter().any(|&site| func.holds(site));
-      let row = if shows_status(&name_box) {
-         name_box
+      let row = if shows_status(&name_frame) {
+         name_frame
       } else {
-         name_box.flat_callers().one("DM row")?
+         name_frame.flat_callers().one("DM row")?
       };
       if !shows_status(&row) {
          return Err(format!("the DM row {:#x} shows no status", row.start));
       }
       Ok(Self {
          row,
-         name_box,
+         name_frame,
          boxes,
          status,
       })
    }
 
    const fn is_inlined(&self) -> bool {
-      self.row.start == self.name_box.start
+      self.row.start == self.name_frame.start
    }
 
-   fn child_call(&self, ix: &Index<'_>, code: &Code) -> Found<(usize, usize)> {
+   fn child_call(&self, ix: &CodeMap<'_>, code: &Code) -> Found<(usize, usize)> {
       let element = ix.isa.takes_after_slot(1)?;
       let anchor = code.body.lines().find(|line| {
          if self.is_inlined() {
             names(line.op(), &self.boxes)
          } else {
-            line.op().callee() == Some(self.name_box.start)
+            line.op().callee() == Some(self.name_frame.start)
          }
       });
       let anchor = anchor.ok_or("the DM row holds no name box")?.at;
-      let box_steps = self.name_box.flat_steps();
+      let box_steps = self.name_frame.flat_steps();
       let mut next = code.body.after(anchor).take(CHILD_REACH);
       let child = next.find_map(|line| {
          let child = line.op().callee()?;
@@ -116,11 +116,11 @@ impl<'ix> Render<'ix> {
    }
 }
 
-pub fn dm_app_accessor(ix: &Index<'_>) -> Option<usize> {
+pub fn dm_app_accessor(ix: &CodeMap<'_>) -> Option<usize> {
    gpui::context_app_accessor(ix, &Render::find(ix).ok()?.row)
 }
 
-pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
+pub fn dm_row(ix: &CodeMap<'_>) -> Found<DmRow> {
    const BL: usize = 4;
    let render = Render::find(ix)?;
    let row = &render.row;
@@ -174,7 +174,7 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
    })
 }
 
-fn is_child(ix: &Index<'_>, child: usize) -> bool {
+fn is_child(ix: &CodeMap<'_>, child: usize) -> bool {
    const HEAD: usize = 10;
    const MOST: usize = 256;
    const KEPT: [Reg; 2] = [0, 8];
@@ -198,7 +198,7 @@ fn framed_user(steps: &[Step], shown: usize, frame: Reg) -> Option<(usize, usize
    const REACH: usize = 8;
    let framed = |held: Option<(Reg, Place)>| {
       let (reg, place) = held?;
-      (place.base == frame).then_some((reg, place.offset))
+      (place.base == frame).then_some((reg, place.disp))
    };
    let loaded_before = |reg: Reg| {
       let mut before = steps[..shown].iter().rev();
@@ -255,13 +255,13 @@ fn passed_user(isa: Isa, code: &Code) -> Option<(usize, usize)> {
       let Op::LoadPair {
          regs: [some, _],
          base,
-         offset,
+         disp,
          size: 8,
       } = line.op()
       else {
          return None;
       };
-      let some_at = usize::try_from(offset).ok()?;
+      let some_at = usize::try_from(disp).ok()?;
       (held.has(base) && is_tested(isa, code, line.at, some)).then_some((some_at, some_at + 8))
    })
 }

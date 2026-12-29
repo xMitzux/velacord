@@ -3,7 +3,7 @@ use base64::{
    engine::general_purpose::STANDARD,
 };
 
-use crate::discord::DiscordError;
+use crate::discord::ApiFault;
 
 const SETTINGS: &str = "/users/@me/settings-proto/2";
 
@@ -18,15 +18,15 @@ pub enum FavoritesError {
 }
 
 #[derive(Debug, Default)]
-pub struct FavoriteGif {
-   pub url:    String,
-   pub src:    String,
+pub struct StarredGif {
+   order:      u32,
    pub width:  u32,
    pub height: u32,
-   order:      u32,
+   pub src:    String,
+   pub url:    String,
 }
 
-pub fn favorite_gifs() -> Result<Vec<FavoriteGif>, FavoritesError> {
+pub fn favorite_gifs() -> Result<Vec<StarredGif>, FavoritesError> {
    #[derive(serde::Deserialize)]
    struct Answer {
       settings: String,
@@ -35,7 +35,7 @@ pub fn favorite_gifs() -> Result<Vec<FavoriteGif>, FavoritesError> {
    let platform = crate::platform().ok_or(FavoritesError::NoSession)?;
    let answer = match platform.discord("GET", SETTINGS, Vec::new(), Vec::new()) {
       Ok(answer) if answer.is_success() => answer.body,
-      Err(DiscordError::NoSession) => return Err(FavoritesError::NoSession),
+      Err(ApiFault::NoSession) => return Err(FavoritesError::NoSession),
       _ => return Err(FavoritesError::Network),
    };
    let read = || {
@@ -103,7 +103,7 @@ fn text(bytes: &[u8]) -> Option<String> {
    str::from_utf8(bytes).ok().map(str::to_owned)
 }
 
-fn gifs(settings: &[u8]) -> Option<Vec<FavoriteGif>> {
+fn gifs(settings: &[u8]) -> Option<Vec<StarredGif>> {
    let mut found = Vec::new();
    each(settings, |number, value| {
       let (2, Value::Bytes(favorites)) = (number, value) else {
@@ -119,9 +119,9 @@ fn gifs(settings: &[u8]) -> Option<Vec<FavoriteGif>> {
    Some(found)
 }
 
-fn favorite(entry: &[u8]) -> Option<FavoriteGif> {
+fn favorite(entry: &[u8]) -> Option<StarredGif> {
    let mut url = None;
-   let mut gif = FavoriteGif::default();
+   let mut gif = StarredGif::default();
    each(entry, |number, value| {
       match (number, value) {
          (1, Value::Bytes(address)) => url = Some(text(address)?),

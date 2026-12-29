@@ -3,66 +3,62 @@ use std::{
    collections::BTreeSet,
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Icon,
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::current_user,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   stores::{
-      Cell,
-      sql,
-   },
-   types::Icon,
-   ui::{
-      Action,
+   menus::{
+      self,
       Choice,
-      MenuAction,
-      MenuTarget,
-      PictureShape,
-      add_menu_action,
-      current_place,
-      notify,
-      notify_picture,
-      toast,
+      Entry,
+      On,
+      Row,
    },
+   past::{
+      self,
+      Cell,
+   },
+   screen::{
+      self,
+      Note,
+      PictureShape,
+   },
+   store,
 };
-use velacord_sdk::Event;
 
 const PICKED_KEY: &str = "picked";
 const SNIPPET_CHARS: usize = 120;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "users",
       title = "People to watch",
-      description = "User IDs separated by commas. You can also right-click someone and pick Message alerts",
-      default = ""
+      about = "User IDs separated by commas. You can also right-click someone and pick Message alerts",
+      usual = ""
    )]
-   users:         String,
-   #[setting(
+   users:        String,
+   #[option(
       key = "openChannel",
       title = "Also in the open channel",
-      description = "Alert even when the message lands in the channel you are looking at",
-      default = false
+      about = "Alert even when the message lands in the channel you are looking at",
+      usual = false
    )]
-   open_channel:  bool,
-   #[setting(
+   open_channel: bool,
+   #[option(
       key = "showPreview",
       title = "Show what they wrote",
-      description = "Put the start of the message in the alert",
-      default = true
+      about = "Put the start of the message in the alert",
+      usual = true
    )]
-   show_preview:  bool,
+   show_preview: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -74,8 +70,8 @@ enum Hook {
 #[derive(Default)]
 struct State {
    picked: BTreeSet<u64>,
-   hook:   Option<Subscription>,
-   menu:   Option<Action>,
+   hook:   Option<Listener>,
+   menu:   Option<Entry>,
 }
 
 thread_local! {
@@ -90,9 +86,8 @@ fn ids_in(text: &str) -> BTreeSet<u64> {
 }
 
 fn load_picked() -> BTreeSet<u64> {
-   storage::get(PICKED_KEY)
-      .and_then(|text| Value::parse(&text))
-      .map(|list| list.items().iter().filter_map(Value::unsigned).collect())
+   store::load::<Tree>(PICKED_KEY)
+      .map(|list| list.items().iter().filter_map(Tree::as_id).collect())
       .unwrap_or_default()
 }
 
@@ -102,8 +97,8 @@ fn save_picked(picked: &BTreeSet<u64>) {
       .map(|id| format!("\"{id}\""))
       .collect::<Vec<_>>()
       .join(",");
-   if let Err(err) = storage::set(PICKED_KEY, &format!("[{list}]")) {
-      write(Level::Warn, &format!("saving watched people: {err:?}"));
+   if let Err(err) = store::write(PICKED_KEY, &format!("[{list}]")) {
+      app::warn(&format!("saving watched people: {err:?}"));
    }
 }
 
@@ -115,27 +110,26 @@ fn watched(user: u64) -> bool {
 fn text_of(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
       _ => None,
    }
 }
 
 async fn lookup(query: &str, key: String) -> Option<String> {
-   let rows = sql(query.to_owned(), vec![key]).await.ok()?;
+   let rows = past::ask(query.to_owned(), vec![key]).await.ok()?;
    text_of(rows.rows.first()?.first()).filter(|text| !text.is_empty())
 }
 
 async fn place_name(channel: Option<u64>, guild: Option<u64>) -> String {
-   let channel_name = match channel {
-      Some(channel) => {
-         lookup(
+   let channel_name =
+      match channel {
+         Some(channel) => lookup(
             "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1",
             format!("%:{channel:020}"),
          )
-         .await
-      },
-      None => None,
-   };
+         .await,
+         None => None,
+      };
    let guild_name = match guild {
       Some(guild) => {
          lookup(
@@ -165,29 +159,34 @@ fn snippet(content: &str) -> String {
    format!("{}…", cut.trim_end())
 }
 
-async fn alert(payload: &Payload) {
-   let json = payload.json();
-   let Some(author) = json.get("author") else {
+async fn alert(payload: &Heard) {
+   let json = payload;
+   let Some(author) = json.at("author") else {
       return;
    };
-   let Some(author_id) = author.get("id").and_then(|id| id.unsigned()) else {
+   let Some(author_id) = author.id("id") else {
       return;
    };
-   if Some(author_id) == current_user() || !watched(author_id) {
+   if Some(author_id) == app::me() || !watched(author_id) {
       return;
    }
-   let kind = json.get("type").and_then(|kind| kind.unsigned()).unwrap_or(0);
+   let kind = json.id("type").unwrap_or(0);
    if kind != 0 && kind != 19 {
       return;
    }
    let options = Options::load();
    let channel = payload.channel();
-   if !options.open_channel && channel.is_some() && current_place().channel == channel {
+   if !options.open_channel && channel.is_some() && screen::here().channel == channel {
       return;
    }
    let name = ["global_name", "username"]
       .into_iter()
-      .find_map(|key| author.get(key).and_then(|value| value.text()).filter(|text| !text.is_empty()))
+      .find_map(|key| {
+         author
+            .field(key)
+            .and_then(|value| value.as_text())
+            .filter(|text| !text.is_empty())
+      })
       .unwrap_or_else(|| "Someone you watch".to_owned());
    let place = place_name(channel, payload.guild()).await;
    let content = payload.content().unwrap_or_default();
@@ -197,25 +196,25 @@ async fn alert(payload: &Payload) {
       format!("In {place}")
    };
    let title = format!("{name} sent a message");
-   match author.get("avatar").and_then(|avatar| avatar.text()) {
+   match author.text("avatar") {
       Some(avatar) if !avatar.is_empty() => {
          let url = format!("https://cdn.discordapp.com/avatars/{author_id}/{avatar}.png?size=128");
-         notify_picture(&title, Some(&body), false, &url, PictureShape::Circle);
+         screen::notify(&Note::new(&title, &body).with(&url, PictureShape::Circle));
       },
-      _ => notify(&title, Some(&body), false),
+      _ => screen::notify(&Note::new(&title, &body)),
    }
 }
 
-fn menu_row() -> MenuAction {
-   MenuAction {
-      row:         Choice {
+fn menu_row() -> Row {
+   Row {
+      face:       Choice {
          label:  "Message alerts".to_owned(),
-         icon:   Some(Icon::Mana("Bell".to_owned())),
+         icon:   Some(Icon::Named("Bell".to_owned())),
          danger: false,
       },
-      priority:    0,
-      conditional: true,
-      children:    vec![Choice {
+      order:      0,
+      asks_first: true,
+      children:   vec![Choice {
          label:  "Alert me when they post".to_owned(),
          icon:   None,
          danger: false,
@@ -226,8 +225,7 @@ fn menu_row() -> MenuAction {
 struct MessageNotifier;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Sends you an alert whenever someone you picked posts a message",
    version: "1.0.1",
@@ -235,16 +233,12 @@ struct MessageNotifier;
    author: "Velacord",
 )]
 impl Plugin for MessageNotifier {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let picked = load_picked();
-      let hook = subscribe(Hook::Created.into(), Event::MessageCreate.name(), Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      })
-      .map_err(|err| format!("no message events: {err:?}"))?;
-      let menu = add_menu_action(Hook::Menu.into(), MenuTarget::User, &menu_row())
-         .inspect_err(|err| write(Level::Info, &format!("no menu row on people: {}", err.name())))
+      let hook = events::listen(Hook::Created, Event::MessageCreate, Only::ALL)
+         .map_err(|err| format!("no message events: {err:?}"))?;
+      let menu = menus::add(Hook::Menu, On::Person, &menu_row())
+         .inspect_err(|err| app::note(&format!("no menu row on people: {}", err.name())))
          .ok();
       STATE.with_borrow_mut(|state| {
          state.picked = picked;
@@ -254,15 +248,15 @@ impl Plugin for MessageNotifier {
       Ok(())
    }
 
-   async fn gateway_event(_tag: Hook, payload: &Payload) {
+   async fn heard(_tag: Hook, payload: &Heard) {
       alert(payload).await;
    }
 
-   fn menu_action_visible(_tag: Hook, _target: MenuTarget, id: u64) -> bool {
-      Some(id) != current_user()
+   fn row_fits(_tag: Hook, _target: On, id: u64) -> bool {
+      Some(id) != app::me()
    }
 
-   fn menu_children(_tag: Hook, _target: MenuTarget, id: u64) -> Vec<Choice> {
+   fn row_children(_tag: Hook, _target: On, id: u64) -> Vec<Choice> {
       let label = if watched(id) {
          "Stop alerts for them"
       } else {
@@ -275,9 +269,9 @@ impl Plugin for MessageNotifier {
       }]
    }
 
-   async fn menu_action(_tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: Hook, _child: Option<u32>, _target: On, id: u64) {
       if ids_in(&Options::load().users).contains(&id) {
-         toast("This person is in the plugin settings. Remove them there to stop alerts");
+         screen::toast("This person is in the plugin settings. Remove them there to stop alerts");
          return;
       }
       let now_watched = STATE.with_borrow_mut(|state| {
@@ -291,9 +285,9 @@ impl Plugin for MessageNotifier {
          added
       });
       if now_watched {
-         toast("You will get an alert when they post");
+         screen::toast("You will get an alert when they post");
       } else {
-         toast("Alerts for this person are off");
+         screen::toast("Alerts for this person are off");
       }
    }
 }

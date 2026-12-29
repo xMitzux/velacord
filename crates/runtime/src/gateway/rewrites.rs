@@ -4,10 +4,10 @@ use std::{
    rc::Rc,
 };
 
-use phoenix_sigs::GatewayEvent;
+use phoenix_sigs::RawEvent;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ObserverAction {
+pub enum EventVerdict {
    Pass,
    Drop,
    Replace(Rc<str>),
@@ -16,7 +16,7 @@ pub enum ObserverAction {
 struct Rewrite {
    name:   String,
    data:   *const u8,
-   action: ObserverAction,
+   action: EventVerdict,
 }
 
 thread_local! {
@@ -27,7 +27,7 @@ pub(super) fn forget() {
    LAST.set(None);
 }
 
-pub(super) fn record(name: &str, event: &GatewayEvent, action: ObserverAction) {
+pub(super) fn record(name: &str, event: &RawEvent, action: EventVerdict) {
    LAST.set(Some(Rewrite {
       name: name.to_owned(),
       data: event.data.ptr,
@@ -36,11 +36,11 @@ pub(super) fn record(name: &str, event: &GatewayEvent, action: ObserverAction) {
 }
 
 #[must_use]
-pub fn observer_action(name: &[u8], data: *const u8) -> ObserverAction {
+pub fn event_verdict(name: &[u8], data: *const u8) -> EventVerdict {
    LAST.with_borrow(|last| {
       let same = |last: &&Rewrite| last.data.addr() == data.addr() && last.name.as_bytes() == name;
       let last = last.as_ref().filter(same);
-      last.map_or(ObserverAction::Pass, |last| last.action.clone())
+      last.map_or(EventVerdict::Pass, |last| last.action.clone())
    })
 }
 
@@ -70,7 +70,7 @@ pub(super) fn tell_original(before: &str, after: &str) {
 mod tests {
    use phoenix_sigs::{
       REST_WORDS,
-      RawStr,
+      RawText,
    };
 
    use super::*;
@@ -79,27 +79,27 @@ mod tests {
    fn other_listeners_get_the_change_of_exactly_this_event() {
       let (name, data) = ("MESSAGE_CREATE", String::from("{}"));
       let raw = |text: &str| {
-         RawStr {
+         RawText {
             ptr: text.as_ptr(),
             len: text.len(),
          }
       };
-      let event = GatewayEvent {
+      let event = RawEvent {
          name: raw(name),
          data: raw(&data),
          rest: [0; REST_WORDS],
       };
-      let changed = ObserverAction::Replace("[]".into());
-      let seen = |name: &str| observer_action(name.as_bytes(), data.as_ptr());
-      assert_eq!(seen(name), ObserverAction::Pass);
+      let changed = EventVerdict::Replace("[]".into());
+      let seen = |name: &str| event_verdict(name.as_bytes(), data.as_ptr());
+      assert_eq!(seen(name), EventVerdict::Pass);
       record(name, &event, changed.clone());
       assert_eq!(seen(name), changed);
-      assert_eq!(seen("MESSAGE_UPDATE"), ObserverAction::Pass);
+      assert_eq!(seen("MESSAGE_UPDATE"), EventVerdict::Pass);
       assert_eq!(
-         observer_action(name.as_bytes(), name.as_ptr()),
-         ObserverAction::Pass
+         event_verdict(name.as_bytes(), name.as_ptr()),
+         EventVerdict::Pass
       );
       forget();
-      assert_eq!(seen(name), ObserverAction::Pass);
+      assert_eq!(seen(name), EventVerdict::Pass);
    }
 }

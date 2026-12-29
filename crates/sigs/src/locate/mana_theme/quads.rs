@@ -8,8 +8,8 @@ use phoenix_hook::image::Format;
 
 use crate::{
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       Step,
@@ -19,7 +19,7 @@ use crate::{
 
 const QUAD: u32 = 160;
 
-pub(super) fn strides(ix: &Index<'_>, func: &Func<'_>, quads: usize) -> bool {
+pub(super) fn strides(ix: &CodeMap<'_>, func: &Func<'_>, quads: usize) -> bool {
    if ix.isa != Isa::Aarch64 {
       return has_stride(&func.insns());
    }
@@ -27,7 +27,7 @@ pub(super) fn strides(ix: &Index<'_>, func: &Func<'_>, quads: usize) -> bool {
    uploads(ix, &steps, quads) || arm64_offset(ix, &steps) == Some(quads)
 }
 
-pub(super) fn offset(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+pub(super) fn offset(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<usize> {
    if ix.isa == Isa::Aarch64 {
       arm64_offset(ix, &func.steps())
    } else {
@@ -133,7 +133,7 @@ fn x86_offset(insns: &[Instruction]) -> Option<usize> {
    lists.settled().into_iter().lone()
 }
 
-fn uploads(ix: &Index<'_>, steps: &[Step], quads: usize) -> bool {
+fn uploads(ix: &CodeMap<'_>, steps: &[Step], quads: usize) -> bool {
    const NEAR: usize = 8;
    const LEN: usize = 0x10;
    let quad = u64::from(QUAD);
@@ -149,14 +149,14 @@ fn uploads(ix: &Index<'_>, steps: &[Step], quads: usize) -> bool {
       let len = len.filter(|len| len.field() == Some(quads + LEN));
       len.is_some_and(|len| {
          near.iter().any(|step| {
-            matches!(step.op, Op::Offset { base, offset, .. }
-               if base == len.base && usize::try_from(offset) == Ok(quads))
+            matches!(step.op, Op::Offset { base, disp, .. }
+               if base == len.base && usize::try_from(disp) == Ok(quads))
          })
       })
    })
 }
 
-fn arm64_offset(ix: &Index<'_>, steps: &[Step]) -> Option<usize> {
+fn arm64_offset(ix: &CodeMap<'_>, steps: &[Step]) -> Option<usize> {
    const NEAR: usize = 8;
    const RESULT: u32 = 0x1F;
    steps.iter().enumerate().find_map(|(at, step)| {

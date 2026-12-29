@@ -20,9 +20,9 @@ use std::{
 use phoenix_runtime::{
    arguments::{
       Argument,
+      ArgumentRule,
       Attachment,
       Input,
-      Parameter,
       ParameterKind,
       Value,
       parse,
@@ -145,7 +145,7 @@ fn start(command: &Entry, arguments: Vec<Argument>) -> Done {
    let answer = Arc::new(Answer::default());
    let given = Arc::clone(&answer);
    let started = in_background("velacord-command", move || {
-      let late = work(&command, arguments, &channel, |done| given.give(done));
+      let late = work((&command, &channel), arguments, |done| given.give(done));
       if let Some(text) = late {
          commands::send_late(&command.name, text, &channel);
       }
@@ -196,18 +196,17 @@ impl Answer {
 }
 
 fn work(
-   command: &Entry,
+   (command, channel): (&Entry, &str),
    mut arguments: Vec<Argument>,
-   channel: &str,
    answer: impl Fn(Done) -> bool,
 ) -> Option<String> {
    let name = &command.name;
-   if let Some(why) = wrong_channel(command, &arguments) {
+   if let Some(why) = channel_refused(command, &arguments) {
       toast(&format!("/{name}: {why}"));
       answer(Done::Refused);
       return None;
    }
-   let is_file = |parameter: &&Parameter| parameter.kind == ParameterKind::Attachment;
+   let is_file = |parameter: &&ArgumentRule| parameter.kind == ParameterKind::Attachment;
    for (at, file) in command.parameters.iter().filter(is_file).enumerate() {
       if at == 0 {
          answer(Done::Ran(None));
@@ -226,7 +225,7 @@ fn work(
    text.filter(|_| !in_time)
 }
 
-fn wrong_channel(command: &Entry, arguments: &[Argument]) -> Option<String> {
+fn channel_refused(command: &Entry, arguments: &[Argument]) -> Option<String> {
    let files = phoenix_runtime::state()?.files_dir();
    arguments.iter().find_map(|argument| {
       let Value::Channel(id) = argument.value else {
@@ -249,24 +248,37 @@ fn not_wanted(option: &str, wanted: &[u16], kind: u16) -> String {
 }
 
 fn channel_words(kind: u16) -> String {
-   let words = match kind {
-      0 => "a text channel",
-      1 => "a DM",
-      2 => "a voice channel",
-      3 => "a group DM",
-      4 => "a category",
-      5 => "an announcement channel",
-      10..=12 => "a thread",
-      13 => "a stage channel",
-      14 => "a directory",
-      15 => "a forum",
-      16 => "a media channel",
-      _ => return format!("a channel of type {kind}"),
-   };
-   words.to_owned()
+   const THREAD: &str = "a thread";
+   const KNOWN: [&str; 17] = [
+      "a text channel",
+      "a DM",
+      "a voice channel",
+      "a group DM",
+      "a category",
+      "an announcement channel",
+      "",
+      "",
+      "",
+      "",
+      THREAD,
+      THREAD,
+      THREAD,
+      "a stage channel",
+      "a directory",
+      "a forum",
+      "a media channel",
+   ];
+
+   let known = KNOWN
+      .get(usize::from(kind))
+      .filter(|words| !words.is_empty());
+   known.map_or_else(
+      || format!("a channel of type {kind}"),
+      |&words| words.to_owned(),
+   )
 }
 
-fn picked_file(command: &str, option: &Parameter) -> Option<Argument> {
+fn picked_file(command: &str, option: &ArgumentRule) -> Option<Argument> {
    let name = option.name.clone();
    let Some(path) = pick_path(&Pick::ANY) else {
       log::info!("/{command}: no file picked for {name}, so it did not run");
@@ -456,7 +468,14 @@ mod tests {
          "where takes a text channel, a forum, not a voice channel"
       );
       assert_eq!(channel_words(11), "a thread");
-      assert_eq!(channel_words(99), "a channel of type 99");
+      assert_eq!(channel_words(13), "a stage channel");
+      assert_eq!(channel_words(16), "a media channel");
+      for unknown in [6, 9, 17, 99] {
+         assert_eq!(
+            channel_words(unknown),
+            format!("a channel of type {unknown}")
+         );
+      }
    }
 
    fn failed() -> [usize; 10] {

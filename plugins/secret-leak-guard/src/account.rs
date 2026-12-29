@@ -67,7 +67,9 @@ const WRITTEN: [(&str, &str); 9] = [
 fn spelled(text: &str) -> String {
    let mut out = text.to_lowercase();
    for (words, sign) in WRITTEN {
-      out = out.replace(&format!(" {words} "), sign).replace(words, sign);
+      out = out
+         .replace(&format!(" {words} "), sign)
+         .replace(words, sign);
    }
    out
 }
@@ -96,7 +98,9 @@ fn domain_after(text: &str) -> &str {
 
 fn is_domain(domain: &str) -> bool {
    domain.rsplit_once('.').is_some_and(|(host, end)| {
-      host.chars().any(char::is_alphanumeric) && end.len() >= 2 && end.bytes().all(|byte| byte.is_ascii_alphabetic())
+      host.chars().any(char::is_alphanumeric)
+         && end.len() >= 2
+         && end.bytes().all(|byte| byte.is_ascii_alphabetic())
    })
 }
 
@@ -104,7 +108,10 @@ fn address_in(text: &str) -> bool {
    text.match_indices('@').any(|(at, _)| {
       let after = &text[at + 1..];
       let local = local_before(&text[..at]);
-      if local != "git" && local.chars().any(char::is_alphanumeric) && is_domain(domain_after(after)) {
+      if local != "git"
+         && local.chars().any(char::is_alphanumeric)
+         && is_domain(domain_after(after))
+      {
          return true;
       }
       let before = text[..at].chars().next_back();
@@ -128,16 +135,32 @@ pub fn email_in(text: &str) -> bool {
    }
    let named = values(
       &without_links,
-      &["email", "e-mail", "e mail", "mailadresse", "mail-adresse", "mail adresse", "email address", "e-mail address"],
+      &[
+         "email",
+         "e-mail",
+         "e mail",
+         "mailadresse",
+         "mail-adresse",
+         "mail adresse",
+         "email address",
+         "e-mail address",
+      ],
       &SIGNS,
       false,
    );
-   if named.iter().any(|found| found.value.chars().count() >= 3 && !is_hidden(found.value)) {
+   if named
+      .iter()
+      .any(|found| found.value.chars().count() >= 3 && !is_hidden(found.value))
+   {
       return true;
    }
    values(&without_links, &["mail"], &SIGNS, false)
       .iter()
-      .any(|found| found.value.chars().count() >= 3 && !is_hidden(found.value) && (found.alone || telling(found.value)))
+      .any(|found| {
+         found.value.chars().count() >= 3
+            && !is_hidden(found.value)
+            && (found.alone || telling(found.value))
+      })
 }
 
 pub fn paypal_in(text: &str) -> bool {
@@ -150,8 +173,21 @@ pub fn paypal_in(text: &str) -> bool {
    if linked {
       return true;
    }
-   let named = values(&lower, &["paypal", "pay pal", "paypal-adresse", "paypal adresse", "paypal address"], &SIGNS, false);
-   if named.iter().any(|found| found.value.chars().count() >= 3 && !is_hidden(found.value) && !is_link(found.value)) {
+   let named = values(
+      &lower,
+      &[
+         "paypal",
+         "pay pal",
+         "paypal-adresse",
+         "paypal adresse",
+         "paypal address",
+      ],
+      &SIGNS,
+      false,
+   );
+   if named.iter().any(|found| {
+      found.value.chars().count() >= 3 && !is_hidden(found.value) && !is_link(found.value)
+   }) {
       return true;
    }
    values(&lower, &["pp"], &SIGNS, false).iter().any(|found| {

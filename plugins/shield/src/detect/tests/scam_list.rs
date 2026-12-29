@@ -23,7 +23,10 @@ fn the_list_matches_hosts_and_their_parents_but_never_official_sites() {
 #[test]
 fn a_saved_list_comes_back_the_same() {
    let saved = list().to_json();
-   assert!(crate::detect::json::Json::parse(&saved).is_some(), "storage only takes JSON");
+   assert!(
+      crate::detect::json::Json::parse(&saved).is_some(),
+      "storage only takes JSON"
+   );
    let restored = ScamList::from_json(&saved).expect("our own format");
    assert_eq!(restored.to_json(), saved);
    assert!(restored.is_scam_host("free-nitro.gift") && restored.is_scam_host("evil-scam.com"));

@@ -1,31 +1,20 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   Trouble,
+   app,
    commands::{
-      Argument,
+      self,
+      Call,
       Command,
-      Outcome,
-      Parameter,
-      ParameterKind,
-      Value as CommandValue,
-      declare,
+      Field,
+      Form,
+      Takes,
    },
-   discord::get,
-   host::{
-      local_offset,
-      now,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   navigation::{
-      NavigationError,
-      open_message,
-   },
-   types::Place,
-   ui::toast,
+   rest,
+   screen,
+   travel,
 };
 
 const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
@@ -173,13 +162,15 @@ fn parse_moment(input: &str, today_local_days: i64) -> Option<Moment> {
       Some(rest) if !rest.is_empty() => time_part(rest)?,
       _ => 0,
    };
-   Some(Moment::Local(days_from_civil(year, month, day) * DAY_MS + clock))
+   Some(Moment::Local(
+      days_from_civil(year, month, day) * DAY_MS + clock,
+   ))
 }
 
 fn offset_ms(at: i64) -> i64 {
    u64::try_from(at)
       .ok()
-      .and_then(local_offset)
+      .and_then(app::utc_offset)
       .map_or(0, |seconds| i64::from(seconds) * SECOND_MS)
 }
 
@@ -197,12 +188,15 @@ fn stamp(at: i64) -> String {
       .copied()
       .unwrap_or("");
    let ms = local.rem_euclid(DAY_MS);
-   format!("{day} {month_name} {year}, {:02}:{:02}", ms / HOUR_MS, ms / MINUTE_MS % 60)
+   format!(
+      "{day} {month_name} {year}, {:02}:{:02}",
+      ms / HOUR_MS,
+      ms / MINUTE_MS % 60
+   )
 }
 
 fn after_snowflake(at: i64) -> u64 {
-   u64::try_from(at - DISCORD_EPOCH_MS)
-      .map_or(0, |since| (since << 22).saturating_sub(1))
+   u64::try_from(at - DISCORD_EPOCH_MS).map_or(0, |since| (since << 22).saturating_sub(1))
 }
 
 fn sent_at(message: u64) -> i64 {
@@ -210,60 +204,65 @@ fn sent_at(message: u64) -> i64 {
 }
 
 async fn first_after(channel: u64, after: u64) -> Result<Option<u64>, ()> {
-   let response = get(format!("/channels/{channel}/messages?after={after}&limit=1"))
-      .await
-      .map_err(|err| write(Level::Warn, &format!("jump-to-date: request failed: {}", err.name())))?;
+   let response = rest::get(format!(
+      "/channels/{channel}/messages?after={after}&limit=1"
+   ))
+   .await
+   .map_err(|err| app::warn(&format!("jump-to-date: request failed: {}", err.name())))?;
    if !(200..300).contains(&response.status) {
-      write(Level::Warn, &format!("jump-to-date: request returned {}", response.status));
+      app::warn(&format!(
+         "jump-to-date: request returned {}",
+         response.status
+      ));
       return Err(());
    }
-   let list = Value::parse(&response.body).ok_or(())?;
+   let list = response.body.tree().ok_or(())?;
    Ok(list
       .items()
       .iter()
       .filter_map(|message| {
-         let id = message.get("id")?;
-         id.unsigned().or_else(|| id.text()?.parse().ok())
+         let id = message.at("id")?;
+         id.as_id().or_else(|| id.as_text()?.parse().ok())
       })
       .min())
 }
 
-async fn jump(input: &str, place: &Place) {
+async fn jump(input: &str, place: &Spot) {
    let Some(channel) = place.channel else {
-      toast("Open a channel first");
+      screen::toast("Open a channel first");
       return;
    };
-   let current = i64::try_from(now()).unwrap_or(i64::MAX);
+   let current = i64::try_from(app::clock()).unwrap_or(i64::MAX);
    let today = (current + offset_ms(current)).div_euclid(DAY_MS);
    let at = match parse_moment(input, today) {
       Some(Moment::Local(local)) => local_to_utc(local),
       Some(Moment::Ago(ago)) => current - ago,
       None => {
-         toast(HINT);
+         screen::toast(HINT);
          return;
       },
    };
    if at > current {
-      toast("That date is in the future");
+      screen::toast("That date is in the future");
       return;
    }
    let message = match first_after(channel, after_snowflake(at)).await {
       Ok(Some(message)) => message,
       Ok(None) => {
-         toast("No messages on or after that date in this channel");
+         screen::toast("No messages on or after that date in this channel");
          return;
       },
       Err(()) => {
-         toast("Couldn't look up messages in this channel");
+         screen::toast("Couldn't look up messages in this channel");
          return;
       },
    };
-   match open_message(place.guild, channel, message) {
-      Ok(()) => toast(&format!("Jumping to {}", stamp(sent_at(message)))),
-      Err(NavigationError::TooFast) => toast("One moment, still jumping"),
+   match travel::to_message(place.guild, channel, message) {
+      Ok(()) => screen::toast(&format!("Jumping to {}", stamp(sent_at(message)))),
+      Err(Trouble::TooSoon) => screen::toast("One moment, still jumping"),
       Err(err) => {
-         write(Level::Warn, &format!("jump-to-date: open: {}", err.name()));
-         toast("Couldn't jump to that message");
+         app::warn(&format!("jump-to-date: open: {}", err.name()));
+         screen::toast("Couldn't jump to that message");
       },
    }
 }
@@ -271,7 +270,6 @@ async fn jump(input: &str, place: &Place) {
 struct JumpToDate;
 
 #[velacord_sdk::plugin(
-   grants: [discord_read, navigation],
    description: "Adds /jumpdate to jump to the first message on or after a date in the channel you have open",
    version: "1.0.2",
    author: "Velacord",
@@ -279,36 +277,44 @@ struct JumpToDate;
    enabled: false,
 )]
 impl Plugin for JumpToDate {
-   async fn init() -> Result<(), String> {
-      let command = declare(
-         0,
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
+         0u32,
          "jumpdate",
          "Jump to the first message on or after a date",
          None,
-         &[Parameter {
-            name:        "date".to_owned(),
-            description: "Like 2024-05-31, 31.05.2024 14:30, yesterday or 3d".to_owned(),
-            kind:        ParameterKind::Text,
-            required:    true,
-         }],
+         &Form::Fields(vec![Field {
+            name: "date".to_owned(),
+            about: "Like 2024-05-31, 31.05.2024 14:30, yesterday or 3d".to_owned(),
+            takes: Takes::Text,
+            needed: true,
+            ..Field::default()
+         }]),
       )
       .map_err(|err| format!("no /jumpdate: {err:?}"))?;
       COMMAND.set(Some(command));
       Ok(())
    }
 
-   async fn command_with(_tag: u32, arguments: Vec<Argument>, place: Place) -> Outcome {
+   async fn run(
+      _tag: u32,
+      Call {
+         given: arguments,
+         spot: place,
+         ..
+      }: Call,
+   ) -> commands::Answer {
       let input = arguments.iter().find_map(|argument| {
-         match &argument.value {
-            CommandValue::Text(text) if argument.name == "date" => Some(text.clone()),
+         match &argument.1 {
+            commands::Given::Text(text) if argument.0 == "date" => Some(text.clone()),
             _ => None,
          }
       });
       match input {
          Some(input) if !input.trim().is_empty() => jump(&input, &place).await,
-         _ => toast(HINT),
+         _ => screen::toast(HINT),
       }
-      Outcome::None
+      commands::Answer::Nothing
    }
 }
 
@@ -323,15 +329,27 @@ mod tests {
       let day = MAY_31_2024 * DAY_MS;
       assert_eq!(parse_moment("2024-05-31", 0), Some(Moment::Local(day)));
       assert_eq!(parse_moment("31.05.2024", 0), Some(Moment::Local(day)));
-      assert_eq!(parse_moment("31.5.24 14:30", 0), Some(Moment::Local(day + 14 * HOUR_MS + 30 * MINUTE_MS)));
-      assert_eq!(parse_moment("2024-05-31T08:05", 0), Some(Moment::Local(day + 8 * HOUR_MS + 5 * MINUTE_MS)));
+      assert_eq!(
+         parse_moment("31.5.24 14:30", 0),
+         Some(Moment::Local(day + 14 * HOUR_MS + 30 * MINUTE_MS))
+      );
+      assert_eq!(
+         parse_moment("2024-05-31T08:05", 0),
+         Some(Moment::Local(day + 8 * HOUR_MS + 5 * MINUTE_MS))
+      );
    }
 
    #[test]
    fn reads_relative_words() {
-      assert_eq!(parse_moment("yesterday", 10), Some(Moment::Local(9 * DAY_MS)));
+      assert_eq!(
+         parse_moment("yesterday", 10),
+         Some(Moment::Local(9 * DAY_MS))
+      );
       assert_eq!(parse_moment("3d", 10), Some(Moment::Ago(3 * DAY_MS)));
-      assert_eq!(parse_moment("2 weeks ago", 10), Some(Moment::Ago(14 * DAY_MS)));
+      assert_eq!(
+         parse_moment("2 weeks ago", 10),
+         Some(Moment::Ago(14 * DAY_MS))
+      );
    }
 
    #[test]
@@ -345,7 +363,10 @@ mod tests {
    #[test]
    fn snowflakes_follow_the_discord_epoch() {
       assert_eq!(after_snowflake(DISCORD_EPOCH_MS - 5), 0);
-      assert_eq!(sent_at(after_snowflake(DISCORD_EPOCH_MS + 1000) + 1), DISCORD_EPOCH_MS + 1000);
+      assert_eq!(
+         sent_at(after_snowflake(DISCORD_EPOCH_MS + 1000) + 1),
+         DISCORD_EPOCH_MS + 1000
+      );
       assert_eq!(civil_from_days(MAY_31_2024), (2024, 5, 31));
    }
 }

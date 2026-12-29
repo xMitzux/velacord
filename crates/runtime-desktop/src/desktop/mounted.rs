@@ -4,12 +4,12 @@ use std::{
 };
 
 use phoenix_runtime::{
-   ButtonSpec,
+   ButtonParts,
+   ButtonSpot,
    ButtonStyle,
-   IconSpec,
-   MountSlot,
+   Denied,
+   IconChoice,
    PanelSpec,
-   UiRefusal,
 };
 
 use super::found;
@@ -33,22 +33,22 @@ use crate::{
 const ACTIVE: u32 = 0xFF58_65F2;
 const BEHIND_DANGER: u32 = 0x3800_0000;
 
-static MOUNTED: Mutex<BTreeMap<u64, MountSlot>> = Mutex::new(BTreeMap::new());
+static MOUNTED: Mutex<BTreeMap<u64, ButtonSpot>> = Mutex::new(BTreeMap::new());
 
-pub fn mount(id: u64, slot: MountSlot, button: &ButtonSpec) -> Result<(), UiRefusal> {
+pub fn mount(id: u64, slot: ButtonSpot, button: &ButtonParts) -> Result<(), Denied> {
    found(match slot {
-      MountSlot::AccountActions => buttons::account_hooked(),
-      MountSlot::ComposerActions => buttons::hooked(),
-      MountSlot::GifPicker => gif_picker::buttons_ready(),
-      MountSlot::HeaderActions => toolbar::ready(),
-      MountSlot::ServerList => server_list::ready(),
+      ButtonSpot::AccountActions => buttons::account_hooked(),
+      ButtonSpot::ComposerActions => buttons::hooked(),
+      ButtonSpot::GifPicker => gif_picker::buttons_ready(),
+      ButtonSpot::HeaderActions => toolbar::ready(),
+      ButtonSpot::ServerList => server_list::ready(),
    })?;
    locked(&MOUNTED).insert(id, slot);
    draw(id, slot, button);
    Ok(())
 }
 
-pub fn update(id: u64, button: &ButtonSpec) {
+pub fn update(id: u64, button: &ButtonParts) {
    let slot = locked(&MOUNTED).get(&id).copied();
    if let Some(slot) = slot {
       draw(id, slot, button);
@@ -58,24 +58,24 @@ pub fn update(id: u64, button: &ButtonSpec) {
 pub fn unmount(id: u64) {
    let slot = locked(&MOUNTED).remove(&id);
    match slot {
-      Some(MountSlot::AccountActions | MountSlot::ComposerActions) => buttons::remove(&[id]),
-      Some(MountSlot::GifPicker) => gif_picker::remove(id),
-      Some(MountSlot::HeaderActions) => toolbar::remove(id),
-      Some(MountSlot::ServerList) => server_list::remove(&[id]),
+      Some(ButtonSpot::AccountActions | ButtonSpot::ComposerActions) => buttons::remove(&[id]),
+      Some(ButtonSpot::GifPicker) => gif_picker::remove(id),
+      Some(ButtonSpot::HeaderActions) => toolbar::remove(id),
+      Some(ButtonSpot::ServerList) => server_list::remove(&[id]),
       None => folder_icons::remove(id),
    }
 }
 
-fn draw(id: u64, slot: MountSlot, button: &ButtonSpec) {
+fn draw(id: u64, slot: ButtonSpot, button: &ButtonParts) {
    let label = button.label.clone();
    match slot {
-      MountSlot::AccountActions => buttons::set(Place::Account, small(id, button)),
-      MountSlot::ComposerActions => buttons::set(Place::Composer, small(id, button)),
-      MountSlot::GifPicker => gif_picker::set_button(small(id, button), button.menu.clone()),
-      MountSlot::ServerList => server_list::set(server_list::Button { label, id }),
-      MountSlot::HeaderActions => {
+      ButtonSpot::AccountActions => buttons::set(Place::Account, small(id, button)),
+      ButtonSpot::ComposerActions => buttons::set(Place::Composer, small(id, button)),
+      ButtonSpot::GifPicker => gif_picker::set_button(small(id, button), button.menu.clone()),
+      ButtonSpot::ServerList => server_list::set(server_list::Button { label, id }),
+      ButtonSpot::HeaderActions => {
          let named = match &button.icon {
-            Some(IconSpec::Mana(name)) => context_menu::map_icon(Some(name)),
+            Some(IconChoice::Mana(name)) => context_menu::map_icon(Some(name)),
             _ => None,
          };
          if let Some(icon) = named.or_else(|| context_menu::map_icon(None)) {
@@ -85,7 +85,7 @@ fn draw(id: u64, slot: MountSlot, button: &ButtonSpec) {
    }
 }
 
-fn small(id: u64, button: &ButtonSpec) -> Button {
+fn small(id: u64, button: &ButtonParts) -> Button {
    let (tint, background) = match button.style {
       ButtonStyle::Danger => (Some(danger()), Some(BEHIND_DANGER)),
       _ => (button.active.then_some(ACTIVE), None),

@@ -9,35 +9,26 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-      sleep,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::{
+   past::{
+      self,
       Cell,
-      find_message,
-      sql,
    },
-   ui::{
+   screen::{
+      self,
+      Note,
       PictureShape,
-      notify,
-      notify_picture,
    },
 };
-use velacord_sdk::Event;
 
 const REACTION_ADD: &str = "MESSAGE_REACTION_ADD";
 const GROUP_MS: u32 = 10_000;
@@ -46,31 +37,31 @@ const PENDING_LIMIT: usize = 50;
 const STATUS_FIELD: u64 = 11;
 const FRIEND: i64 = 1;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Where {
-   #[choice(value = "everywhere", label = "Everywhere")]
+   #[offer(value = "everywhere", label = "Everywhere")]
    Everywhere,
-   #[choice(value = "dms", label = "Only DMs")]
+   #[offer(value = "dms", label = "Only DMs")]
    OnlyDms,
-   #[choice(value = "dmsFriends", label = "DMs and friends")]
+   #[offer(value = "dmsFriends", label = "DMs and friends")]
    DmsAndFriends,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "where",
       title = "Where",
-      description = "Which reactions on your messages you get a notification for. DMs and friends also covers reactions from friends in servers",
-      default = Where::OnlyDms
+      about = "Which reactions on your messages you get a notification for. DMs and friends also covers reactions from friends in servers",
+      usual = Where::OnlyDms
    )]
    place:   Where,
-   #[setting(
+   #[option(
       key = "users",
       title = "People to ignore",
-      description = "You never get a notification when these people react",
-      default = "",
-      ids = "users"
+      about = "You never get a notification when these people react",
+      usual = "",
+      ids = "people"
    )]
    ignored: String,
 }
@@ -101,7 +92,7 @@ struct Reaction {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
+   hooks:   Vec<Listener>,
    friends: HashSet<u64>,
    status:  Option<String>,
    pending: Vec<Reaction>,
@@ -136,15 +127,15 @@ fn settings() -> Settings {
    })
 }
 
-fn id(json: &Value, key: &str) -> Option<u64> {
-   json.get(key)?.unsigned()
+fn id(json: &Tree, key: &str) -> Option<u64> {
+   json.field(key)?.as_id()
 }
 
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
    .filter(|text| !text.is_empty())
@@ -231,22 +222,15 @@ fn status_in(proto: &str) -> Option<Option<String>> {
    Some(Some(String::from_utf8_lossy(text).into_owned()))
 }
 
-fn learn_proto(json: &Value) {
-   let Some(settings) = json.get("settings") else {
+fn learn_proto(json: &Tree) {
+   let Some(settings) = json.at("settings") else {
       return;
    };
-   if settings.get("type").and_then(|kind| kind.unsigned()) != Some(1) {
+   if settings.id("type") != Some(1) {
       return;
    }
-   let partial = json
-      .get("partial")
-      .and_then(|flag| flag.boolean())
-      .unwrap_or(false);
-   let Some(found) = settings
-      .get("proto")
-      .and_then(|proto| proto.text())
-      .and_then(|proto| status_in(&proto))
-   else {
+   let partial = json.truth("partial").unwrap_or(false);
+   let Some(found) = settings.text("proto").and_then(|proto| status_in(&proto)) else {
       return;
    };
    match found {
@@ -256,19 +240,18 @@ fn learn_proto(json: &Value) {
    }
 }
 
-fn learn_ready(json: &Value) {
+fn learn_ready(json: &Tree) {
    let status = json
-      .get("user_settings_proto")
-      .and_then(|proto| proto.text())
+      .text("user_settings_proto")
       .and_then(|proto| status_in(&proto))
       .map(|found| found.unwrap_or_else(|| "online".to_owned()));
-   let friends = json.get("relationships").map(|list| {
+   let friends = json.at("relationships").map(|list| {
       list
          .items()
          .iter()
-         .filter(|relation| relation.get("type").and_then(|kind| kind.integer()) == Some(FRIEND))
+         .filter(|relation| relation.whole("type") == Some(FRIEND))
          .filter_map(|relation| {
-            id(relation, "id").or_else(|| relation.get("user").and_then(|user| id(&user, "id")))
+            id(relation, "id").or_else(|| relation.at("user").and_then(|user| id(&user, "id")))
          })
          .collect::<HashSet<_>>()
    });
@@ -283,7 +266,7 @@ fn learn_ready(json: &Value) {
 }
 
 async fn load_friends() {
-   let rows = match sql(
+   let rows = match past::ask(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.type') FROM relationships".to_owned(),
       Vec::new(),
    )
@@ -291,7 +274,7 @@ async fn load_friends() {
    {
       Ok(rows) => rows,
       Err(err) => {
-         write(Level::Info, &format!("reaction-notifier: no friends list yet: {err}"));
+         app::note(&format!("reaction-notifier: no friends list yet: {err}"));
          return;
       },
    };
@@ -308,17 +291,19 @@ async fn author_of(message: u64) -> Option<u64> {
    if let Some(known) = STATE.with_borrow(|state| state.authors.get(&message).copied()) {
       return Some(known);
    }
-   let author = match find_message(message).await {
-      Some(found) => found.author().and_then(|user| user.id()),
+   let author = match past::message(message).await {
+      Some(found) => found.author(),
       None => {
-         let rows = sql(
+         let rows = past::ask(
             "SELECT json_extract(CAST(v AS TEXT), '$.author.id') FROM messages WHERE k LIKE ? LIMIT 1"
                .to_owned(),
             vec![format!("%:{message:020}")],
          )
          .await
          .ok()?;
-         cell_text(rows.rows.first().and_then(|row| row.first()))?.parse().ok()
+         cell_text(rows.rows.first().and_then(|row| row.first()))?
+            .parse()
+            .ok()
       },
    }?;
    STATE.with_borrow_mut(|state| {
@@ -330,14 +315,11 @@ async fn author_of(message: u64) -> Option<u64> {
    Some(author)
 }
 
-fn emoji_text(json: &Value) -> String {
-   let Some(emoji) = json.get("emoji") else {
+fn emoji_text(json: &Tree) -> String {
+   let Some(emoji) = json.at("emoji") else {
       return "something".to_owned();
    };
-   let name = emoji
-      .get("name")
-      .and_then(|name| name.text())
-      .filter(|name| !name.is_empty());
+   let name = emoji.text("name").filter(|name| !name.is_empty());
    match (id(&emoji, "id"), name) {
       (Some(_), Some(name)) => format!(":{name}:"),
       (None, Some(name)) => name,
@@ -345,13 +327,15 @@ fn emoji_text(json: &Value) -> String {
    }
 }
 
-async fn on_reaction(json: &Value) {
-   let Some(me) = current_user() else {
+async fn on_reaction(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
-   let (Some(user), Some(message), Some(channel)) =
-      (id(json, "user_id"), id(json, "message_id"), id(json, "channel_id"))
-   else {
+   let (Some(user), Some(message), Some(channel)) = (
+      id(json, "user_id"),
+      id(json, "message_id"),
+      id(json, "channel_id"),
+   ) else {
       return;
    };
    if user == me {
@@ -392,12 +376,12 @@ async fn on_reaction(json: &Value) {
       }
    });
    if !WAITING.replace(true) {
-      defer(Hook::Flush.into(), 0);
+      app::later(Hook::Flush, 0);
    }
 }
 
 async fn person(user: u64) -> (String, Option<String>) {
-   let rows = sql(
+   let rows = past::ask(
       "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), \
        '$.username'), json_extract(CAST(v AS TEXT), '$.avatar') FROM users WHERE k = ? LIMIT 1"
          .to_owned(),
@@ -416,10 +400,10 @@ async fn person(user: u64) -> (String, Option<String>) {
 }
 
 async fn snippet(message: u64) -> Option<String> {
-   let content = match find_message(message).await {
+   let content = match past::message(message).await {
       Some(found) => found.content(),
       None => {
-         let rows = sql(
+         let rows = past::ask(
             "SELECT json_extract(CAST(v AS TEXT), '$.content') FROM messages WHERE k LIKE ? LIMIT 1"
                .to_owned(),
             vec![format!("%:{message:020}")],
@@ -452,14 +436,18 @@ fn unique<T: PartialEq + Clone>(items: impl Iterator<Item = T>) -> Vec<T> {
 }
 
 async fn flush() {
-   sleep(GROUP_MS).await;
+   app::sleep(GROUP_MS).await;
    WAITING.set(false);
    let batch = STATE.with_borrow_mut(|state| std::mem::take(&mut state.pending));
    if batch.is_empty() {
       return;
    }
    let people = unique(batch.iter().map(|reaction| reaction.user));
-   let messages = unique(batch.iter().map(|reaction| (reaction.message, reaction.channel)));
+   let messages = unique(
+      batch
+         .iter()
+         .map(|reaction| (reaction.message, reaction.channel)),
+   );
    let emojis = unique(batch.iter().map(|reaction| reaction.emoji.clone()));
    let Some(&first) = people.first() else {
       return;
@@ -484,16 +472,20 @@ async fn flush() {
       Some(shown_emojis)
    };
    match avatar {
-      Some(url) => notify_picture(&title, body.as_deref(), false, &url, PictureShape::Circle),
-      None => notify(&title, body.as_deref(), false),
+      Some(url) => {
+         screen::notify(
+            &Note::new(&title, body.as_deref().unwrap_or_default())
+               .with(&url, PictureShape::Circle),
+         )
+      },
+      None => screen::notify(&Note::new(&title, body.as_deref().unwrap_or_default())),
    }
 }
 
 struct ReactionNotifier;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Sends you a notification when someone reacts to one of your messages",
    version: "1.0.0",
@@ -501,14 +493,10 @@ struct ReactionNotifier;
    enabled: false,
 )]
 impl Plugin for ReactionNotifier {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = vec![
-         subscribe(Hook::Reaction.into(), REACTION_ADD, all)
+         events::listen(Hook::Reaction, REACTION_ADD, all)
             .map_err(|_| "This Discord version doesn't tell plugins about reactions".to_owned())?,
       ];
       for (hook, event) in [
@@ -517,9 +505,13 @@ impl Plugin for ReactionNotifier {
          (Hook::RelationAdd, Event::RelationshipAdd.name()),
          (Hook::RelationRemove, Event::RelationshipRemove.name()),
       ] {
-         match subscribe(hook.into(), event, all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Info, &format!("reaction-notifier: {event} is not followed: {err:?}")),
+            Err(err) => {
+               app::note(&format!(
+                  "reaction-notifier: {event} is not followed: {err:?}"
+               ))
+            },
          }
       }
       SETTINGS.set(Some(settings_from(&Options::load())));
@@ -528,14 +520,14 @@ impl Plugin for ReactionNotifier {
       Ok(())
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       match tag {
          Hook::Reaction => on_reaction(&json).await,
          Hook::Ready => learn_ready(&json),
          Hook::Proto => learn_proto(&json),
          Hook::RelationAdd => {
-            if json.get("type").and_then(|kind| kind.integer()) == Some(FRIEND)
+            if json.whole("type") == Some(FRIEND)
                && let Some(friend) = id(&json, "id")
             {
                STATE.with_borrow_mut(|state| state.friends.insert(friend));
@@ -550,13 +542,13 @@ impl Plugin for ReactionNotifier {
       }
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       if matches!(tag, Hook::Flush) {
          flush().await;
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       SETTINGS.set(Some(settings_from(&options)));
    }
 }

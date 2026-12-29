@@ -3,27 +3,22 @@ mod voices;
 
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   ui::{
-      Decorator,
-      Rendered,
-      decorate,
-   },
-};
 use velacord_sdk::{
-   Decoration,
-   Event,
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Place,
+   },
 };
 
 use crate::{
@@ -59,20 +54,20 @@ const EVENTS: [(Hook, Event); 8] = [
    (Hook::CallGone, Event::CallDelete),
 ];
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "memberList",
       title = "Show in the member list",
-      description = "The icon after a name in the member list and in your list of direct messages",
-      default = true
+      about = "The icon after a name in the member list and in your list of direct messages",
+      usual = true
    )]
    member_list:     bool,
-   #[setting(
+   #[option(
       key = "messageHeaders",
       title = "Show in message headers",
-      description = "The icon after the name above a message",
-      default = true
+      about = "The icon after the name above a message",
+      usual = true
    )]
    message_headers: bool,
 }
@@ -81,15 +76,15 @@ struct State {
    options:  Options,
    voices:   Voices,
    drawings: Drawings,
-   members:  Option<Decorator>,
-   headers:  Option<Decorator>,
-   hooks:    Vec<Subscription>,
+   members:  Option<Marker>,
+   headers:  Option<Marker>,
+   hooks:    Vec<Listener>,
 }
 
 impl State {
    fn redraw(&self, user: Option<u64>) {
       for decorator in [&self.members, &self.headers].into_iter().flatten() {
-         decorator.invalidate(user);
+         decorator.refresh(user);
       }
    }
 
@@ -106,27 +101,25 @@ thread_local! {
    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
-fn beside_names(spot: Hook, decoration: Decoration) -> Option<Decorator> {
-   match decorate(spot.into(), decoration.name(), 0) {
+fn beside_names(spot: Hook, decoration: Place) -> Option<Marker> {
+   match marks::add(spot, decoration, 0) {
       Ok(decorator) => Some(decorator),
       Err(err) => {
-         write(
-            Level::Info,
-            &format!("no icons at {} here: {}", decoration.name(), err.name()),
-         );
+         app::note(&format!(
+            "no icons at {} here: {}",
+            decoration.name(),
+            err.name()
+         ));
          None
       },
    }
 }
 
-fn still_there(event: &Value) -> bool {
-   event
-      .get("unavailable")
-      .and_then(|unavailable| unavailable.boolean())
-      .unwrap_or(false)
+fn still_there(event: &Tree) -> bool {
+   event.truth("unavailable").unwrap_or(false)
 }
 
-fn follow(voices: &mut Voices, tag: Hook, event: &Value) {
+fn follow(voices: &mut Voices, tag: Hook, event: &Tree) {
    match tag {
       Hook::One => voices.read(event, None),
       Hook::Several => {
@@ -136,7 +129,10 @@ fn follow(voices: &mut Voices, tag: Hook, event: &Value) {
                voices.read(&voice, server);
             }
          }
-         for user in list(event, "removed_voice_states").iter().filter_map(Value::unsigned) {
+         for user in list(event, "removed_voice_states")
+            .iter()
+            .filter_map(Tree::as_id)
+         {
             voices.stand_up(user, server);
          }
       },
@@ -169,22 +165,21 @@ fn follow(voices: &mut Voices, tag: Hook, event: &Value) {
 struct VoiceIndicator;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Puts a small icon next to people who are in voice right now, also when they are muted or deafened",
    version: "0.1.2",
    author: "Velacord",
    enabled: false,
    tags: Hook,
-   settings: Options,
+   options: Options,
 )]
 impl Plugin for VoiceIndicator {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let state = State {
          options:  Options::load(),
          voices:   Voices::default(),
          drawings: Drawings::new(),
-         members:  beside_names(Hook::Members, Decoration::MemberName),
-         headers:  beside_names(Hook::Headers, Decoration::AuthorName),
+         members:  beside_names(Hook::Members, Place::MemberName),
+         headers:  beside_names(Hook::Headers, Place::AuthorName),
          hooks:    Vec::new(),
       };
       if state.members.is_none() && state.headers.is_none() {
@@ -192,30 +187,29 @@ impl Plugin for VoiceIndicator {
       }
       STATE.set(Some(state));
       for (tag, event) in EVENTS {
-         let everywhere = Filter {
-            channel: None,
-            guild:   None,
-            author:  None,
-         };
-         match subscribe(tag.into(), event.name(), everywhere) {
-            Ok(hook) => STATE.with_borrow_mut(|state| {
-               if let Some(state) = state {
-                  state.hooks.push(hook);
-               }
-            }),
+         let everywhere = Only::ALL;
+         match events::listen(tag, event, everywhere) {
+            Ok(hook) => {
+               STATE.with_borrow_mut(|state| {
+                  if let Some(state) = state {
+                     state.hooks.push(hook);
+                  }
+               })
+            },
             Err(err) => {
-               write(
-                  Level::Warn,
-                  &format!("{} can't be read, some icons may be missing: {}", event.name(), err.name()),
-               );
+               app::warn(&format!(
+                  "{} can't be read, some icons may be missing: {}",
+                  event.name(),
+                  err.name()
+               ));
             },
          }
       }
       Ok(())
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let event = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let event = payload;
       STATE.with_borrow_mut(|state| {
          let Some(state) = state else {
             return;
@@ -227,18 +221,18 @@ impl Plugin for VoiceIndicator {
       });
    }
 
-   fn render(tag: Hook, user: u64) -> Option<Rendered> {
+   fn draw(tag: Hook, user: u64) -> Option<Drawing> {
       STATE.with_borrow(|state| {
          let state = state.as_ref().filter(|state| state.wanted(tag))?;
          let sound = state.voices.sound(user)?;
-         Some(Rendered {
+         Some(Drawing {
             pieces: vec![state.drawings.piece(sound)],
-            tint:   None,
+            wash:   None,
          })
       })
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| {
          if let Some(state) = state {
             state.options = options;

@@ -35,8 +35,14 @@ fn an_old_invite_that_now_leads_to_a_newer_server_was_taken_over() {
 
 #[test]
 fn fake_official_discord_servers_are_flagged_unless_verified() {
-   assert_eq!(level("Discord Support Center", 900, false), InviteLevel::High);
-   assert_eq!(level("D1scord Trust & Safety", 900, false), InviteLevel::High);
+   assert_eq!(
+      level("Discord Support Center", 900, false),
+      InviteLevel::High
+   );
+   assert_eq!(
+      level("D1scord Trust & Safety", 900, false),
+      InviteLevel::High
+   );
    assert_eq!(level("Discord Developers", 900, true), InviteLevel::Ok);
    assert_eq!(level("Discord Bots Germany", 900, false), InviteLevel::Ok);
 }
@@ -44,7 +50,10 @@ fn fake_official_discord_servers_are_flagged_unless_verified() {
 #[test]
 fn brand_new_bait_servers_are_flagged_old_ones_are_not() {
    assert_eq!(level("FREE NITRO DROPS", 2, false), InviteLevel::High);
-   assert_eq!(level("Steam Skins Giveaway", 20, false), InviteLevel::Medium);
+   assert_eq!(
+      level("Steam Skins Giveaway", 20, false),
+      InviteLevel::Medium
+   );
    assert_eq!(level("Nitro Giveaways", 700, false), InviteLevel::Ok);
    assert_eq!(level("Max's Freunde", 1, false), InviteLevel::Ok);
 }
@@ -62,7 +71,9 @@ fn server_age_is_readable() {
 #[test]
 fn invite_codes_are_found_once() {
    assert_eq!(
-      invite_codes("join discord.gg/abc12 or https://discord.com/invite/abc12 and discordapp.com/invite/Xyz-9"),
+      invite_codes(
+         "join discord.gg/abc12 or https://discord.com/invite/abc12 and discordapp.com/invite/Xyz-9"
+      ),
       ["abc12", "Xyz-9"]
    );
 }

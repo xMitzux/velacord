@@ -1,47 +1,42 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::composer_handler::PasteVerdict;
-use velacord::plugin::{
-   composer::{
-      PasteHook,
-      hook_paste,
+use velacord_sdk::{
+   Spot,
+   Tree,
+   Verdict,
+   app,
+   data,
+   screen,
+   typing::{
+      self,
+      Moment,
    },
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   types::Place,
-   ui::toast,
 };
 
 const LEAST_LINES: usize = 3;
 const MOST_CHARS: usize = 1900;
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "language",
       title = "Add the language",
-      description = "Guess the language so Discord colors the code",
-      default = true
+      about = "Guess the language so Discord colors the code",
+      usual = true
    )]
    language: bool,
-   #[setting(
+   #[option(
       key = "quiet",
       title = "Stay quiet",
-      description = "Wrap code without showing a message",
-      default = false
+      about = "Wrap code without showing a message",
+      usual = false
    )]
    quiet:    bool,
 }
 
 thread_local! {
    static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<PasteHook>> = const { RefCell::new(None) };
+   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
 }
 
 fn options() -> Options {
@@ -49,10 +44,40 @@ fn options() -> Options {
 }
 
 const OPENERS: [&str; 34] = [
-   "fn ", "pub fn ", "let ", "const ", "var ", "function ", "def ", "class ", "import ", "from ", "#include",
-   "using ", "namespace ", "public ", "private ", "protected ", "static ", "return ", "if (", "if(", "for (",
-   "for(", "while (", "while(", "} else", "else {", "switch ", "impl ", "struct ", "enum ", "package ",
-   "#!/", "SELECT ", "export ",
+   "fn ",
+   "pub fn ",
+   "let ",
+   "const ",
+   "var ",
+   "function ",
+   "def ",
+   "class ",
+   "import ",
+   "from ",
+   "#include",
+   "using ",
+   "namespace ",
+   "public ",
+   "private ",
+   "protected ",
+   "static ",
+   "return ",
+   "if (",
+   "if(",
+   "for (",
+   "for(",
+   "while (",
+   "while(",
+   "} else",
+   "else {",
+   "switch ",
+   "impl ",
+   "struct ",
+   "enum ",
+   "package ",
+   "#!/",
+   "SELECT ",
+   "export ",
 ];
 
 fn code_like(line: &str) -> bool {
@@ -75,7 +100,10 @@ fn looks_like_code(text: &str) -> bool {
    if text.contains("```") || text.len() > MOST_CHARS {
       return false;
    }
-   let lines = text.lines().filter(|line| !line.trim().is_empty()).collect::<Vec<_>>();
+   let lines = text
+      .lines()
+      .filter(|line| !line.trim().is_empty())
+      .collect::<Vec<_>>();
    if lines.len() < LEAST_LINES {
       return false;
    }
@@ -96,7 +124,8 @@ fn looks_like_code(text: &str) -> bool {
 fn json_document(text: &str) -> bool {
    let trimmed = text.trim();
    (trimmed.starts_with('{') || trimmed.starts_with('['))
-      && Value::parse(trimmed).is_some_and(|value| matches!(value.kind(), JsonKind::Object | JsonKind::Array))
+      && Tree::parse(trimmed)
+         .is_some_and(|value| matches!(value.sort(), data::Kind::Object | data::Kind::List))
 }
 
 fn has_any(text: &str, words: &[&str]) -> bool {
@@ -114,10 +143,19 @@ fn language(text: &str) -> &'static str {
    if trimmed.starts_with('<') {
       return "html";
    }
-   if trimmed.starts_with("#!/") && has_any(trimmed.lines().next().unwrap_or_default(), &["sh", "bash"]) {
+   if trimmed.starts_with("#!/")
+      && has_any(trimmed.lines().next().unwrap_or_default(), &["sh", "bash"])
+   {
       return "bash";
    }
-   if has_any(text, &["fn ", "let mut ", "impl ", "pub struct ", "::new(", "-> Result"]) {
+   if has_any(text, &[
+      "fn ",
+      "let mut ",
+      "impl ",
+      "pub struct ",
+      "::new(",
+      "-> Result",
+   ]) {
       return "rust";
    }
    if has_any(text, &["def ", "elif ", "self.", "import numpy", "print("]) && !text.contains(';') {
@@ -126,16 +164,33 @@ fn language(text: &str) -> &'static str {
    if has_any(text, &["#include", "std::", "int main("]) {
       return "cpp";
    }
-   if has_any(text, &["public class ", "System.out.", "public static void"]) {
+   if has_any(text, &[
+      "public class ",
+      "System.out.",
+      "public static void",
+   ]) {
       return "java";
    }
    if has_any(text, &["using System", "namespace ", "Console.Write"]) {
       return "cs";
    }
-   if has_any(text, &["interface ", ": string", ": number", "export type "]) && has_any(text, &["const ", "let ", "=>"]) {
+   if has_any(text, &[
+      "interface ",
+      ": string",
+      ": number",
+      "export type ",
+   ]) && has_any(text, &["const ", "let ", "=>"])
+   {
       return "ts";
    }
-   if has_any(text, &["function ", "const ", "=>", "console.log", "require(", "document."]) {
+   if has_any(text, &[
+      "function ",
+      "const ",
+      "=>",
+      "console.log",
+      "require(",
+      "document.",
+   ]) {
       return "js";
    }
    if has_any(text, &["SELECT ", "INSERT INTO", "CREATE TABLE", "UPDATE "]) {
@@ -157,34 +212,38 @@ struct AutoCodeBlock;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [messages],
-   settings: Options,
+   options: Options,
    description: "Pastes code you copied as a code block with colors, so it keeps its shape in chat",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for AutoCodeBlock {
-   async fn init() -> Result<(), String> {
-      match hook_paste(0) {
+   async fn start() -> Result<(), String> {
+      match typing::follow(0u32, Moment::Paste) {
          Ok(hook) => HOOK.set(Some(hook)),
-         Err(err) => write(Level::Info, &format!("auto-code-block: no paste hook in this build: {}", err.name())),
+         Err(err) => {
+            app::note(&format!(
+               "auto-code-block: no paste hook in this build: {}",
+               err.name()
+            ))
+         },
       }
       Ok(())
    }
 
-   fn composer_paste(_tag: u32, text: String, _place: Place) -> PasteVerdict {
+   fn before_paste(_tag: u32, text: String, _place: Spot) -> Verdict {
       if !looks_like_code(&text) {
-         return PasteVerdict::Keep;
+         return Verdict::Keep;
       }
       let options = options();
       if !options.quiet {
-         toast("Pasted as a code block");
+         screen::toast("Pasted as a code block");
       }
-      PasteVerdict::Replace(wrapped(&text, options.language))
+      Verdict::Swap(wrapped(&text, options.language))
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       OPTIONS.set(Some(options));
    }
 }

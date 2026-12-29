@@ -7,7 +7,7 @@ use crate::{
    detour::Original,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    switches::Flag,
 };
@@ -20,7 +20,7 @@ static ON_WAYLAND: Original<DecorateFn> = Original::new();
 static ON_X11: Original<DecorateFn> = Original::new();
 static NATIVE: Flag = Flag::off();
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let requests = match located::get("titlebar::decorations", || titlebar::decorations(ix)) {
       Ok(requests) => requests,
       Err(err) => return log::warn!("native titlebar: {err}, Discord draws its own"),

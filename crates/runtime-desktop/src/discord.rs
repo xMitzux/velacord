@@ -6,11 +6,11 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
    discord::{
-      DiscordError,
-      InFlight,
-      RequestAction,
+      ApiFault,
+      PendingCall,
+      RequestVerdict,
       track_response,
-      watch_logged,
+      watch_call,
       watch_response,
    },
    fetch::Response,
@@ -26,7 +26,7 @@ mod authorize;
 mod bytes;
 mod headers;
 mod local;
-mod memory;
+pub mod memory;
 mod messages;
 mod outgoing;
 mod replies;
@@ -35,7 +35,7 @@ mod session;
 
 pub use self::{
    authorize::authorize,
-   memory::RawVec,
+   memory::VecParts,
 };
 use self::{
    headers::Headers,
@@ -52,7 +52,7 @@ use crate::{
    gpui,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -77,7 +77,7 @@ pub fn hooked() -> bool {
    SEND.is_hooked()
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = match located::get("http::http_transport", || http::http_transport(ix)) {
       Ok(found) => found,
       Err(err) => return log::warn!("discord desktop: HTTP transport: {err}"),
@@ -92,7 +92,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    }
 }
 
-fn find_allocator(ix: &LazyIndex<'_>, found: &HttpTransport) -> Allocator {
+fn find_allocator(ix: &LazyMap<'_>, found: &HttpTransport) -> Allocator {
    let mut heap = found.heap;
    if !X86_CODE
       && heap.alloc.is_none()
@@ -137,7 +137,7 @@ unsafe fn look_at(
    client: *const c_void,
    place: *mut c_void,
    layout: RequestLayout,
-) -> Option<InFlight> {
+) -> Option<PendingCall> {
    let action = checked(|| unsafe {
       let request = Request::at(place, layout);
       let sent = request.read();
@@ -146,14 +146,14 @@ unsafe fn look_at(
    });
    let act = || {
       let mut request = unsafe { Request::at(place, layout) };
-      match action.unwrap_or(RequestAction::Pass) {
-         RequestAction::Pass => {},
-         RequestAction::Replace(body) => request.set_body(body),
-         RequestAction::Drop => {
+      match action.unwrap_or(RequestVerdict::Pass) {
+         RequestVerdict::Pass => {},
+         RequestVerdict::Replace(body) => request.set_body(body),
+         RequestVerdict::Drop => {
             messages::stop(&mut request);
             return None;
          },
-         RequestAction::Respond { status, body } => {
+         RequestVerdict::Respond { status, body } => {
             messages::respond(&mut request, status, body);
             return None;
          },
@@ -161,7 +161,7 @@ unsafe fn look_at(
       replies::known()?;
       let sent = unsafe { request.read() };
       let watched = watch_response(&sent.method, &sent.url);
-      watch_logged(&sent.method, &sent.url, &sent.headers, sent.body, watched)
+      watch_call(&sent.method, &sent.url, &sent.headers, sent.body, watched)
    };
    checked(act).flatten()
 }
@@ -171,7 +171,7 @@ pub fn send(
    path: &str,
    headers: Headers,
    body: Vec<u8>,
-) -> Result<Response, DiscordError> {
+) -> Result<Response, ApiFault> {
    let (url, headers) = session::prepare(path, headers)?;
    outgoing::send(method, &url, headers, body)
 }

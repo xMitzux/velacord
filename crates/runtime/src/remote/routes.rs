@@ -24,9 +24,9 @@ use super::{
    shown::Shown,
 };
 use crate::{
+   ButtonSpot,
    Chosen,
    Error,
-   MountSlot,
    PluginInfo,
    ToggleError,
    Uninstalled,
@@ -35,7 +35,7 @@ use crate::{
    update::{
       self,
       Catalog,
-      Listed,
+      CatalogPlugin,
    },
 };
 
@@ -163,10 +163,10 @@ fn logs() -> String {
 fn update_state() -> Reply {
    #[derive(Serialize)]
    struct State {
-      version: &'static str,
+      found:   Option<Found>,
       busy:    bool,
       status:  Option<String>,
-      found:   Option<Found>,
+      version: &'static str,
    }
 
    #[derive(Serialize)]
@@ -193,16 +193,16 @@ fn catalog() -> Reply {
    #[derive(Serialize)]
    #[serde(tag = "state", rename_all = "lowercase")]
    enum Known {
-      Unfetched,
+      Unasked,
       Loading,
-      Loaded { plugins: Vec<Listed> },
+      Loaded { plugins: Vec<CatalogPlugin> },
       Failed { error: String },
    }
 
    ok_json(&match update::catalog() {
-      Catalog::Unfetched => {
+      Catalog::Unasked => {
          update::fetch_catalog();
-         Known::Unfetched
+         Known::Unasked
       },
       Catalog::Loading => Known::Loading,
       Catalog::Loaded(plugins) => Known::Loaded { plugins },
@@ -273,7 +273,7 @@ fn remove(name: &str) -> Result<Reply, Reply> {
    crate::refresh_settings();
    Ok(ok_json(&match removed {
       Uninstalled::Removed => Done::Uninstalled(name),
-      Uninstalled::RestoredBundled => Done::Restored(name),
+      Uninstalled::BackToBundled => Done::Restored(name),
    }))
 }
 
@@ -289,7 +289,7 @@ fn act_on_plugin(name: &str, action: &str, body: &[u8]) -> Result<Reply, Reply> 
    }
    #[derive(Deserialize)]
    struct Slot {
-      slot: MountSlot,
+      slot: ButtonSpot,
    }
 
    match action {

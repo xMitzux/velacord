@@ -2,7 +2,7 @@ use crate::{
    Found,
    index::{
       Body,
-      Index,
+      CodeMap,
       Isa,
       Op,
       Place,
@@ -17,12 +17,12 @@ use crate::{
 const WORD: u8 = 8;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct LinuxPrimaryDisplay {
+pub struct MainScreen {
    pub primary_display: usize,
    pub displays:        usize,
 }
 
-pub fn linux_primary_display(ix: &Index<'_>) -> Found<LinuxPrimaryDisplay> {
+pub fn main_screen(ix: &CodeMap<'_>) -> Found<MainScreen> {
    const HEAD: usize = 16;
    let (this, slot) = (ix.isa.takes(0)?, ix.isa.returns_through()?);
    let behind_slot = ix.isa.takes_after_slot(0)?;
@@ -41,7 +41,7 @@ pub fn linux_primary_display(ix: &Index<'_>) -> Found<LinuxPrimaryDisplay> {
       let displays = method_before(ix, method.start)?;
       let func = ix.func(displays).ok()?;
       let same_client = borrows(&func.head(HEAD), behind_slot).any(|borrow| borrow.cell == client);
-      (same_client && returns_nothing(ix.isa, &func.steps(), slot)).then_some(LinuxPrimaryDisplay {
+      (same_client && returns_nothing(ix.isa, &func.steps(), slot)).then_some(MainScreen {
          primary_display: method.start,
          displays,
       })
@@ -49,7 +49,7 @@ pub fn linux_primary_display(ix: &Index<'_>) -> Found<LinuxPrimaryDisplay> {
    found.single("the primary display of Linux")
 }
 
-fn method_before(ix: &Index<'_>, method: usize) -> Option<usize> {
+fn method_before(ix: &CodeMap<'_>, method: usize) -> Option<usize> {
    const SLOT: usize = 8;
    let slots = ix.image.pointers_to(method).into_iter();
    let methods = slots.filter_map(|slot| {
@@ -76,7 +76,7 @@ fn borrows(head: &[Step], this: Reg) -> impl Iterator<Item = Borrow> {
       (from.base == this && checks).then_some(Borrow {
          at,
          count,
-         cell: from.offset,
+         cell: from.disp,
       })
    })
 }
@@ -88,15 +88,14 @@ impl Borrow {
       let rest = &head[self.at + 1..];
       let counts = rest
          .iter()
-         .any(|step| matches!(step.op, Op::Offset { base, offset: 1, .. } if base == self.count));
+         .any(|step| matches!(step.op, Op::Offset { base, disp: 1, .. } if base == self.count));
       let keeps = rest.iter().any(
          |step| matches!(step.op.store(), Some((_, into)) if into == Place::word(this, self.cell)),
       );
       let compares = rest.iter().any(|step| {
          let compared = step.op.compares();
-         compared.is_some_and(|(place, value)| {
-            (place.base, place.offset, value) == (this, kind, WAYLAND)
-         })
+         compared
+            .is_some_and(|(place, value)| (place.base, place.disp, value) == (this, kind, WAYLAND))
       });
       let tests = || {
          let mut loads = rest.iter().enumerate();
@@ -138,7 +137,7 @@ fn returns_nothing(isa: Isa, steps: &[Step], slot: Reg) -> bool {
       };
       let stores = piece.iter().flat_map(|step| step.op.stores());
       let stores = stores.filter(|(_, into)| slots.has(into.base) && into.size == WORD);
-      let stores = stores.map(|(value, into)| (into.offset, number(value)));
+      let stores = stores.map(|(value, into)| (into.disp, number(value)));
       let stores = stores.collect::<Vec<_>>();
       (0..)
          .step_by(usize::from(WORD))
@@ -148,7 +147,7 @@ fn returns_nothing(isa: Isa, steps: &[Step], slot: Reg) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct WaylandFrame {
+pub struct FrameLoop {
    pub frame:        usize,
    pub force_render: usize,
    pub ping:         usize,
@@ -156,7 +155,7 @@ pub struct WaylandFrame {
 
 const STATUS: isize = 0x10;
 
-pub fn wayland_frame(ix: &Index<'_>) -> Found<WaylandFrame> {
+pub fn wayland_frame(ix: &CodeMap<'_>) -> Found<FrameLoop> {
    const HEAD: usize = 80;
    let this = ix.isa.takes(0)?;
    let source = ix.source("linux/wayland/window.rs");
@@ -165,10 +164,10 @@ pub fn wayland_frame(ix: &Index<'_>) -> Found<WaylandFrame> {
       let mut loads = head.iter().filter_map(|step| step.op.loads_word());
       loads.find(|&(_, from)| from == Place::word(this, 0))?;
       let body = Body::given(ix, head, &[(this, 0)]);
-      let loads = |offset: isize| {
+      let loads = |disp: isize| {
          body.lines().any(|line| {
             let load = line.op().loads_word();
-            load.is_some_and(|(_, from)| line.in_given(from) == Some(offset))
+            load.is_some_and(|(_, from)| line.in_given(from) == Some(disp))
          })
       };
       let marked = marks_in_flight(&body)?;
@@ -178,7 +177,7 @@ pub fn wayland_frame(ix: &Index<'_>) -> Found<WaylandFrame> {
    let flags = body.lines().skip(marked).filter_map(|line| {
       let (_, from) = line.op().load().filter(|(_, from)| from.size == 1)?;
       match line.reg(from.base).read_from_given() {
-         Some((0, bias)) => Some(bias + from.offset),
+         Some((0, shift_by)) => Some(shift_by + from.disp),
          _ => None,
       }
    });
@@ -186,7 +185,7 @@ pub fn wayland_frame(ix: &Index<'_>) -> Found<WaylandFrame> {
    let Some(Ok(force_render)) = force_render else {
       return Err(format!("{func:?} reads no flag that forces a frame"));
    };
-   Ok(WaylandFrame {
+   Ok(FrameLoop {
       frame: func.start,
       force_render,
       ping: ping(ix, this)?,
@@ -221,7 +220,7 @@ fn marks_in_flight(body: &Body) -> Option<usize> {
    })
 }
 
-fn ping(ix: &Index<'_>, this: Reg) -> Found<usize> {
+fn ping(ix: &CodeMap<'_>, this: Reg) -> Found<usize> {
    const HEAD: usize = 8;
    const LARGEST: usize = 0x80;
    const LAST: u64 = 7;
@@ -246,7 +245,7 @@ fn ping(ix: &Index<'_>, this: Reg) -> Found<usize> {
    let pings = requests.filter_map(|func| {
       let requested = func.has(|op| {
          let stores = |(value, into): (Value, Place)| {
-            value == Value::Imm(REQUESTED) && (into.offset, into.size) == (STATUS, 1)
+            value == Value::Imm(REQUESTED) && (into.disp, into.size) == (STATUS, 1)
          };
          matches!(op, Op::Imm {
             value: REQUESTED,

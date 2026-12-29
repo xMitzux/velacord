@@ -1,35 +1,29 @@
 mod clock;
 mod history;
-mod kit;
 mod names;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   Tree,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      Outcome,
-      register,
+      Form,
    },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   navigation::open_message,
-   types::Place,
-   ui::{
-      ButtonStyle,
-      Mounted,
+   screen,
+   travel,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      copy,
-      open_page,
-      open_url,
-      toast,
+      Touch,
    },
+   wording,
 };
 
 const PLUGIN: &str = "shared-songs";
@@ -63,7 +57,13 @@ impl Kind {
    }
 }
 
-const KINDS: [Kind; 5] = [Kind::Song, Kind::Album, Kind::Playlist, Kind::Artist, Kind::Video];
+const KINDS: [Kind; 5] = [
+   Kind::Song,
+   Kind::Album,
+   Kind::Playlist,
+   Kind::Artist,
+   Kind::Video,
+];
 
 #[derive(Clone)]
 struct Found {
@@ -76,19 +76,19 @@ struct Found {
    at:      u64,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "videos",
       title = "Include YouTube videos",
-      description = "List YouTube videos too, not only music links",
-      default = true
+      about = "List YouTube videos too, not only music links",
+      usual = true
    )]
    videos: bool,
 }
 
 struct Shown {
-   _mounted: Mounted,
+   _mounted: screen::Shown,
    _root:    Node,
    rows:     Vec<Found>,
    channel:  u64,
@@ -105,14 +105,18 @@ fn host_and_path(link: &str) -> Option<(String, String)> {
    let rest = link.split_once("://")?.1;
    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
    let host = host.to_ascii_lowercase();
-   let host = host.trim_start_matches("www.").trim_start_matches("m.").to_owned();
+   let host = host
+      .trim_start_matches("www.")
+      .trim_start_matches("m.")
+      .to_owned();
    Some((host, format!("/{path}")))
 }
 
 fn classify(link: &str, videos: bool) -> Option<(Kind, &'static str)> {
    let (host, path) = host_and_path(link)?;
    let path = path.to_ascii_lowercase();
-   let segment = |name: &str| path.contains(&format!("/{name}/")) || path.contains(&format!("/{name}?"));
+   let segment =
+      |name: &str| path.contains(&format!("/{name}/")) || path.contains(&format!("/{name}?"));
    match host.as_str() {
       "open.spotify.com" | "play.spotify.com" => {
          let kind = if segment("track") {
@@ -152,7 +156,13 @@ fn classify(link: &str, videos: bool) -> Option<(Kind, &'static str)> {
          }
       },
       "soundcloud.com" => {
-         let parts = path.split(['?', '#']).next().unwrap_or("").trim_matches('/').split('/').count();
+         let parts = path
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim_matches('/')
+            .split('/')
+            .count();
          match parts {
             1 => Some((Kind::Artist, "SoundCloud")),
             2 => Some((Kind::Song, "SoundCloud")),
@@ -211,7 +221,9 @@ fn links_in(text: &str) -> Vec<String> {
    while let Some(start) = rest.find("https://") {
       let tail = &rest[start..];
       let end = tail
-         .find(|letter: char| letter.is_whitespace() || matches!(letter, '<' | '>' | '"' | ')' | ']' | '|'))
+         .find(|letter: char| {
+            letter.is_whitespace() || matches!(letter, '<' | '>' | '"' | ')' | ']' | '|')
+         })
          .unwrap_or(tail.len());
       let link = tail[..end].trim_end_matches(['.', ',', '!', '*', '_', '~']);
       if !found.iter().any(|known: &String| known == link) {
@@ -222,18 +234,19 @@ fn links_in(text: &str) -> Vec<String> {
    found
 }
 
-fn embed_title(message: &Value, link: &str) -> Option<String> {
-   message.get("embeds")?.items().into_iter().find_map(|embed| {
-      let url = embed.get("url")?.text()?;
+fn embed_title(message: &Tree, link: &str) -> Option<String> {
+   message.at("embeds")?.items().into_iter().find_map(|embed| {
+      let url = embed.text("url")?;
       if url != link && !link.starts_with(&url) && !url.starts_with(link) {
          return None;
       }
-      let title = embed.get("title")?.text().filter(|title| !title.is_empty())?;
+      let title = embed
+         .at("title")?
+         .as_text()
+         .filter(|title| !title.is_empty())?;
       let by = embed
-         .get("author")
-         .and_then(|author| author.get("name"))
-         .and_then(|name| name.text())
-         .or_else(|| embed.get("description").and_then(|text| text.text()))
+         .text("author/name")
+         .or_else(|| embed.text("description"))
          .filter(|by| !by.is_empty() && by.chars().count() <= 60);
       Some(match by {
          Some(by) => format!("{title} · {by}"),
@@ -242,13 +255,13 @@ fn embed_title(message: &Value, link: &str) -> Option<String> {
    })
 }
 
-fn gather(messages: &[Value], videos: bool) -> Vec<Found> {
+fn gather(messages: &[Tree], videos: bool) -> Vec<Found> {
    let mut found: Vec<Found> = Vec::new();
    for message in messages {
       let Some(id) = history::message_id(message) else {
          continue;
       };
-      let content = message.get("content").and_then(|content| content.text()).unwrap_or_default();
+      let content = message.text("content").unwrap_or_default();
       for link in links_in(&content) {
          let Some((kind, service)) = classify(&link, videos) else {
             continue;
@@ -271,78 +284,114 @@ fn gather(messages: &[Value], videos: bool) -> Vec<Found> {
 }
 
 fn row(index: usize, found: &Found) -> Option<Node> {
-   let line = kit::row(0, Space::Sm)?;
-   let words = kit::column(0, Space::Xs)?;
-   let headline = found.title.clone().unwrap_or_else(|| kit::clip(&found.url, 90));
-   kit::add(&words, kit::text(&kit::clip(&headline, 110), TextStyle::Body));
-   kit::add(
+   let line = build::row(0, Gap::Small)?;
+   let words = build::column(0, Gap::Tiny)?;
+   let headline = found
+      .title
+      .clone()
+      .unwrap_or_else(|| wording::clip(&found.url, 90));
+   build::add(
       &words,
-      kit::text(&format!("{} · {} · {}", found.service, found.author, clock::short(found.at)), TextStyle::Muted),
+      build::text(&wording::clip(&headline, 110), Lettering::Normal),
    );
-   line.insert(&words, None);
+   build::add(
+      &words,
+      build::text(
+         &format!(
+            "{} · {} · {}",
+            found.service,
+            found.author,
+            clock::short(found.at)
+         ),
+         Lettering::Quiet,
+      ),
+   );
+   line.put(&words, None);
    let offset = u32::try_from(index).ok()?;
-   kit::add(&line, kit::button(OPEN_BASE + offset, "Open", ButtonStyle::Ghost));
-   kit::add(&line, kit::button(JUMP_BASE + offset, "Go to message", ButtonStyle::Ghost));
-   kit::add(&line, kit::icon_button(COPY_BASE + offset, "Copy link", "Link"));
+   build::add(
+      &line,
+      build::button(OPEN_BASE + offset, "Open", ButtonLook::Bare),
+   );
+   build::add(
+      &line,
+      build::button(JUMP_BASE + offset, "Go to message", ButtonLook::Bare),
+   );
+   build::add(
+      &line,
+      build::symbol(COPY_BASE + offset, "Copy link", "Link"),
+   );
    Some(line)
 }
 
-fn build(title: &str, rows: &[Found], scanned: usize) -> Option<(Node, Mounted)> {
-   let root = kit::column(PAGE_ROOT, Space::Md)?;
-   let body = kit::scroll()?;
-   let column = kit::column(0, Space::Md)?;
-   let stats = kit::row(0, Space::Sm)?;
+fn build(title: &str, rows: &[Found], scanned: usize) -> Option<(Node, screen::Shown)> {
+   let root = build::column(PAGE_ROOT, Gap::Medium)?;
+   let body = build::scroll()?;
+   let column = build::column(0, Gap::Medium)?;
+   let stats = build::row(0, Gap::Small)?;
    for kind in KINDS {
       let count = rows.iter().filter(|found| found.kind == kind).count();
       if count > 0 {
-         kit::add(&stats, kit::stat(kind.heading(), &count.to_string(), None, None));
+         build::add(
+            &stats,
+            build::stat(kind.heading(), &count.to_string(), None, None),
+         );
       }
    }
-   kit::add(&stats, kit::stat("Messages checked", &scanned.to_string(), None, None));
-   kit::add(&column, Some(stats));
-   let actions = kit::row(0, Space::Sm)?;
-   kit::add(&actions, kit::button(COPY_ALL, "Copy all links", ButtonStyle::Secondary));
-   kit::add(&column, Some(actions));
+   build::add(
+      &stats,
+      build::stat("Messages checked", &scanned.to_string(), None, None),
+   );
+   build::add(&column, Some(stats));
+   let actions = build::row(0, Gap::Small)?;
+   build::add(
+      &actions,
+      build::button(COPY_ALL, "Copy all links", ButtonLook::Second),
+   );
+   build::add(&column, Some(actions));
    for kind in KINDS {
       if !rows.iter().any(|found| found.kind == kind) {
          continue;
       }
-      let card = kit::card(Some(kind.heading()), None)?;
-      for (index, found) in rows.iter().enumerate().filter(|(_, found)| found.kind == kind) {
-         kit::add(&card, row(index, found));
+      let card = build::card(Some(kind.heading()), None)?;
+      for (index, found) in rows
+         .iter()
+         .enumerate()
+         .filter(|(_, found)| found.kind == kind)
+      {
+         build::add(&card, row(index, found));
       }
-      column.insert(&card, None);
+      column.put(&card, None);
    }
-   body.insert(&column, None);
-   root.insert(&body, None);
-   let mounted = open_page(title, &root)
-      .inspect_err(|err| write(Level::Warn, &format!("{PLUGIN}: page: {}", err.name())))
+   body.put(&column, None);
+   root.put(&body, None);
+   let mounted = screen::open_page(title, &root)
+      .inspect_err(|err| app::warn(&format!("{PLUGIN}: page: {}", err.name())))
       .ok()?;
    Some((root, mounted))
 }
 
-async fn show(place: Place) {
+async fn show(place: Spot) {
    let Some(channel) = place.channel else {
-      toast("Open a channel or chat first");
+      screen::toast("Open a channel or chat first");
       return;
    };
    if BUSY.replace(true) {
-      toast("Still looking, one moment");
+      screen::toast("Still looking, one moment");
       return;
    }
-   toast("Looking for music…");
+   screen::toast("Looking for music…");
    let result = history::recent(PLUGIN, channel, SCANNED).await;
    BUSY.set(false);
    let messages = match result {
       Ok(messages) => messages,
       Err(failure) => {
-         toast(failure.sentence());
+         screen::toast(failure.sentence());
          return;
       },
    };
    let mut rows = gather(&messages, Options::load().videos);
    if rows.is_empty() {
-      toast("No music links found in the recent messages here");
+      screen::toast("No music links found in the recent messages here");
       return;
    }
    rows.truncate(MOST_ROWS);
@@ -350,7 +399,7 @@ async fn show(place: Place) {
    SHOWN.set(None);
    match build(&title, &rows, messages.len()) {
       Some((root, mounted)) => {
-         toast(&kit::count(rows.len(), "music link", "music links"));
+         screen::toast(&wording::count(rows.len(), "music link", "music links"));
          SHOWN.set(Some(Shown {
             _mounted: mounted,
             _root: root,
@@ -359,7 +408,7 @@ async fn show(place: Place) {
             guild: place.guild,
          }));
       },
-      None => toast("The music page could not be opened"),
+      None => screen::toast("The music page could not be opened"),
    }
 }
 
@@ -374,29 +423,34 @@ fn picked(tag: u32, base: u32) -> Option<(Found, u64, Option<u64>)> {
 struct SharedSongs;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read, navigation],
-   settings: Options,
+   options: Options,
    description: "Adds a /songs command that lists the songs, albums and playlists shared in the chat you have open, from Spotify, Apple Music, YouTube and more",
    warning: "Opens the link you click in your browser",
    version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for SharedSongs {
-   async fn init() -> Result<(), String> {
-      let command = register(COMMAND, "songs", "List the music shared in this chat", None)
-         .map_err(|err| format!("no /songs command: {}", err.name()))?;
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
+         COMMAND,
+         "songs",
+         "List the music shared in this chat",
+         None,
+         &Form::Words,
+      )
+      .map_err(|err| format!("no /songs command: {}", err.name()))?;
       SLASH.set(Some(command));
       Ok(())
    }
 
-   async fn command(_tag: u32, _args: String, place: Place) -> Outcome {
+   async fn run(_tag: u32, Call { spot: place, .. }: Call) -> commands::Answer {
       show(place).await;
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
-      if !matches!(event, Event::Press) {
-         if tag == PAGE_ROOT && matches!(event, Event::Dismissed) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
+      if !matches!(event, Touch::Pressed) {
+         if tag == PAGE_ROOT && matches!(event, Touch::Closed) {
             SHOWN.set(None);
          }
          return;
@@ -404,38 +458,53 @@ impl Plugin for SharedSongs {
       match tag {
          COPY_ALL => {
             let links = SHOWN.with_borrow(|shown| {
-               shown.as_ref().map(|shown| shown.rows.iter().map(|found| found.url.clone()).collect::<Vec<_>>())
+               shown.as_ref().map(|shown| {
+                  shown
+                     .rows
+                     .iter()
+                     .map(|found| found.url.clone())
+                     .collect::<Vec<_>>()
+               })
             });
             match links {
                Some(links) => {
-                  copy(&links.join("\n"));
-                  toast(&format!("Copied {}", kit::count(links.len(), "link", "links")));
+                  screen::copy(&links.join("\n"));
+                  screen::toast(&format!(
+                     "Copied {}",
+                     wording::count(links.len(), "link", "links")
+                  ));
                },
-               None => toast("The music page is no longer open"),
+               None => screen::toast("The music page is no longer open"),
             }
          },
-         tag if tag >= COPY_BASE => match picked(tag, COPY_BASE) {
-            Some((found, ..)) => {
-               copy(&found.url);
-               toast("Link copied");
-            },
-            None => toast("That link is no longer listed"),
+         tag if tag >= COPY_BASE => {
+            match picked(tag, COPY_BASE) {
+               Some((found, ..)) => {
+                  screen::copy(&found.url);
+                  screen::toast("Link copied");
+               },
+               None => screen::toast("That link is no longer listed"),
+            }
          },
-         tag if tag >= JUMP_BASE => match picked(tag, JUMP_BASE) {
-            Some((found, channel, guild)) => {
-               if open_message(guild, channel, found.message).is_err() {
-                  toast("Couldn't jump to that message");
-               }
-            },
-            None => toast("That link is no longer listed"),
+         tag if tag >= JUMP_BASE => {
+            match picked(tag, JUMP_BASE) {
+               Some((found, channel, guild)) => {
+                  if travel::to_message(guild, channel, found.message).is_err() {
+                     screen::toast("Couldn't jump to that message");
+                  }
+               },
+               None => screen::toast("That link is no longer listed"),
+            }
          },
-         tag if tag >= OPEN_BASE => match picked(tag, OPEN_BASE) {
-            Some((found, ..)) => {
-               if open_url(&found.url).is_err() {
-                  toast("Couldn't open that link");
-               }
-            },
-            None => toast("That link is no longer listed"),
+         tag if tag >= OPEN_BASE => {
+            match picked(tag, OPEN_BASE) {
+               Some((found, ..)) => {
+                  if screen::open_link(&found.url).is_err() {
+                     screen::toast("Couldn't open that link");
+                  }
+               },
+               None => screen::toast("That link is no longer listed"),
+            }
          },
          _ => {},
       }

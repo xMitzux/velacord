@@ -23,7 +23,7 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Isa,
    },
    locate,
@@ -42,12 +42,12 @@ use crate::switches::locked;
 
 const SLOW: Duration = Duration::from_millis(300);
 
-pub struct LazyIndex<'img> {
+pub struct LazyMap<'img> {
    image: &'img Image<'img>,
-   index: OnceLock<Index<'img>>,
+   index: OnceLock<CodeMap<'img>>,
 }
 
-impl<'img> LazyIndex<'img> {
+impl<'img> LazyMap<'img> {
    pub const fn new(image: &'img Image<'img>) -> Self {
       Self {
          image,
@@ -72,13 +72,13 @@ impl<'img> LazyIndex<'img> {
    }
 }
 
-impl<'img> Deref for LazyIndex<'img> {
-   type Target = Index<'img>;
+impl<'img> Deref for LazyMap<'img> {
+   type Target = CodeMap<'img>;
 
    fn deref(&self) -> &Self::Target {
       self.index.get_or_init(|| {
          let begun = Instant::now();
-         let index = Index::new(self.image, Isa::HOST);
+         let index = CodeMap::new(self.image, Isa::HOST);
          log::info!("locators: indexed Discord's code in {:?}", begun.elapsed());
          index
       })
@@ -88,12 +88,12 @@ impl<'img> Deref for LazyIndex<'img> {
 pub struct Place<T> {
    name:      &'static str,
    early:     bool,
-   find:      fn(&LazyIndex<'_>) -> Found<T>,
+   find:      fn(&LazyMap<'_>) -> Found<T>,
    searching: Mutex<()>,
 }
 
 impl<T: Serialize + DeserializeOwned> Place<T> {
-   const fn new(name: &'static str, early: bool, find: fn(&LazyIndex<'_>) -> Found<T>) -> Self {
+   const fn new(name: &'static str, early: bool, find: fn(&LazyMap<'_>) -> Found<T>) -> Self {
       Self {
          name,
          early,
@@ -102,7 +102,7 @@ impl<T: Serialize + DeserializeOwned> Place<T> {
       }
    }
 
-   pub fn get(&self, ix: &LazyIndex<'_>) -> Found<T> {
+   pub fn get(&self, ix: &LazyMap<'_>) -> Found<T> {
       let _only_once = locked(&self.searching);
       get(self.name, || (self.find)(ix))
    }
@@ -110,7 +110,7 @@ impl<T: Serialize + DeserializeOwned> Place<T> {
 
 trait Search: Sync {
    fn is_due(&self) -> bool;
-   fn run(&self, ix: &LazyIndex<'_>);
+   fn run(&self, ix: &LazyMap<'_>);
 }
 
 impl<T: Serialize + DeserializeOwned> Search for Place<T> {
@@ -118,7 +118,7 @@ impl<T: Serialize + DeserializeOwned> Search for Place<T> {
       self.early && !saved::has(self.name)
    }
 
-   fn run(&self, ix: &LazyIndex<'_>) {
+   fn run(&self, ix: &LazyMap<'_>) {
       drop(self.get(ix));
    }
 }
@@ -140,7 +140,7 @@ pub fn get<T: Serialize + DeserializeOwned>(
    found
 }
 
-pub fn prefetch(ix: &LazyIndex<'_>) {
+pub fn prefetch(ix: &LazyMap<'_>) {
    if !saved::is_open() {
       return;
    }

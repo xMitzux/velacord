@@ -284,15 +284,16 @@ pub fn start(
       ..STARTUPINFOW::default()
    };
    let mut made = PROCESS_INFORMATION::default();
+   let (usual_rights, our_environment) = (ptr::null(), ptr::null());
    worked(unsafe {
       CreateProcessW(
          wide(program).as_ptr(),
          line.as_mut_ptr(),
-         ptr::null(),
-         ptr::null(),
+         usual_rights,
+         usual_rights,
          0,
          CREATE_SUSPENDED,
-         ptr::null(),
+         our_environment,
          wide(folder).as_ptr(),
          &raw const look,
          &raw mut made,

@@ -1,0 +1,124 @@
+package velacord:api@1.0.0;
+
+interface menus {
+   use base.{id, trouble};
+   use data.{tree};
+   use view.{choice};
+
+   enum menu {
+      message,
+      person,
+      channel,
+      guild,
+      folder,
+      role,
+      camera,
+      watched-stream,
+      stream-quality,
+      gif,
+      emoji,
+      sticker,
+   }
+
+   record row {
+      face: choice,
+      order: s32,
+      asks-first: bool,
+      children: list<choice>,
+   }
+
+   record gif {
+      url: string,
+      src: option<string>,
+      width: u32,
+      height: u32,
+   }
+
+   record emoji {
+      id: id,
+      name: string,
+      moves: bool,
+   }
+
+   record sticker {
+      id: id,
+      name: string,
+      format: u8,
+   }
+
+   variant subject {
+      message(tree),
+      person(id),
+      channel(id),
+      guild(id),
+      gif(gif),
+      emoji(emoji),
+      sticker(sticker),
+   }
+
+   resource entry;
+
+   add: func(tag: u32, menu: menu, row: row) -> result<entry, trouble>;
+}
+
+interface on-menu {
+   use menus.{subject};
+
+   chosen: async func(tag: u32, child: option<u32>, subject: subject);
+}
+
+interface on-menu-open {
+   use menus.{subject};
+   use view.{choice};
+
+   fits: func(tag: u32, subject: subject) -> bool;
+   children: func(tag: u32, subject: subject) -> list<choice>;
+}
+
+interface chat {
+   use base.{id, trouble};
+
+   enum tap { one, two, two-with-ctrl, two-with-shift }
+   enum gesture { reply, edit }
+
+   record lens {
+      zoom: f32,
+      size: f32,
+      speed: f32,
+      square: bool,
+      upside-down: bool,
+   }
+
+   record completion {
+      name: string,
+      writes: string,
+   }
+
+   resource watch;
+
+   watch-taps: func(tag: u32, tap: tap) -> result<watch, trouble>;
+   watch-joins: func(tag: u32) -> result<watch, trouble>;
+   complete: func(rows: list<completion>) -> result<watch, trouble>;
+
+   blur: func(message: id, on: bool);
+   pick-areas: func(on: bool) -> bool;
+   show-areas: func(on: bool);
+   forget-areas: func();
+
+   set-lens: func(lens: option<lens>) -> bool;
+   lens-now: func() -> option<lens>;
+   louder: func(factor: f32) -> bool;
+}
+
+interface on-tap {
+   use chat.{gesture};
+   use data.{tree};
+
+   tapped: func(tag: u32, message: tree) -> option<gesture>;
+}
+
+interface on-join {
+   use base.{id};
+
+   may-join: func(tag: u32, channel: id) -> bool;
+}

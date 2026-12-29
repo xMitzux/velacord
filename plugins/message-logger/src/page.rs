@@ -1,5 +1,11 @@
 use std::cmp::Reverse;
 
+use velacord_sdk::{
+   Tree,
+   data::Kind,
+   rest::Request,
+};
+
 use crate::{
    Options,
    STATE,
@@ -7,17 +13,6 @@ use crate::{
    excluded_entry,
    read_saved,
    save,
-   velacord::plugin::{
-      discord::{
-         Request,
-         Response,
-      },
-      entities::Body,
-      json::{
-         Kind,
-         Value,
-      },
-   },
 };
 
 const USUAL_LIMIT: usize = 50;
@@ -36,7 +31,9 @@ impl Range {
             .find(|(name, _)| name == wanted)
             .and_then(|(_, value)| value.parse::<u64>().ok())
       };
-      let limit = number("limit").and_then(|limit| usize::try_from(limit).ok()).unwrap_or(USUAL_LIMIT);
+      let limit = number("limit")
+         .and_then(|limit| usize::try_from(limit).ok())
+         .unwrap_or(USUAL_LIMIT);
       let is_full = page.len() >= limit;
       let oldest = page.iter().min().copied();
       let newest = page.iter().max().copied();
@@ -82,14 +79,19 @@ fn deleted_in(channel: u64, range: Range, page: &[u64], options: &Options) -> Ve
 }
 
 fn channel_in(path: &str) -> Option<u64> {
-   path.strip_prefix("/channels/")?.split('/').next()?.parse().ok()
+   path
+      .strip_prefix("/channels/")?
+      .split('/')
+      .next()?
+      .parse()
+      .ok()
 }
 
-pub fn loaded(request: &Request, status: u16, body: &Body) -> Option<Response> {
+pub fn loaded(request: &Request, status: u16, body: &Tree) -> Option<(u16, String)> {
    if !(200..300).contains(&status) {
       return None;
    }
-   let page = body.json().filter(|page| page.kind() == Kind::Array)?;
+   let page = body.at("").filter(|page| page.sort() == Kind::List)?;
    read_saved();
    let options = Options::load();
    let messages = body.messages();
@@ -108,21 +110,22 @@ pub fn loaded(request: &Request, status: u16, body: &Body) -> Option<Response> {
    let ids = items
       .iter()
       .map(|item| {
-         item.get("content")?.text()?;
-         item.get("id")?.unsigned()
+         item.text("content")?;
+         item.id("id")
       })
       .collect::<Option<Vec<_>>>()?;
    let deleted = deleted_in(channel, Range::of(&request.query, &ids), &ids, &options);
    if deleted.is_empty() {
       return None;
    }
-   let mut all = ids.into_iter().zip(items.iter().map(Value::to_text)).chain(deleted).collect::<Vec<_>>();
+   let mut all = ids
+      .into_iter()
+      .zip(items.iter().map(|it| it.json(false)))
+      .chain(deleted)
+      .collect::<Vec<_>>();
    all.sort_by_key(|(id, _)| Reverse(*id));
    let texts = all.into_iter().map(|(_, text)| text).collect::<Vec<_>>();
-   Some(Response {
-      status,
-      body: format!("[{}]", texts.join(",")),
-   })
+   Some((status, format!("[{}]", texts.join(","))))
 }
 
 #[cfg(test)]
@@ -135,7 +138,10 @@ mod tests {
          .map(|(name, value)| ((*name).to_owned(), value.to_string()))
          .collect::<Vec<_>>();
       let range = Range::of(&query, page);
-      [5, 15, 25, 35, 45].into_iter().filter(|id| range.holds(*id)).collect()
+      [5, 15, 25, 35, 45]
+         .into_iter()
+         .filter(|id| range.holds(*id))
+         .collect()
    }
 
    #[test]
@@ -152,7 +158,10 @@ mod tests {
       let newest = held(&[("limit", 2)], &[40, 30]);
       let middle = held(&[("limit", 2), ("before", 30)], &[20, 10]);
       let last = held(&[("limit", 2), ("before", 10)], &[]);
-      assert_eq!((newest, middle, last), (vec![35, 45], vec![15, 25], vec![5]));
+      assert_eq!(
+         (newest, middle, last),
+         (vec![35, 45], vec![15, 25], vec![5])
+      );
 
       let up = held(&[("limit", 2), ("after", 10)], &[20, 30]);
       let top = held(&[("limit", 2), ("after", 30)], &[40]);

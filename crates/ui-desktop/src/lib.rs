@@ -2,6 +2,7 @@ mod files;
 mod keys;
 pub mod logo;
 mod notices;
+#[cfg(unix)] mod quiet;
 #[cfg_attr(windows, path = "windows/mod.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/mod.rs")]
 #[cfg_attr(target_os = "macos", path = "macos/mod.rs")]
@@ -26,7 +27,7 @@ pub use keys::{
 };
 pub use notices::{
    Ask,
-   NotifyCaps,
+   NoticePowers,
    Progress,
    alert,
    ask,
@@ -38,6 +39,7 @@ pub use notices::{
    show_in_app,
    toast,
 };
+#[cfg(unix)] pub use quiet::quiet;
 #[cfg(target_os = "macos")] pub use system::redraw_windows;
 #[cfg(windows)]
 pub use system::{

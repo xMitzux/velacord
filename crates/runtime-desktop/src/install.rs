@@ -13,7 +13,7 @@ use phoenix_runtime::{
    Plugin,
    Started,
 };
-use phoenix_sigs::registry::GatewayRegistry;
+use phoenix_sigs::registry::EventTable;
 
 #[expect(
    clippy::wildcard_imports,
@@ -33,7 +33,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    switches::locked,
 };
@@ -52,19 +52,22 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    safe_mode::decide(home);
    let image = phoenix_runtime::target()?;
    located::load(&image, home);
-   let ix = LazyIndex::new(&image);
+   let ix = LazyMap::new(&image);
    let started = Instant::now();
    located::prefetch(&ix);
    log::info!("locators: prefetch done in {:?}", started.elapsed());
 
-   gate::open(&image, &ix, home);
-   windows_and_menus(&image, &ix);
-   lists_and_messages(&image, &ix, home);
-   pictures_and_calls(&image, &ix);
-   looks_and_system(&image, &ix);
-   let connected = connection(&image, &ix);
-   #[cfg(arm64_desktop)]
-   feature("message_writer", || message::writer::install(&ix));
+   let connected = placed_together(|| {
+      gate::open(&image, &ix, home);
+      windows_and_menus(&image, &ix);
+      lists_and_messages(&image, &ix, home);
+      pictures_and_calls(&image, &ix);
+      looks_and_system(&image, &ix);
+      let connected = connection(&image, &ix);
+      #[cfg(arm64_desktop)]
+      feature("message_writer", || message::writer::install(&ix));
+      connected
+   });
 
    health::log_summary();
    located::save();
@@ -77,10 +80,19 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    Ok(())
 }
 
+fn placed_together<T>(install: impl FnOnce() -> T) -> T {
+   let (installed, refused) = phoenix_hook::together(install);
+   if let Some(first) = refused.first() {
+      let reason = format!("{} hooks did not stay, the first: {first}", refused.len());
+      health::record("hooks", Kind::Feature, Err(reason));
+   }
+   installed
+}
+
 pub fn open_gate_only(home: &Path) -> Result<(), Error> {
    phoenix_runtime::set_platform(&Desktop);
    let image = phoenix_runtime::target()?;
-   gate::open(&image, &LazyIndex::new(&image), home);
+   gate::open(&image, &LazyMap::new(&image), home);
    #[cfg(windows)]
    restart::redirect::install(&image);
    Ok(())
@@ -97,10 +109,10 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
 
    let prepared = locked(&PREPARED).take();
    if let Some(image) = prepared {
-      return phoenix_runtime::start_hooked(&Desktop, image, home, bundled);
+      return phoenix_runtime::start_hooked(image, home, &Desktop, bundled);
    }
    let started = connect_late()
-      .and_then(|image| phoenix_runtime::start_hooked(&Desktop, image, home, bundled));
+      .and_then(|image| phoenix_runtime::start_hooked(image, home, &Desktop, bundled));
    if started.is_err() && !health::snapshot().critical_failures().is_empty() {
       recovery::start();
    }
@@ -109,16 +121,18 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
 
 fn connect_late() -> Result<Image<'static>, Error> {
    let image = phoenix_runtime::target()?;
-   phoenix_runtime::hook(&image)?;
-   let ix = LazyIndex::new(&image);
-   discord::install(&image, &ix);
-   gateway_send::install(&image, &ix);
-   observers::install(&image, &ix);
-   drop(ix);
+   placed_together(|| {
+      phoenix_runtime::hook(&image)?;
+      let ix = LazyMap::new(&image);
+      discord::install(&image, &ix);
+      gateway_send::install(&image, &ix);
+      observers::install(&image, &ix);
+      Ok::<_, Error>(())
+   })?;
    Ok(image)
 }
 
-fn windows_and_menus(image: &Image<'static>, ix: &LazyIndex<'_>) {
+fn windows_and_menus(image: &Image<'static>, ix: &LazyMap<'_>) {
    #[cfg(windows)]
    feature("installed_build", || gate::only_newer_builds(image, ix));
    settings::install(image, ix);
@@ -172,7 +186,7 @@ fn windows_and_menus(image: &Image<'static>, ix: &LazyIndex<'_>) {
 
 fn lists_and_messages(
    image: &Image<'static>,
-   ix: &LazyIndex<'_>,
+   ix: &LazyMap<'_>,
    #[cfg_attr(
       not(x86_desktop),
       expect(unused_variables, reason = "only the louder volume keeps a file here")
@@ -213,7 +227,7 @@ fn lists_and_messages(
       folders: folders::install(image, ix);
       #[cfg(x86_desktop)]
       dm_list: dm_list::install(image, ix);
-      avatar_viewer: avatar_viewer::install(image, ix);
+      picture_viewer: picture_viewer::install(image, ix);
       #[cfg(x86_desktop)]
       favorite_media: favorite_media::install(image, ix);
       icons: icons::install(image, ix);
@@ -244,7 +258,7 @@ fn lists_and_messages(
    }
 }
 
-fn pictures_and_calls(image: &Image<'static>, ix: &LazyIndex<'_>) {
+fn pictures_and_calls(image: &Image<'static>, ix: &LazyMap<'_>) {
    features! {
       emoji: emoji::install(image, ix);
       sticker: sticker::install(image, ix);
@@ -254,7 +268,7 @@ fn pictures_and_calls(image: &Image<'static>, ix: &LazyIndex<'_>) {
       #[cfg(all(windows, x86_desktop))]
       voice_request: voice_request::install(image, ix);
       #[cfg(any(x86_desktop, arm64_desktop))]
-      voice_join: voice_join::install(image, ix);
+      join_calls: join_calls::install(image, ix);
       stream: stream::install(image, ix);
       stream_shape: stream::install_shape(image, ix);
       stream_upscale: upscale::install(image, ix);
@@ -271,27 +285,26 @@ fn pictures_and_calls(image: &Image<'static>, ix: &LazyIndex<'_>) {
       #[cfg(x86_desktop)]
       above: above::install(ix);
       #[cfg(x86_desktop)]
-      message_fade: message_fade::install(image, ix);
+      fade_times: fade_times::install(image, ix);
       #[cfg(x86_desktop)]
       reply_ping: reply_ping::install(image, ix);
       #[cfg(all(windows, x86_desktop))]
       hover_delete: hover_delete::install(image, ix);
       #[cfg(x86_desktop)]
       blur: blur::install(ix);
-      call_buttons: call_buttons::install(image, ix);
+      call_bar: call_bar::install(image, ix);
       call_idle_dm: call_idle::install_dm(image, ix);
       call_idle_afk: call_idle::install_guild_afk(image, ix);
       sound_volume: sound_volume::install(image, ix);
    }
 }
 
-fn looks_and_system(image: &Image<'static>, ix: &LazyIndex<'_>) {
+fn looks_and_system(image: &Image<'static>, ix: &LazyMap<'_>) {
    features! {
       gpui_font: gpui_font::install(image, ix);
       text_end: text_end::install(image, ix);
       mana_theme: mana_theme::install(image, ix);
       gpui_theme: gpui_theme::install(image, ix);
-      window_frames: frames::install(ix);
       os_redraw: os::install(image, ix);
       #[cfg(target_os = "macos")]
       krisp: krisp::install(image);
@@ -300,16 +313,16 @@ fn looks_and_system(image: &Image<'static>, ix: &LazyIndex<'_>) {
    }
 }
 
-fn connection(image: &Image<'static>, ix: &LazyIndex<'_>) -> Result<(), Error> {
+fn connection(image: &Image<'static>, ix: &LazyMap<'_>) -> Result<(), Error> {
    let known = located::get("registry::gateway", || {
-      let found = GatewayRegistry::locate(image).map_err(|err| err.to_string())?;
+      let found = EventTable::locate(image).map_err(|err| err.to_string())?;
       Ok(found.entries().to_vec())
    });
    let connected = known.map_or_else(
       |_| phoenix_runtime::hook(image).map(drop),
       |entries| {
-         let registry = GatewayRegistry::from_entries(entries);
-         phoenix_runtime::hook_walked(image, registry).map(drop)
+         let registry = EventTable::from_entries(entries);
+         phoenix_runtime::hook_found(image, registry).map(drop)
       },
    );
    critical(
@@ -328,7 +341,7 @@ fn connection(image: &Image<'static>, ix: &LazyIndex<'_>) -> Result<(), Error> {
    critical("discord", has_requests);
    features! {
       gateway_send: gateway_send::install(image, ix);
-      dispatch_observers: observers::install(image, ix);
+      dispatch_watch: observers::install(image, ix);
       optimistic_delete: accessories::install_optimistic_delete(image, ix);
       pending_delete: pending_delete::install(image, ix);
    }

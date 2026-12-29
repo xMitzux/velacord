@@ -12,11 +12,11 @@ use std::{
 };
 
 use phoenix_sigs::{
-   GatewayEvent,
    GatewayHandler,
    HandlerResult,
    REST_WORDS,
-   RawStr,
+   RawEvent,
+   RawText,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -25,7 +25,7 @@ const ACCEPTED: usize = usize::MAX - 1;
 
 #[repr(C)]
 struct Record {
-   name:    RawStr,
+   name:    RawText,
    handler: GatewayHandler,
 }
 
@@ -45,20 +45,20 @@ fn gateway() -> MutexGuard<'static, Gateway> {
    GATEWAY.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-const fn raw(text: &str) -> RawStr {
-   RawStr {
+const fn raw(text: &str) -> RawText {
+   RawText {
       ptr: text.as_ptr(),
       len: text.len(),
    }
 }
 
-const unsafe fn bytes<'a>(text: RawStr) -> &'a [u8] {
+const unsafe fn bytes<'a>(text: RawText) -> &'a [u8] {
    unsafe { slice::from_raw_parts(text.ptr, text.len) }
 }
 
 extern "C" fn accept(
    _store: *mut c_void,
-   event: *const GatewayEvent,
+   event: *const RawEvent,
    _ctx: *mut c_void,
 ) -> HandlerResult {
    match str::from_utf8(unsafe { bytes((*event).data) }) {
@@ -118,7 +118,7 @@ pub unsafe extern "C" fn stand_in_gateway_receive(frame: *const u8, len: usize) 
    else {
       return false;
    };
-   let event = GatewayEvent {
+   let event = RawEvent {
       name: raw(frame.name),
       data: raw(frame.data.get()),
       rest: [0; REST_WORDS],

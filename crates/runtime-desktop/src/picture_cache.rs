@@ -109,10 +109,12 @@ struct Text {
 static FORGET: OnceLock<Way> = OnceLock::new();
 static OLD: Mutex<Vec<Arc<str>>> = Mutex::new(Vec::new());
 
-pub fn install(ix: &crate::located::LazyIndex<'_>) {
+pub fn install(ix: &crate::located::LazyMap<'_>) {
    match crate::located::FORGET_MEDIA.get(ix) {
       Ok(ForgetMedia::Whole(forget)) => {
-         let _ = FORGET.set(Way::Whole(unsafe { mem::transmute::<usize, Forget>(forget) }));
+         let _ = FORGET.set(Way::Whole(unsafe {
+            mem::transmute::<usize, Forget>(forget)
+         }));
       },
       Ok(ForgetMedia::Inlined(steps)) => {
          match unsafe { Steps::new(&steps) } {
@@ -120,7 +122,10 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
                let _ = FORGET.set(Way::Steps(steps));
             },
             None => {
-               log::warn!("background picture: the empty set does not read, replaced pictures stay in memory");
+               log::warn!(
+                  "background picture: the empty set does not read, replaced pictures stay in \
+                   memory"
+               );
             },
          }
       },
@@ -142,7 +147,11 @@ pub fn forget(urls: impl Iterator<Item = Arc<str>>) {
 }
 
 pub fn waiting() -> bool {
-   FORGET.get().is_some() && !OLD.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+   FORGET.get().is_some()
+      && !OLD
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .is_empty()
 }
 
 pub fn free(app: *mut c_void) {

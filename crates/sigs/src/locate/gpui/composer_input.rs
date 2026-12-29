@@ -7,8 +7,8 @@ use super::views::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Native,
       Op,
@@ -69,7 +69,7 @@ pub enum ObserverArgs {
    Context,
 }
 
-fn body(ix: &Index<'_>, func: &Func<'_>) -> Vec<Step> {
+fn body(ix: &CodeMap<'_>, func: &Func<'_>) -> Vec<Step> {
    if ix.isa == Isa::Aarch64 {
       func.flat_steps()
    } else {
@@ -77,7 +77,7 @@ fn body(ix: &Index<'_>, func: &Func<'_>) -> Vec<Step> {
    }
 }
 
-fn callback_body(ix: &Index<'_>, callback: usize) -> Vec<Step> {
+fn callback_body(ix: &CodeMap<'_>, callback: usize) -> Vec<Step> {
    const VENEER: usize = 48;
    let func = ix.func(callback);
    let mut steps = func.map_or_else(|_| Vec::new(), |func| body(ix, &func));
@@ -103,11 +103,11 @@ fn callback_body(ix: &Index<'_>, callback: usize) -> Vec<Step> {
    steps
 }
 
-fn focus_observer<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+fn focus_observer<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
    ix.literal(FOCUS_LOG).one("rich-text caret focus change")
 }
 
-fn active_window(ix: &Index<'_>) -> Found<usize> {
+fn active_window(ix: &CodeMap<'_>) -> Found<usize> {
    let given = |position| Term::given(ix.isa, position);
    let steps = body(ix, &focus_observer(ix)?);
    let logs = |step: &Step| {
@@ -155,7 +155,7 @@ struct Opened {
    source: usize,
 }
 
-pub fn focus(ix: &Index<'_>) -> Found<RichTextFocus> {
+pub fn focus(ix: &CodeMap<'_>) -> Found<RichTextFocus> {
    let given = |position| Term::given(ix.isa, position);
    let observer = focus_observer(ix)?;
    let forms = [
@@ -197,7 +197,7 @@ pub fn focus(ix: &Index<'_>) -> Found<RichTextFocus> {
          let field = now
             .reg(place.base)
             .past(&given(1))?
-            .checked_add(place.offset)?;
+            .checked_add(place.disp)?;
          usize::try_from(field).ok()
       });
       focused = focused.or(field);
@@ -211,7 +211,7 @@ pub fn focus(ix: &Index<'_>) -> Found<RichTextFocus> {
    })
 }
 
-fn captured(ix: &Index<'_>, now: &Moment<'_>, by: usize) -> Option<Opened> {
+fn captured(ix: &CodeMap<'_>, now: &Moment<'_>, by: usize) -> Option<Opened> {
    let captures = Term::given(ix.isa, 0);
    [0, 1].into_iter().find_map(|source| {
       let entity = now
@@ -226,7 +226,7 @@ fn captured(ix: &Index<'_>, now: &Moment<'_>, by: usize) -> Option<Opened> {
    })
 }
 
-fn context_entity(ix: &Index<'_>, observer: &Func<'_>) -> Found<Opened> {
+fn context_entity(ix: &CodeMap<'_>, observer: &Func<'_>) -> Found<Opened> {
    let mut found = Vec::new();
    for callback in observer.callers().iter() {
       let mut opened = Vec::new();
@@ -254,7 +254,7 @@ fn context_entity(ix: &Index<'_>, observer: &Func<'_>) -> Found<Opened> {
    found.into_iter().alike("rich-text context entity")
 }
 
-fn reads_id(ix: &Index<'_>, weak: Opened) -> bool {
+fn reads_id(ix: &CodeMap<'_>, weak: Opened) -> bool {
    let Ok(func) = ix.func(weak.by) else {
       return false;
    };
@@ -278,7 +278,7 @@ struct Update {
    target:   usize,
 }
 
-fn updates(ix: &Index<'_>, func: &Func<'_>) -> Vec<Update> {
+fn updates(ix: &CodeMap<'_>, func: &Func<'_>) -> Vec<Update> {
    let mut updates = Vec::new();
    evaluate(ix, &body(ix, func), |now| {
       updates.extend(update_at(ix, now));
@@ -286,7 +286,7 @@ fn updates(ix: &Index<'_>, func: &Func<'_>) -> Vec<Update> {
    updates
 }
 
-fn update_at(ix: &Index<'_>, now: &Moment<'_>) -> Option<Update> {
+fn update_at(ix: &CodeMap<'_>, now: &Moment<'_>) -> Option<Update> {
    const CLOSURE: (usize, usize) = (24, 8);
    const CALL: usize = 32;
    let target = now.step.op.callee()?;
@@ -315,7 +315,7 @@ struct Mention {
    insert: usize,
 }
 
-fn mention(ix: &Index<'_>) -> Found<Mention> {
+fn mention(ix: &CodeMap<'_>) -> Found<Mention> {
    let given = |position| Term::given(ix.isa, position);
    let author = ix.source("chat/author_mention.rs").one("mention author")?;
    let mut found = Vec::new();
@@ -356,7 +356,7 @@ struct Pane {
 }
 
 impl Pane {
-   fn of(ix: &Index<'_>, steps: &[Step], editor: usize) -> Option<Self> {
+   fn of(ix: &CodeMap<'_>, steps: &[Step], editor: usize) -> Option<Self> {
       const HEAD: usize = 95;
       let reg = ix.isa.slot_arg(0)?;
       let frame = [ix.isa.sp(), if ix.isa == Isa::Aarch64 { 29 } else { 5 }];
@@ -366,7 +366,7 @@ impl Pane {
             return None;
          };
          let framed = place.size == 8 && frame.contains(&place.base);
-         framed.then_some((value, (place.base, place.offset)))
+         framed.then_some((value, (place.base, place.disp)))
       };
       let pane = Term::Arg(reg);
       let (mut homes, mut first) = (Vec::new(), Vec::new());
@@ -393,10 +393,10 @@ impl Pane {
 
    fn loaded(&self, before: &[Step], step: &Step) -> Option<Reg> {
       let (reg, place) = step.op.load().filter(|(_, place)| place.size == 8)?;
-      let slot = (place.base, place.offset);
+      let slot = (place.base, place.disp);
       let is_slot = |step: &&Step| {
          let stored = step.op.store();
-         stored.is_some_and(|(_, place)| (place.base, place.offset) == slot)
+         stored.is_some_and(|(_, place)| (place.base, place.disp) == slot)
       };
       let holds = self.spills.contains(&slot)
          || self.first.contains(&slot) && before.iter().filter(is_slot).count() == 1;
@@ -422,7 +422,7 @@ impl Pane {
 
    const fn names_editor(&self, step: &Step) -> bool {
       match step.op {
-         Op::Offset { offset, .. } => offset == self.editor,
+         Op::Offset { disp, .. } => disp == self.editor,
          Op::Imm { value, .. } => value.cast_signed() == self.editor as i64,
          _ => false,
       }
@@ -433,7 +433,7 @@ const fn kept(isa: Isa, reg: Reg) -> bool {
    isa.caller_saved() & 1 << reg == 0
 }
 
-fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize, map: Option<usize>) -> bool {
+fn draws_editor(ix: &CodeMap<'_>, render: &Func<'_>, editor: usize, map: Option<usize>) -> bool {
    const REACH: usize = 20;
    let steps = body(ix, render);
    let (Some(slot), Some(pane)) = (ix.isa.slot(), Pane::of(ix, &steps, editor)) else {
@@ -474,7 +474,7 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize, map: Option<us
    })
 }
 
-pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
+pub fn locate(ix: &CodeMap<'_>) -> Found<ComposerInput> {
    let mention = mention(ix)?;
    let view = current_view(ix)?;
    let map = fields::entity_map(ix).ok().map(|(_, get)| get);
@@ -501,7 +501,7 @@ pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
    })
 }
 
-fn borrowed_insert(ix: &Index<'_>, mention: Mention) -> Found<Option<usize>> {
+fn borrowed_insert(ix: &CodeMap<'_>, mention: Mention) -> Found<Option<usize>> {
    const WRAPPER: usize = 192;
    let given = [0, 1, 2].map(|position| Term::given(ix.isa, position));
    let mut wrappers = Vec::new();
@@ -531,7 +531,7 @@ fn borrowed_insert(ix: &Index<'_>, mention: Mention) -> Found<Option<usize>> {
       .map(Some)
 }
 
-fn inserts_string(ix: &Index<'_>, callback: usize, insert: usize) -> bool {
+fn inserts_string(ix: &CodeMap<'_>, callback: usize, insert: usize) -> bool {
    let string = Term::given(ix.isa, 0).word(0).word(0);
    let wanted = [Term::given(ix.isa, 1), string.word(8), string.word(16)];
    let mut inserts = Vec::new();
@@ -543,7 +543,7 @@ fn inserts_string(ix: &Index<'_>, callback: usize, insert: usize) -> bool {
    inserts == [true]
 }
 
-fn reports_done(ix: &Index<'_>, callback: usize) -> bool {
+fn reports_done(ix: &CodeMap<'_>, callback: usize) -> bool {
    let done = Term::given(ix.isa, 0).word(16);
    let mut reports = false;
    evaluate(ix, &callback_body(ix, callback), |now| {
@@ -555,7 +555,7 @@ fn reports_done(ix: &Index<'_>, callback: usize) -> bool {
    reports
 }
 
-pub fn insert_update(ix: &Index<'_>) -> Found<InsertUpdate> {
+pub fn insert_update(ix: &CodeMap<'_>) -> Found<InsertUpdate> {
    let mention = mention(ix)?;
    let mut found = Vec::new();
    for name in ix.text(RICH) {

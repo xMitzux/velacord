@@ -3,29 +3,20 @@ use std::{
    collections::HashMap,
 };
 
-use velacord::plugin::{
-   discord::get,
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   ui::{
-      Decorator,
-      Glyph,
-      GlyphArt,
+use velacord_sdk::{
+   Tree,
+   app,
+   marks::{
+      self,
+      Art,
+      Drawing,
+      Marker,
       Piece,
-      Rendered,
-      decorate,
+      Place,
+      Symbol,
    },
+   rest,
 };
-use velacord_sdk::Decoration;
 
 const SERVERS: &str = "/users/@me/guilds?with_counts=true&limit=200";
 const MYSELF: &str = "/users/@me";
@@ -38,8 +29,12 @@ const DOT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24
 const RING: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5.5" fill="none" stroke="#fff" stroke-width="3.5"/></svg>"##;
 
 const COMMA: char = ',';
-const DOTTED_LANGUAGES: [&str; 11] = ["da", "de", "el", "es", "hr", "id", "it", "nl", "ro", "tr", "vi"];
-const SPACED_LANGUAGES: [&str; 11] = ["bg", "cs", "fi", "fr", "hu", "lt", "no", "pl", "ru", "sv", "uk"];
+const DOTTED_LANGUAGES: [&str; 11] = [
+   "da", "de", "el", "es", "hr", "id", "it", "nl", "ro", "tr", "vi",
+];
+const SPACED_LANGUAGES: [&str; 11] = [
+   "bg", "cs", "fi", "fr", "hu", "lt", "no", "pl", "ru", "sv", "uk",
+];
 const NARROW_SPACE: char = '\u{202f}';
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -60,7 +55,7 @@ struct State {
    load_from: u64,
    loading:   bool,
    separator: Option<char>,
-   tooltips:  Option<Decorator>,
+   tooltips:  Option<Marker>,
 }
 
 impl State {
@@ -76,13 +71,13 @@ impl State {
 
    fn load_after(&mut self, wait: u32) {
       self.loading = false;
-      self.load_from = now() + u64::from(wait);
-      defer(Hook::Outdated.into(), wait.into());
+      self.load_from = app::clock() + u64::from(wait);
+      app::later(Hook::Outdated, wait.into());
    }
 
    fn redraw(&self) {
       if let Some(tooltips) = &self.tooltips {
-         tooltips.invalidate(None);
+         tooltips.refresh(None);
       }
    }
 }
@@ -114,26 +109,29 @@ fn grouped(number: u64, separator: char) -> String {
    text
 }
 
-async fn read(path: &str) -> Result<Value, String> {
-   let response = get(path.to_owned()).await?;
+async fn read(path: &str) -> Result<Tree, String> {
+   let response = rest::get(path.to_owned()).await?;
    if response.status != 200 {
       return Err(format!("Discord answered with status {}", response.status));
    }
-   Value::parse(&response.body).ok_or_else(|| "Discord's answer can't be read".to_owned())
+   response
+      .body
+      .tree()
+      .ok_or_else(|| "Discord's answer can't be read".to_owned())
 }
 
-fn populations(answer: &Value) -> HashMap<u64, Population> {
-   let count = |server: &Value, key: &str| {
+fn populations(answer: &Tree) -> HashMap<u64, Population> {
+   let count = |server: &Tree, key: &str| {
       server
-         .get(key)
-         .and_then(|value| value.unsigned())
+         .field(key)
+         .and_then(|value| value.as_id())
          .unwrap_or(0)
    };
    answer
       .items()
       .iter()
       .filter_map(|server| {
-         let id = server.get("id")?.unsigned()?;
+         let id = server.id("id")?;
          Some((id, Population {
             online:  count(server, "approximate_presence_count"),
             members: count(server, "approximate_member_count"),
@@ -149,25 +147,23 @@ async fn learn_separator() {
    match read(MYSELF).await {
       Ok(myself) => {
          let separator = myself
-            .get("locale")
-            .and_then(|locale| locale.text())
+            .text("locale")
             .map_or(COMMA, |locale| separator_for(&locale));
          STATE.with_borrow_mut(|state| state.separator = Some(separator));
       },
       Err(err) => {
-         write(
-            Level::Info,
-            &format!("the language of the account is unknown, numbers get commas: {err}"),
-         );
+         app::note(&format!(
+            "the language of the account is unknown, numbers get commas: {err}"
+         ));
       },
    }
 }
 
 async fn load() {
-   let account = current_user();
+   let account = app::me();
    learn_separator().await;
    let answer = read(SERVERS).await;
-   if current_user() != account {
+   if app::me() != account {
       return;
    }
    STATE.with_borrow_mut(|state| {
@@ -179,7 +175,7 @@ async fn load() {
          },
          Err(err) => {
             state.load_after(TRY_AGAIN_MS);
-            write(Level::Warn, &format!("the member counts didn't load: {err}"));
+            app::warn(&format!("the member counts didn't load: {err}"));
          },
       }
    });
@@ -187,21 +183,21 @@ async fn load() {
 
 fn icon(svg: &str, color: u32, fallback: &str) -> Piece {
    Piece {
-      text:  fallback.to_owned(),
-      color: Some(color),
-      icons: vec![Glyph {
-         art:   GlyphArt::Svg(svg.to_owned()),
+      text:    fallback.to_owned(),
+      color:   Some(color),
+      symbols: vec![Symbol {
+         art:   Art::Still(svg.to_owned()),
          color: Some(color),
-         uri:   None,
+         link:  None,
       }],
    }
 }
 
 fn number(count: u64, separator: char) -> Piece {
    Piece {
-      text:  grouped(count, separator),
-      color: Some(GREY),
-      icons: Vec::new(),
+      text:    grouped(count, separator),
+      color:   Some(GREY),
+      symbols: Vec::new(),
    }
 }
 
@@ -209,7 +205,6 @@ struct MemberCount;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [discord_read],
    description: "Hover over a server in the server list to see how many people are online and how many members it has",
    version: "1.0.3",
    author: "Velacord",
@@ -217,44 +212,44 @@ struct MemberCount;
    tags: Hook,
 )]
 impl Plugin for MemberCount {
-   async fn init() -> Result<(), String> {
-      let tooltips = decorate(Hook::Tooltip.into(), Decoration::ServerTooltip.name(), 0)?;
+   async fn start() -> Result<(), String> {
+      let tooltips = marks::add(Hook::Tooltip, Place::ServerTooltip, 0)?;
       STATE.with_borrow_mut(|state| state.tooltips = Some(tooltips));
       Ok(())
    }
 
-   fn render(_tag: Hook, server: u64) -> Option<Rendered> {
+   fn draw(_tag: Hook, server: u64) -> Option<Drawing> {
       STATE.with_borrow_mut(|state| {
-         if !state.loading && now() >= state.load_from {
+         if !state.loading && app::clock() >= state.load_from {
             state.loading = true;
-            defer(Hook::Load.into(), 0);
+            app::later(Hook::Load, 0);
          }
          let population = state.servers.get(&server)?;
          let separator = state.separator.unwrap_or(COMMA);
-         Some(Rendered {
+         Some(Drawing {
             pieces: vec![
                icon(DOT, GREEN, ""),
                number(population.online, separator),
                icon(RING, GREY, "  "),
                number(population.members, separator),
             ],
-            tint:   None,
+            wash:   None,
          })
       })
    }
 
-   async fn deferred(tag: Hook, wait: u64) {
+   async fn later(tag: Hook, wait: u64) {
       match tag {
          Hook::Tooltip => {},
          Hook::Load => load().await,
          Hook::Outdated => {
-            sleep(u32::try_from(wait).unwrap_or(KEEP_MS)).await;
+            app::sleep(u32::try_from(wait).unwrap_or(KEEP_MS)).await;
             STATE.with_borrow(State::redraw);
          },
       }
    }
 
-   async fn account_switched(_user: u64) {
+   async fn account(_user: u64) {
       STATE.with_borrow_mut(|state| {
          let tooltips = state.tooltips.take();
          *state = State::empty();

@@ -1,45 +1,40 @@
-mod kit;
-
 use std::{
    cell::RefCell,
    collections::HashMap,
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   stores::{
-      Cell,
-      sql,
-   },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      ButtonStyle,
+use velacord_sdk::{
+   Icon,
+   Spot,
+   Tree,
+   app,
+   build,
+   data,
+   menus::{
+      self,
       Choice,
-      Component,
+      Entry,
+      On,
+      Row,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      MenuAction,
-      MenuTarget,
-      Mounted,
+      Shown,
+   },
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
+      Part,
       Scroll,
-      Space,
-      TextStyle,
-      add_menu_action,
-      open_dialog,
-      toast,
+      Touch,
    },
 };
 
@@ -77,15 +72,15 @@ struct Role {
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
-   static SHOWN: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
+   static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
 }
 
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
    .filter(|text| !text.is_empty())
@@ -93,13 +88,13 @@ fn cell_text(cell: Option<&Cell>) -> Option<String> {
 
 fn cell_number(cell: Option<&Cell>) -> Option<u64> {
    match cell? {
-      Cell::Integer(number) => u64::try_from(*number).ok(),
+      Cell::Whole(number) => u64::try_from(*number).ok(),
       other => cell_text(Some(other))?.parse().ok(),
    }
 }
 
 async fn guild_row(guild: u64) -> Vec<Cell> {
-   sql(
+   past::ask(
       "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), \
        json_extract(CAST(v AS TEXT), '$.name'), \
        json_extract(CAST(v AS TEXT), '$.roles') FROM guilds WHERE k = ? LIMIT 1"
@@ -107,34 +102,33 @@ async fn guild_row(guild: u64) -> Vec<Cell> {
       vec![format!("{guild:020}")],
    )
    .await
-   .inspect_err(|err| write(Level::Info, &format!("role-risk-check: reading the server: {err}")))
+   .inspect_err(|err| app::note(&format!("role-risk-check: reading the server: {err}")))
    .ok()
    .and_then(|rows| rows.rows.into_iter().next())
    .unwrap_or_default()
 }
 
 fn read_roles(text: Option<String>) -> Vec<Role> {
-   let Some(value) = text.and_then(|text| Value::parse(&text)) else {
+   let Some(value) = text.and_then(|text| Tree::parse(&text)) else {
       return Vec::new();
    };
-   let items = match value.kind() {
-      JsonKind::Array => value.items(),
-      JsonKind::Object => value.entries().into_iter().map(|(_, role)| role).collect(),
+   let items = match value.sort() {
+      data::Kind::List => value.items(),
+      data::Kind::Object => value.entries().into_iter().map(|(_, role)| role).collect(),
       _ => Vec::new(),
    };
    items
       .iter()
       .filter_map(|role| {
          Some(Role {
-            id:          role.get("id")?.unsigned()?,
+            id:          role.id("id")?,
             name:        role
-               .get("name")
-               .and_then(|name| name.text())
+               .text("name")
                .filter(|name| !name.trim().is_empty())
                .unwrap_or_else(|| "Unnamed role".to_owned()),
-            position:    role.get("position").and_then(|at| at.integer()).unwrap_or(0),
-            permissions: role.get("permissions").and_then(|bits| bits.unsigned()).unwrap_or(0),
-            managed:     role.get("managed").and_then(|flag| flag.boolean()).unwrap_or(false),
+            position:    role.whole("position").unwrap_or(0),
+            permissions: role.id("permissions").unwrap_or(0),
+            managed:     role.truth("managed").unwrap_or(false),
          })
       })
       .collect()
@@ -142,7 +136,7 @@ fn read_roles(text: Option<String>) -> Vec<Role> {
 
 async fn member_counts(guild: u64) -> HashMap<u64, u64> {
    let pattern = format!("{guild:020}:%");
-   let grouped = sql(
+   let grouped = past::ask(
       "SELECT j.value, COUNT(*) FROM members m, \
        json_each(json_extract(CAST(m.v AS TEXT), '$.roles')) j \
        WHERE m.k LIKE ? GROUP BY j.value"
@@ -159,9 +153,12 @@ async fn member_counts(guild: u64) -> HashMap<u64, u64> {
             .collect()
       },
       Err(err) => {
-         write(Level::Info, &format!("role-risk-check: grouped count failed, counting by hand: {err}"));
-         let rows = sql(
-            "SELECT json_extract(CAST(v AS TEXT), '$.roles') FROM members WHERE k LIKE ?".to_owned(),
+         app::note(&format!(
+            "role-risk-check: grouped count failed, counting by hand: {err}"
+         ));
+         let rows = past::ask(
+            "SELECT json_extract(CAST(v AS TEXT), '$.roles') FROM members WHERE k LIKE ?"
+               .to_owned(),
             vec![pattern],
          )
          .await
@@ -169,10 +166,10 @@ async fn member_counts(guild: u64) -> HashMap<u64, u64> {
          .unwrap_or_default();
          let mut counts = HashMap::new();
          for row in &rows {
-            let Some(list) = cell_text(row.first()).and_then(|text| Value::parse(&text)) else {
+            let Some(list) = cell_text(row.first()).and_then(|text| Tree::parse(&text)) else {
                continue;
             };
-            for id in list.items().iter().filter_map(Value::unsigned) {
+            for id in list.items().iter().filter_map(Tree::as_id) {
                *counts.entry(id).or_insert(0) += 1;
             }
          }
@@ -190,30 +187,33 @@ fn dangers(bits: u64) -> Vec<&'static str> {
 }
 
 fn badges(bits: u64) -> Option<Node> {
-   let row = kit::row(0, Space::Xs)?;
+   let row = build::row(0, Gap::Tiny)?;
    for name in dangers(bits) {
-      kit::add(&row, kit::badge(name, if name == "Administrator" { RED } else { ORANGE }));
+      build::add(
+         &row,
+         build::badge(name, if name == "Administrator" { RED } else { ORANGE }),
+      );
    }
    Some(row)
 }
 
 fn everyone_card(role: &Role) -> Option<Node> {
-   let card = kit::card(Some("@everyone"), Some(RED))?;
-   kit::add(
+   let card = build::card(Some("@everyone"), Some(RED))?;
+   build::add(
       &card,
-      kit::tinted(
+      build::colored(
          "Everyone in this server has these rights, including people who joined a minute ago.",
-         TextStyle::Label,
+         Lettering::Label,
          RED,
       ),
    );
-   kit::add(&card, badges(role.permissions));
+   build::add(&card, badges(role.permissions));
    Some(card)
 }
 
 fn role_card(role: &Role, members: Option<u64>) -> Option<Node> {
    let admin = role.permissions & ADMINISTRATOR != 0;
-   let card = kit::card(Some(&role.name), Some(if admin { RED } else { ORANGE }))?;
+   let card = build::card(Some(&role.name), Some(if admin { RED } else { ORANGE }))?;
    let mut facts = Vec::new();
    match members {
       Some(1) => facts.push("At least 1 member has it".to_owned()),
@@ -223,19 +223,25 @@ fn role_card(role: &Role, members: Option<u64>) -> Option<Node> {
    if role.managed {
       facts.push("Belongs to a bot or integration".to_owned());
    }
-   kit::add(&card, kit::text(&facts.join(" \u{b7} "), TextStyle::Body));
+   build::add(
+      &card,
+      build::text(&facts.join(" \u{b7} "), Lettering::Normal),
+   );
    if admin {
-      kit::add(
+      build::add(
          &card,
-         kit::text("Administrator allows everything, whatever else is set.", TextStyle::Muted),
+         build::text(
+            "Administrator allows everything, whatever else is set.",
+            Lettering::Quiet,
+         ),
       );
    }
-   kit::add(&card, badges(role.permissions));
+   build::add(&card, badges(role.permissions));
    Some(card)
 }
 
 fn build(guild: u64, roles: &[Role], counts: &HashMap<u64, u64>) -> Option<(Node, Node)> {
-   let root = kit::column(ROOT, Space::Md)?;
+   let root = build::column(ROOT, Gap::Medium)?;
    let everyone = roles.iter().find(|role| role.id == guild);
    let everyone_bits = everyone.map_or(0, |role| role.permissions);
    let mut risky = roles
@@ -248,57 +254,72 @@ fn build(guild: u64, roles: &[Role], counts: &HashMap<u64, u64>) -> Option<(Node
       .filter(|role| role.permissions & ADMINISTRATOR != 0)
       .count();
    let everyone_risks = dangers(everyone_bits).len();
-   let tiles = kit::row(0, Space::Sm)?;
-   kit::add(&tiles, kit::stat("Roles", &roles.len().to_string(), Some(&format!("{} with risky rights", risky.len())), Some(VIOLET)));
-   kit::add(
+   let tiles = build::row(0, Gap::Small)?;
+   build::add(
       &tiles,
-      kit::stat(
+      build::stat(
+         "Roles",
+         &roles.len().to_string(),
+         Some(&format!("{} with risky rights", risky.len())),
+         Some(VIOLET),
+      ),
+   );
+   build::add(
+      &tiles,
+      build::stat(
          "With admin",
          &admins.to_string(),
          Some("can do anything"),
          Some(if admins > 0 { ORANGE } else { BLUE }),
       ),
    );
-   kit::add(
+   build::add(
       &tiles,
-      kit::stat(
+      build::stat(
          "Risky @everyone rights",
          &everyone_risks.to_string(),
-         Some(if everyone_risks == 0 { "looks fine" } else { "everyone has them" }),
+         Some(if everyone_risks == 0 {
+            "looks fine"
+         } else {
+            "everyone has them"
+         }),
          Some(if everyone_risks > 0 { RED } else { BLUE }),
       ),
    );
-   root.insert(&tiles, None);
-   let scroll = Node::create(
+   root.put(&tiles, None);
+   let scroll = Node::new(
       0,
-      &Component::Scroll(Scroll {
-         max_height: Some(460),
-         columns:    1,
+      &Part::Scroll(Scroll {
+         tallest: Some(460),
+         columns: 1,
       }),
    )
    .ok()?;
-   let list = kit::column(0, Space::Sm)?;
+   let list = build::column(0, Gap::Small)?;
    if let Some(everyone) = everyone.filter(|_| everyone_risks > 0) {
-      kit::add(&list, everyone_card(everyone));
+      build::add(&list, everyone_card(everyone));
    }
    if risky.is_empty() && everyone_risks == 0 {
-      kit::add(&list, kit::text("No role has risky rights.", TextStyle::Muted));
+      build::add(
+         &list,
+         build::text("No role has risky rights.", Lettering::Quiet),
+      );
    }
    for role in &risky {
-      kit::add(&list, role_card(role, counts.get(&role.id).copied()));
+      build::add(&list, role_card(role, counts.get(&role.id).copied()));
    }
-   kit::add(
+   build::add(
       &list,
-      kit::tinted(
+      build::colored(
          "Member counts only include people Discord has loaded, so the real numbers can be higher.",
-         TextStyle::Muted,
+         Lettering::Quiet,
          GREY,
       ),
    );
-   scroll.insert(&list, None);
-   root.insert(&scroll, None);
-   let footer = kit::row(0, Space::Sm)?;
-   kit::add(&footer, kit::button(CLOSE, "Close", ButtonStyle::Primary));
+   scroll.put(&list, None);
+   root.put(&scroll, None);
+   let footer = build::row(0, Gap::Small)?;
+   build::add(&footer, build::button(CLOSE, "Close", ButtonLook::Main));
    Some((root, footer))
 }
 
@@ -309,19 +330,21 @@ async fn open(guild: u64) {
       .unwrap_or_else(|| "this server".to_owned());
    let roles = read_roles(cell_text(row.get(2)));
    if roles.is_empty() {
-      toast("This server's roles aren't loaded yet. Open the server and try again");
+      screen::toast("This server's roles aren't loaded yet. Open the server and try again");
       return;
    }
    let counts = member_counts(guild).await;
    let Some((root, footer)) = build(guild, &roles, &counts) else {
-      toast("Couldn't open the role check");
+      screen::toast("Couldn't open the role check");
       return;
    };
    SHOWN.set(None);
-   match open_dialog(
+   match screen::open_dialog(
       &Dialog {
          title:    format!("Role risks in {server}"),
-         subtitle: Some("Roles with rights that could hurt the server if misused, highest first".to_owned()),
+         subtitle: Some(
+            "Roles with rights that could hurt the server if misused, highest first".to_owned(),
+         ),
          size:     DialogSize::Large,
       },
       &root,
@@ -329,8 +352,8 @@ async fn open(guild: u64) {
    ) {
       Ok(mounted) => SHOWN.set(Some(mounted)),
       Err(err) => {
-         write(Level::Warn, &format!("role-risk-check: dialog: {}", err.name()));
-         toast("Couldn't open the role check");
+         app::warn(&format!("role-risk-check: dialog: {}", err.name()));
+         screen::toast("Couldn't open the role check");
       },
    }
 }
@@ -338,35 +361,34 @@ async fn open(guild: u64) {
 struct RoleRiskCheck;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Adds a Role risks row to the server menu that shows which roles, and whether @everyone, have dangerous permissions",
    version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for RoleRiskCheck {
-   async fn init() -> Result<(), String> {
-      let action = add_menu_action(MENU, MenuTarget::Guild, &MenuAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let action = menus::add(MENU, On::Guild, &Row {
+         face:       Choice {
             label:  "Role risks".to_owned(),
-            icon:   Some(Icon::Mana("ShieldUser".to_owned())),
+            icon:   Some(Icon::Named("ShieldUser".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: false,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: false,
+         children:   Vec::new(),
       })
       .map_err(|err| err.name().to_owned())?;
       ACTION.set(Some(action));
       Ok(())
    }
 
-   async fn menu_action(_tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: u32, _child: Option<u32>, _target: On, id: u64) {
       open(id).await;
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
-      if matches!((tag, &event), (CLOSE, Event::Press) | (_, Event::Dismissed)) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
+      if matches!((tag, &event), (CLOSE, Touch::Pressed) | (_, Touch::Closed)) {
          SHOWN.set(None);
       }
    }

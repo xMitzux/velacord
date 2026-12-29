@@ -5,24 +5,19 @@ use std::{
    time::Duration,
 };
 
-use shapes::{
-   Takes,
-   as_typed,
-};
 use wasmtime::component::Resource;
 
 use super::{
    Guest,
-   bindings::velacord::plugin::{
+   bindings::velacord::api::{
+      base::Icon,
       commands::{
-         self,
-         CommandError,
-         CommandShape,
-         DeclareError,
+         Answer,
+         Call,
+         Form,
+         Host,
          HostCommand,
-         Outcome,
       },
-      types::Icon,
    },
    calls::{
       Entry,
@@ -32,17 +27,19 @@ use super::{
    next_id,
    places,
    session::Session,
+   trouble::{
+      Trouble,
+      platform,
+   },
    ui::picture,
 };
 use crate::{
-   CommandOutcome,
-   CommandRefusal,
-   WasmCommand,
+   CommandEnd,
+   PluginCommand,
    arguments::{
       self,
       Input,
       Invocation,
-      ParameterKind,
       Run,
    },
 };
@@ -51,12 +48,7 @@ pub const SUGGEST_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_SUGGESTIONS: usize = 25;
 const RUN_TIMEOUT: Duration = Duration::from_secs(10);
 
-struct Known {
-   command:  WasmCommand,
-   by_shape: bool,
-}
-
-static COMMANDS: Registry<Known> = Registry::new();
+static COMMANDS: Registry<PluginCommand> = Registry::new();
 
 pub struct Command(u64);
 
@@ -76,138 +68,48 @@ fn tidy(name: &str) -> Option<String> {
    one_word.then_some(name)
 }
 
-impl Guest {
-   fn add_command(
+impl Host for Guest {
+   fn add(
       &mut self,
       tag: u32,
-      name: &str,
-      description: String,
+      name: String,
+      about: String,
       icon: Option<Icon>,
-      takes: Takes,
-   ) -> Result<Resource<Command>, DeclareError> {
-      let platform = crate::platform().ok_or(DeclareError::NotOnThisPlatform)?;
-      let name = tidy(name).filter(|name| name != crate::debug::COMMAND);
+      form: Form,
+   ) -> Result<Resource<Command>, Trouble> {
+      let (parameters, subcommands) = shapes::checked(form).map_err(|why| {
+         log::warn!("[{}] /{name}: {why}", self.plugin.name);
+         Trouble::Invalid
+      })?;
+      let platform = platform()?;
+      let name = tidy(&name).filter(|name| name != crate::debug::COMMAND);
       let icon = icon.filter(|icon| self.may_show(picture(icon)).is_ok());
-      let by_shape = matches!(takes, Takes::Shape(..));
-      let (parameters, subcommands) = match takes {
-         Takes::Text => (None, Vec::new()),
-         Takes::Parameters(parameters) => (Some(parameters), Vec::new()),
-         Takes::Shape(parameters, subcommands) => (Some(parameters), subcommands),
-      };
       let id = next_id();
-      let command = WasmCommand {
+      let command = PluginCommand {
          id,
          plugin: self.plugin.name.clone(),
-         name: name.ok_or(DeclareError::Taken)?,
-         description,
+         name: name.ok_or(Trouble::Invalid)?,
+         description: about,
          icon: icon.map(Into::into),
          parameters,
          subcommands,
       };
       let mut known = COMMANDS.entries();
-      if known
-         .iter()
-         .any(|entry| entry.what.command.name == command.name)
-      {
-         return Err(DeclareError::Taken);
+      if known.iter().any(|entry| entry.what.name == command.name) {
+         return Err(Trouble::Invalid);
       }
-      platform.command_added(&command).map_err(|refused| {
-         match refused {
-            CommandRefusal::Taken => DeclareError::Taken,
-            CommandRefusal::NotOnThisPlatform => DeclareError::NotOnThisPlatform,
-         }
-      })?;
+      platform.command_added(&command)?;
       known.push(Entry {
          id,
          target: self.target(tag),
-         what: Known { command, by_shape },
+         what: command,
       });
       drop(known);
-      self
-         .table
-         .push(Command(id))
-         .map_err(|_| DeclareError::NotOnThisPlatform)
+      self.keep(Command(id))
    }
-}
-
-impl commands::Host for Guest {
-   fn register(
-      &mut self,
-      tag: u32,
-      name: String,
-      description: String,
-      icon: Option<Icon>,
-   ) -> Result<Resource<Command>, CommandError> {
-      let added = self.add_command(tag, &name, description, icon, Takes::Text);
-      added.map_err(|err| {
-         match err {
-            DeclareError::NotOnThisPlatform => CommandError::NotOnThisPlatform,
-            DeclareError::Taken | DeclareError::InvalidParameter(_) => CommandError::Taken,
-         }
-      })
-   }
-
-   fn declare(
-      &mut self,
-      tag: u32,
-      name: String,
-      description: String,
-      icon: Option<Icon>,
-      parameters: Vec<commands::Parameter>,
-   ) -> Result<Resource<Command>, DeclareError> {
-      let takes = Takes::parameters(parameters)?;
-      self.add_command(tag, &name, description, icon, takes)
-   }
-
-   fn declare_command(
-      &mut self,
-      tag: u32,
-      name: String,
-      description: String,
-      icon: Option<Icon>,
-      shape: CommandShape,
-   ) -> Result<Resource<Command>, DeclareError> {
-      let takes = Takes::shape(shape)?;
-      self.add_command(tag, &name, description, icon, takes)
-   }
-}
-
-fn turn_on_suggestions(id: u64, wanted: &str) -> Result<Option<WasmCommand>, String> {
-   let mut known = COMMANDS.entries();
-   let command = known
-      .iter_mut()
-      .find(|entry| entry.id == id)
-      .map(|entry| &mut entry.what.command);
-   let command = command.ok_or("the command is gone")?;
-   let mut parameters = command.parameters.iter_mut().flatten();
-   let Some(parameter) = parameters.find(|parameter| parameter.name == wanted) else {
-      return Err(format!("/{} has no parameter {wanted:?}", command.name));
-   };
-   if parameter.kind != ParameterKind::Text {
-      return Err(format!(
-         "only text parameters take suggestions, not {wanted:?}"
-      ));
-   }
-   let new = !std::mem::replace(&mut parameter.suggested, true);
-   Ok(new.then(|| command.clone()))
 }
 
 impl HostCommand for Guest {
-   fn suggest(&mut self, command: Resource<Command>, parameter: String) -> Result<(), String> {
-      let id = self
-         .table
-         .get(&command)
-         .map_err(|_| "the command is gone")?
-         .0;
-      let platform = crate::platform().ok_or("commands are not on this platform")?;
-      let Some(command) = turn_on_suggestions(id, &parameter.trim().to_lowercase())? else {
-         return Ok(());
-      };
-      platform.command_removed(id);
-      let listed = platform.command_added(&command);
-      listed.map_err(|_| format!("/{} could not be listed again", command.name))
-   }
-
    fn drop(&mut self, command: Resource<Command>) -> wasmtime::Result<()> {
       self.table.delete(command)?;
       Ok(())
@@ -220,85 +122,81 @@ pub fn has_commands() -> bool {
 }
 
 struct Found {
-   session:  Arc<Session>,
-   tag:      u32,
-   path:     Vec<String>,
-   command:  WasmCommand,
-   by_shape: bool,
+   session: Arc<Session>,
+   tag:     u32,
+   path:    Vec<String>,
+   command: PluginCommand,
 }
 
 fn find(typed: &str) -> Option<Found> {
    let (name, path) = arguments::split_name(typed);
    let name = tidy(&name)?;
    let known = COMMANDS.entries();
-   let entry = known.iter().find(|entry| entry.what.command.name == name)?;
+   let entry = known.iter().find(|entry| entry.what.name == name)?;
    let (session, tag) = entry.target.reach()?;
    Some(Found {
       session,
       tag,
       path,
-      command: entry.what.command.clone(),
-      by_shape: entry.what.by_shape,
+      command: entry.what.clone(),
    })
 }
 
 #[must_use]
-pub fn run(name: &str, input: Input<'_>, channel: Option<u64>) -> Option<CommandOutcome> {
+pub fn run(name: &str, input: Input<'_>, channel: Option<u64>) -> Option<CommandEnd> {
    let Found {
       session,
       tag,
       path,
       command,
-      by_shape,
    } = find(name)?;
    let run = Run::of(
+      input,
+      &path,
       command.parameters.as_deref(),
       &command.subcommands,
-      &path,
-      input,
    );
    let run = match run {
       Ok(run) => run,
       Err(why) => {
          crate::toast(&format!("/{}: {why}", command.name));
-         return Some(CommandOutcome::Nothing);
+         return Some(CommandEnd::Nothing);
       },
    };
-   let place = places::of(channel);
-   let outcome = ask(&session, RUN_TIMEOUT, move |accessor, exports| {
+   let spot = places::of(channel);
+   let call = match run {
+      Run::Text(words) => {
+         Call {
+            path: Vec::new(),
+            words,
+            given: Vec::new(),
+            spot,
+         }
+      },
+      Run::Invoked(Invocation { path, arguments }) => {
+         Call {
+            path,
+            words: String::new(),
+            given: arguments.into_iter().map(shapes::given).collect(),
+            spot,
+         }
+      },
+   };
+   let answer = ask(&session, RUN_TIMEOUT, move |accessor, exports| {
       Box::pin(async move {
-         let text = match run {
-            Run::Text(text) => text,
-            Run::Invoked(invocation) => {
-               if let Some(handler) = &exports.invocations
-                  && (by_shape || exports.arguments.is_none())
-               {
-                  return handler
-                     .call_run(accessor, tag, invocation.into(), place)
-                     .await;
-               }
-               if let Some(handler) = &exports.arguments
-                  && invocation.path.is_empty()
-               {
-                  let arguments = invocation.arguments.into_iter().map(Into::into).collect();
-                  return handler.call_run(accessor, tag, arguments, place).await;
-               }
-               as_typed(&invocation)
-            },
-         };
-         match &exports.commands {
-            Some(handler) => handler.call_run(accessor, tag, text, place).await,
-            None => Ok(Outcome::None),
+         match &exports.command {
+            Some(handler) => handler.call_run(accessor, tag, call).await,
+            None => Ok(Answer::Nothing),
          }
       })
    });
-   Some(match outcome {
-      Some(Outcome::Send(text)) if !text.is_empty() => CommandOutcome::Send(text),
-      Some(Outcome::Reply(reply)) if !reply.is_empty() => {
+   Some(match answer {
+      Some(Answer::Send(text)) if !text.is_empty() => CommandEnd::Send(text),
+      Some(Answer::Reply(reply)) if !reply.is_empty() => {
          crate::toast(&reply);
-         CommandOutcome::Nothing
+         CommandEnd::Nothing
       },
-      Some(Outcome::None | Outcome::Reply(_) | Outcome::Send(_)) | None => CommandOutcome::Nothing,
+      Some(Answer::Nothing | Answer::Reply(_) | Answer::Send(_)) | None => CommandEnd::Nothing,
    })
 }
 
@@ -308,9 +206,9 @@ pub struct Suggestion {
    pub value: String,
 }
 
-fn takes_suggestions(command: &WasmCommand, path: &[String], parameter: &str) -> bool {
+fn takes_suggestions(command: &PluginCommand, path: &[String], parameter: &str) -> bool {
    let own = command.parameters.as_deref().unwrap_or_default();
-   let here = arguments::parameters_at(own, &command.subcommands, path);
+   let here = arguments::rules_at(own, &command.subcommands, path);
    here.is_some_and(|here| {
       here
          .iter()
@@ -319,47 +217,44 @@ fn takes_suggestions(command: &WasmCommand, path: &[String], parameter: &str) ->
 }
 
 #[must_use]
-pub fn suggest(
+pub fn hints_for(
    name: &str,
+   channel: Option<u64>,
+   arguments: Vec<arguments::Argument>,
    parameter: &str,
    typed: String,
-   arguments: Vec<arguments::Argument>,
-   channel: Option<u64>,
 ) -> Option<Vec<Suggestion>> {
    let Found {
       session,
       tag,
       path,
       command,
-      ..
    } = find(name)?;
    if !takes_suggestions(&command, &path, parameter) {
       return None;
    }
-   let place = places::of(channel);
-   let parameter = parameter.to_owned();
+   let call = Call {
+      path,
+      words: String::new(),
+      given: arguments.into_iter().map(shapes::given).collect(),
+      spot: places::of(channel),
+   };
+   let field = parameter.to_owned();
    let offered = ask(&session, SUGGEST_TIMEOUT, move |accessor, exports| {
       Box::pin(async move {
-         let offered = if let Some(handler) = &exports.option_hints {
-            let invocation = Invocation { path, arguments }.into();
-            handler
-               .call_suggest(accessor, tag, invocation, parameter, typed, place)
-               .await?
-         } else if let Some(handler) = &exports.suggestions {
-            let arguments = arguments.into_iter().map(Into::into).collect();
-            handler
-               .call_suggest(accessor, tag, parameter, typed, arguments, place)
-               .await?
-         } else {
+         let Some(handler) = &exports.hints else {
             return Ok(None);
          };
-         Ok(Some(offered))
+         let hints = handler
+            .call_hints(accessor, tag, call, field, typed)
+            .await?;
+         Ok(Some(hints))
       })
    });
-   let offered = offered??.into_iter().take(MAX_SUGGESTIONS).map(|offer| {
+   let offered = offered??.into_iter().take(MAX_SUGGESTIONS).map(|hint| {
       Suggestion {
-         label: offer.label,
-         value: offer.value,
+         label: hint.label,
+         value: hint.value,
       }
    });
    Some(offered.collect())
@@ -372,23 +267,24 @@ mod tests {
    use super::*;
    use crate::{
       arguments::{
-         Parameter,
+         ArgumentRule,
+         ParameterKind,
          Subcommand,
          SubcommandKind,
       },
       wasm::calls::Target,
    };
 
-   fn parameter(name: &str, kind: ParameterKind) -> Parameter {
-      Parameter {
+   fn parameter(name: &str, kind: ParameterKind) -> ArgumentRule {
+      ArgumentRule {
          name: name.to_owned(),
          kind,
-         ..Parameter::default()
+         ..ArgumentRule::default()
       }
    }
 
-   fn command(id: u64, name: &str, parameters: Vec<Parameter>) -> WasmCommand {
-      WasmCommand {
+   fn command(id: u64, name: &str, parameters: Vec<ArgumentRule>) -> PluginCommand {
+      PluginCommand {
          id,
          name: name.to_owned(),
          description: String::new(),
@@ -406,35 +302,17 @@ mod tests {
    }
 
    #[test]
-   fn suggestions_can_be_turned_on_once_and_only_for_text() {
-      let parameters = vec![
-         parameter("what", ParameterKind::Text),
-         parameter("count", ParameterKind::Integer),
-      ];
-      let known = Known {
-         command:  command(1, "wish", parameters),
-         by_shape: false,
-      };
-      COMMANDS.add(1, Target::new(Weak::new(), 0), known);
-      let turned_on = turn_on_suggestions(1, "what").unwrap().unwrap();
-      assert!(takes_suggestions(&turned_on, &[], "what"));
-      assert!(!takes_suggestions(&turned_on, &[], "count"));
-      assert!(turn_on_suggestions(1, "what").unwrap().is_none());
-      assert!(
-         turn_on_suggestions(1, "count")
-            .unwrap_err()
-            .contains("only text")
-      );
-      assert_eq!(
-         turn_on_suggestions(1, "x").unwrap_err(),
-         "/wish has no parameter \"x\""
-      );
+   fn only_fields_that_want_hints_are_asked_for_them() {
+      let mut what = parameter("what", ParameterKind::Text);
+      what.suggested = true;
+      let parameters = vec![what, parameter("count", ParameterKind::Integer)];
+      let wish = command(1, "wish", parameters);
+      assert!(takes_suggestions(&wish, &[], "what"));
+      assert!(!takes_suggestions(&wish, &[], "count"));
+      assert!(!takes_suggestions(&wish, &[], "x"));
+      COMMANDS.add(1, Target::new(Weak::new(), 0), wish);
       assert!(find("wish").is_none(), "its plugin is gone");
-      COMMANDS.remove(1);
-      assert_eq!(
-         turn_on_suggestions(1, "what").unwrap_err(),
-         "the command is gone"
-      );
+      assert!(COMMANDS.remove(1).is_some() && COMMANDS.remove(1).is_none());
    }
 
    #[test]

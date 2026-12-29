@@ -1,47 +1,52 @@
+use std::sync::Arc;
+
 use wasmtime::component::{
    Accessor,
    HasSelf,
 };
 
 use crate::{
+   Platform,
    ShareRefusal,
    permissions::Permission,
    wasm::{
       Guest,
-      bindings::velacord::plugin::sharing::{
-         self,
-         Screen,
-         SharingError,
+      Shared,
+      bindings::velacord::api::share::{
+         Host,
+         HostWithStore,
+         Source,
       },
       calls::owner,
       media::allowed,
-      session::off_thread,
+      session::aside,
+      trouble::{
+         Trouble,
+         platform,
+      },
    },
 };
 
-impl From<ShareRefusal> for SharingError {
-   fn from(refusal: ShareRefusal) -> Self {
-      match refusal {
-         ShareRefusal::NotOnThisPlatform => Self::NotOnThisPlatform,
-         ShareRefusal::NotReady => Self::NotReady,
-         ShareRefusal::Gone => Self::Gone,
-         ShareRefusal::Failed => Self::Failed,
-      }
+async fn share(
+   plugin: &Arc<Shared>,
+   work: impl FnOnce(&dyn Platform) -> Result<(), ShareRefusal> + Send + 'static,
+) -> Result<(), Trouble> {
+   if !allowed(plugin, Permission::Sharing) {
+      return Err(Trouble::NotAllowed);
    }
+   let platform = platform()?;
+   let done = aside(plugin, move || work(platform)).await;
+   Ok(done.ok_or(Trouble::Failed)??)
 }
 
-impl sharing::Host for Guest {
-   fn screens(&mut self) -> Vec<Screen> {
+impl Host for Guest {
+   fn sources(&mut self) -> Vec<Source> {
       if !allowed(&self.plugin, Permission::Sharing) {
          return Vec::new();
       }
-      crate::platform().map_or_else(Vec::new, |platform| {
-         platform
-            .screens()
-            .into_iter()
-            .map(|(id, name)| Screen { id, name })
-            .collect()
-      })
+      let screens = crate::platform().map(|platform| platform.screens());
+      let screens = screens.into_iter().flatten();
+      screens.map(|(key, name)| Source { key, name }).collect()
    }
 
    fn front_window(&mut self) -> Option<String> {
@@ -52,28 +57,18 @@ impl sharing::Host for Guest {
    }
 }
 
-impl<T: Send> sharing::HostWithStore<T> for HasSelf<Guest> {
-   async fn start(accessor: &Accessor<T, Self>, source: String) -> Result<(), SharingError> {
-      let plugin = owner(accessor);
-      if !allowed(&plugin, Permission::Sharing) {
-         return Err(SharingError::Refused);
-      }
-      let platform = crate::platform().ok_or(SharingError::NotOnThisPlatform)?;
-      off_thread(&plugin, move || platform.share_screen(&source))
-         .await
-         .ok_or(SharingError::Failed)?
-         .map_err(Into::into)
+impl<T: Send> HostWithStore<T> for HasSelf<Guest> {
+   async fn begin(accessor: &Accessor<T, Self>, source: String) -> Result<(), Trouble> {
+      share(&owner(accessor), move |platform| {
+         platform.share_screen(&source)
+      })
+      .await
    }
 
-   async fn stop(accessor: &Accessor<T, Self>, key: String) -> Result<(), SharingError> {
-      let plugin = owner(accessor);
-      if !allowed(&plugin, Permission::Sharing) {
-         return Err(SharingError::Refused);
-      }
-      let platform = crate::platform().ok_or(SharingError::NotOnThisPlatform)?;
-      off_thread(&plugin, move || platform.stop_sharing(&key))
-         .await
-         .ok_or(SharingError::Failed)?
-         .map_err(Into::into)
+   async fn end(accessor: &Accessor<T, Self>, key: String) -> Result<(), Trouble> {
+      share(&owner(accessor), move |platform| {
+         platform.stop_sharing(&key)
+      })
+      .await
    }
 }

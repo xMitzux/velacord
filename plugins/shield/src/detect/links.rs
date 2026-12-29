@@ -143,7 +143,9 @@ pub fn edit_distance(a: &str, b: &str) -> usize {
    for i in 1..=a.len() {
       for j in 1..=b.len() {
          let cost = usize::from(a[i - 1] != b[j - 1]);
-         d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+         d[i][j] = (d[i - 1][j] + 1)
+            .min(d[i][j - 1] + 1)
+            .min(d[i - 1][j - 1] + cost);
          if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
             d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
          }
@@ -183,7 +185,10 @@ fn digit_of(byte: u8) -> u64 {
 pub fn punycode_decode(input: &str) -> Option<String> {
    let bytes = input.as_bytes();
    let basic = input.rfind('-').unwrap_or(0);
-   let mut output = bytes[..basic].iter().map(|&b| u32::from(b)).collect::<Vec<_>>();
+   let mut output = bytes[..basic]
+      .iter()
+      .map(|&b| u32::from(b))
+      .collect::<Vec<_>>();
    let mut n = INITIAL_N;
    let mut bias = INITIAL_BIAS;
    let mut i: u64 = 0;
@@ -271,7 +276,10 @@ fn label_reason(label: &str) -> Option<String> {
          ));
       }
       if flat.contains(&target) {
-         if let Some(risk) = RISK_WORDS.iter().find(|word| flat.contains(&skeleton(word))) {
+         if let Some(risk) = RISK_WORDS
+            .iter()
+            .find(|word| flat.contains(&skeleton(word)))
+         {
             return Some(format!(
                "combines \"{}\" with \"{risk}\", a common scam pattern",
                brand.name

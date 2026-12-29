@@ -160,11 +160,11 @@ impl Theme {
 static THEME: Mutex<Option<Theme>> = Mutex::new(None);
 
 pub fn themes_dir() -> PathBuf {
-   let state = phoenix_runtime::state();
-   state.map_or_else(
-      || PathBuf::from("themes"),
-      |state| state.plugins_dir().with_file_name("themes"),
-   )
+   const FOLDER: &str = "themes";
+   let Some(state) = phoenix_runtime::state() else {
+      return FOLDER.into();
+   };
+   state.plugins_dir().with_file_name(FOLDER)
 }
 
 pub fn apply_file(owner: Owner, file: &str) -> Result<(), String> {
@@ -210,7 +210,7 @@ pub fn follow_theme_plugins() {
    let plugins = phoenix_runtime::plugins();
    let mut on = plugins.iter().filter(|plugin| plugin.state.is_on());
    let is_themed = on.any(|plugin| shows_themes(&plugin.name));
-   if !mana_theme::show_saved(is_themed) {
+   if !mana_theme::reload_choice(is_themed) {
       return;
    }
    let what = if is_themed { "a" } else { "no" };
@@ -224,9 +224,9 @@ pub fn follow_theme_plugins() {
    match (is_hidden, is_themed) {
       (true, _) => {},
       (false, true) => {
-         thread::spawn(mana_theme::restore_persisted);
+         thread::spawn(mana_theme::restore_choice);
       },
-      (false, false) => mana_theme::restore_persisted(),
+      (false, false) => mana_theme::restore_choice(),
    }
    settings::refresh();
 }

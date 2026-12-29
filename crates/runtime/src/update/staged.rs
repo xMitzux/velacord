@@ -15,6 +15,7 @@ use super::{
    Update,
    VERSION,
    install::{
+      AT_ONCE,
       added_reach,
       check_installed,
       download,
@@ -30,7 +31,6 @@ use crate::{
 
 const FOLDER: &str = "plugins.next";
 const VERSION_FILE: &str = "loader";
-const AT_ONCE: usize = 8;
 
 fn or_missing(done: io::Result<()>) -> io::Result<()> {
    match done {

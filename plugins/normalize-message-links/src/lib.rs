@@ -1,13 +1,13 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::messages_handler::Verdict;
-use velacord::plugin::{
-   messages::{
-      SendHook,
-      hook_send,
+use velacord_sdk::{
+   Spot,
+   Verdict,
+   screen,
+   typing::{
+      self,
+      Moment,
    },
-   types::Place,
-   ui::toast,
 };
 
 const CLEAN: &str = "https://discord.com/channels/";
@@ -23,11 +23,12 @@ const PREFIXES: [&str; 8] = [
 ];
 
 thread_local! {
-   static HOOK: RefCell<Option<SendHook>> = const { RefCell::new(None) };
+   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
 }
 
 fn matches_at(text: &str, at: usize, prefix: &str) -> bool {
-   text.get(at..at + prefix.len())
+   text
+      .get(at..at + prefix.len())
       .is_some_and(|part| part.eq_ignore_ascii_case(prefix))
 }
 
@@ -60,23 +61,22 @@ fn normalize(text: &str) -> Option<String> {
 struct NormalizeMessageLinks;
 
 #[velacord_sdk::plugin(
-   grants: [messages],
    description: "Turns Canary, PTB and old discordapp.com message links you send into normal discord.com links",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for NormalizeMessageLinks {
-   async fn init() -> Result<(), String> {
-      HOOK.set(Some(hook_send(0)));
+   async fn start() -> Result<(), String> {
+      HOOK.set(Some(typing::follow(0u32, Moment::Send)?));
       Ok(())
    }
 
-   fn send(_tag: u32, text: String, _place: Place) -> Verdict {
+   fn before_send(_tag: u32, text: String, _place: Spot) -> Verdict {
       match normalize(&text) {
          Some(clean) => {
-            toast("Message link cleaned");
-            Verdict::Replace(clean)
+            screen::toast("Message link cleaned");
+            Verdict::Swap(clean)
          },
          None => Verdict::Keep,
       }

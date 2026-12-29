@@ -13,7 +13,7 @@ use crate::{
    host::Parts,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -103,7 +103,7 @@ impl Nodes {
    }
 
    #[cfg(any(not(arm64_desktop), target_os = "macos"))]
-   pub fn with_text(self, ix: &LazyIndex<'_>) -> Self {
+   pub fn with_text(self, ix: &LazyMap<'_>) -> Self {
       let text = located::HEADER_TEXT.get(ix);
       let text = text.inspect_err(|err| {
          log::warn!("desktop headers: {err}, drawing icons only");
@@ -138,7 +138,7 @@ impl Nodes {
    }
 
    #[cfg(x86_desktop)]
-   pub fn with_pictures(self, ix: &LazyIndex<'_>) -> Self {
+   pub fn with_pictures(self, ix: &LazyMap<'_>) -> Self {
       let found = located::HEADER_IMAGE.get(ix).and_then(|found| {
          let fits = found.size <= size_of::<Leaf>();
          fits
@@ -162,7 +162,7 @@ impl Nodes {
    }
 
    #[cfg(x86_desktop)]
-   pub fn with_tips(self, ix: &LazyIndex<'_>) -> Self {
+   pub fn with_tips(self, ix: &LazyMap<'_>) -> Self {
       let tip = match located::HEADER_TOOLTIP.get(ix) {
          Ok(found) => {
             log::info!("desktop headers: node tooltips {found:x?}");
@@ -448,12 +448,12 @@ pub mod tests {
 
    pub fn icon(uri: Option<&str>, tip: Option<&str>) -> Icon {
       Icon {
-         frames:   ["a.svg"].into(),
-         frame_ms: 16,
-         color:    Some(0x8001_0203),
-         uri:      uri.map(Into::into),
-         radius:   0,
-         tip:      tip.map(Into::into),
+         frames:     ["a.svg"].into(),
+         frame_time: 16,
+         color:      Some(0x8001_0203),
+         uri:        uri.map(Into::into),
+         radius:     0,
+         tip:        tip.map(Into::into),
       }
    }
 

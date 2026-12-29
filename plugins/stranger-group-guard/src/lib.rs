@@ -6,38 +6,30 @@ use std::{
    collections::BTreeSet,
 };
 
-use exports::velacord::plugin::rewrite_handler::Verdict;
-use velacord::plugin::{
-   discord_write::{
-      WriteMethod,
-      Write,
-      send,
+use velacord_sdk::{
+   Tree,
+   app,
+   data::{
+      self,
+      mark,
    },
-   entities::MessageFlags,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-      sleep,
+   rest::{
+      self,
+      Method,
    },
-   json::{
-      Kind as JsonKind,
-      Value,
+   screen::{
+      self,
+      Note,
    },
-   log::{
-      Level,
-      write,
-   },
-   rewrite::intercept,
-   storage,
-   ui::notify,
+   store,
 };
-use velacord_sdk::Event;
 
 const QUIET: &str = "quiet";
 const LEAVE_DELAY_MS: u32 = 3_000;
@@ -50,28 +42,28 @@ enum Hook {
    Added,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Action {
-   #[choice(value = "quiet", label = "Keep it quiet until I write there")]
+   #[offer(value = "quiet", label = "Keep it quiet until I write there")]
    Quiet,
-   #[choice(value = "leave", label = "Leave the group right away")]
+   #[offer(value = "leave", label = "Leave the group right away")]
    Leave,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "action",
       title = "When a stranger adds you to a group",
-      description = "Quiet keeps its messages from notifying you until you write there yourself. Leave takes you out of the group without a message to the others",
-      default = Action::Quiet
+      about = "Quiet keeps its messages from notifying you until you write there yourself. Leave takes you out of the group without a message to the others",
+      usual = Action::Quiet
    )]
    action: Action,
-   #[setting(
+   #[option(
       key = "notify",
       title = "Tell me",
-      description = "Send a notification about the group, with who added you and how many people are in it",
-      default = true
+      about = "Send a notification about the group, with who added you and how many people are in it",
+      usual = true
    )]
    notify: bool,
 }
@@ -79,7 +71,7 @@ struct Options {
 #[derive(Default)]
 struct State {
    quiet: BTreeSet<u64>,
-   hooks: Vec<Subscription>,
+   hooks: Vec<Listener>,
 }
 
 thread_local! {
@@ -87,29 +79,37 @@ thread_local! {
 }
 
 fn load_quiet() -> BTreeSet<u64> {
-   storage::get(QUIET)
-      .and_then(|text| Value::parse(&text))
-      .map(|list| list.items().iter().filter_map(Value::unsigned).collect())
+   store::load::<Tree>(QUIET)
+      .map(|list| list.items().iter().filter_map(Tree::as_id).collect())
       .unwrap_or_default()
 }
 
 fn save_quiet() {
-   let list = STATE.with_borrow(|state| state.quiet.iter().map(|id| format!("\"{id}\"")).collect::<Vec<_>>().join(","));
-   if let Err(err) = storage::set(QUIET, &format!("[{list}]")) {
-      write(Level::Warn, &format!("stranger-group-guard: saving: {}", err.name()));
+   let list = STATE.with_borrow(|state| {
+      state
+         .quiet
+         .iter()
+         .map(|id| format!("\"{id}\""))
+         .collect::<Vec<_>>()
+         .join(",")
+   });
+   if let Err(err) = store::write(QUIET, &format!("[{list}]")) {
+      app::warn(&format!("stranger-group-guard: saving: {}", err.name()));
    }
 }
 
-fn people(json: &Value) -> Vec<(u64, String)> {
-   json.get("recipients")
+fn people(json: &Tree) -> Vec<(u64, String)> {
+   json
+      .at("recipients")
       .map(|list| {
-         list.items()
+         list
+            .items()
             .iter()
             .filter_map(|person| {
-               let id = person.get("id")?.unsigned()?;
+               let id = person.id("id")?;
                let name = ["global_name", "username"]
                   .into_iter()
-                  .find_map(|key| person.get(key)?.text().filter(|name| !name.is_empty()))
+                  .find_map(|key| person.field(key)?.as_text().filter(|name| !name.is_empty()))
                   .unwrap_or_else(|| "Someone".to_owned());
                Some((id, name))
             })
@@ -118,20 +118,23 @@ fn people(json: &Value) -> Vec<(u64, String)> {
       .unwrap_or_default()
 }
 
-fn strange_group(json: &Value) -> Option<(u64, Option<u64>, Vec<(u64, String)>)> {
-   if json.get("type").and_then(|kind| kind.integer()) != Some(cache::GROUP_DM) {
+fn strange_group(json: &Tree) -> Option<(u64, Option<u64>, Vec<(u64, String)>)> {
+   if json.whole("type") != Some(cache::GROUP_DM) {
       return None;
    }
    if !friends::loaded() {
       return None;
    }
-   let me = current_user();
-   let id = json.get("id")?.unsigned()?;
-   let owner = json.get("owner_id").and_then(|owner| owner.unsigned());
+   let me = app::me();
+   let id = json.id("id")?;
+   let owner = json.id("owner_id");
    if owner == me || owner.is_some_and(friends::is_friend) {
       return None;
    }
-   let others = people(json).into_iter().filter(|(person, _)| Some(*person) != me).collect::<Vec<_>>();
+   let others = people(json)
+      .into_iter()
+      .filter(|(person, _)| Some(*person) != me)
+      .collect::<Vec<_>>();
    if others.iter().any(|(person, _)| friends::is_friend(*person)) {
       return None;
    }
@@ -139,58 +142,74 @@ fn strange_group(json: &Value) -> Option<(u64, Option<u64>, Vec<(u64, String)>)>
 }
 
 async fn leave(channel: u64) -> bool {
-   sleep(LEAVE_DELAY_MS).await;
-   let request = Write {
-      method: WriteMethod::Delete,
-      path:   format!("/channels/{channel}?silent=true"),
-      body:   None,
-   };
-   match send(request).await {
+   app::sleep(LEAVE_DELAY_MS).await;
+   match rest::send(
+      Method::Delete,
+      format!("/channels/{channel}?silent=true"),
+      None,
+   )
+   .await
+   {
       Ok(response) if response.status < 300 => true,
       Ok(response) => {
-         write(Level::Warn, &format!("stranger-group-guard: leaving: HTTP {}", response.status));
+         app::warn(&format!(
+            "stranger-group-guard: leaving: HTTP {}",
+            response.status
+         ));
          false
       },
       Err(err) => {
-         write(Level::Warn, &format!("stranger-group-guard: leaving: {err:?}"));
+         app::warn(&format!("stranger-group-guard: leaving: {err:?}"));
          false
       },
    }
 }
 
-async fn handle_added(json: &Value) {
+async fn handle_added(json: &Tree) {
    let Some((channel, owner, others)) = strange_group(json) else {
       return;
    };
    let options = Options::load();
    let adder = owner
-      .and_then(|owner| others.iter().find(|(person, _)| *person == owner).map(|(_, name)| name.clone()))
+      .and_then(|owner| {
+         others
+            .iter()
+            .find(|(person, _)| *person == owner)
+            .map(|(_, name)| name.clone())
+      })
       .unwrap_or_else(|| "Someone".to_owned());
    let count = others.len();
-   let size = if count == 1 { "1 other person".to_owned() } else { format!("{count} other people") };
+   let size = if count == 1 {
+      "1 other person".to_owned()
+   } else {
+      format!("{count} other people")
+   };
    match options.action {
       Action::Quiet => {
          STATE.with_borrow_mut(|state| state.quiet.insert(channel));
          save_quiet();
          if options.notify {
-            notify(
+            screen::notify(&Note::new(
                "A stranger added you to a group",
-               Some(&format!(
+               &format!(
                   "{adder} added you to a group with {size}, none of them your friends. It stays quiet until you write there"
-               )),
-               false,
-            );
+               ),
+            ));
          }
       },
       Action::Leave => {
          let left = leave(channel).await;
          if options.notify {
             let body = if left {
-               format!("{adder} added you to a group with {size}, none of them your friends. You left it again")
+               format!(
+                  "{adder} added you to a group with {size}, none of them your friends. You left it again"
+               )
             } else {
-               format!("{adder} added you to a group with {size}, none of them your friends. Leaving it didn't work, so please leave it yourself")
+               format!(
+                  "{adder} added you to a group with {size}, none of them your friends. Leaving it didn't work, so please leave it yourself"
+               )
             };
-            notify("A stranger added you to a group", Some(&body), false);
+            screen::notify(&Note::new("A stranger added you to a group", &body));
          }
       },
    }
@@ -200,8 +219,7 @@ struct StrangerGroupGuard;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [rewrite, discord_write],
-   settings: Options,
+   options: Options,
    description: "When someone who isn't your friend adds you to a group chat full of strangers, keeps it quiet or leaves it for you",
    warning: "If you choose to leave, it leaves group chats by itself when a stranger adds you. Saves the IDs of the groups it kept quiet on this PC",
    version: "1.0.2",
@@ -209,21 +227,31 @@ struct StrangerGroupGuard;
    enabled: false,
 )]
 impl Plugin for StrangerGroupGuard {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let mut hooks = vec![intercept(Hook::Messages.into(), Event::MessageCreate.name(), all)?];
-      match subscribe(Hook::Groups.into(), Event::ChannelCreate.name(), all) {
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
+      let mut hooks = vec![events::listen_first(
+         Hook::Messages,
+         Event::MessageCreate,
+         all,
+      )?];
+      match events::listen(Hook::Groups, Event::ChannelCreate, all) {
          Ok(held) => hooks.push(held),
-         Err(err) => write(Level::Info, &format!("stranger-group-guard: no channel events: {}", err.name())),
+         Err(err) => {
+            app::note(&format!(
+               "stranger-group-guard: no channel events: {}",
+               err.name()
+            ))
+         },
       }
       for event in friends::EVENTS {
-         match subscribe(Hook::Relations.into(), event, all) {
+         match events::listen(Hook::Relations, event, all) {
             Ok(held) => hooks.push(held),
-            Err(err) => write(Level::Info, &format!("stranger-group-guard: no {event} events: {}", err.name())),
+            Err(err) => {
+               app::note(&format!(
+                  "stranger-group-guard: no {event} events: {}",
+                  err.name()
+               ))
+            },
          }
       }
       STATE.with_borrow_mut(|state| {
@@ -234,40 +262,45 @@ impl Plugin for StrangerGroupGuard {
       Ok(())
    }
 
-   fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
-      let json = payload.json();
-      let Some(channel) = json.get("channel_id").and_then(|id| id.unsigned()) else {
-         return Verdict::Keep;
+   fn passes(_tag: Hook, payload: &Heard) -> bool {
+      let json = payload;
+      let Some(channel) = json.id("channel_id") else {
+         return true;
       };
       if !STATE.with_borrow(|state| state.quiet.contains(&channel)) {
-         return Verdict::Keep;
+         return true;
       }
-      if json.get("guild_id").is_some_and(|guild| guild.kind() != JsonKind::Null) {
-         return Verdict::Keep;
+      if json
+         .at("guild_id")
+         .is_some_and(|guild| guild.sort() != data::Kind::Nothing)
+      {
+         return true;
       }
-      let author = json.get("author").and_then(|author| author.get("id")).and_then(|id| id.unsigned());
-      if author.is_some() && author == current_user() {
-         defer(Hook::Added.into(), channel);
-         return Verdict::Keep;
+      let author = json.id("author/id");
+      if author.is_some() && author == app::me() {
+         app::later(Hook::Added, channel);
+         return true;
       }
       if let Some(message) = payload.message() {
-         if let Err(err) = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS) {
-            write(Level::Warn, &format!("stranger-group-guard: making a message quiet: {err:?}"));
+         if let Err(err) = message.set_marks(message.marks() | mark::SILENT) {
+            app::warn(&format!(
+               "stranger-group-guard: making a message quiet: {err:?}"
+            ));
          }
       }
-      Verdict::Keep
+      true
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       match tag {
-         Hook::Relations => friends::handle(&payload.event(), &json),
+         Hook::Relations => friends::handle(&payload.name.clone(), &json),
          Hook::Groups => handle_added(&json).await,
          _ => {},
       }
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       if tag == Hook::Added && STATE.with_borrow_mut(|state| state.quiet.remove(&id)) {
          save_quiet();
       }

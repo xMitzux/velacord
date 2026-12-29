@@ -1,7 +1,7 @@
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Isa,
       LITERAL_REACH,
       Line,
@@ -13,11 +13,11 @@ use crate::{
 
 const GIFT: &[u8] = b"gift-button.wrap";
 
-pub fn composer_buttons(ix: &Index<'_>) -> Found<usize> {
+pub fn composer_buttons(ix: &CodeMap<'_>) -> Found<usize> {
    Ok(ix.literal(GIFT).one("composer buttons")?.start)
 }
 
-pub fn composer_emoji(ix: &Index<'_>, bar: usize) -> Found<Option<usize>> {
+pub fn composer_emoji(ix: &CodeMap<'_>, bar: usize) -> Found<Option<usize>> {
    let tooltips = ix.literal(b"emoji-tooltip");
    if tooltips.starts_with(bar) {
       return Ok(None);
@@ -31,7 +31,7 @@ pub fn composer_emoji(ix: &Index<'_>, bar: usize) -> Found<Option<usize>> {
    Ok(Some(button.start))
 }
 
-pub fn composer_gift(ix: &Index<'_>) -> Found<CodePatch> {
+pub fn composer_gift(ix: &CodeMap<'_>) -> Found<CodePatch> {
    const BLOCK: usize = 128;
    const LEAD: usize = 0x20;
    let id = ix.text_uses(GIFT).single("gift button id")?;
@@ -59,7 +59,7 @@ pub fn composer_gift(ix: &Index<'_>) -> Found<CodePatch> {
    let branch = body.steps[..named]
       .iter()
       .find(|step| {
-         let crate::index::Op::Branch(target) = step.op else {
+         let crate::index::Op::Fork(target) = step.op else {
             return false;
          };
          empty
@@ -90,7 +90,7 @@ fn word_set_to(line: &Line<'_>, wanted: u64) -> Option<isize> {
    (place == full && line.number(value) == Some(wanted)).then(|| line.on_stack(place))?
 }
 
-fn test_never_zero(ix: &Index<'_>, branch: usize) -> Found<CodePatch> {
+fn test_never_zero(ix: &CodeMap<'_>, branch: usize) -> Found<CodePatch> {
    const TEST_ESP_ESP: [u8; 2] = [0x85, 0xE4];
    let test = branch - TEST_ESP_ESP.len();
    match ix.bytes(test) {

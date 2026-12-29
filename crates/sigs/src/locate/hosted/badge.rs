@@ -2,8 +2,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Line,
       Op,
       Reg,
@@ -35,7 +35,7 @@ struct Use<'ix> {
 }
 
 impl<'ix> Use<'ix> {
-   fn all(ix: &'ix Index<'ix>, func: usize) -> Found<Vec<Self>> {
+   fn all(ix: &'ix CodeMap<'ix>, func: usize) -> Found<Vec<Self>> {
       let pages = ix.func(func)?.flat_callers();
       let uses = pages.iter().filter_map(|page| {
          let body = page.flat_body();
@@ -64,7 +64,7 @@ impl<'ix> Use<'ix> {
       }
    }
 
-   fn news(&self, ix: &Index<'_>) -> Vec<(usize, Layout)> {
+   fn news(&self, ix: &CodeMap<'_>) -> Vec<(usize, Layout)> {
       const DEPTH: usize = 2;
       let before = self.body.steps[..self.end].iter();
       let mut callees = before
@@ -127,7 +127,7 @@ impl<'ix> Use<'ix> {
    }
 }
 
-pub fn text_badge(ix: &Index<'_>) -> Found<Option<TextBadge>> {
+pub fn text_badge(ix: &CodeMap<'_>) -> Found<Option<TextBadge>> {
    let badge = ix.isa.takes_after_slot(0)?;
    let into_any = into_any(ix)?;
    let uses = Use::all(ix, into_any)?;
@@ -173,7 +173,7 @@ pub fn text_badge(ix: &Index<'_>) -> Found<Option<TextBadge>> {
    }))
 }
 
-fn into_any(ix: &Index<'_>) -> Found<usize> {
+fn into_any(ix: &CodeMap<'_>) -> Found<usize> {
    const NAMES: [&[u8]; 2] = [
       b"leyline::badge::native::TextBadge",
       b"mana_html::badge::native::TextBadge",
@@ -190,7 +190,7 @@ fn into_any(ix: &Index<'_>) -> Found<usize> {
    found.into_iter().agreed("TextBadge::into_any_element")
 }
 
-fn hands_on(ix: &Index<'_>, page: &Func<'_>, into_any: usize) -> bool {
+fn hands_on(ix: &CodeMap<'_>, page: &Func<'_>, into_any: usize) -> bool {
    let (Some(badge), Some(child)) = (ix.isa.slot_arg(0), ix.isa.slot_arg(1)) else {
       return false;
    };
@@ -214,7 +214,7 @@ struct Field {
 }
 
 impl Layout {
-   fn built_by(ix: &Index<'_>, func: &Func<'_>) -> Option<Self> {
+   fn built_by(ix: &CodeMap<'_>, func: &Func<'_>) -> Option<Self> {
       const LEAF: usize = 24;
       const SHARED_STRING: usize = 24;
       let steps = func.flat_steps();
@@ -248,7 +248,7 @@ impl Layout {
       })
    }
 
-   fn fields(ix: &Index<'_>, steps: Vec<Step>) -> Option<Vec<Field>> {
+   fn fields(ix: &CodeMap<'_>, steps: Vec<Step>) -> Option<Vec<Field>> {
       const TEXT: isize = 1 << 20;
       let given = [(ix.isa.slot()?, 0), (ix.isa.slot_arg(0)?, TEXT)];
       let body = Body::given(ix, steps, &given);

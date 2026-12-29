@@ -39,16 +39,14 @@
 !crates/plugin-harness/tests/plugins/*.rs
 !crates/inject/testdata/
 !crates/inject/testdata/*.bin
-!crates/shadowhook/c/
-!crates/shadowhook/c/**
 !crates/runtime-desktop/located/
 !crates/runtime-desktop/located/*.json
 !crates/runtime/src/seal.mask
 !crates/runtime/src/seal.lock
 !crates/ui-desktop/src/devtools/*
 
-!wit/
-!wit/*.wit
+!api/
+!api/*.wit
 
 !plugins/
 !plugins/*/

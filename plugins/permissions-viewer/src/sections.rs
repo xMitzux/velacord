@@ -117,7 +117,10 @@ mod tests {
    use super::*;
 
    fn reasons(list: &[(u32, &str)]) -> Reasons {
-      list.iter().map(|(bit, reason)| (*bit, (*reason).to_owned())).collect()
+      list
+         .iter()
+         .map(|(bit, reason)| (*bit, (*reason).to_owned()))
+         .collect()
    }
 
    #[test]

@@ -32,9 +32,15 @@ fn trim_tail(url: &str) -> &str {
 pub fn host_of(url: &str) -> String {
    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-   let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+   let authority = authority
+      .rsplit_once('@')
+      .map_or(authority, |(_, host)| host);
    let host = if authority.starts_with('[') {
-      authority.split(']').next().unwrap_or_default().trim_start_matches('[')
+      authority
+         .split(']')
+         .next()
+         .unwrap_or_default()
+         .trim_start_matches('[')
    } else {
       authority.split(':').next().unwrap_or_default()
    };
@@ -82,7 +88,8 @@ pub fn under_any(host: &str, domains: &[&str]) -> bool {
 }
 
 pub fn is_ip_host(host: &str) -> bool {
-   host.contains(':') || (host.split('.').count() == 4 && host.split('.').all(|part| part.parse::<u8>().is_ok()))
+   host.contains(':')
+      || (host.split('.').count() == 4 && host.split('.').all(|part| part.parse::<u8>().is_ok()))
 }
 
 pub const SHORTENERS: &[&str] = &[

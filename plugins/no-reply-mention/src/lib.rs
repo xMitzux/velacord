@@ -1,71 +1,62 @@
 mod kit;
-
 use std::{
    cell::RefCell,
    collections::BTreeSet,
 };
 
-use exports::velacord::plugin::{
-   discord_write_handler,
-   ui_handler::Event,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   Icon,
+   Spot,
+   Tree,
+   Verdict,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      Outcome,
-      register,
+      Form,
    },
-   discord::{
-      Interceptor,
+   data,
+   menus::{
+      self,
+      Choice,
+      On,
+      Row,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   rest::{
+      self,
+      Endpoint,
       Method,
       Request,
       Route,
    },
-   discord_write::intercept_requests,
-   entities::Body,
-   host::current_user,
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   stores::{
-      Cell,
-      sql,
-   },
-   tweaks::{
-      Held,
-      take,
-   },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      ButtonStyle,
-      Checkbox,
-      Choice,
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      MenuAction,
-      MenuTarget,
-      Mounted,
-      Node,
-      Space,
-      TextStyle,
-      add_menu_action,
-      open_dialog,
-      toast,
+      Shown,
    },
-};
-use velacord_sdk::{
-   Api,
-   Tweak,
+   store,
+   tweaks::{
+      self,
+      Dial,
+      Kept,
+      Tweak,
+   },
+   view::{
+      ButtonLook,
+      Check,
+      Gap,
+      Lettering,
+      Node,
+      Part,
+      Touch,
+   },
 };
 
 const PLUGIN: &str = "no-reply-mention";
@@ -88,44 +79,47 @@ const SEARCH_FROM: usize = 10;
 const LIST_HEIGHT: u32 = 320;
 const DOT: &str = "\u{25cf}";
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Who {
-   #[choice(value = "listed", label = "Only the people and roles listed")]
+   #[offer(value = "listed", label = "Only the people and roles listed")]
    Listed,
-   #[choice(value = "others", label = "Everyone except the people and roles listed")]
+   #[offer(
+      value = "others",
+      label = "Everyone except the people and roles listed"
+   )]
    Others,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "people",
       title = "People",
-      description = "Replies to these people follow the choice below. You can also right-click someone",
-      default = "",
-      ids = "users"
+      about = "Replies to these people follow the choice below. You can also right-click someone",
+      usual = "",
+      ids = "people"
    )]
    people:      String,
-   #[setting(
+   #[option(
       key = "roles",
       title = "Roles",
-      description = "Role IDs. Replies to someone with one of these roles in that server follow the choice below. You can also right-click a server icon",
-      default = "",
-      ids = "any"
+      about = "Role IDs. Replies to someone with one of these roles in that server follow the choice below. You can also right-click a server icon",
+      usual = "",
+      ids = "anything"
    )]
    roles:       String,
-   #[setting(
+   #[option(
       key = "who",
       title = "Who gets pinged",
-      description = "Whose replies start with the ping on. Everyone else starts with it off",
-      default = Who::Listed
+      about = "Whose replies start with the ping on. Everyone else starts with it off",
+      usual = Who::Listed
    )]
    who:         Who,
-   #[setting(
+   #[option(
       key = "shift_pings",
       title = "Shift+Reply pings",
-      description = "Hold Shift when you click Reply to flip the ping. Off: Shift always skips the ping",
-      default = true
+      about = "Hold Shift when you click Reply to flip the ping. Off: Shift always skips the ping",
+      usual = true
    )]
    shift_pings: bool,
 }
@@ -145,7 +139,7 @@ struct Picker {
    checked:  BTreeSet<u64>,
    list:     Node,
    _nodes:   Vec<Node>,
-   _mounted: Mounted,
+   _mounted: Shown,
 }
 
 struct Entry {
@@ -159,17 +153,17 @@ struct Overview {
    entries:  Vec<Entry>,
    list:     Option<Node>,
    _nodes:   Vec<Node>,
-   _mounted: Mounted,
+   _mounted: Shown,
 }
 
 #[derive(Default)]
 struct State {
-   quiet:    Option<Held>,
-   rules:    Vec<Held>,
-   hook:     Option<Interceptor>,
+   quiet:    Option<Kept>,
+   rules:    Vec<Kept>,
+   hook:     Option<rest::Watch>,
    people:   BTreeSet<u64>,
    roles:    BTreeSet<u64>,
-   menus:    Vec<Action>,
+   menus:    Vec<menus::Entry>,
    command:  Option<Command>,
    picker:   Option<Picker>,
    overview: Option<Overview>,
@@ -187,9 +181,8 @@ fn ids(list: &str) -> BTreeSet<u64> {
 }
 
 fn load(key: &str) -> BTreeSet<u64> {
-   storage::get(key)
-      .and_then(|text| Value::parse(&text))
-      .map(|list| list.items().iter().filter_map(Value::unsigned).collect())
+   store::load::<Tree>(key)
+      .map(|list| list.items().iter().filter_map(Tree::as_id).collect())
       .unwrap_or_default()
 }
 
@@ -199,10 +192,10 @@ fn save(key: &str, picked: &BTreeSet<u64>) -> bool {
       .map(|id| format!("\"{id}\""))
       .collect::<Vec<_>>()
       .join(",");
-   match storage::set(key, &format!("[{list}]")) {
+   match store::write(key, &format!("[{list}]")) {
       Ok(()) => true,
       Err(err) => {
-         write(Level::Warn, &format!("{PLUGIN}: saving {key}: {err:?}"));
+         app::warn(&format!("{PLUGIN}: saving {key}: {err:?}"));
          false
       },
    }
@@ -228,13 +221,21 @@ fn apply(options: &Options) {
    if options.who == Who::Others {
       names.push(Tweak::ReplyPingExcept.name().to_owned());
    }
-   names.extend(all_people(options).into_iter().map(velacord_sdk::reply_ping_for));
-   names.extend(all_roles(options).into_iter().map(velacord_sdk::reply_ping_role));
+   names.extend(
+      all_people(options)
+         .into_iter()
+         .map(|person| Dial::ReplyPingFor(person).to_string()),
+   );
+   names.extend(
+      all_roles(options)
+         .into_iter()
+         .map(|role| Dial::ReplyPingRole(role).to_string()),
+   );
    let mut held = Vec::new();
    for name in names {
-      match take(&name) {
+      match tweaks::take(&name) {
          Ok(one) => held.push(one),
-         Err(err) => write(Level::Warn, &format!("{PLUGIN}: {name}: {}", err.name())),
+         Err(err) => app::warn(&format!("{PLUGIN}: {name}: {}", err.name())),
       }
    }
    STATE.with_borrow_mut(|state| state.rules = held);
@@ -247,58 +248,67 @@ fn ping_label(who: Who) -> &'static str {
    }
 }
 
-fn menu_row(label: &str, icon: Option<&str>, conditional: bool) -> MenuAction {
-   MenuAction {
-      row: Choice {
+fn menu_row(label: &str, icon: Option<&str>, conditional: bool) -> Row {
+   Row {
+      face:       Choice {
          label:  label.to_owned(),
-         icon:   icon.map(|name| Icon::Mana(name.to_owned())),
+         icon:   icon.map(|name| Icon::Named(name.to_owned())),
          danger: false,
       },
-      priority: 0,
-      conditional,
-      children: Vec::new(),
+      order:      0,
+      asks_first: conditional,
+      children:   Vec::new(),
    }
 }
 
 fn add_menus(who: Who) {
    let rows = [
-      (MENU_ADD, MenuTarget::User, menu_row(ping_label(who), Some("At"), true)),
-      (MENU_REMOVE, MenuTarget::User, menu_row(ping_label(who), Some("CheckmarkLarge"), true)),
-      (MENU_ROLES, MenuTarget::Guild, menu_row("Reply pings for roles…", Some("Bell"), false)),
+      (
+         MENU_ADD,
+         On::Person,
+         menu_row(ping_label(who), Some("At"), true),
+      ),
+      (
+         MENU_REMOVE,
+         On::Person,
+         menu_row(ping_label(who), Some("CheckmarkLarge"), true),
+      ),
+      (
+         MENU_ROLES,
+         On::Guild,
+         menu_row("Reply pings for roles…", Some("Bell"), false),
+      ),
    ];
    let mut menus = Vec::new();
    for (tag, target, row) in rows {
-      match add_menu_action(tag, target, &row) {
+      match menus::add(tag, target, &row) {
          Ok(action) => menus.push(action),
-         Err(err) => write(Level::Info, &format!("{PLUGIN}: no menu row: {}", err.name())),
+         Err(err) => app::note(&format!("{PLUGIN}: no menu row: {}", err.name())),
       }
    }
    STATE.with_borrow_mut(|state| state.menus = menus);
 }
 
 fn strip_every_ping() {
-   let hook = intercept_requests(0, &Route {
-      method:   Some(Method::Post),
-      endpoint: Api::Messages.into(),
-   });
+   let hook = rest::hold_requests(0u32, &Route::to(Endpoint::Messages).only(Method::Post));
    STATE.with_borrow_mut(|state| state.hook = Some(hook));
 }
 
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
-      Cell::Real(_) | Cell::Null => None,
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
+      Cell::Number(_) | Cell::Nothing => None,
    }
    .filter(|text| !text.is_empty())
 }
 
 async fn first_text(query: &str, args: Vec<String>) -> Option<String> {
-   match sql(query.to_owned(), args).await {
+   match past::ask(query.to_owned(), args).await {
       Ok(found) => cell_text(found.rows.first()?.first()),
       Err(err) => {
-         write(Level::Warn, &format!("{PLUGIN}: reading the cache: {err}"));
+         app::warn(&format!("{PLUGIN}: reading the cache: {err}"));
          None
       },
    }
@@ -341,30 +351,28 @@ async fn guild_roles(guild: u64) -> Vec<Role> {
    else {
       return Vec::new();
    };
-   let Some(value) = Value::parse(&text) else {
+   let Some(value) = Tree::parse(&text) else {
       return Vec::new();
    };
-   let items = match value.kind() {
-      JsonKind::Array => value.items(),
-      JsonKind::Object => value.entries().into_iter().map(|(_, role)| role).collect(),
+   let items = match value.sort() {
+      data::Kind::List => value.items(),
+      data::Kind::Object => value.entries().into_iter().map(|(_, role)| role).collect(),
       _ => Vec::new(),
    };
    let mut roles = items
       .iter()
       .filter_map(|role| {
          Some(Role {
-            id:       role.get("id")?.unsigned()?,
+            id:       role.id("id")?,
             name:     role
-               .get("name")
-               .and_then(|name| name.text())
+               .text("name")
                .filter(|name| !name.trim().is_empty())
                .unwrap_or_else(|| "Unnamed role".to_owned()),
             color:    role
-               .get("color")
-               .and_then(|color| color.unsigned())
+               .id("color")
                .and_then(|color| u32::try_from(color).ok())
                .filter(|&color| color != 0),
-            position: role.get("position").and_then(|at| at.integer()).unwrap_or(0),
+            position: role.whole("position").unwrap_or(0),
          })
       })
       .filter(|role| role.id != guild)
@@ -374,28 +382,30 @@ async fn guild_roles(guild: u64) -> Vec<Role> {
 }
 
 fn tag_of(base: u32, index: usize) -> Option<u32> {
-   u32::try_from(index).ok().filter(|&at| at < TAG_BLOCK).map(|at| base + at)
+   u32::try_from(index)
+      .ok()
+      .filter(|&at| at < TAG_BLOCK)
+      .map(|at| base + at)
 }
 
 fn index_of(base: u32, tag: u32) -> Option<usize> {
-   tag
-      .checked_sub(base)
+   tag.checked_sub(base)
       .filter(|&at| at < TAG_BLOCK)
       .and_then(|at| usize::try_from(at).ok())
 }
 
 fn role_row(tag: u32, role: &Role, checked: bool) -> Option<(Node, Node)> {
-   let row = kit::row(Space::Sm)?;
-   kit::add(&row, kit::text(DOT, TextStyle::Body, role.color));
-   let checkbox = kit::checkbox(tag, &role.name, checked)?;
-   row.insert(&checkbox, None);
+   let row = kit::row(Gap::Small)?;
+   build::add(&row, kit::text(DOT, Lettering::Normal, role.color));
+   let checkbox = build::checkbox(tag, &role.name, checked)?;
+   row.put(&checkbox, None);
    Some((row, checkbox))
 }
 
 async fn open_picker(guild: u64) {
    let roles = guild_roles(guild).await;
    if roles.is_empty() {
-      toast("No roles found for this server yet. Open the server once and try again");
+      screen::toast("No roles found for this server yet. Open the server once and try again");
       return;
    }
    let options = Options::load();
@@ -406,24 +416,24 @@ async fn open_picker(guild: u64) {
    };
    STATE.with_borrow_mut(|state| state.picker = None);
    let built = (|| {
-      let root = kit::column(0, Space::Md)?;
+      let root = build::column(0, Gap::Medium)?;
       let mut nodes = Vec::new();
       if roles.len() >= SEARCH_FROM {
          let search = kit::search(SEARCH, "Search roles")?;
-         root.insert(&search, None);
+         root.put(&search, None);
          nodes.push(search);
       }
       let list = kit::scroll(LIST_HEIGHT)?;
-      let column = kit::column(0, Space::Xs)?;
-      list.insert(&column, None);
-      root.insert(&list, None);
+      let column = build::column(0, Gap::Tiny)?;
+      list.put(&column, None);
+      root.put(&list, None);
       let mut rows = Vec::new();
       for (index, role) in roles.iter().enumerate() {
          let Some(tag) = tag_of(ROLE_TAGS, index) else {
             break;
          };
          let (row, checkbox) = role_row(tag, role, listed.contains(&role.id))?;
-         column.insert(&row, None);
+         column.put(&row, None);
          rows.push(RoleRow {
             id: role.id,
             label: role.name.clone(),
@@ -433,14 +443,14 @@ async fn open_picker(guild: u64) {
             shown: true,
          });
       }
-      let footer = kit::row(Space::Sm)?;
-      kit::add(&footer, kit::button(CANCEL, "Cancel", ButtonStyle::Secondary));
-      kit::add(&footer, kit::button(SAVE, "Save", ButtonStyle::Primary));
+      let footer = kit::row(Gap::Small)?;
+      build::add(&footer, build::button(CANCEL, "Cancel", ButtonLook::Second));
+      build::add(&footer, build::button(SAVE, "Save", ButtonLook::Main));
       nodes.push(list);
       Some((root, column, footer, rows, nodes))
    })();
    let Some((root, column, footer, rows, mut nodes)) = built else {
-      toast("The role list could not be opened");
+      screen::toast("The role list could not be opened");
       return;
    };
    let dialog = Dialog {
@@ -448,7 +458,7 @@ async fn open_picker(guild: u64) {
       subtitle: Some(hint.to_owned()),
       size:     DialogSize::Small,
    };
-   match open_dialog(&dialog, &root, Some(&footer)) {
+   match screen::open_dialog(&dialog, &root, Some(&footer)) {
       Ok(mounted) => {
          let checked = rows
             .iter()
@@ -469,8 +479,8 @@ async fn open_picker(guild: u64) {
          });
       },
       Err(err) => {
-         write(Level::Warn, &format!("{PLUGIN}: dialog: {}", err.name()));
-         toast("The role list could not be opened");
+         app::warn(&format!("{PLUGIN}: dialog: {}", err.name()));
+         screen::toast("The role list could not be opened");
       },
    }
 }
@@ -483,13 +493,13 @@ fn filter_roles(typed: &str) {
       };
       for row in &mut picker.rows {
          if row.shown {
-            picker.list.remove(&row.row);
+            picker.list.take(&row.row);
             row.shown = false;
          }
       }
       for row in &mut picker.rows {
          if row.name.contains(&wanted) {
-            picker.list.insert(&row.row, None);
+            picker.list.put(&row.row, None);
             row.shown = true;
          }
       }
@@ -501,13 +511,17 @@ fn save_roles() {
    let in_settings = ids(&options.roles);
    let outcome = STATE.with_borrow_mut(|state| {
       let picker = state.picker.take()?;
-      let guild_roles = picker.rows.iter().map(|row| row.id).collect::<BTreeSet<_>>();
+      let guild_roles = picker
+         .rows
+         .iter()
+         .map(|row| row.id)
+         .collect::<BTreeSet<_>>();
       state.roles.retain(|role| !guild_roles.contains(role));
       state.roles.extend(picker.checked.difference(&in_settings));
       let stuck = guild_roles
          .iter()
          .any(|role| in_settings.contains(role) && !picker.checked.contains(role));
-      write(Level::Info, &format!("{PLUGIN}: saved roles for {}", picker.guild));
+      app::note(&format!("{PLUGIN}: saved roles for {}", picker.guild));
       Some((save(ROLES_KEY, &state.roles), stuck))
    });
    let Some((saved, stuck)) = outcome else {
@@ -515,18 +529,18 @@ fn save_roles() {
    };
    apply(&options);
    if !saved {
-      toast("Couldn't save the roles");
+      screen::toast("Couldn't save the roles");
    } else if stuck {
-      toast("Saved. Some roles are in the plugin settings, remove them there");
+      screen::toast("Saved. Some roles are in the plugin settings, remove them there");
    } else {
-      toast("Saved");
+      screen::toast("Saved");
    }
 }
 
 fn toggle_person(user: u64) {
    let options = Options::load();
    if ids(&options.people).contains(&user) {
-      toast("This person is in the plugin settings. Remove them there");
+      screen::toast("This person is in the plugin settings. Remove them there");
       return;
    }
    let (added, saved) = STATE.with_borrow_mut(|state| {
@@ -538,11 +552,11 @@ fn toggle_person(user: u64) {
    });
    apply(&options);
    if !saved {
-      toast("Couldn't save the change");
+      screen::toast("Couldn't save the change");
    } else if added {
-      toast("Added to your reply ping list");
+      screen::toast("Added to your reply ping list");
    } else {
-      toast("Removed from your reply ping list");
+      screen::toast("Removed from your reply ping list");
    }
 }
 
@@ -560,11 +574,11 @@ fn summary(options: &Options) -> String {
 }
 
 fn entry_row(name: &str, tag: Option<u32>) -> Option<Node> {
-   let row = kit::row(Space::Sm)?;
-   kit::add(&row, kit::text(name, TextStyle::Body, None));
+   let row = kit::row(Gap::Small)?;
+   build::add(&row, kit::text(name, Lettering::Normal, None));
    match tag {
-      Some(tag) => kit::add(&row, kit::button(tag, "Remove", ButtonStyle::Ghost)),
-      None => kit::add(&row, kit::text("in settings", TextStyle::Muted, None)),
+      Some(tag) => build::add(&row, build::button(tag, "Remove", ButtonLook::Bare)),
+      None => build::add(&row, kit::text("in settings", Lettering::Quiet, None)),
    }
    Some(row)
 }
@@ -575,32 +589,54 @@ async fn open_overview() {
       STATE.with_borrow(|state| (state.people.clone(), state.roles.clone()));
    let mut lines = Vec::new();
    for user in all_people(&options) {
-      lines.push((user, false, user_name(user).await, picked_people.contains(&user)));
+      lines.push((
+         user,
+         false,
+         user_name(user).await,
+         picked_people.contains(&user),
+      ));
    }
    for role in all_roles(&options) {
-      lines.push((role, true, role_name(role).await, picked_roles.contains(&role)));
+      lines.push((
+         role,
+         true,
+         role_name(role).await,
+         picked_roles.contains(&role),
+      ));
    }
    STATE.with_borrow_mut(|state| state.overview = None);
-   let Some(root) = kit::column(0, Space::Md) else {
-      toast("The list could not be opened");
+   let Some(root) = build::column(0, Gap::Medium) else {
+      screen::toast("The list could not be opened");
       return;
    };
-   kit::add(&root, kit::text(&summary(&options), TextStyle::Body, None));
+   build::add(
+      &root,
+      kit::text(&summary(&options), Lettering::Normal, None),
+   );
    let mut entries = Vec::new();
    let mut nodes = Vec::new();
    let mut shown = None;
    if lines.is_empty() {
-      kit::add(&root, kit::text("Nobody is listed yet.", TextStyle::Muted, None));
-   } else if let (Some(list), Some(column)) = (kit::scroll(LIST_HEIGHT), kit::column(0, Space::Xs)) {
-      list.insert(&column, None);
-      root.insert(&list, None);
+      build::add(
+         &root,
+         kit::text("Nobody is listed yet.", Lettering::Quiet, None),
+      );
+   } else if let (Some(list), Some(column)) =
+      (kit::scroll(LIST_HEIGHT), build::column(0, Gap::Tiny))
+   {
+      list.put(&column, None);
+      root.put(&list, None);
       for (id, role, name, removable) in &lines {
-         let base = if *role { ROLE_REMOVE_TAGS } else { PERSON_REMOVE_TAGS };
+         let base = if *role {
+            ROLE_REMOVE_TAGS
+         } else {
+            PERSON_REMOVE_TAGS
+         };
          let tag = removable.then(|| tag_of(base, entries.len())).flatten();
          let Some(row) = entry_row(name, tag) else {
             continue;
          };
-         column.insert(&row, None);
+         column.put(&row, None);
          entries.push(Entry {
             id: *id,
             role: *role,
@@ -611,24 +647,24 @@ async fn open_overview() {
       nodes.push(list);
       shown = Some(column);
    }
-   kit::add(
+   build::add(
       &root,
       kit::text(
          "Right-click someone to add them, or a server icon for its roles. Who gets pinged and Shift+Reply are in the plugin settings.",
-         TextStyle::Muted,
+         Lettering::Quiet,
          None,
       ),
    );
-   let Some(footer) = kit::row(Space::Sm) else {
+   let Some(footer) = kit::row(Gap::Small) else {
       return;
    };
-   kit::add(&footer, kit::button(CLOSE, "Close", ButtonStyle::Secondary));
+   build::add(&footer, build::button(CLOSE, "Close", ButtonLook::Second));
    let dialog = Dialog {
       title:    "Reply pings".to_owned(),
       subtitle: None,
       size:     DialogSize::Small,
    };
-   match open_dialog(&dialog, &root, Some(&footer)) {
+   match screen::open_dialog(&dialog, &root, Some(&footer)) {
       Ok(mounted) => {
          nodes.push(root);
          nodes.push(footer);
@@ -642,8 +678,8 @@ async fn open_overview() {
          });
       },
       Err(err) => {
-         write(Level::Warn, &format!("{PLUGIN}: dialog: {}", err.name()));
-         toast("The list could not be opened");
+         app::warn(&format!("{PLUGIN}: dialog: {}", err.name()));
+         screen::toast("The list could not be opened");
       },
    }
 }
@@ -656,7 +692,7 @@ fn remove_entry(index: usize, role: bool) {
          .get_mut(index)
          .filter(|entry| entry.role == role && !entry.gone)?;
       if let Some(list) = &overview.list {
-         list.remove(&entry.row);
+         list.take(&entry.row);
       }
       entry.gone = true;
       let id = entry.id;
@@ -672,14 +708,17 @@ fn remove_entry(index: usize, role: bool) {
       return;
    };
    apply(&Options::load());
-   toast(if saved { "Removed" } else { "Couldn't save the change" });
+   screen::toast(if saved {
+      "Removed"
+   } else {
+      "Couldn't save the change"
+   });
 }
 
 struct NoReplyMention;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [discord_write, gateway],
+   options: Options,
    description: "Pick who your replies ping. Everyone else starts with the ping off. Click the @ in the reply bar or hold Shift when you click Reply to ping anyway. Add people with a right-click, roles from a server icon, and see the list with /noreply. Where Velacord can't change the reply bar, replies never ping",
    warning: "Saves the IDs of the people and roles you pick on this PC",
    version: "0.4.2",
@@ -687,8 +726,8 @@ struct NoReplyMention;
    enabled: false,
 )]
 impl Plugin for NoReplyMention {
-   async fn init() -> Result<(), String> {
-      match take(Tweak::ReplyPingOff.name()) {
+   async fn start() -> Result<(), String> {
+      match tweaks::take(Tweak::ReplyPingOff) {
          Ok(held) => {
             let people = load(PEOPLE_KEY);
             let roles = load(ROLES_KEY);
@@ -700,20 +739,26 @@ impl Plugin for NoReplyMention {
             let options = Options::load();
             apply(&options);
             add_menus(options.who);
-            let command = register(COMMAND, "noreply", "Show who your replies ping", None)
-               .inspect_err(|err| write(Level::Info, &format!("{PLUGIN}: no command: {}", err.name())))
-               .ok();
+            let command = commands::add(
+               COMMAND,
+               "noreply",
+               "Show who your replies ping",
+               None,
+               &Form::Words,
+            )
+            .inspect_err(|err| app::note(&format!("{PLUGIN}: no command: {}", err.name())))
+            .ok();
             STATE.with_borrow_mut(|state| state.command = command);
          },
          Err(err) => {
-            write(Level::Info, &format!("{PLUGIN}: {}, replies never ping", err.name()));
+            app::note(&format!("{PLUGIN}: {}, replies never ping", err.name()));
             strip_every_ping();
-            if storage::get(TOLD_KEY).is_none() {
-               toast(
+            if store::read(TOLD_KEY).is_none() {
+               screen::toast(
                   "No Reply Mention can't change the reply bar in this Discord version. Your replies won't ping, even when the bar shows @ON",
                );
-               if let Err(err) = storage::set(TOLD_KEY, "true") {
-                  write(Level::Warn, &format!("{PLUGIN}: saving {TOLD_KEY}: {err:?}"));
+               if let Err(err) = store::write(TOLD_KEY, "true") {
+                  app::warn(&format!("{PLUGIN}: saving {TOLD_KEY}: {err:?}"));
                }
             }
          },
@@ -721,7 +766,7 @@ impl Plugin for NoReplyMention {
       Ok(())
    }
 
-   async fn setting_changed(key: OptionsKey, options: Options) {
+   async fn changed(key: OptionsKey, options: Options) {
       if STATE.with_borrow(|state| state.quiet.is_none()) {
          return;
       }
@@ -731,11 +776,11 @@ impl Plugin for NoReplyMention {
       }
    }
 
-   fn menu_action_visible(tag: u32, _target: MenuTarget, id: u64) -> bool {
+   fn row_fits(tag: u32, _target: On, id: u64) -> bool {
       if tag == MENU_ROLES {
          return true;
       }
-      if Some(id) == current_user() {
+      if Some(id) == app::me() {
          return false;
       }
       let listed = all_people(&Options::load()).contains(&id);
@@ -746,7 +791,7 @@ impl Plugin for NoReplyMention {
       }
    }
 
-   async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(tag: u32, _child: Option<u32>, _target: On, id: u64) {
       match tag {
          MENU_ADD | MENU_REMOVE => toggle_person(id),
          MENU_ROLES => open_picker(id).await,
@@ -754,22 +799,24 @@ impl Plugin for NoReplyMention {
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open_overview().await;
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (SEARCH, Event::Input(typed)) => filter_roles(&typed),
-         (SAVE, Event::Press) => save_roles(),
-         (CANCEL, Event::Press) => STATE.with_borrow_mut(|state| state.picker = None),
-         (CLOSE, Event::Press) => STATE.with_borrow_mut(|state| state.overview = None),
-         (_, Event::Dismissed) => STATE.with_borrow_mut(|state| {
-            state.picker = None;
-            state.overview = None;
-         }),
-         (tag, Event::Toggled(on)) => {
+         (SEARCH, Touch::Typed(typed)) => filter_roles(&typed),
+         (SAVE, Touch::Pressed) => save_roles(),
+         (CANCEL, Touch::Pressed) => STATE.with_borrow_mut(|state| state.picker = None),
+         (CLOSE, Touch::Pressed) => STATE.with_borrow_mut(|state| state.overview = None),
+         (_, Touch::Closed) => {
+            STATE.with_borrow_mut(|state| {
+               state.picker = None;
+               state.overview = None;
+            })
+         },
+         (tag, Touch::Switched(on)) => {
             let Some(index) = index_of(ROLE_TAGS, tag) else {
                return;
             };
@@ -780,12 +827,12 @@ impl Plugin for NoReplyMention {
                let Some(row) = picker.rows.get(index) else {
                   return;
                };
-               let kept = row.checkbox.update_checkbox(&Checkbox {
-                  label:   row.label.clone(),
-                  checked: on,
-               });
+               let kept = row.checkbox.change(&Part::Checkbox(Check {
+                  label: row.label.clone(),
+                  on:    on,
+               }));
                if let Err(err) = kept {
-                  write(Level::Info, &format!("{PLUGIN}: checkbox: {}", err.name()));
+                  app::note(&format!("{PLUGIN}: checkbox: {}", err.name()));
                }
                if on {
                   picker.checked.insert(row.id);
@@ -794,7 +841,7 @@ impl Plugin for NoReplyMention {
                }
             });
          },
-         (tag, Event::Press) => {
+         (tag, Touch::Pressed) => {
             if let Some(index) = index_of(PERSON_REMOVE_TAGS, tag) {
                remove_entry(index, false);
             } else if let Some(index) = index_of(ROLE_REMOVE_TAGS, tag) {
@@ -805,16 +852,15 @@ impl Plugin for NoReplyMention {
       }
    }
 
-   fn discord_request(
-      _tag: u32,
-      _request: Request,
-      body: &Body,
-   ) -> discord_write_handler::RequestVerdict {
+   fn asked(_tag: u32, _request: Request, body: &Tree) -> Verdict {
       let mut messages = body.messages();
-      messages.retain(|message| message.reply_to().is_some() && message.reply_ping());
-      for failed in messages.iter().filter_map(|reply| reply.set_reply_ping(false).err()) {
-         write(Level::Warn, &format!("{PLUGIN}: {failed:?}"));
+      messages.retain(|message| message.replies_to().is_some() && message.pings_on_reply());
+      for failed in messages
+         .iter()
+         .filter_map(|reply| reply.ping_on_reply(false).err())
+      {
+         app::warn(&format!("{PLUGIN}: {failed:?}"));
       }
-      discord_write_handler::RequestVerdict::Keep
+      Verdict::Keep
    }
 }

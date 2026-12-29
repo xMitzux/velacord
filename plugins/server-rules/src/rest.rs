@@ -1,22 +1,20 @@
-use crate::velacord::plugin::{
-   discord::{
-      RequestError,
-   },
-   json::Value,
+use velacord_sdk::{
+   Tree,
+   Trouble,
 };
 
-pub fn explain(err: &RequestError, subject: &str) -> String {
+pub fn explain(err: &Trouble, subject: &str) -> String {
    match err {
-      RequestError::NoSessionYet => "Discord is still starting. Try again in a moment.".to_owned(),
-      RequestError::Network => "Discord could not be reached. Try again later.".to_owned(),
-      RequestError::BadPath => format!("Couldn't load {subject}"),
+      Trouble::NotReady => "Discord is still starting. Try again in a moment.".to_owned(),
+      Trouble::Offline => "Discord could not be reached. Try again later.".to_owned(),
+      _ => format!("Couldn't load {subject}"),
    }
 }
 
-pub fn word(value: &Value, key: &str) -> Option<String> {
+pub fn word(value: &Tree, key: &str) -> Option<String> {
    value
-      .get(key)?
-      .text()
+      .field(key)?
+      .as_text()
       .map(|text| text.trim().to_owned())
       .filter(|text| !text.is_empty())
 }

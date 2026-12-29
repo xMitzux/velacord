@@ -1,8 +1,8 @@
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Op,
       Reg,
       Step,
@@ -40,24 +40,24 @@ pub struct ChannelButtons {
 
 #[derive(Clone, Copy, Debug)]
 struct Field {
-   at:     usize,
-   offset: usize,
-   size:   u8,
+   at:   usize,
+   disp: usize,
+   size: u8,
 }
 
-pub fn channel_line(ix: &Index<'_>) -> Found<ChannelLine> {
+pub fn channel_line(ix: &CodeMap<'_>) -> Found<ChannelLine> {
    ix.literal(LINE)
       .into_iter()
       .decoded("channel line", |func| decode(ix, &func))
 }
 
-pub fn channel_buttons(ix: &Index<'_>) -> Found<ChannelButtons> {
+pub fn channel_buttons(ix: &CodeMap<'_>) -> Found<ChannelButtons> {
    ix.literal(BUTTONS)
       .into_iter()
       .decoded("channel buttons", |func| decode_buttons(ix, &func))
 }
 
-fn decode_buttons(ix: &Index<'_>, func: &Func<'_>) -> Found<ChannelButtons> {
+fn decode_buttons(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<ChannelButtons> {
    let steps = func.steps();
    let data = ix
       .isa
@@ -89,7 +89,7 @@ fn decode_buttons(ix: &Index<'_>, func: &Func<'_>) -> Found<ChannelButtons> {
       .find_map(|(at, step)| {
          let Op::CmpMem {
             base,
-            offset: filled,
+            disp: filled,
             size: 8,
             value: 1,
          } = step.op
@@ -103,8 +103,8 @@ fn decode_buttons(ix: &Index<'_>, func: &Func<'_>) -> Found<ChannelButtons> {
          let badge = near.iter().find_map(|step| {
             match step.op {
                Op::Offset {
-                  base: from, offset, ..
-               } if from == base && offset > filled => Some(offset),
+                  base: from, disp, ..
+               } if from == base && disp > filled => Some(disp),
                _ => None,
             }
          })?;
@@ -121,16 +121,16 @@ fn decode_buttons(ix: &Index<'_>, func: &Func<'_>) -> Found<ChannelButtons> {
          ))
       })
       .ok_or("the channel buttons take no badge")?;
-   if badge + size > shown.offset {
+   if badge + size > shown.disp {
       return Err(format!(
          "the badge at +{badge:#x} runs into the flag at +{:#x}",
-         shown.offset
+         shown.disp
       ));
    }
    Ok(ChannelButtons {
       func: func.start,
-      shown: shown.offset,
-      channel: channel.offset,
+      shown: shown.disp,
+      channel: channel.disp,
       filled,
       badge,
       size,
@@ -144,7 +144,7 @@ fn points_at(steps: &[Step], at: usize) -> Option<u8> {
    match steps.get(at + 1)?.op {
       Op::Load {
          base,
-         offset: 0,
+         disp: 0,
          size,
          ..
       } if base == pointer => Some(size),
@@ -152,7 +152,7 @@ fn points_at(steps: &[Step], at: usize) -> Option<u8> {
    }
 }
 
-fn decode(ix: &Index<'_>, func: &Func<'_>) -> Found<ChannelLine> {
+fn decode(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<ChannelLine> {
    let steps = func.steps();
    let data = ix.isa.arg(0).ok_or("no first argument register")?;
    let fields = fields(ix, &steps, data);
@@ -170,7 +170,7 @@ fn decode(ix: &Index<'_>, func: &Func<'_>) -> Found<ChannelLine> {
    };
    let muted = flag(1).ok_or("the muted flag is not passed after the channel type")?;
    let selected = flag(2).ok_or("the selected flag is not passed after the channel type")?;
-   if muted.offset == selected.offset || asked.0 - kind.at > NEAR {
+   if muted.disp == selected.disp || asked.0 - kind.at > NEAR {
       return Err(format!(
          "the flags at {:#x} do not follow the channel type",
          steps[asked.0].at
@@ -182,7 +182,7 @@ fn decode(ix: &Index<'_>, func: &Func<'_>) -> Found<ChannelLine> {
       .enumerate()
       .skip(asked.0 + 1)
       .filter(|(_, step)| {
-         matches!(step.op, Op::Load { reg, base, offset, size: 8 } if reg == id && (base, offset) == slot)
+         matches!(step.op, Op::Load { reg, base, disp, size: 8 } if reg == id && (base, disp) == slot)
       })
       .find_map(|(at, _)| {
          let call = next_call(&steps, at + 1).filter(|call| call.0 - at <= NEAR)?;
@@ -199,20 +199,20 @@ fn decode(ix: &Index<'_>, func: &Func<'_>) -> Found<ChannelLine> {
       .collect::<Vec<_>>();
    let buttons = after
       .windows(2)
-      .find(|pair| pair[1].offset == pair[0].offset + 1 && pair[1].at - pair[0].at <= NEAR)
-      .map(|pair| [pair[0].offset, pair[1].offset])
+      .find(|pair| pair[1].disp == pair[0].disp + 1 && pair[1].at - pair[0].at <= NEAR)
+      .map(|pair| [pair[0].disp, pair[1].disp])
       .ok_or("the channel line reads no button flags")?;
    Ok(ChannelLine {
       func: func.start,
       name,
-      channel: channel.offset,
-      kind: kind.offset,
-      muted: muted.offset,
+      channel: channel.disp,
+      kind: kind.disp,
+      muted: muted.disp,
       buttons,
    })
 }
 
-fn fields(ix: &Index<'_>, steps: &[Step], data: Reg) -> Vec<Field> {
+fn fields(ix: &CodeMap<'_>, steps: &[Step], data: Reg) -> Vec<Field> {
    holding(ix, steps, data)
       .into_iter()
       .zip(steps)
@@ -220,11 +220,11 @@ fn fields(ix: &Index<'_>, steps: &[Step], data: Reg) -> Vec<Field> {
       .filter_map(|(at, (held, step))| {
          match step.op {
             Op::Load {
-               base, offset, size, ..
-            } if held & (1 << base) != 0 && FIELDS.contains(&offset) => {
-               usize::try_from(offset)
+               base, disp, size, ..
+            } if held & (1 << base) != 0 && FIELDS.contains(&disp) => {
+               usize::try_from(disp)
                   .ok()
-                  .map(|offset| Field { at, offset, size })
+                  .map(|disp| Field { at, disp, size })
             },
             _ => None,
          }
@@ -232,23 +232,20 @@ fn fields(ix: &Index<'_>, steps: &[Step], data: Reg) -> Vec<Field> {
       .collect()
 }
 
-fn holding(ix: &Index<'_>, steps: &[Step], data: Reg) -> Vec<u64> {
+fn holding(ix: &CodeMap<'_>, steps: &[Step], data: Reg) -> Vec<u64> {
    let mut held = 1_u64 << data;
    let mut spilled = Vec::new();
    let mut before = Vec::with_capacity(steps.len());
    for step in steps {
       before.push(held);
       if let Op::Store {
-         value,
-         base,
-         offset,
-         ..
+         value, base, disp, ..
       } = step.op
          && held & (1 << base) == 0
       {
-         spilled.retain(|&slot| slot != (base, offset));
+         spilled.retain(|&slot| slot != (base, disp));
          if matches!(value, Value::Reg(reg) if held & (1 << reg) != 0) {
-            spilled.push((base, offset));
+            spilled.push((base, disp));
          }
       }
       let copy = match step.op {
@@ -256,9 +253,9 @@ fn holding(ix: &Index<'_>, steps: &[Step], data: Reg) -> Vec<u64> {
          Op::Load {
             reg,
             base,
-            offset,
+            disp,
             size: 8,
-         } if spilled.contains(&(base, offset)) => 1 << reg,
+         } if spilled.contains(&(base, disp)) => 1 << reg,
          _ => 0,
       };
       held &= !u64::from(step.writes);
@@ -279,9 +276,9 @@ fn kept(steps: &[Step], at: usize) -> Option<(Reg, isize)> {
          Op::Store {
             value: Value::Reg(reg),
             base,
-            offset,
+            disp,
             size: 8,
-         } if reg == loaded => Some((base, offset)),
+         } if reg == loaded => Some((base, disp)),
          _ => None,
       }
    })
@@ -296,7 +293,7 @@ fn next_call(steps: &[Step], from: usize) -> Option<(usize, usize)> {
    })
 }
 
-fn source(ix: &Index<'_>, steps: &[Step], at: usize, reg: Reg) -> Option<usize> {
+fn source(ix: &CodeMap<'_>, steps: &[Step], at: usize, reg: Reg) -> Option<usize> {
    let (mut at, mut reg) = (at, reg);
    for _ in 0..3 {
       let bit = 1 << reg;

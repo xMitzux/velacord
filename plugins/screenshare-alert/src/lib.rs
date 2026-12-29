@@ -3,48 +3,42 @@ use std::{
    collections::HashMap,
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Tree,
+   app,
+   data::Kind,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   host::current_user,
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
-   ui::{
+   screen::{
+      self,
+      Note,
       PictureShape,
-      notify,
-      notify_picture,
    },
 };
-use velacord_sdk::Event;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "camera",
       title = "Also for cameras",
-      description = "Alert when someone in your call turns on their camera",
-      default = true
+      about = "Alert when someone in your call turns on their camera",
+      usual = true
    )]
    camera: bool,
-   #[setting(
+   #[option(
       key = "stops",
       title = "Also when they stop",
-      description = "Alert when a stream or camera in your call ends",
-      default = false
+      about = "Alert when a stream or camera in your call ends",
+      usual = false
    )]
    stops:  bool,
 }
@@ -60,23 +54,31 @@ struct Voice {
 struct State {
    voices: HashMap<u64, Voice>,
    mine:   Option<u64>,
-   hooks:  Vec<Subscription>,
+   hooks:  Vec<Listener>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-fn id_of(value: Option<Value>) -> Option<u64> {
+fn id_of(value: Option<Tree>) -> Option<u64> {
    let value = value?;
-   value.text().and_then(|id| id.parse().ok()).or_else(|| value.unsigned())
+   value
+      .as_text()
+      .and_then(|id| id.parse().ok())
+      .or_else(|| value.as_id())
 }
 
-fn voice_of(state: &Value) -> Option<(u64, Voice)> {
-   let user = id_of(state.get("user_id"))?;
-   let flag = |key: &str| state.get(key).and_then(|flag| flag.boolean()).unwrap_or(false);
+fn voice_of(state: &Tree) -> Option<(u64, Voice)> {
+   let user = id_of(state.at("user_id"))?;
+   let flag = |key: &str| {
+      state
+         .field(key)
+         .and_then(|flag| flag.as_truth())
+         .unwrap_or(false)
+   };
    Some((user, Voice {
-      channel: id_of(state.get("channel_id")),
+      channel: id_of(state.at("channel_id")),
       stream:  flag("self_stream"),
       video:   flag("self_video"),
    }))
@@ -84,14 +86,14 @@ fn voice_of(state: &Value) -> Option<(u64, Voice)> {
 
 const LISTS: [&str; 3] = ["voice_states", "updated_voice_states", "guilds"];
 
-fn voices_in(json: &Value) -> Vec<(u64, Voice)> {
-   match json.kind() {
-      Kind::Array => json.items().iter().flat_map(voices_in).collect(),
-      Kind::Object if json.get("user_id").is_some() => voice_of(json).into_iter().collect(),
+fn voices_in(json: &Tree) -> Vec<(u64, Voice)> {
+   match json.sort() {
+      Kind::List => json.items().iter().flat_map(voices_in).collect(),
+      Kind::Object if json.at("user_id").is_some() => voice_of(json).into_iter().collect(),
       Kind::Object => {
          LISTS
             .into_iter()
-            .filter_map(|key| json.get(key))
+            .filter_map(|key| json.field(key))
             .flat_map(|list| voices_in(&list))
             .collect()
       },
@@ -114,8 +116,8 @@ impl State {
    }
 }
 
-fn seed(json: &Value, fresh: bool) {
-   let me = current_user();
+fn seed(json: &Tree, fresh: bool) {
+   let me = app::me();
    let found = voices_in(json);
    STATE.with_borrow_mut(|state| {
       if fresh {
@@ -128,7 +130,7 @@ fn seed(json: &Value, fresh: bool) {
    });
 }
 
-fn forget(users: Option<Value>) {
+fn forget(users: Option<Tree>) {
    let Some(users) = users else {
       return;
    };
@@ -144,24 +146,28 @@ fn forget(users: Option<Value>) {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()).filter(|text| !text.is_empty()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok().filter(|text| !text.is_empty()),
+      Cell::Bytes(bytes) => {
+         String::from_utf8(bytes.clone())
+            .ok()
+            .filter(|text| !text.is_empty())
+      },
       _ => None,
    }
 }
 
-fn text_in(value: Option<&Value>, key: &str) -> Option<String> {
-   value?.get(key)?.text().filter(|text| !text.is_empty())
+fn text_in(value: Option<&Tree>, key: &str) -> Option<String> {
+   value?.field(key)?.as_text().filter(|text| !text.is_empty())
 }
 
-async fn who(user: u64, state: &Value) -> (String, Option<String>) {
-   let member = state.get("member");
-   let profile = member.as_ref().and_then(|member| member.get("user"));
+async fn who(user: u64, state: &Tree) -> (String, Option<String>) {
+   let member = state.at("member");
+   let profile = member.as_ref().and_then(|member| member.at("user"));
    let mut name = text_in(member.as_ref(), "nick")
       .or_else(|| text_in(profile.as_ref(), "global_name"))
       .or_else(|| text_in(profile.as_ref(), "username"));
    let mut avatar = text_in(profile.as_ref(), "avatar");
    if name.is_none() || avatar.is_none() {
-      let rows = sql(
+      let rows = past::ask(
          "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), \
           '$.username'), json_extract(CAST(v AS TEXT), '$.avatar') FROM users WHERE k = ? LIMIT 1"
             .to_owned(),
@@ -170,7 +176,9 @@ async fn who(user: u64, state: &Value) -> (String, Option<String>) {
       .await
       .ok();
       if let Some(row) = rows.as_ref().and_then(|rows| rows.rows.first()) {
-         name = name.or_else(|| cell_text(row.first())).or_else(|| cell_text(row.get(1)));
+         name = name
+            .or_else(|| cell_text(row.first()))
+            .or_else(|| cell_text(row.get(1)));
          avatar = avatar.or_else(|| cell_text(row.get(2)));
       }
    }
@@ -197,11 +205,11 @@ fn changes(before: Voice, after: Voice, options: &Options) -> Vec<&'static str> 
    found
 }
 
-async fn handle_update(state: &Value) {
+async fn handle_update(state: &Tree) {
    let Some((user, voice)) = voice_of(state) else {
       return;
    };
-   let me = current_user();
+   let me = app::me();
    let before = STATE.with_borrow_mut(|stored| {
       let before = stored.learn(me, user, voice);
       stored.beside_me(before, voice)
@@ -217,27 +225,22 @@ async fn handle_update(state: &Value) {
    let title = format!("{name} {}", found.join(" and "));
    let body = "In your voice call";
    match avatar {
-      Some(url) => notify_picture(&title, Some(body), false, &url, PictureShape::Circle),
-      None => notify(&title, Some(body), false),
+      Some(url) => screen::notify(&Note::new(&title, body).with(&url, PictureShape::Circle)),
+      None => screen::notify(&Note::new(&title, body)),
    }
 }
 
 struct ScreenshareAlert;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    description: "Alerts you when someone in your voice call starts streaming or turns on their camera",
    version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for ScreenshareAlert {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let hooks = [
          Event::VoiceStateUpdate,
          Event::ReadySupplemental,
@@ -245,14 +248,14 @@ impl Plugin for ScreenshareAlert {
          Event::CallCreate,
          Event::PassiveUpdateV2,
       ]
-         .into_iter()
-         .map(|event| event.name())
-         .filter_map(|event| {
-            subscribe(0, event, all)
-               .inspect_err(|err| write(Level::Info, &format!("screenshare-alert: no {event}: {err:?}")))
-               .ok()
-         })
-         .collect::<Vec<_>>();
+      .into_iter()
+      .map(|event| event.name())
+      .filter_map(|event| {
+         events::listen(0u32, event, all)
+            .inspect_err(|err| app::note(&format!("screenshare-alert: no {event}: {err:?}")))
+            .ok()
+      })
+      .collect::<Vec<_>>();
       if hooks.is_empty() {
          return Err("no voice events in this build".to_owned());
       }
@@ -260,15 +263,15 @@ impl Plugin for ScreenshareAlert {
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let json = payload.json();
-      match payload.event().as_str() {
+   async fn heard(_tag: u32, payload: &Heard) {
+      let json = payload;
+      match payload.name.clone().as_str() {
          "VOICE_STATE_UPDATE" => handle_update(&json).await,
          "READY_SUPPLEMENTAL" => seed(&json, true),
          "GUILD_CREATE" | "CALL_CREATE" => seed(&json, false),
          "PASSIVE_UPDATE_V2" => {
             seed(&json, false);
-            forget(json.get("removed_voice_states"));
+            forget(json.at("removed_voice_states"));
          },
          _ => {},
       }
@@ -298,17 +301,33 @@ mod tests {
       state.learn(ME, 2, voice(10, false));
       state.learn(ME, 1, voice(10, false));
       let before = state.learn(ME, 2, voice(10, true));
-      assert!(state.beside_me(before, voice(10, true)).is_some_and(|before| !before.stream));
+      assert!(
+         state
+            .beside_me(before, voice(10, true))
+            .is_some_and(|before| !before.stream)
+      );
    }
 
    #[test]
    fn other_channels_and_newcomers_stay_quiet() {
       let mut state = State::default();
       state.learn(ME, 2, voice(10, false));
-      assert!(state.beside_me(Some(voice(10, false)), voice(10, true)).is_none());
+      assert!(
+         state
+            .beside_me(Some(voice(10, false)), voice(10, true))
+            .is_none()
+      );
       state.learn(ME, 1, voice(20, false));
-      assert!(state.beside_me(Some(voice(10, false)), voice(10, true)).is_none());
-      assert!(state.beside_me(Some(voice(10, false)), voice(20, false)).is_none());
+      assert!(
+         state
+            .beside_me(Some(voice(10, false)), voice(10, true))
+            .is_none()
+      );
+      assert!(
+         state
+            .beside_me(Some(voice(10, false)), voice(20, false))
+            .is_none()
+      );
       assert!(state.beside_me(None, voice(20, false)).is_none());
    }
 }

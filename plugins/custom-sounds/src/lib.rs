@@ -9,46 +9,31 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   audio::{
-      AudioError,
-      Sound,
-      play,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      now,
-   },
-   log::{
-      Level,
-      write,
-   },
-   settings::{
-      Choice,
-      IdKind,
-      IdList,
-      Kind,
-      Select,
-      Spec,
-      SwitchSpec,
-      Value as Setting,
-      define,
-      define_id_lists,
-      get,
-   },
-   ui::{
-      current_place,
-      toast,
-   },
-};
 use velacord_sdk::{
-   Event,
+   Trouble,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   options::{
+      self,
+      Choice,
+      Control,
+      IdKind,
+      IdRow,
+      Offer,
+      OptionRow,
+      Switch,
+   },
+   screen,
+   sound::{
+      self,
+      Clip,
+   },
    tone::{
       Note,
       Wave,
@@ -75,7 +60,13 @@ enum Tone {
 }
 
 impl Tone {
-   const ALL: [Self; 5] = [Self::Chime, Self::Bell, Self::Pop, Self::DoubleBeep, Self::Rising];
+   const ALL: [Self; 5] = [
+      Self::Chime,
+      Self::Bell,
+      Self::Pop,
+      Self::DoubleBeep,
+      Self::Rising,
+   ];
 
    const fn value(self) -> &'static str {
       match self {
@@ -116,7 +107,13 @@ impl Tone {
                Note::new(880.0, 420).slide(-60.0),
             ]
          },
-         Self::Pop => vec![Note::new(420.0, 70).slide(5200.0), Note::rest(30), Note::new(780.0, 60)],
+         Self::Pop => {
+            vec![
+               Note::new(420.0, 70).slide(5200.0),
+               Note::rest(30),
+               Note::new(780.0, 60),
+            ]
+         },
          Self::DoubleBeep => {
             vec![
                Note::new(1200.0, 90).wave(Wave::Square),
@@ -181,7 +178,7 @@ impl Group {
 
    const fn id_kind(self) -> IdKind {
       match self {
-         Self::People => IdKind::Users,
+         Self::People => IdKind::People,
          Self::Channels => IdKind::Channels,
          Self::Servers => IdKind::Servers,
       }
@@ -230,13 +227,13 @@ struct Config {
 impl Config {
    fn load() -> Self {
       let mut config = Self {
-         open_channel: matches!(get(OPEN_CHANNEL), Setting::Switch(true)),
-         volume: volume_of(get(VOLUME)),
+         open_channel: matches!(options::read(OPEN_CHANNEL), options::Value::Switch(true)),
+         volume: volume_of(options::read(VOLUME)),
          ..Self::default()
       };
       for group in Group::ALL {
-         let ids = match get(group.ids_key()) {
-            Setting::Text(text) => ids_in(&text),
+         let ids = match options::read(group.ids_key()) {
+            options::Value::Text(text) => ids_in(&text),
             _ => HashSet::new(),
          };
          match group {
@@ -250,7 +247,11 @@ impl Config {
    }
 
    fn tone(&self, group: Group) -> Tone {
-      self.tones.get(&group).copied().unwrap_or(group.default_tone())
+      self
+         .tones
+         .get(&group)
+         .copied()
+         .unwrap_or(group.default_tone())
    }
 
    fn pick(&self, author: u64, channel: Option<u64>, guild: Option<u64>) -> Option<Group> {
@@ -269,7 +270,7 @@ impl Config {
 
 thread_local! {
    static CONFIG: RefCell<Option<Config>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    static LAST: Flag<u64> = const { Flag::new(0) };
    static WARNED: Flag<bool> = const { Flag::new(false) };
 }
@@ -286,16 +287,18 @@ fn ids_in(text: &str) -> HashSet<u64> {
    clippy::cast_sign_loss,
    reason = "clamped to 0..=100 first"
 )]
-fn volume_of(value: Setting) -> u8 {
+fn volume_of(value: options::Value) -> u8 {
    match value {
-      Setting::Number(number) if number.is_finite() => number.clamp(0.0, 100.0).round() as u8,
+      options::Value::Number(number) if number.is_finite() => {
+         number.clamp(0.0, 100.0).round() as u8
+      },
       _ => 60,
    }
 }
 
 fn tone_of(group: Group) -> Tone {
-   match get(group.tone_key()) {
-      Setting::Text(text) => Tone::from_value(&text).unwrap_or(group.default_tone()),
+   match options::read(group.tone_key()) {
+      options::Value::Text(text) => Tone::from_value(&text).unwrap_or(group.default_tone()),
       _ => group.default_tone(),
    }
 }
@@ -304,7 +307,7 @@ fn define_settings() {
    let choices = Tone::ALL
       .into_iter()
       .map(|tone| {
-         Choice {
+         Offer {
             value: tone.value().to_owned(),
             label: tone.label().to_owned(),
          }
@@ -313,49 +316,49 @@ fn define_settings() {
    let mut specs = Vec::new();
    for group in Group::ALL {
       let (title, description, tone_title, sample_title) = group.texts();
-      specs.push(Spec {
-         key:         group.ids_key().to_owned(),
-         title:       title.to_owned(),
-         description: Some(description.to_owned()),
-         kind:        Kind::Text(String::new()),
+      specs.push(OptionRow {
+         key:     group.ids_key().to_owned(),
+         title:   title.to_owned(),
+         about:   Some(description.to_owned()),
+         control: Control::Line(String::new()),
       });
-      specs.push(Spec {
-         key:         group.tone_key().to_owned(),
-         title:       tone_title.to_owned(),
-         description: None,
-         kind:        Kind::Select(Select {
-            options: choices.clone(),
-            default: group.default_tone().value().to_owned(),
+      specs.push(OptionRow {
+         key:     group.tone_key().to_owned(),
+         title:   tone_title.to_owned(),
+         about:   None,
+         control: Control::Choice(Choice {
+            offers: choices.clone(),
+            usual:  group.default_tone().value().to_owned(),
          }),
       });
-      specs.push(Spec {
-         key:         group.sample_key().to_owned(),
-         title:       sample_title.to_owned(),
-         description: Some("Play a sample of the tone picked above".to_owned()),
-         kind:        Kind::Button(None),
+      specs.push(OptionRow {
+         key:     group.sample_key().to_owned(),
+         title:   sample_title.to_owned(),
+         about:   Some("Play a sample of the tone picked above".to_owned()),
+         control: Control::Button(None),
       });
    }
-   specs.push(Spec {
-      key:         OPEN_CHANNEL.to_owned(),
-      title:       "Also in the channel you have open".to_owned(),
-      description: Some("Play the tone even while you are looking at that channel".to_owned()),
-      kind:        Kind::Switch(SwitchSpec {
-         default: false,
-         holds:   None,
+   specs.push(OptionRow {
+      key:     OPEN_CHANNEL.to_owned(),
+      title:   "Also in the channel you have open".to_owned(),
+      about:   Some("Play the tone even while you are looking at that channel".to_owned()),
+      control: Control::Switch(Switch {
+         on:    false,
+         holds: None,
       }),
    });
-   specs.push(Spec {
-      key:         VOLUME.to_owned(),
-      title:       "Volume".to_owned(),
-      description: Some("From 0 to 100".to_owned()),
-      kind:        Kind::Number(60.0),
+   specs.push(OptionRow {
+      key:     VOLUME.to_owned(),
+      title:   "Volume".to_owned(),
+      about:   Some("From 0 to 100".to_owned()),
+      control: Control::Number(60.0),
    });
-   define(&specs);
-   define_id_lists(
+   options::show(&specs);
+   options::show_ids(
       &Group::ALL
          .into_iter()
          .map(|group| {
-            IdList {
+            IdRow {
                key:  group.ids_key().to_owned(),
                kind: group.id_kind(),
             }
@@ -369,22 +372,22 @@ fn with_config<T>(read: impl FnOnce(&Config) -> T) -> T {
 }
 
 async fn ring(tone: Tone, volume: u8) {
-   match play(Sound::Bytes(tone.sound()), volume).await {
-      Ok(()) | Err(AudioError::Busy) => {},
+   match sound::play(Clip::Bytes(tone.sound()), volume).await {
+      Ok(()) | Err(Trouble::Busy) => {},
       Err(err) => {
-         write(Level::Warn, &format!("custom-sounds: play: {}", err.name()));
+         app::warn(&format!("custom-sounds: play: {}", err.name()));
          if !WARNED.replace(true) {
-            toast("Custom Sounds can't play sounds on this computer");
+            screen::toast("Custom Sounds can't play sounds on this computer");
          }
       },
    }
 }
 
-async fn message(payload: &Payload) {
+async fn message(payload: &Heard) {
    let Some(author) = payload.author() else {
       return;
    };
-   if Some(author) == current_user() {
+   if Some(author) == app::me() {
       return;
    }
    let channel = payload.channel();
@@ -395,10 +398,10 @@ async fn message(payload: &Payload) {
    }) else {
       return;
    };
-   if !open_channel && channel.is_some() && current_place().channel == channel {
+   if !open_channel && channel.is_some() && screen::here().channel == channel {
       return;
    }
-   let at = now();
+   let at = app::clock();
    if at.saturating_sub(LAST.get()) < COOLDOWN_MS {
       return;
    }
@@ -410,7 +413,6 @@ struct CustomSounds;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, audio],
    description: "Plays your own notification tones for messages from people, channels and servers you pick",
    version: "1.0.0",
    author: "Velacord",
@@ -418,35 +420,34 @@ struct CustomSounds;
    enabled: false,
 )]
 impl Plugin for CustomSounds {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       define_settings();
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let hook = subscribe(Hook::Message.into(), Event::MessageCreate.name(), all)
+      let all = Only::ALL;
+      let hook = events::listen(Hook::Message, Event::MessageCreate, all)
          .map_err(|err| format!("messages are not available: {}", err.name()))?;
       HOOKS.set(vec![hook]);
       CONFIG.set(Some(Config::load()));
       Ok(())
    }
 
-   async fn gateway_event(_tag: Hook, payload: &Payload) {
+   async fn heard(_tag: Hook, payload: &Heard) {
       message(payload).await;
    }
 
-   async fn setting_changed(_key: String, _value: Setting) {
+   async fn changed(_key: String, _value: options::Value) {
       CONFIG.set(Some(Config::load()));
    }
 
-   async fn setting_pressed(key: String) {
-      let Some(group) = Group::ALL.into_iter().find(|group| group.sample_key() == key) else {
+   async fn pressed(key: String) {
+      let Some(group) = Group::ALL
+         .into_iter()
+         .find(|group| group.sample_key() == key)
+      else {
          return;
       };
       let tone = tone_of(group);
-      toast(&format!("Playing {}", tone.label()));
-      ring(tone, volume_of(get(VOLUME))).await;
+      screen::toast(&format!("Playing {}", tone.label()));
+      ring(tone, volume_of(options::read(VOLUME))).await;
    }
 }
 

@@ -8,8 +8,8 @@ use iced_x86::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       Reg,
@@ -38,7 +38,7 @@ struct Read {
    len:    isize,
 }
 
-pub fn text_end(ix: &Index<'_>) -> Found<TextEnd> {
+pub fn text_end(ix: &CodeMap<'_>) -> Found<TextEnd> {
    if !matches!(ix.isa, Isa::X86_64 { .. }) {
       return Err("the end of a line of text is only read on x86-64".to_owned());
    }
@@ -53,7 +53,7 @@ pub fn text_end(ix: &Index<'_>) -> Found<TextEnd> {
    }
 }
 
-fn asked(ix: &Index<'_>, position: &Func<'_>) -> Option<TextEnd> {
+fn asked(ix: &CodeMap<'_>, position: &Func<'_>) -> Option<TextEnd> {
    let calls = position
       .flat_call_sites()
       .into_iter()
@@ -114,7 +114,7 @@ fn read(isa: Isa, steps: &[Step], at: usize) -> Option<Read> {
    })
 }
 
-fn floats(ix: &Index<'_>, start: usize, end: usize, holder: Reg) -> Vec<isize> {
+fn floats(ix: &CodeMap<'_>, start: usize, end: usize, holder: Reg) -> Vec<isize> {
    let Some(code) = ix.image.read(start, end.saturating_sub(start)) else {
       return Vec::new();
    };
@@ -143,9 +143,9 @@ fn loaded(isa: Isa, steps: &[Step], at: usize, mut reg: Reg) -> Option<(usize, R
          Op::Load {
             reg: into,
             base,
-            offset,
+            disp,
             size: 8,
-         } if into == reg => return Some((index, base, offset)),
+         } if into == reg => return Some((index, base, disp)),
          _ => return None,
       }
    }
@@ -165,8 +165,8 @@ fn pointed(isa: Isa, steps: &[Step], at: usize, mut reg: Reg) -> (Reg, isize) {
          Op::Offset {
             reg: into,
             base,
-            offset,
-         } if into == reg => return (base, offset),
+            disp,
+         } if into == reg => return (base, disp),
          _ => break,
       }
    }
@@ -181,10 +181,10 @@ fn own_fields(isa: Isa, steps: &[Step], layout: isize) -> Option<Vec<isize>> {
       if let Op::Load {
          reg,
          base,
-         offset,
+         disp,
          size: 8,
       } = step.op
-         && offset == layout
+         && disp == layout
          && holds(base)
       {
          held.get_or_insert((seen, reg));
@@ -193,10 +193,10 @@ fn own_fields(isa: Isa, steps: &[Step], layout: isize) -> Option<Vec<isize>> {
    let (after, reg) = held?;
    let mut fields = Vec::new();
    flow::follow(isa, &steps[after..], reg, |step, holds| {
-      if let Op::Offset { base, offset, .. } = step.op
+      if let Op::Offset { base, disp, .. } = step.op
          && holds(base)
       {
-         fields.push(offset);
+         fields.push(disp);
       }
    });
    Some(fields)

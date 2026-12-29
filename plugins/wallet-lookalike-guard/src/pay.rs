@@ -28,7 +28,10 @@ impl Detail {
    pub fn ends(&self) -> (String, String) {
       let chars = self.value.chars().collect::<Vec<_>>();
       let take = 4.min(chars.len());
-      (chars[..take].iter().collect(), chars[chars.len() - take..].iter().collect())
+      (
+         chars[..take].iter().collect(),
+         chars[chars.len() - take..].iter().collect(),
+      )
    }
 
    pub fn fingerprint(&self) -> String {
@@ -82,7 +85,11 @@ fn iban_ok(iban: &str) -> bool {
       return false;
    }
    let bytes = iban.as_bytes();
-   if !(bytes[0].is_ascii_uppercase() && bytes[1].is_ascii_uppercase() && bytes[2].is_ascii_digit() && bytes[3].is_ascii_digit()) {
+   if !(bytes[0].is_ascii_uppercase()
+      && bytes[1].is_ascii_uppercase()
+      && bytes[2].is_ascii_digit()
+      && bytes[3].is_ascii_digit())
+   {
       return false;
    }
    let moved = format!("{}{}", &iban[4..], &iban[..4]);
@@ -93,7 +100,11 @@ fn iban_ok(iban: &str) -> bool {
          'A'..='Z' => letter as u32 - 'A' as u32 + 10,
          _ => return false,
       };
-      rest = if value >= 10 { (rest * 100 + value) % 97 } else { (rest * 10 + value) % 97 };
+      rest = if value >= 10 {
+         (rest * 100 + value) % 97
+      } else {
+         (rest * 10 + value) % 97
+      };
    }
    rest == 1
 }
@@ -109,7 +120,9 @@ pub fn ibans(text: &str) -> Vec<String> {
    let mut at = 0;
    while at < tokens.len() {
       let first = tokens[at];
-      let starts = first.len() >= 4 && first.as_bytes()[..2].iter().all(u8::is_ascii_uppercase) && first.as_bytes()[2..4].iter().all(u8::is_ascii_digit);
+      let starts = first.len() >= 4
+         && first.as_bytes()[..2].iter().all(u8::is_ascii_uppercase)
+         && first.as_bytes()[2..4].iter().all(u8::is_ascii_digit);
       if !starts {
          at += 1;
          continue;
@@ -145,7 +158,9 @@ fn paypal(text: &str) -> Vec<String> {
       .match_indices("paypal.me/")
       .filter_map(|(at, marker)| {
          let name = lower[at + marker.len()..]
-            .split(|letter: char| !(letter.is_ascii_alphanumeric() || letter == '_' || letter == '-'))
+            .split(|letter: char| {
+               !(letter.is_ascii_alphanumeric() || letter == '_' || letter == '-')
+            })
             .next()?;
          (name.len() >= 2).then(|| format!("paypal.me/{name}"))
       })
@@ -184,7 +199,9 @@ mod tests {
 
    #[test]
    fn finds_payment_details() {
-      assert_eq!(ibans("pay DE89 3704 0044 0532 0130 00 thanks"), vec!["DE89370400440532013000".to_owned()]);
+      assert_eq!(ibans("pay DE89 3704 0044 0532 0130 00 thanks"), vec![
+         "DE89370400440532013000".to_owned()
+      ]);
       assert!(ibans("DE89 3704 0044 0532 0130 01").is_empty());
       assert!(is_wallet("0x52908400098527886E0F7030069857D2E4169EE7"));
       assert!(is_wallet("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"));

@@ -1,16 +1,13 @@
-use crate::velacord::plugin::{
-   host::local_offset,
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
+use velacord_sdk::{
+   Tree,
+   app::{
+      self,
       Level,
-      write,
    },
-   stores::{
+   data::Kind,
+   past::{
+      self,
       Cell,
-      sql,
    },
 };
 
@@ -42,7 +39,7 @@ pub fn created_ms(id: u64) -> u64 {
 }
 
 fn shifted(at: u64) -> i64 {
-   let offset = local_offset(at).unwrap_or(0);
+   let offset = app::utc_offset(at).unwrap_or(0);
    i64::try_from(at)
       .unwrap_or(i64::MAX)
       .saturating_add(i64::from(offset) * 1000)
@@ -102,11 +99,11 @@ pub fn more_line(hidden: usize) -> String {
    format!("and {hidden} more")
 }
 
-pub fn snowflake(value: Option<Value>) -> Option<u64> {
+pub fn snowflake(value: Option<Tree>) -> Option<u64> {
    let value = value?;
-   match value.kind() {
-      Kind::Text => value.text()?.trim().parse().ok(),
-      _ => value.unsigned(),
+   match value.sort() {
+      Kind::Text => value.as_text()?.trim().parse().ok(),
+      _ => value.as_id(),
    }
    .filter(|id| *id != 0)
 }
@@ -114,26 +111,30 @@ pub fn snowflake(value: Option<Value>) -> Option<u64> {
 pub fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
-      Cell::Real(number) => Some(number.to_string()),
-      Cell::Null => None,
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
+      Cell::Number(number) => Some(number.to_string()),
+      Cell::Nothing => None,
    }
    .filter(|text| !text.is_empty())
 }
 
 pub async fn rows(query: &str, args: Vec<String>) -> Vec<Vec<Cell>> {
-   match sql(query.to_owned(), args).await {
+   match past::ask(query.to_owned(), args).await {
       Ok(found) => found.rows,
       Err(err) => {
-         write(Level::Debug, &format!("reading the cache: {err}"));
+         app::log(Level::Debug, &format!("reading the cache: {err}"));
          Vec::new()
       },
    }
 }
 
 pub async fn first_row(query: &str, args: Vec<String>) -> Vec<Cell> {
-   rows(query, args).await.into_iter().next().unwrap_or_default()
+   rows(query, args)
+      .await
+      .into_iter()
+      .next()
+      .unwrap_or_default()
 }
 
 pub async fn user_name(user: u64) -> Option<String> {
@@ -147,15 +148,15 @@ pub async fn user_name(user: u64) -> Option<String> {
 }
 
 pub fn id_list(text: &str) -> Vec<u64> {
-   let Some(list) = Value::parse(text) else {
+   let Some(list) = Tree::parse(text) else {
       return Vec::new();
    };
    list
       .items()
       .into_iter()
       .filter_map(|item| {
-         match item.kind() {
-            Kind::Object => snowflake(item.get("id")),
+         match item.sort() {
+            Kind::Object => snowflake(item.at("id")),
             _ => snowflake(Some(item)),
          }
       })

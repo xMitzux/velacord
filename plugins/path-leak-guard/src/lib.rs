@@ -1,24 +1,13 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::messages_handler::Verdict;
-use velacord::plugin::{
-   host::{
-      defer,
-      now,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
-   messages::{
-      SendHook,
-      hook_send,
-   },
-   types::Place,
-   ui::{
-      insert_composer,
-      toast,
+use velacord_sdk::{
+   Spot,
+   Verdict,
+   app,
+   screen,
+   typing::{
+      self,
+      Moment,
    },
 };
 
@@ -48,35 +37,35 @@ const SHARED: &[&str] = &[
    "...",
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Mode {
-   #[choice(value = "replace", label = "Swap the name for a placeholder")]
+   #[offer(value = "replace", label = "Swap the name for a placeholder")]
    Replace,
-   #[choice(value = "hold", label = "Hold the message back and ask")]
+   #[offer(value = "hold", label = "Hold the message back and ask")]
    Hold,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "mode",
       title = "When a path shows your name",
-      description = "Swap the name right away, or hold the message back so you can decide",
-      default = Mode::Replace
+      about = "Swap the name right away, or hold the message back so you can decide",
+      usual = Mode::Replace
    )]
    mode:        Mode,
-   #[setting(
+   #[option(
       key = "placeholder",
       title = "Placeholder",
-      description = "What goes in place of the name in a path",
-      default = "user"
+      about = "What goes in place of the name in a path",
+      usual = "user"
    )]
    placeholder: String,
-   #[setting(
+   #[option(
       key = "extra",
       title = "Other names to hide",
-      description = "More names that show up in your paths or logs, like your PC name, separated by commas",
-      default = ""
+      about = "More names that show up in your paths or logs, like your PC name, separated by commas",
+      usual = ""
    )]
    extra:       String,
 }
@@ -88,26 +77,33 @@ struct Held {
 }
 
 thread_local! {
-   static HOOK: RefCell<Option<SendHook>> = const { RefCell::new(None) };
+   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
    static RESTORING: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 fn name_end(text: &str, from: usize) -> usize {
-   let found = text[from..]
-      .char_indices()
-      .find(|(_, letter)| matches!(letter, '\\' | '/' | '"' | '\'' | '`' | '\n' | '\r' | '\t' | ')' | ']' | '>' | ',' | ';' | '|'));
+   let found = text[from..].char_indices().find(|(_, letter)| {
+      matches!(
+         letter,
+         '\\' | '/' | '"' | '\'' | '`' | '\n' | '\r' | '\t' | ')' | ']' | '>' | ',' | ';' | '|'
+      )
+   });
    match found {
       Some((at, '\\' | '/')) if !text[from..from + at].contains(':') => from + at,
       other => {
          let stop = other.map_or(text.len(), |(at, _)| from + at);
-         text[from..stop].find(char::is_whitespace).map_or(stop, |space| from + space)
+         text[from..stop]
+            .find(char::is_whitespace)
+            .map_or(stop, |space| from + space)
       },
    }
 }
 
 fn inside_link(lower: &str, at: usize) -> bool {
-   let token_start = lower[..at].rfind(char::is_whitespace).map_or(0, |space| space + 1);
+   let token_start = lower[..at]
+      .rfind(char::is_whitespace)
+      .map_or(0, |space| space + 1);
    lower[token_start..at].contains("://") || lower[token_start..at].contains("www.")
 }
 
@@ -121,7 +117,9 @@ fn names_in(text: &str) -> Vec<(usize, usize)> {
          from = start;
          let before = lower[..from - root.len()].chars().last();
          let rooted = match *root {
-            "home/" => before.is_none_or(|letter| letter == '/' || letter == '~' || letter.is_whitespace()),
+            "home/" => {
+               before.is_none_or(|letter| letter == '/' || letter == '~' || letter.is_whitespace())
+            },
             _ => before.is_some_and(|letter| letter == '\\' || letter == '/' || letter == ':'),
          };
          if !rooted || inside_link(&lower, start) {
@@ -184,9 +182,11 @@ fn cleaned(text: &str, placeholder: &str, extra: &[String]) -> Option<String> {
 
 fn confirmed(text: &str, channel: Option<u64>) -> bool {
    HELD.with_borrow_mut(|held| {
-      let again = held
-         .as_ref()
-         .is_some_and(|held| held.text == text && held.channel == channel && now().saturating_sub(held.at) < CONFIRM_MS);
+      let again = held.as_ref().is_some_and(|held| {
+         held.text == text
+            && held.channel == channel
+            && app::clock().saturating_sub(held.at) < CONFIRM_MS
+      });
       if again {
          *held = None;
       }
@@ -197,58 +197,66 @@ fn confirmed(text: &str, channel: Option<u64>) -> bool {
 struct PathLeakGuard;
 
 #[velacord_sdk::plugin(
-   grants: [messages],
-   settings: Options,
+   options: Options,
    description: "Hides your computer user name in file paths you paste into chat, like C:\\Users\\yourname\\ in an error log",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for PathLeakGuard {
-   async fn init() -> Result<(), String> {
-      HOOK.set(Some(hook_send(0)));
+   async fn start() -> Result<(), String> {
+      HOOK.set(Some(typing::follow(0u32, Moment::Send)?));
       Ok(())
    }
 
-   fn send(_tag: u32, text: String, place: Place) -> Verdict {
+   fn before_send(_tag: u32, text: String, place: Spot) -> Verdict {
       if confirmed(&text, place.channel) {
          return Verdict::Keep;
       }
       let options = Options::load();
-      let placeholder = if options.placeholder.trim().is_empty() { "user".to_owned() } else { options.placeholder.trim().to_owned() };
+      let placeholder = if options.placeholder.trim().is_empty() {
+         "user".to_owned()
+      } else {
+         options.placeholder.trim().to_owned()
+      };
       let Some(clean) = cleaned(&text, &placeholder, &extra_names(&options.extra)) else {
          return Verdict::Keep;
       };
       match options.mode {
          Mode::Replace => {
-            toast("Your user name was taken out of the paths in this message");
-            Verdict::Replace(clean)
+            screen::toast("Your user name was taken out of the paths in this message");
+            Verdict::Swap(clean)
          },
          Mode::Hold => {
             HELD.set(Some(Held {
-               text: text.clone(),
+               text:    text.clone(),
                channel: place.channel,
-               at: now(),
+               at:      app::clock(),
             }));
             RESTORING.set(Some(text));
-            defer(RESTORE, 0);
-            toast("Not sent yet: a file path shows your user name. Press Enter again to send it anyway");
+            app::later(RESTORE, 0);
+            screen::toast(
+               "Not sent yet: a file path shows your user name. Press Enter again to send it anyway",
+            );
             Verdict::Drop
          },
       }
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag != RESTORE {
          return;
       }
-      sleep(RESTORE_DELAY_MS).await;
+      app::sleep(RESTORE_DELAY_MS).await;
       let Some(text) = RESTORING.take() else {
          return;
       };
-      if let Err(err) = insert_composer(&text) {
-         write(Level::Warn, &format!("path-leak-guard: putting the text back: {}", err.name()));
-         toast("Your message was held back. Type it again to send it anyway");
+      if let Err(err) = screen::write(&text) {
+         app::warn(&format!(
+            "path-leak-guard: putting the text back: {}",
+            err.name()
+         ));
+         screen::toast("Your message was held back. Type it again to send it anyway");
       }
    }
 }
@@ -266,6 +274,14 @@ mod tests {
       );
       assert_eq!(cleaned("C:\\Users\\Public\\x", "user", &[]), None);
       assert_eq!(cleaned("we have users/ online", "user", &[]), None);
-      assert_eq!(cleaned("pc DESKTOP-ABC1 crashed", "pc", &["desktop-abc1".to_owned()]).as_deref(), Some("pc pc crashed"));
+      assert_eq!(
+         cleaned(
+            "pc DESKTOP-ABC1 crashed",
+            "pc",
+            &["desktop-abc1".to_owned()]
+         )
+         .as_deref(),
+         Some("pc pc crashed")
+      );
    }
 }

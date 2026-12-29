@@ -7,7 +7,7 @@ use std::{
 };
 
 use phoenix_runtime::{
-   UiRefusal,
+   Denied,
    wasm::composer::{
       self,
       Key,
@@ -29,9 +29,9 @@ fn available() -> bool {
       && crate::composer::input::located()
 }
 
-pub fn keys(on: bool) -> Result<(), UiRefusal> {
+pub fn keys(on: bool) -> Result<(), Denied> {
    if on && !available() {
-      return Err(UiRefusal::NotFoundInThisBuild);
+      return Err(Denied::NotFoundInThisBuild);
    }
    KEYS.store(on, Ordering::Release);
    Ok(())
@@ -47,7 +47,10 @@ fn reads_clipboard() -> bool {
 
 #[cfg_attr(
    not(all(target_os = "linux", x86_desktop)),
-   expect(unused_variables, reason = "only Linux reads the clipboard through Discord")
+   expect(
+      unused_variables,
+      reason = "only Linux reads the clipboard through Discord"
+   )
 )]
 unsafe fn clipboard_text(app: *mut c_void) -> Option<String> {
    #[cfg(all(target_os = "linux", x86_desktop))]
@@ -59,9 +62,9 @@ unsafe fn clipboard_text(app: *mut c_void) -> Option<String> {
    phoenix_ui_desktop::clipboard_text()
 }
 
-pub fn pastes(on: bool) -> Result<(), UiRefusal> {
+pub fn pastes(on: bool) -> Result<(), Denied> {
    if on && !(available() && reads_clipboard()) {
-      return Err(UiRefusal::NotFoundInThisBuild);
+      return Err(Denied::NotFoundInThisBuild);
    }
    PASTES.store(on, Ordering::Release);
    Ok(())
@@ -97,7 +100,12 @@ unsafe fn string_at(event: *const u8, at: usize, most: usize) -> Option<String> 
 pub unsafe fn pressed(event: *const u8, layout: &KeyDown, ctrl: bool) -> Option<Pressed> {
    let key = unsafe { string_at(event, layout.name, MOST_KEY_BYTES) }?;
    let text = unsafe { string_at(event, layout.typed, MOST_TEXT_BYTES) };
-   let (alt, shift) = unsafe { (event.add(layout.with.alt).read(), event.add(layout.with.shift).read()) };
+   let (alt, shift) = unsafe {
+      (
+         event.add(layout.with.alt).read(),
+         event.add(layout.with.shift).read(),
+      )
+   };
    Some(Pressed {
       key,
       text,

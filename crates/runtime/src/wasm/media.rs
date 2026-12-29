@@ -24,36 +24,32 @@ use wasmtime::component::{
 };
 
 use crate::{
-   AudioRefusal,
-   NavigationRefusal,
-   PresenceRefusal,
    SoundSource,
    permissions::Permission,
    wasm::{
       Guest,
       Shared,
-      bindings::velacord::plugin::{
-         audio::{
-            self,
-            AudioError,
-            Sound,
-            Voice,
-         },
-         navigation::{
-            self,
-            NavigationError,
-         },
+      bindings::velacord::api::{
          presence::{
             self,
             Activity,
-            ActivityKind,
-            PresenceError,
+            Doing,
          },
+         sound::{
+            self,
+            Clip,
+            Speaker,
+         },
+         travel,
       },
       calls::owner,
       session::{
+         aside,
          detach,
-         off_thread,
+      },
+      trouble::{
+         Trouble,
+         platform,
       },
    },
 };
@@ -113,10 +109,10 @@ pub fn spoken(text: &str) -> String {
    words
 }
 
-fn playable_file(path: &str) -> Result<PathBuf, AudioError> {
+fn playable_file(path: &str) -> Result<PathBuf, Trouble> {
    let path = Path::new(path);
    if !path.is_absolute() {
-      return Err(AudioError::Unreadable);
+      return Err(Trouble::Invalid);
    }
    let known = path
       .extension()
@@ -127,59 +123,50 @@ fn playable_file(path: &str) -> Result<PathBuf, AudioError> {
             .any(|known| kind.eq_ignore_ascii_case(known))
       });
    if !known {
-      return Err(AudioError::Unreadable);
+      return Err(Trouble::Invalid);
    }
-   let meta = std::fs::metadata(path).map_err(|_| AudioError::Unreadable)?;
+   let meta = std::fs::metadata(path).map_err(|_| Trouble::Invalid)?;
    if !meta.is_file() {
-      return Err(AudioError::Unreadable);
+      return Err(Trouble::Invalid);
    }
    if meta.len() > SOUND_FILE_MAX {
-      return Err(AudioError::TooLarge);
+      return Err(Trouble::TooBig);
    }
    Ok(path.to_owned())
 }
 
-fn checked_bytes(bytes: Vec<u8>) -> Result<Vec<u8>, AudioError> {
+fn checked_bytes(bytes: Vec<u8>) -> Result<Vec<u8>, Trouble> {
    if bytes.len() > SOUND_BYTES_MAX {
-      return Err(AudioError::TooLarge);
+      return Err(Trouble::TooBig);
    }
    if sniff(&bytes).is_none() {
-      return Err(AudioError::Unreadable);
+      return Err(Trouble::Invalid);
    }
    Ok(bytes)
 }
 
-const fn audio_error(refusal: AudioRefusal) -> AudioError {
-   match refusal {
-      AudioRefusal::NotOnThisPlatform => AudioError::NotOnThisPlatform,
-      AudioRefusal::Unreadable => AudioError::Unreadable,
-      AudioRefusal::Busy => AudioError::Busy,
-      AudioRefusal::Failed => AudioError::Failed,
-   }
-}
-
-fn download(plugin: &Arc<Shared>, url: String) -> Result<Vec<u8>, AudioError> {
+fn download(plugin: &Arc<Shared>, url: String) -> Result<Vec<u8>, Trouble> {
    let permissions = Arc::clone(&plugin.permissions);
    if !permissions.fetch(&url) {
-      return Err(AudioError::Refused);
+      return Err(Trouble::NotAllowed);
    }
    let request = crate::fetch::Request {
       url,
       method: "GET".to_owned(),
       headers: Vec::new(),
       body: None,
-      follow_redirects: false,
+      redirects: false,
    };
-   match crate::fetch::send_within(request, |url| permissions.fetch(url)) {
+   match crate::fetch::send_checked(request, |url| permissions.fetch(url)) {
       Ok(response) if (200..300).contains(&response.status) => Ok(response.body),
       Ok(response) => {
          log::warn!("[{}] sound download: HTTP {}", plugin.name, response.status);
-         Err(AudioError::Unreadable)
+         Err(Trouble::Invalid)
       },
-      Err(crate::fetch::FetchError::TooLarge { .. }) => Err(AudioError::TooLarge),
+      Err(crate::fetch::FetchError::TooLarge { .. }) => Err(Trouble::TooBig),
       Err(err) => {
          log::warn!("[{}] sound download: {err}", plugin.name);
-         Err(AudioError::Failed)
+         Err(Trouble::Failed)
       },
    }
 }
@@ -188,61 +175,57 @@ pub(super) fn allowed(plugin: &Shared, permission: Permission) -> bool {
    plugin.permissions.allows(permission)
 }
 
-impl audio::Host for Guest {
-   fn stop(&mut self) {
+impl sound::Host for Guest {
+   fn hush(&mut self) {
       if let Some(platform) = crate::platform() {
          platform.stop_audio(&self.plugin.name);
       }
    }
 }
 
-impl<T: Send> audio::HostWithStore<T> for HasSelf<Guest> {
-   async fn play(accessor: &Accessor<T, Self>, sound: Sound, volume: u8) -> Result<(), AudioError> {
+impl<T: Send> sound::HostWithStore<T> for HasSelf<Guest> {
+   async fn play(accessor: &Accessor<T, Self>, clip: Clip, loud: u8) -> Result<(), Trouble> {
       let plugin = owner(accessor);
       if !allowed(&plugin, Permission::Audio) {
-         return Err(AudioError::Refused);
+         return Err(Trouble::NotAllowed);
       }
-      let platform = crate::platform().ok_or(AudioError::NotOnThisPlatform)?;
-      let volume = volume.min(100);
+      let platform = platform()?;
+      let volume = loud.min(100);
       let worker = Arc::clone(&plugin);
-      off_thread(&plugin, move || {
-         let source = match sound {
-            Sound::Bytes(bytes) => SoundSource::Bytes(checked_bytes(bytes)?),
-            Sound::File(path) => SoundSource::File(playable_file(&path)?),
-            Sound::Url(url) => SoundSource::Bytes(checked_bytes(download(&worker, url)?)?),
+      aside(&plugin, move || {
+         let source = match clip {
+            Clip::Bytes(bytes) => SoundSource::Bytes(checked_bytes(bytes)?),
+            Clip::File(path) => SoundSource::File(playable_file(&path)?),
+            Clip::Linked(url) => SoundSource::Bytes(checked_bytes(download(&worker, url)?)?),
          };
-         platform
-            .play_sound(&worker.name, source, volume)
-            .map_err(audio_error)
+         Ok(platform.play_sound(&worker.name, source, volume)?)
       })
       .await
-      .ok_or(AudioError::Failed)?
+      .ok_or(Trouble::Failed)?
    }
 
-   async fn speak(
+   async fn say(
       accessor: &Accessor<T, Self>,
       text: String,
-      voice: Voice,
-   ) -> Result<(), AudioError> {
+      speaker: Speaker,
+   ) -> Result<(), Trouble> {
       let plugin = owner(accessor);
       if !allowed(&plugin, Permission::Audio) {
-         return Err(AudioError::Refused);
+         return Err(Trouble::NotAllowed);
       }
-      let platform = crate::platform().ok_or(AudioError::NotOnThisPlatform)?;
+      let platform = platform()?;
       let text = spoken(&text);
       if text.is_empty() {
          return Ok(());
       }
-      let volume = voice.volume.min(100);
-      let rate = voice.rate.clamp(-10, 10);
+      let volume = speaker.loud.min(100);
+      let rate = speaker.pace.clamp(-10, 10);
       let name = plugin.name.clone();
-      off_thread(&plugin, move || {
-         platform
-            .speak(&name, &text, volume, rate)
-            .map_err(audio_error)
+      aside(&plugin, move || {
+         Ok(platform.speak(&name, &text, volume, rate)?)
       })
       .await
-      .ok_or(AudioError::Failed)?
+      .ok_or(Trouble::Failed)?
    }
 }
 
@@ -326,7 +309,7 @@ fn paced(now: Instant, last: &mut Option<Instant>) -> bool {
    true
 }
 
-fn go(plugin: &Shared, link: &ChannelLink) -> Result<(), NavigationError> {
+fn go(plugin: &Shared, link: &ChannelLink) -> Result<(), Trouble> {
    go_to(plugin, &link.app_link())
 }
 
@@ -359,32 +342,34 @@ fn home_link(link: &str) -> bool {
    })
 }
 
-fn go_to(plugin: &Shared, app_link: &str) -> Result<(), NavigationError> {
+fn go_to(plugin: &Shared, app_link: &str) -> Result<(), Trouble> {
    if !allowed(plugin, Permission::Navigation) {
-      return Err(NavigationError::Failed);
+      return Err(Trouble::Failed);
    }
-   let platform = crate::platform().ok_or(NavigationError::NotOnThisPlatform)?;
+   let platform = platform()?;
    {
       let mut last = LAST_NAVIGATION
          .lock()
          .unwrap_or_else(PoisonError::into_inner);
       if !paced(Instant::now(), &mut last) {
-         return Err(NavigationError::TooFast);
+         return Err(Trouble::TooSoon);
       }
    }
-   platform.open_in_client(app_link).map_err(|refusal| {
-      match refusal {
-         NavigationRefusal::NotOnThisPlatform => NavigationError::NotOnThisPlatform,
-         NavigationRefusal::TooFast => NavigationError::TooFast,
-         NavigationRefusal::Failed => NavigationError::Failed,
-      }
-   })
+   Ok(platform.open_in_client(app_link)?)
 }
 
-impl navigation::Host for Guest {
-   fn open_channel(&mut self, guild: Option<u64>, channel: u64) -> Result<(), NavigationError> {
+impl travel::Host for Guest {
+   fn to_link(&mut self, link: String) -> Result<(), Trouble> {
+      if home_link(&link) {
+         return go_to(&self.plugin, HOME_LINK);
+      }
+      let parsed = channel_link(&link).ok_or(Trouble::Invalid)?;
+      go(&self.plugin, &parsed)
+   }
+
+   fn to_channel(&mut self, guild: Option<u64>, channel: u64) -> Result<(), Trouble> {
       if channel == 0 || guild == Some(0) {
-         return Err(NavigationError::BadLink);
+         return Err(Trouble::Invalid);
       }
       go(&self.plugin, &ChannelLink {
          guild,
@@ -393,28 +378,15 @@ impl navigation::Host for Guest {
       })
    }
 
-   fn open_message(
-      &mut self,
-      guild: Option<u64>,
-      channel: u64,
-      message: u64,
-   ) -> Result<(), NavigationError> {
+   fn to_message(&mut self, guild: Option<u64>, channel: u64, message: u64) -> Result<(), Trouble> {
       if channel == 0 || message == 0 || guild == Some(0) {
-         return Err(NavigationError::BadLink);
+         return Err(Trouble::Invalid);
       }
       go(&self.plugin, &ChannelLink {
          guild,
          channel,
          message: Some(message),
       })
-   }
-
-   fn open_link(&mut self, link: String) -> Result<(), NavigationError> {
-      if home_link(&link) {
-         return go_to(&self.plugin, HOME_LINK);
-      }
-      let parsed = channel_link(&link).ok_or(NavigationError::BadLink)?;
-      go(&self.plugin, &parsed)
    }
 }
 
@@ -439,11 +411,11 @@ pub fn activity_json(activity: Activity) -> Json {
    let mut out = Map::new();
    out.insert(
       "type".to_owned(),
-      Json::from(match activity.kind {
-         ActivityKind::Playing => 0,
-         ActivityKind::Listening => 2,
-         ActivityKind::Watching => 3,
-         ActivityKind::Competing => 5,
+      Json::from(match activity.doing {
+         Doing::Playing => 0,
+         Doing::Listening => 2,
+         Doing::Watching => 3,
+         Doing::Competing => 5,
       }),
    );
    for (key, value) in [("details", activity.details), ("state", activity.state)] {
@@ -452,21 +424,23 @@ pub fn activity_json(activity: Activity) -> Json {
       }
    }
    let mut timestamps = Map::new();
-   if let Some(start) = activity.started_at.filter(|&at| at > 0) {
+   if let Some(start) = activity.since.filter(|&at| at > 0) {
       timestamps.insert("start".to_owned(), Json::from(start));
    }
-   if let Some(end) = activity.ends_at.filter(|&at| at > 0) {
+   if let Some(end) = activity.until.filter(|&at| at > 0) {
       timestamps.insert("end".to_owned(), Json::from(end));
    }
    if !timestamps.is_empty() {
       out.insert("timestamps".to_owned(), Json::Object(timestamps));
    }
+   let (large_image, large_text) = activity.picture.unzip();
+   let (small_image, small_text) = activity.badge.unzip();
    let mut assets = Map::new();
    for (key, value) in [
-      ("large_image", activity.large_image),
-      ("large_text", activity.large_text),
-      ("small_image", activity.small_image),
-      ("small_text", activity.small_text),
+      ("large_image", large_image),
+      ("large_text", large_text.flatten()),
+      ("small_image", small_image),
+      ("small_text", small_text.flatten()),
    ] {
       if let Some(text) = clipped(value, ACTIVITY_TEXT_MAX * 2) {
          assets.insert(key.to_owned(), Json::from(text));
@@ -476,15 +450,15 @@ pub fn activity_json(activity: Activity) -> Json {
       out.insert("assets".to_owned(), Json::Object(assets));
    }
    let buttons = activity
-      .buttons
+      .links
       .into_iter()
-      .filter(|button| {
-         button.url.len() <= BUTTON_URL_MAX
-            && (button.url.starts_with("https://") || button.url.starts_with("http://"))
+      .filter(|link| {
+         link.url.len() <= BUTTON_URL_MAX
+            && (link.url.starts_with("https://") || link.url.starts_with("http://"))
       })
-      .filter_map(|button| {
-         let label = clipped(Some(button.label), BUTTON_LABEL_MAX)?;
-         Some(serde_json::json!({ "label": label, "url": button.url }))
+      .filter_map(|link| {
+         let label = clipped(Some(link.label), BUTTON_LABEL_MAX)?;
+         Some(serde_json::json!({ "label": label, "url": link.url }))
       })
       .take(BUTTONS_MAX)
       .collect::<Vec<_>>();
@@ -496,7 +470,7 @@ pub fn activity_json(activity: Activity) -> Json {
 }
 
 impl presence::Host for Guest {
-   fn keep_first(&mut self, on: bool) {
+   fn stay_on_top(&mut self, on: bool) {
       if allowed(&self.plugin, Permission::Presence)
          && let Some(platform) = crate::platform()
       {
@@ -506,45 +480,35 @@ impl presence::Host for Guest {
 }
 
 impl<T: Send> presence::HostWithStore<T> for HasSelf<Guest> {
-   async fn show_activity(
+   async fn show(
       accessor: &Accessor<T, Self>,
-      application: u64,
+      app: u64,
       activity: Activity,
-   ) -> Result<(), PresenceError> {
+   ) -> Result<(), Trouble> {
       let plugin = owner(accessor);
       if !allowed(&plugin, Permission::Presence) {
-         return Err(PresenceError::Refused);
+         return Err(Trouble::NotAllowed);
       }
-      if application == 0 {
-         return Err(PresenceError::BadApplication);
+      if app == 0 {
+         return Err(Trouble::Invalid);
       }
-      let platform = crate::platform().ok_or(PresenceError::NotOnThisPlatform)?;
+      let platform = platform()?;
       let activity = activity_json(activity);
       let name = plugin.name.clone();
-      off_thread(&plugin, move || {
-         platform
-            .show_activity(&name, application, &activity)
-            .map_err(|refusal| {
-               match refusal {
-                  PresenceRefusal::NotOnThisPlatform => PresenceError::NotOnThisPlatform,
-                  PresenceRefusal::NoRichPresence => PresenceError::NoRichPresence,
-                  PresenceRefusal::BadApplication => PresenceError::BadApplication,
-                  PresenceRefusal::Refused => PresenceError::Refused,
-                  PresenceRefusal::Failed => PresenceError::Failed,
-               }
-            })
+      aside(&plugin, move || {
+         Ok(platform.show_activity(&name, app, &activity)?)
       })
       .await
-      .ok_or(PresenceError::Failed)?
+      .ok_or(Trouble::Failed)?
    }
 
-   async fn clear_activity(accessor: &Accessor<T, Self>) {
+   async fn clear(accessor: &Accessor<T, Self>) {
       let plugin = owner(accessor);
       let Some(platform) = crate::platform() else {
          return;
       };
       let name = plugin.name.clone();
-      off_thread(&plugin, move || platform.clear_activity(&name)).await;
+      aside(&plugin, move || platform.clear_activity(&name)).await;
    }
 }
 
@@ -564,7 +528,7 @@ pub(crate) fn plugin_stopped(plugin: &str) {
 #[cfg(test)]
 mod tests {
    use super::*;
-   use crate::wasm::bindings::velacord::plugin::presence::ActivityButton;
+   use crate::wasm::bindings::velacord::api::presence::Link;
 
    #[test]
    fn sniffs_wav_and_mp3_only() {
@@ -649,29 +613,27 @@ mod tests {
    #[test]
    fn activity_json_drops_what_discord_refuses() {
       let json = activity_json(Activity {
-         kind:        ActivityKind::Listening,
-         details:     Some("x".to_owned()),
-         state:       Some("   ".to_owned()),
-         started_at:  Some(1_700_000_000_000),
-         ends_at:     Some(0),
-         large_image: Some("cover".to_owned()),
-         large_text:  None,
-         small_image: None,
-         small_text:  None,
-         buttons:     vec![
-            ActivityButton {
+         doing:   Doing::Listening,
+         state:   Some("   ".to_owned()),
+         details: Some("x".to_owned()),
+         since:   Some(1_700_000_000_000),
+         until:   Some(0),
+         picture: Some(("cover".to_owned(), None)),
+         badge:   None,
+         links:   vec![
+            Link {
                label: "Open".to_owned(),
                url:   "https://example.org".to_owned(),
             },
-            ActivityButton {
+            Link {
                label: "Bad".to_owned(),
                url:   "javascript:alert(1)".to_owned(),
             },
-            ActivityButton {
+            Link {
                label: "Two".to_owned(),
                url:   "https://a.b".to_owned(),
             },
-            ActivityButton {
+            Link {
                label: "Three".to_owned(),
                url:   "https://c.d".to_owned(),
             },

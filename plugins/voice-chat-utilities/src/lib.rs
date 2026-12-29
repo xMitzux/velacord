@@ -3,57 +3,48 @@ use std::{
    collections::HashMap,
 };
 
-use velacord::plugin::{
-   discord_write::{
-      Write,
-      WriteMethod,
-      send,
+use velacord_sdk::{
+   FromJson as _,
+   Icon,
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      sleep,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   types::Icon,
-   ui::{
-      Action,
+   menus::{
+      self,
       Choice,
-      MenuAction,
-      MenuTarget,
-      add_menu_action,
-      choose,
-      insert_composer,
-      toast,
+      Entry,
+      On,
+      Row,
    },
+   rest::{
+      self,
+      Method,
+   },
+   screen,
 };
-use velacord_sdk::Event;
 
 const MAX_RETRIES: u32 = 3;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "batch",
       title = "People per batch",
-      description = "How many people to change before taking a short break, from 1 to 20",
-      default = 5.0
+      about = "How many people to change before taking a short break, from 1 to 20",
+      usual = 5.0
    )]
    batch: f64,
-   #[setting(
+   #[option(
       key = "pause",
       title = "Break length (seconds)",
-      description = "How long each break lasts, from 1 to 10",
-      default = 2.0
+      about = "How long each break lasts, from 1 to 10",
+      usual = 2.0
    )]
    pause: f64,
 }
@@ -149,8 +140,8 @@ struct Voice {
 
 #[derive(Default)]
 struct State {
-   hooks: Vec<Subscription>,
-   menu:  Option<Action>,
+   hooks: Vec<Listener>,
+   menu:  Option<Entry>,
    voice: HashMap<u64, Voice>,
    busy:  bool,
 }
@@ -159,16 +150,19 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-fn id(json: &Value, key: &str) -> Option<u64> {
-   json.get(key)?.unsigned()
+fn id(json: &Tree, key: &str) -> Option<u64> {
+   json.field(key)?.as_id()
 }
 
-fn list(json: &Value, key: &str) -> Vec<Value> {
-   json.get(key).map(|entries| entries.items()).unwrap_or_default()
+fn list(json: &Tree, key: &str) -> Vec<Tree> {
+   json
+      .field(key)
+      .map(|entries| entries.items())
+      .unwrap_or_default()
 }
 
 impl State {
-   fn place(&mut self, person: &Value, server: Option<u64>) {
+   fn place(&mut self, person: &Tree, server: Option<u64>) {
       let Some(user) = id(person, "user_id") else {
          return;
       };
@@ -181,7 +175,7 @@ impl State {
       }
    }
 
-   fn read_server(&mut self, server: &Value) {
+   fn read_server(&mut self, server: &Tree) {
       let guild = id(server, "guild_id").or_else(|| id(server, "id"));
       for person in list(server, "voice_states")
          .iter()
@@ -190,13 +184,13 @@ impl State {
          self.place(person, guild);
       }
       for user in list(server, "removed_voice_states") {
-         if let Some(user) = user.unsigned() {
+         if let Some(user) = user.as_id() {
             self.voice.remove(&user);
          }
       }
    }
 
-   fn read_event(&mut self, event: &Value) {
+   fn read_event(&mut self, event: &Tree) {
       for part in event.items().iter().chain([event]) {
          self.place(part, None);
          self.read_server(part);
@@ -226,7 +220,7 @@ impl State {
    }
 
    fn mine(&self) -> Option<Voice> {
-      self.voice.get(&current_user()?).copied()
+      self.voice.get(&app::me()?).copied()
    }
 }
 
@@ -276,25 +270,24 @@ enum Outcome {
 
 async fn patch(guild: u64, user: u64, body: &str) -> Outcome {
    for _ in 0..MAX_RETRIES {
-      let sent = send(Write {
-         method: WriteMethod::Patch,
-         path:   format!("/guilds/{guild}/members/{user}"),
-         body:   Some(body.to_owned()),
-      })
+      let sent = rest::send(
+         Method::Patch,
+         format!("/guilds/{guild}/members/{user}"),
+         Some(body.to_owned()),
+      )
       .await;
       match sent {
          Ok(response) if (200..300).contains(&response.status) => return Outcome::Done,
-         Ok(response) if response.status == 429 => sleep(retry_ms(&response.body)).await,
+         Ok(response) if response.status == 429 => {
+            app::sleep(retry_ms(&response.body.text())).await
+         },
          Ok(response) if response.status == 403 => return Outcome::NotAllowed,
          Ok(response) => {
-            write(
-               Level::Warn,
-               &format!("changing member {user}: HTTP {}", response.status),
-            );
+            app::warn(&format!("changing member {user}: HTTP {}", response.status));
             return Outcome::Failed;
          },
          Err(err) => {
-            write(Level::Warn, &format!("changing member {user}: {err:?}"));
+            app::warn(&format!("changing member {user}: {err:?}"));
             return Outcome::Failed;
          },
       }
@@ -330,12 +323,12 @@ async fn confirmed(tool: Tool, count: usize) -> bool {
          danger: false,
       },
    ];
-   choose(Some(question), None, options).await == Some(0)
+   screen::ask(Some(question), None, options).await == Some(0)
 }
 
 async fn run(tool: Tool, channel: u64) {
    let (targets, guild, mine) = STATE.with_borrow(|state| {
-      let me = current_user();
+      let me = app::me();
       let targets = state
          .people_in(channel)
          .into_iter()
@@ -344,7 +337,7 @@ async fn run(tool: Tool, channel: u64) {
       (targets, state.guild_of(channel), state.mine())
    });
    if targets.is_empty() {
-      toast("No one else is in this voice channel");
+      screen::toast("No one else is in this voice channel");
       return;
    }
    if tool == Tool::Mention {
@@ -353,24 +346,24 @@ async fn run(tool: Tool, channel: u64) {
          .map(|user| format!("<@{user}>"))
          .collect::<Vec<_>>()
          .join(" ");
-      match insert_composer(&format!("{mentions} ")) {
-         Ok(()) => toast(&format!("Added {} to your message", people(targets.len()))),
-         Err(_) => toast("Open a chat first, then try again"),
+      match screen::write(&format!("{mentions} ")) {
+         Ok(()) => screen::toast(&format!("Added {} to your message", people(targets.len()))),
+         Err(_) => screen::toast("Open a chat first, then try again"),
       }
       return;
    }
    let Some(guild) = guild else {
-      toast("This only works in server voice channels");
+      screen::toast("This only works in server voice channels");
       return;
    };
    let body = match tool {
       Tool::MoveHere => {
          let Some(mine) = mine.filter(|mine| mine.guild == Some(guild)) else {
-            toast("Join a voice channel in this server first");
+            screen::toast("Join a voice channel in this server first");
             return;
          };
          if mine.channel == channel {
-            toast("Everyone here is already in your channel");
+            screen::toast("Everyone here is already in your channel");
             return;
          }
          format!(r#"{{"channel_id":"{}"}}"#, mine.channel)
@@ -378,21 +371,21 @@ async fn run(tool: Tool, channel: u64) {
       other => other.body().unwrap_or_default().to_owned(),
    };
    if !confirmed(tool, targets.len()).await {
-      toast("Nothing was changed");
+      screen::toast("Nothing was changed");
       return;
    }
    if STATE.with_borrow(|state| state.busy) {
-      toast("Still working on the last request, please wait");
+      screen::toast("Still working on the last request, please wait");
       return;
    }
    STATE.with_borrow_mut(|state| state.busy = true);
-   toast(&format!("{} {}", tool.doing(), people(targets.len())));
+   screen::toast(&format!("{} {}", tool.doing(), people(targets.len())));
    let (batch, pause) = pacing();
    let mut worked = 0;
    let mut refused = false;
    for (index, user) in targets.iter().enumerate() {
       if index > 0 && index % batch == 0 {
-         sleep(pause).await;
+         app::sleep(pause).await;
       }
       match patch(guild, *user, &body).await {
          Outcome::Done => worked += 1,
@@ -405,11 +398,11 @@ async fn run(tool: Tool, channel: u64) {
    }
    STATE.with_borrow_mut(|state| state.busy = false);
    if worked == targets.len() {
-      toast(&format!("{} {}", tool.done(), people(worked)));
+      screen::toast(&format!("{} {}", tool.done(), people(worked)));
    } else if refused && worked == 0 {
-      toast("You don't have permission to do that in this server");
+      screen::toast("You don't have permission to do that in this server");
    } else {
-      toast(&format!(
+      screen::toast(&format!(
          "{} {} of {}. Some changes didn't go through",
          tool.done(),
          worked,
@@ -421,25 +414,16 @@ async fn run(tool: Tool, channel: u64) {
 struct VoiceChatUtilities;
 
 #[velacord_sdk::plugin(
-   settings: Options,
+   options: Options,
    tags: Hook,
-   grants: [gateway, discord_write],
    description: "Adds voice channel menu rows to mention, move, disconnect, mute or deafen everyone in it at once",
    version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for VoiceChatUtilities {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let mut hooks = vec![subscribe(
-         Hook::Voice.into(),
-         Event::VoiceStateUpdate.name(),
-         all,
-      )?];
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
+      let mut hooks = vec![events::listen(Hook::Voice, Event::VoiceStateUpdate, all)?];
       for (hook, event) in [
          (Hook::Seed, Event::ReadySupplemental.name()),
          (Hook::Seed, Event::GuildCreate.name()),
@@ -447,9 +431,9 @@ impl Plugin for VoiceChatUtilities {
          (Hook::Passive, Event::PassiveUpdateV2.name()),
          (Hook::GuildGone, Event::GuildDelete.name()),
       ] {
-         match subscribe(hook.into(), event, all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Warn, &format!("{event} is not tracked: {err:?}")),
+            Err(err) => app::warn(&format!("{event} is not tracked: {err:?}")),
          }
       }
       let children = TOOLS
@@ -462,14 +446,14 @@ impl Plugin for VoiceChatUtilities {
             }
          })
          .collect();
-      let menu = add_menu_action(Hook::Menu.into(), MenuTarget::Channel, &MenuAction {
-         row: Choice {
+      let menu = menus::add(Hook::Menu, On::Channel, &Row {
+         face: Choice {
             label:  "Voice tools".to_owned(),
-            icon:   Some(Icon::Mana("Headphones".to_owned())),
+            icon:   Some(Icon::Named("Headphones".to_owned())),
             danger: false,
          },
-         priority: 0,
-         conditional: true,
+         order: 0,
+         asks_first: true,
          children,
       })
       .map_err(|err| err.name())?;
@@ -480,13 +464,13 @@ impl Plugin for VoiceChatUtilities {
       Ok(())
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       STATE.with_borrow_mut(|state| {
          match tag {
             Hook::Voice | Hook::Seed | Hook::Passive => state.read_event(&json),
             Hook::GuildGone => {
-               let gone = json.get("unavailable").and_then(|flag| flag.boolean()) != Some(true);
+               let gone = json.truth("unavailable") != Some(true);
                if let Some(guild) = id(&json, "id").filter(|_| gone) {
                   state.voice.retain(|_, voice| voice.guild != Some(guild));
                }
@@ -496,19 +480,16 @@ impl Plugin for VoiceChatUtilities {
       });
    }
 
-   fn menu_action_visible(_tag: Hook, _target: MenuTarget, id: u64) -> bool {
+   fn row_fits(_tag: Hook, _target: On, id: u64) -> bool {
       STATE.with_borrow(|state| {
-         let me = current_user();
-         state
-            .people_in(id)
-            .iter()
-            .any(|user| Some(*user) != me)
+         let me = app::me();
+         state.people_in(id).iter().any(|user| Some(*user) != me)
       })
    }
 
-   fn menu_children(_tag: Hook, _target: MenuTarget, id: u64) -> Vec<Choice> {
+   fn row_children(_tag: Hook, _target: On, id: u64) -> Vec<Choice> {
       let count = STATE.with_borrow(|state| {
-         let me = current_user();
+         let me = app::me();
          state
             .people_in(id)
             .into_iter()
@@ -527,12 +508,12 @@ impl Plugin for VoiceChatUtilities {
          .collect()
    }
 
-   async fn menu_action(_tag: Hook, child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: Hook, child: Option<u32>, _target: On, id: u64) {
       let Some(tool) = child
          .and_then(|child| usize::try_from(child).ok())
          .and_then(|child| TOOLS.get(child).copied())
       else {
-         toast("Pick one of the voice tools from the list");
+         screen::toast("Pick one of the voice tools from the list");
          return;
       };
       run(tool, id).await;

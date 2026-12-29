@@ -1,32 +1,29 @@
 use std::cell::RefCell;
 
+use velacord_sdk::{
+   Tree,
+   app::{
+      self,
+      Os,
+   },
+   looks::{
+      self,
+      Look,
+   },
+   options::{
+      self,
+      Control,
+      Value,
+   },
+   screen,
+   store,
+};
+
 use crate::{
    ask,
    offer_restart,
    reason,
    row,
-   velacord::plugin::{
-      appearance::{
-         Look,
-         add_font,
-         fonts,
-         set_fonts,
-      },
-      host::running_on,
-      json::Value as Json,
-      log::{
-         Level,
-         write,
-      },
-      settings::{
-         self,
-         Kind,
-         Value,
-      },
-      storage,
-      types::Platform,
-      ui::toast,
-   },
 };
 
 pub const MAIN: &str = "main";
@@ -75,36 +72,36 @@ fn quoted(text: &str) -> String {
 }
 
 fn saved(what: Use) -> String {
-   storage::get(what.key())
-      .and_then(|saved| Json::parse(&saved)?.text())
+   store::read(what.key())
+      .and_then(|saved| Tree::parse(&saved)?.as_text())
       .unwrap_or_default()
 }
 
 fn typed(what: Use) -> String {
-   match settings::get(what.key()) {
+   match options::read(what.key()) {
       Value::Text(text) => text,
-      Value::Switch(_) | Value::Number(_) | Value::None => String::new(),
+      Value::Switch(_) | Value::Number(_) | Value::Nothing => String::new(),
    }
 }
 
 fn save(what: Use, font: &str) -> bool {
    if font.is_empty() {
-      storage::delete(what.key());
+      store::forget(what.key());
       return true;
    }
-   match storage::set(what.key(), &quoted(font)) {
+   match store::write(what.key(), &quoted(font)) {
       Ok(()) => true,
       Err(err) => {
-         write(Level::Warn, &format!("the font can't be saved: {}", err.name()));
-         toast("The font couldn't be saved");
+         app::warn(&format!("the font can't be saved: {}", err.name()));
+         screen::toast("The font couldn't be saved");
          false
       },
    }
 }
 
 fn show_in_field(what: Use, font: &str) {
-   if typed(what) != font && !settings::set(what.key(), &Value::Text(font.to_owned())) {
-      write(Level::Warn, "the font's name can't be shown in the settings");
+   if typed(what) != font && !options::change(what.key(), &Value::Text(font.to_owned())) {
+      app::warn("the font's name can't be shown in the settings");
    }
 }
 
@@ -114,10 +111,9 @@ fn wear(installed: &[String]) {
       if font.is_empty() || installed.contains(&font) {
          return font;
       }
-      write(
-         Level::Info,
-         &format!("{font} is not loaded yet. It needs a restart of Discord, or it was removed"),
-      );
+      app::note(&format!(
+         "{font} is not loaded yet. It needs a restart of Discord, or it was removed"
+      ));
       String::new()
    };
    let (main, code) = (usable(Use::Main), usable(Use::Code));
@@ -125,18 +121,18 @@ fn wear(installed: &[String]) {
       WORN.set(None);
       return;
    }
-   match set_fonts(&main, &code) {
+   match looks::use_fonts(&main, &code) {
       Ok(look) => WORN.set(Some(look)),
       Err(err) => {
          let why = reason(err);
-         write(Level::Warn, &format!("the fonts can't be changed: {why}"));
-         toast(&format!("The fonts can't be changed. {why}"));
+         app::warn(&format!("the fonts can't be changed: {why}"));
+         screen::toast(&format!("The fonts can't be changed. {why}"));
       },
    }
 }
 
 pub fn start(installed: &[String]) {
-   let empty = || Kind::Text(String::new());
+   let empty = || Control::Line(String::new());
    let mut rows = vec![
       row(
          MAIN,
@@ -151,7 +147,7 @@ pub fn start(installed: &[String]) {
          empty(),
       ),
    ];
-   if running_on() == Platform::Windows {
+   if app::system() == Os::Windows {
       rows.push(row(
          ADD,
          "Add a font from a link",
@@ -159,7 +155,7 @@ pub fn start(installed: &[String]) {
          empty(),
       ));
    }
-   settings::define(&rows);
+   options::show(&rows);
    for what in [Use::Main, Use::Code] {
       show_in_field(what, &saved(what));
    }
@@ -194,10 +190,10 @@ pub async fn search(what: Use, text: &str) {
    if text == before {
       return;
    }
-   let installed = match fonts() {
+   let installed = match looks::fonts() {
       Ok(installed) => installed,
       Err(err) => {
-         toast(&reason(err));
+         screen::toast(&reason(err));
          return;
       },
    };
@@ -231,16 +227,16 @@ pub async fn add(link: &str) {
    if link.is_empty() {
       return;
    }
-   toast("Downloading the font");
-   let font = match add_font(link.to_owned()).await {
+   screen::toast("Downloading the font");
+   let font = match looks::fetch_font(link.to_owned()).await {
       Ok(font) => font,
       Err(err) => {
          ask("The font wasn't added", Some(&reason(err)), &["OK"]).await;
          return;
       },
    };
-   if !settings::set(ADD, &Value::Text(String::new())) {
-      write(Level::Warn, "the link field can't be emptied");
+   if !options::change(ADD, &Value::Text(String::new())) {
+      app::warn("the link field can't be emptied");
    }
    let places: &[Use] = match ask(
       &format!("{font} was added"),

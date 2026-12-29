@@ -42,15 +42,15 @@ use phoenix_sigs::locate::dm_list::DmList;
 use crate::{
    gpui::{
       self,
-      RawAnyElement,
+      ClosureTable,
       RawDiv,
-      RcFnVtbl,
+      RawElement,
       argb_to_hsla,
-      fraction,
       gpui_px,
       push_any,
       push_div,
       raw_div,
+      share_done,
       str_to_any,
       style_div,
       v_stack,
@@ -107,14 +107,14 @@ const OPEN_ARROW: &str = "icons/ChevronSmallDown.svg";
 const SHUT_ARROW: &str = "icons/ChevronSmallRight.svg";
 
 type RowFn = unsafe extern "C" fn(
-   *mut RawAnyElement,
+   *mut RawElement,
    *mut u8,
    *mut u8,
    usize,
    *mut u8,
    *mut u8,
    *const usize,
-) -> *mut RawAnyElement;
+) -> *mut RawElement;
 type ChannelsFn = unsafe extern "Rust" fn(*mut u8, usize) -> (usize, usize);
 type LookupFn = unsafe extern "Rust" fn(*mut u8, *mut u8, usize, usize) -> (u64, u64);
 
@@ -195,7 +195,7 @@ thread_local! {
    static MENU_DRAWN: Cell<bool> = const { Cell::new(false) };
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    if !gpui::supports_push_any() {
       log::warn!("dm list: GPUI push primitives unavailable, the DM list stays as it is");
       return;
@@ -522,14 +522,14 @@ fn slot_for(
 }
 
 unsafe extern "C" fn row_detour(
-   out: *mut RawAnyElement,
+   out: *mut RawElement,
    view: *mut u8,
    owner: *mut u8,
    index: usize,
    closure: *mut u8,
    window: *mut u8,
    cx: *const usize,
-) -> *mut RawAnyElement {
+) -> *mut RawElement {
    let hooks = HOOKS.wait();
    remember_view(window);
    let active = ACTIVE.load(Ordering::Acquire);
@@ -542,7 +542,7 @@ unsafe extern "C" fn row_detour(
       if found & 1 == 0 {
          return unsafe { (hooks.row)(out, view, owner, index, closure, window, cx) };
       }
-      let mut built = MaybeUninit::<RawAnyElement>::uninit();
+      let mut built = MaybeUninit::<RawElement>::uninit();
       let mut built = Some(unsafe {
          (hooks.row)(built.as_mut_ptr(), view, owner, index, closure, window, cx);
          built.assume_init()
@@ -569,7 +569,7 @@ unsafe extern "C" fn row_detour(
       return unsafe { (hooks.row)(out, view, owner, dm, closure, window, cx) };
    }
    let mut built = dm.map(|dm| {
-      let mut built = MaybeUninit::<RawAnyElement>::uninit();
+      let mut built = MaybeUninit::<RawElement>::uninit();
       unsafe {
          (hooks.row)(built.as_mut_ptr(), view, owner, dm, closure, window, cx);
          built.assume_init()
@@ -597,7 +597,7 @@ unsafe extern "C" fn row_detour(
    out
 }
 
-fn write_empty(out: *mut RawAnyElement) -> bool {
+fn write_empty(out: *mut RawElement) -> bool {
    let Some(empty) = raw_div() else {
       return false;
    };
@@ -605,7 +605,7 @@ fn write_empty(out: *mut RawAnyElement) -> bool {
    true
 }
 
-fn push_built(column: &mut RawDiv, built: &mut Option<RawAnyElement>) -> bool {
+fn push_built(column: &mut RawDiv, built: &mut Option<RawElement>) -> bool {
    let Some(mut element) = built.take() else {
       return false;
    };
@@ -616,7 +616,7 @@ fn push_built(column: &mut RawDiv, built: &mut Option<RawAnyElement>) -> bool {
    false
 }
 
-fn watched(built: &mut Option<RawAnyElement>, channel: u64) -> Option<RawDiv> {
+fn watched(built: &mut Option<RawElement>, channel: u64) -> Option<RawDiv> {
    let mut column = v_stack(0.0)?;
    if !push_built(&mut column, built) {
       return None;
@@ -628,7 +628,7 @@ fn watched(built: &mut Option<RawAnyElement>, channel: u64) -> Option<RawDiv> {
 fn compose(
    plan: &Plan,
    slot: Slot,
-   built: &mut Option<RawAnyElement>,
+   built: &mut Option<RawElement>,
    channel: Option<u64>,
 ) -> Option<RawDiv> {
    let mut column = v_stack(0.0)?;
@@ -685,7 +685,7 @@ fn rule() -> Option<RawDiv> {
    });
    let mut line = raw_div()?;
    style_div(&mut line, |s| {
-      s.length(s.at.size[0], fraction(1.0));
+      s.length(s.at.size[0], share_done(1.0));
       s.length(s.at.size[1], gpui_px(RULE_PX));
       s.solid_background(color_to_hsla(palette.border, None));
    });
@@ -695,7 +695,7 @@ fn heading_row(heading: &Heading) -> Option<RawDiv> {
    let palette = velacord_palette();
    let color = heading
       .color
-      .map_or_else(|| color_to_hsla(palette.text_muted, None), argb_to_hsla);
+      .map_or_else(|| color_to_hsla(palette.quiet_text, None), argb_to_hsla);
    let mut row = gpui::h_row(GAP_PX, false)?;
    style_div(&mut row, |s| {
       s.length(s.at.padding[0], gpui_px(PAD_TOP));
@@ -741,7 +741,7 @@ fn heading_menu() -> Option<RawDiv> {
    style_div(&mut card, |s| {
       s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(MENU_INSET));
       s.lengths(&s.at.border.corners, gpui_px(MENU_RADIUS));
-      s.solid_background(color_to_hsla(palette.bg_surface, None));
+      s.solid_background(color_to_hsla(palette.raised_back, None));
    });
    for (at, (label, action)) in MENU_ITEMS.iter().enumerate() {
       let color = if *action == HeadingAction::Delete {
@@ -791,31 +791,31 @@ fn menu_item(label: &str, at: usize, color: [f32; 4]) -> Option<RawDiv> {
 
 type PressFn = unsafe fn(*const u8, *const c_void, u8, *const c_void, *const c_void, *mut u8);
 
-static PRESS_VTBL: RcFnVtbl = listener(heading_press);
-static MENU_PRESS_VTBL: RcFnVtbl = listener(menu_press);
-static DM_PRESS_VTBL: RcFnVtbl = listener(dm_press);
+static PRESS_VTBL: ClosureTable = listener(heading_press);
+static MENU_PRESS_VTBL: ClosureTable = listener(menu_press);
+static DM_PRESS_VTBL: ClosureTable = listener(dm_press);
 
-const fn listener(call: PressFn) -> RcFnVtbl {
-   RcFnVtbl {
-      drop_in_place: noop_drop as *const c_void,
+const fn listener(call: PressFn) -> ClosureTable {
+   ClosureTable {
+      drop_in_place: keep_data as *const c_void,
       size:          0,
       align:         1,
-      call_once:     call as *const c_void,
-      call_mut:      call as *const c_void,
+      run_once:      call as *const c_void,
+      run_again:     call as *const c_void,
       call:          call as *const c_void,
       extra:         ptr::null(),
    }
 }
 
-const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
+const unsafe extern "C" fn keep_data(_data: *mut u8) {}
 
 fn pressed(
    event: *const c_void,
    phase: u8,
-   hitbox: *const c_void,
+   hit_area: *const c_void,
    window: *const c_void,
 ) -> Option<MouseButton> {
-   if phase != modal::PHASE_BUBBLE || !modal::hovered(hitbox, window) {
+   if phase != modal::PHASE_BUBBLE || !modal::hovered(hit_area, window) {
       return None;
    }
    unsafe { modal::mouse_button(event) }
@@ -833,13 +833,13 @@ unsafe fn heading_press(
    data: *const u8,
    event: *const c_void,
    phase: u8,
-   hitbox: *const c_void,
+   hit_area: *const c_void,
    window: *const c_void,
    app: *mut u8,
 ) {
    let _ = panic::catch_unwind(|| {
       let id = data as u64;
-      match pressed(event, phase, hitbox, window) {
+      match pressed(event, phase, hit_area, window) {
          Some(MouseButton::Left) => {
             close_menu();
             toggle(id);
@@ -860,12 +860,12 @@ unsafe fn menu_press(
    data: *const u8,
    event: *const c_void,
    phase: u8,
-   hitbox: *const c_void,
+   hit_area: *const c_void,
    window: *const c_void,
    app: *mut u8,
 ) {
    let _ = panic::catch_unwind(|| {
-      if pressed(event, phase, hitbox, window) != Some(MouseButton::Left) {
+      if pressed(event, phase, hit_area, window) != Some(MouseButton::Left) {
          return;
       }
       let id = MENU.swap(NO_MENU, Ordering::AcqRel);
@@ -886,12 +886,12 @@ unsafe fn dm_press(
    data: *const u8,
    event: *const c_void,
    phase: u8,
-   hitbox: *const c_void,
+   hit_area: *const c_void,
    window: *const c_void,
    _app: *mut u8,
 ) {
    let _ = panic::catch_unwind(|| {
-      if phase != modal::PHASE_CAPTURE || !modal::hovered(hitbox, window) {
+      if phase != modal::PHASE_CAPTURE || !modal::hovered(hit_area, window) {
          return;
       }
       close_menu();

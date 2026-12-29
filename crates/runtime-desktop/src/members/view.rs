@@ -6,7 +6,7 @@ use std::{
 #[cfg(arm64_desktop)] use phoenix_hook::arm64 as hooks;
 #[cfg(x86_desktop)] use phoenix_hook::x86 as hooks;
 use phoenix_hook::{
-   Observed,
+   HookWatch,
    image::Image,
 };
 use phoenix_sigs::locate::rows::MemberView;
@@ -18,7 +18,7 @@ use crate::redraw::{
 
 const VIEWS: usize = 2;
 
-static WATCHED: [OnceLock<Observed>; VIEWS] = [const { OnceLock::new() }; VIEWS];
+static WATCHED: [OnceLock<HookWatch>; VIEWS] = [const { OnceLock::new() }; VIEWS];
 
 pub fn is_watched() -> bool {
    WATCHED.iter().any(|view| view.get().is_some())
@@ -39,19 +39,19 @@ pub fn install(image: &Image<'static>, views: &[MemberView]) {
    }
 }
 
-extern "C" fn on_view(window: usize, registers: &hooks::Regs) {
+extern "C" fn on_view(window: usize, registers: &hooks::HeldRegs) {
    if let Some(window) = argument(registers, window) {
       unsafe { redraw::capture(Target::Members, ptr::with_exposed_provenance_mut(window)) };
    }
 }
 
 #[cfg(arm64_desktop)]
-fn argument(registers: &hooks::Regs, index: usize) -> Option<usize> {
+fn argument(registers: &hooks::HeldRegs, index: usize) -> Option<usize> {
    usize::try_from(*registers.x.get(index)?).ok()
 }
 
 #[cfg(x86_desktop)]
-fn argument(registers: &hooks::Regs, index: usize) -> Option<usize> {
+fn argument(registers: &hooks::HeldRegs, index: usize) -> Option<usize> {
    use std::mem::offset_of;
 
    use crate::host::{
@@ -74,7 +74,7 @@ fn argument(registers: &hooks::Regs, index: usize) -> Option<usize> {
    if let Some(&word) = passed.get(index) {
       return usize::try_from(word).ok();
    }
-   let returned = ptr::from_ref(registers).expose_provenance() + offset_of!(hooks::Regs, ret);
+   let returned = ptr::from_ref(registers).expose_provenance() + offset_of!(hooks::HeldRegs, ret);
    let [word] = peek(returned + (BEHIND_RETURN + index - passed.len()) * WORD)?;
    Some(word)
 }
@@ -85,7 +85,7 @@ mod tests {
 
    #[repr(C)]
    struct Called {
-      registers: hooks::Regs,
+      registers: hooks::HeldRegs,
       stack:     [usize; 8],
    }
 
@@ -93,7 +93,7 @@ mod tests {
    fn arguments_come_from_the_registers_and_then_from_the_stack() {
       #[cfg(windows)]
       let (registers, on_stack) = (
-         hooks::Regs {
+         hooks::HeldRegs {
             rcx: 1,
             rdx: 2,
             r8:  3,
@@ -104,7 +104,7 @@ mod tests {
       );
       #[cfg(unix)]
       let (registers, on_stack) = (
-         hooks::Regs {
+         hooks::HeldRegs {
             rdi: 1,
             rsi: 2,
             rdx: 3,

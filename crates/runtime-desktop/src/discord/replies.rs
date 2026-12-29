@@ -9,19 +9,19 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_runtime::discord::{
    Checked,
-   InFlight,
+   PendingCall,
    check_response,
    log_response_headers,
    run_response_hooks,
    take_response,
 };
 use phoenix_sigs::locate::http::{
-   BUFFERED_RESULT_SIZE,
    HttpTransport,
+   PIECES_BODY,
+   PIECES_HEADERS,
+   PIECES_RESULT_SIZE,
    ResponseLayout,
-   STREAMED_BODY,
-   STREAMED_HEADERS,
-   STREAMED_RESULT_SIZE,
+   WHOLE_RESULT_SIZE,
 };
 
 use super::{
@@ -30,7 +30,7 @@ use super::{
    memory::{
       Boxed,
       Object,
-      RawVec,
+      VecParts,
    },
 };
 use crate::detour::{
@@ -42,7 +42,7 @@ use crate::detour::{
 #[repr(C)]
 pub struct Whole {
    headers: HeaderMap,
-   body:    RawVec,
+   body:    VecParts,
    status:  u16,
    _rest:   [u8; 6],
 }
@@ -57,9 +57,9 @@ pub struct Streamed {
 }
 
 const _: () = assert!(
-   size_of::<Whole>() == BUFFERED_RESULT_SIZE
-      && size_of::<Streamed>() == STREAMED_RESULT_SIZE
-      && mem::offset_of!(Streamed, kind) == STREAMED_BODY
+   size_of::<Whole>() == WHOLE_RESULT_SIZE
+      && size_of::<Streamed>() == PIECES_RESULT_SIZE
+      && mem::offset_of!(Streamed, kind) == PIECES_BODY
 );
 
 impl Whole {
@@ -83,7 +83,7 @@ impl Streamed {
    }
 
    pub const unsafe fn headers(&self) -> &HeaderMap {
-      unsafe { &*ptr::from_ref(self).byte_add(STREAMED_HEADERS).cast() }
+      unsafe { &*ptr::from_ref(self).byte_add(PIECES_HEADERS).cast() }
    }
 
    pub const unsafe fn status(&self, at: usize) -> u16 {
@@ -166,7 +166,7 @@ unsafe fn whole(future: *mut c_void, cx: *mut c_void) -> Whole {
    reply
 }
 
-unsafe fn ask_plugins(reply: &mut Whole, asked: InFlight) {
+unsafe fn ask_plugins(reply: &mut Whole, asked: PendingCall) {
    log_response_headers(&asked, &unsafe { reply.headers.read() });
    let body = unsafe { reply.body.read() };
    let (status, changed) = run_response_hooks(asked, reply.status.into(), body.to_vec());
@@ -262,7 +262,7 @@ unsafe fn next_of(stream: Object, cx: *mut c_void) -> Item {
 }
 
 struct Unread {
-   asked: InFlight,
+   asked: PendingCall,
    body:  Vec<u8>,
 }
 
@@ -280,7 +280,7 @@ struct Gathering {
 }
 
 impl Gathering {
-   fn over(stream: Object, asked: InFlight, status: i32) -> Object {
+   fn over(stream: Object, asked: PendingCall, status: i32) -> Object {
       let gathering = Box::new(Self {
          stream: Boxed(stream),
          status,
@@ -380,7 +380,7 @@ pub mod tests {
 
    use phoenix_runtime::{
       discord::{
-         RequestFilter,
+         CallFilter,
          add_response_hook,
          remove_response_hook,
          watch_response,
@@ -396,7 +396,7 @@ pub mod tests {
       *,
    };
 
-   pub const STATUS: usize = STREAMED_BODY + 0x18;
+   pub const STATUS: usize = PIECES_BODY + 0x18;
 
    impl Streamed {
       pub fn with(status: u16, items: Vec<Item>) -> (Self, &'static Cell<usize>) {
@@ -412,7 +412,7 @@ pub mod tests {
          let place = ptr::from_mut(&mut reply).cast::<c_void>();
          unsafe {
             place
-               .byte_add(STREAMED_HEADERS)
+               .byte_add(PIECES_HEADERS)
                .cast::<HeaderMap>()
                .write(headers);
             place.byte_add(STATUS).cast::<u16>().write(status);
@@ -480,9 +480,9 @@ pub mod tests {
    fn gathering(name: &str, items: Vec<Item>) -> (Object, &'static Cell<usize>) {
       let (source, ended) = source(items);
       let path = format!("/{name}");
-      let filter = RequestFilter {
+      let filter = CallFilter {
          path_prefix: Some(path.clone()),
-         ..RequestFilter::default()
+         ..CallFilter::default()
       };
       let permissions = Permissions([Permission::DiscordRead].into());
       let hook = u64::MAX;

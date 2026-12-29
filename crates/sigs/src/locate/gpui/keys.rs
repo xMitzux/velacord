@@ -3,8 +3,8 @@ use phoenix_hook::image::Format;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
    },
    pick::Pick,
@@ -169,7 +169,7 @@ fn holds(code: &[u8], parts: &[(usize, &[u8])]) -> bool {
 }
 
 impl Shape {
-   fn builds_key(&self, ix: &Index<'_>, caller: &Func<'_>, call: usize) -> bool {
+   fn builds_key(&self, ix: &CodeMap<'_>, caller: &Func<'_>, call: usize) -> bool {
       let from = call
          .checked_sub(self.built_in)
          .filter(|&from| from >= caller.start);
@@ -177,7 +177,7 @@ impl Shape {
       code.is_some_and(self.builds_key)
    }
 
-   fn drops_event(&self, ix: &Index<'_>, func: usize) -> bool {
+   fn drops_event(&self, ix: &CodeMap<'_>, func: usize) -> bool {
       let framed =
          ix.isa == Isa::Aarch64 && ix.image.read(func, ARM64_FRAME.len()) == Some(ARM64_FRAME);
       let body = if framed {
@@ -191,7 +191,7 @@ impl Shape {
          .all(|&(at, bytes)| ix.image.read(body + at, bytes.len()) == Some(bytes))
    }
 
-   fn dispatched_beside_arena(&self, ix: &Index<'_>) -> Found<(usize, usize)> {
+   fn dispatched_beside_arena(&self, ix: &CodeMap<'_>) -> Found<(usize, usize)> {
       let arena = ix.text_users(b"ArenaClearNeeded::clear called with a different ");
       let calls = arena.iter().flat_map(|caller| {
          let calls = caller.calls_at().into_iter();
@@ -209,7 +209,7 @@ impl Shape {
    }
 }
 
-pub fn keystroke_dispatch(ix: &Index<'_>) -> Found<KeystrokeDispatch> {
+pub fn keystroke_dispatch(ix: &CodeMap<'_>) -> Found<KeystrokeDispatch> {
    let (handler, drop_event) = match (ix.isa, ix.image.format) {
       (Isa::X86_64 { win64: true }, Format::Pe) => windows_dispatch(ix),
       (Isa::X86_64 { win64: false }, Format::Elf) => LINUX.dispatched_beside_arena(ix),
@@ -223,7 +223,7 @@ pub fn keystroke_dispatch(ix: &Index<'_>) -> Found<KeystrokeDispatch> {
    })
 }
 
-fn windows_dispatch(ix: &Index<'_>) -> Found<(usize, usize)> {
+fn windows_dispatch(ix: &CodeMap<'_>) -> Found<(usize, usize)> {
    let names = ix.text(b"shiftcontrolaltplatformfunction").into_iter();
    let names = names.single("list of GPUI modifier names")?;
    let dispatch = ix.funcs(ix.uses(names)).one("keystroke dispatcher")?;

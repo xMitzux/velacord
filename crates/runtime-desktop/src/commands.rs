@@ -10,12 +10,12 @@ use std::{
 };
 
 use phoenix_runtime::{
-   CommandOutcome,
-   CommandRefusal,
-   WasmCommand,
+   CommandDenied,
+   CommandEnd,
+   PluginCommand,
    arguments::{
+      ArgumentRule,
       Input,
-      Parameter,
       Subcommand,
    },
    debug,
@@ -35,12 +35,12 @@ pub struct Entry {
    pub plugin:      String,
    pub name:        String,
    pub description: String,
-   pub parameters:  Vec<Parameter>,
+   pub parameters:  Vec<ArgumentRule>,
    pub subcommands: Vec<Subcommand>,
 }
 
-impl From<&WasmCommand> for Entry {
-   fn from(command: &WasmCommand) -> Self {
+impl From<&PluginCommand> for Entry {
+   fn from(command: &PluginCommand) -> Self {
       Self {
          plugin:      command.plugin.clone(),
          name:        command.name.clone(),
@@ -64,15 +64,15 @@ pub fn generation() -> u64 {
    GENERATION.load(Ordering::Acquire)
 }
 
-pub fn add(command: &WasmCommand) -> Result<(), CommandRefusal> {
+pub fn add(command: &PluginCommand) -> Result<(), CommandDenied> {
    put(&mut locked(&ADDED), command.id, command.into())?;
    GENERATION.fetch_add(1, Ordering::AcqRel);
    Ok(())
 }
 
-fn put(added: &mut Vec<(u64, Entry)>, id: u64, new: Entry) -> Result<(), CommandRefusal> {
+fn put(added: &mut Vec<(u64, Entry)>, id: u64, new: Entry) -> Result<(), CommandDenied> {
    if added.iter().any(|(_, known)| known.name == new.name) {
-      return Err(CommandRefusal::Taken);
+      return Err(CommandDenied::Taken);
    }
    added.push((id, new));
    Ok(())
@@ -113,17 +113,17 @@ pub fn run(name: &str, input: Input<'_>, channel: &str) -> Outcome {
    }
    match wasm::commands::run(name, input, channel.parse().ok()) {
       None => Outcome::Unknown,
-      Some(CommandOutcome::Nothing) => Outcome::Nothing,
-      Some(CommandOutcome::Send(text)) => Outcome::Send(text),
+      Some(CommandEnd::Nothing) => Outcome::Nothing,
+      Some(CommandEnd::Send(text)) => Outcome::Send(text),
    }
 }
 
-pub fn suggest(
+pub fn hints_for(
    (command, parameter): &(String, String),
    typed: &str,
    channel: Option<u64>,
 ) -> Option<Vec<Suggestion>> {
-   wasm::commands::suggest(command, parameter, typed.to_owned(), Vec::new(), channel)
+   wasm::commands::hints_for(command, channel, Vec::new(), parameter, typed.to_owned())
 }
 
 pub fn send_late(name: &str, text: String, channel: &str) {
@@ -164,7 +164,7 @@ mod tests {
 
       assert!(put(&mut added, 1, entry("one", "calc")).is_ok());
       let again = put(&mut added, 2, entry("two", "calc"));
-      assert!(matches!(again, Err(CommandRefusal::Taken)));
+      assert!(matches!(again, Err(CommandDenied::Taken)));
       assert!(put(&mut added, 2, entry("two", "timer")).is_ok());
       assert_eq!(added, [
          (1, entry("one", "calc")),

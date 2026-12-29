@@ -7,47 +7,45 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::defer,
-   stores::find_message,
-   ui::{
-      Decorator,
-      Glyph,
-      GlyphArt,
-      Piece,
-      Rendered,
-      decorate,
-   },
-};
 use velacord_sdk::{
-   Decoration,
-   Event,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Art,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+      Symbol,
+   },
+   past,
 };
 
 const KEPT: usize = 4096;
 const MOST_SWATCHES: usize = 8;
 const SWATCH: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="5"/></svg>"#;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "showCode",
       title = "Show the code next to each swatch",
-      description = "When off, only the colored squares show",
-      default = true
+      about = "When off, only the colored squares show",
+      usual = true
    )]
    show_code: bool,
-   #[setting(
+   #[option(
       key = "shortHex",
       title = "Short codes like #f0a",
-      description = "Also show three digit color codes. These sometimes match other things, like issue numbers",
-      default = false
+      about = "Also show three digit color codes. These sometimes match other things, like issue numbers",
+      usual = false
    )]
    short_hex: bool,
 }
@@ -63,8 +61,8 @@ struct State {
    found:     HashMap<u64, Vec<Swatch>>,
    order:     VecDeque<u64>,
    pending:   HashSet<u64>,
-   decorator: Option<Decorator>,
-   updates:   Option<Subscription>,
+   decorator: Option<Marker>,
+   updates:   Option<Listener>,
 }
 
 thread_local! {
@@ -73,7 +71,10 @@ thread_local! {
 
 fn hex_value(text: &str) -> Option<u32> {
    let expanded = if text.len() == 3 {
-      text.chars().flat_map(|letter| [letter, letter]).collect::<String>()
+      text
+         .chars()
+         .flat_map(|letter| [letter, letter])
+         .collect::<String>()
    } else {
       text.to_owned()
    };
@@ -112,7 +113,11 @@ fn function_color(name: &str, inside: &str) -> Option<u32> {
       return None;
    }
    if name.starts_with("rgb") {
-      let channel = |value: f64| (0.0..=255.0).contains(&value).then_some(value.round() as u32);
+      let channel = |value: f64| {
+         (0.0..=255.0)
+            .contains(&value)
+            .then_some(value.round() as u32)
+      };
       return Some(
          (channel(numbers[0])? << 16) | (channel(numbers[1])? << 8) | channel(numbers[2])?,
       );
@@ -124,7 +129,11 @@ fn function_color(name: &str, inside: &str) -> Option<u32> {
 fn swatches_in(content: &str, short_hex: bool) -> Vec<Swatch> {
    let mut found: Vec<Swatch> = Vec::new();
    let mut push = |code: String, rgb: u32| {
-      if found.len() < MOST_SWATCHES && !found.iter().any(|seen| seen.code.eq_ignore_ascii_case(&code)) {
+      if found.len() < MOST_SWATCHES
+         && !found
+            .iter()
+            .any(|seen| seen.code.eq_ignore_ascii_case(&code))
+      {
          found.push(Swatch {
             code,
             argb: 0xFF00_0000 | rgb,
@@ -134,16 +143,23 @@ fn swatches_in(content: &str, short_hex: bool) -> Vec<Swatch> {
    let bytes = content.as_bytes();
    let mut at = 0;
    while at < bytes.len() {
-      let before_ok = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'<' || bytes[at - 1] == b'&');
+      let before_ok = at == 0
+         || !(bytes[at - 1].is_ascii_alphanumeric()
+            || bytes[at - 1] == b'<'
+            || bytes[at - 1] == b'&');
       if bytes[at] == b'#' && before_ok {
-         let run = bytes[at + 1..].iter().take_while(|byte| byte.is_ascii_alphanumeric()).count();
+         let run = bytes[at + 1..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_alphanumeric())
+            .count();
          let digits = &content[at + 1..at + 1 + run];
          let all_hex = digits.bytes().all(|byte| byte.is_ascii_hexdigit());
          let short_ok = run == 3
             && short_hex
             && digits.bytes().any(|byte| byte.is_ascii_digit())
             && digits.bytes().any(|byte| byte.is_ascii_alphabetic());
-         if all_hex && (run == 6 || short_ok)
+         if all_hex
+            && (run == 6 || short_ok)
             && let Some(rgb) = hex_value(digits)
          {
             push(format!("#{digits}"), rgb);
@@ -152,7 +168,11 @@ fn swatches_in(content: &str, short_hex: bool) -> Vec<Swatch> {
          continue;
       }
       let rest = &content[at..];
-      let lower = rest.chars().take(5).collect::<String>().to_ascii_lowercase();
+      let lower = rest
+         .chars()
+         .take(5)
+         .collect::<String>()
+         .to_ascii_lowercase();
       let name = ["rgba(", "hsla(", "rgb(", "hsl("]
          .into_iter()
          .find(|name| lower.starts_with(name));
@@ -186,7 +206,7 @@ fn remember(id: u64, swatches: Vec<Swatch>) {
          }
       }
       if let Some(decorator) = state.decorator.as_ref() {
-         decorator.invalidate(Some(id));
+         decorator.refresh(Some(id));
       }
    });
 }
@@ -196,7 +216,7 @@ fn forget_all() {
       state.found.clear();
       state.order.clear();
       if let Some(decorator) = state.decorator.as_ref() {
-         decorator.invalidate(None);
+         decorator.refresh(None);
       }
    });
 }
@@ -204,23 +224,18 @@ fn forget_all() {
 struct MessageColors;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    description: "Shows a small color swatch under messages that mention color codes like #ff0042 or rgb(88, 101, 242)",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for MessageColors {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let decorator =
-         decorate(0, Decoration::MessageContent.name(), 0).map_err(|err| err.name().to_owned())?;
-      let updates = subscribe(0, Event::MessageUpdate.name(), Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      })
-      .map_err(|err| format!("no message updates: {err:?}"))?;
+         marks::add(0u32, Place::MessageContent, 0).map_err(|err| err.name().to_owned())?;
+      let updates = events::listen(0u32, Event::MessageUpdate, Only::ALL)
+         .map_err(|err| format!("no message updates: {err:?}"))?;
       STATE.with_borrow_mut(|state| {
          state.decorator = Some(decorator);
          state.updates = Some(updates);
@@ -228,18 +243,18 @@ impl Plugin for MessageColors {
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let (Some(id), Some(content)) = (payload.id(), payload.content()) else {
+   async fn heard(_tag: u32, payload: &Heard) {
+      let (Some(id), Some(content)) = (payload.id("id"), payload.content()) else {
          return;
       };
       remember(id, swatches_in(&content, Options::load().short_hex));
    }
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
+   fn draw(_tag: u32, id: u64) -> Option<Drawing> {
       let known = STATE.with_borrow(|state| state.found.get(&id).cloned());
       let Some(swatches) = known else {
          if STATE.with_borrow_mut(|state| state.pending.insert(id)) {
-            defer(0, id);
+            app::later(0u32, id);
          }
          return None;
       };
@@ -250,35 +265,36 @@ impl Plugin for MessageColors {
       let mut pieces = Vec::new();
       for swatch in swatches {
          pieces.push(Piece {
-            text:  String::new(),
-            color: None,
-            icons: vec![Glyph {
-               art:   GlyphArt::Svg(SWATCH.to_owned()),
+            text:    String::new(),
+            color:   None,
+            symbols: vec![Symbol {
+               art:   Art::Still(SWATCH.to_owned()),
                color: Some(swatch.argb),
-               uri:   None,
+               link:  None,
             }],
          });
          pieces.push(Piece {
-            text:  if show_code { format!(" {}   ", swatch.code) } else { " ".to_owned() },
-            color: None,
-            icons: Vec::new(),
+            text:    if show_code {
+               format!(" {}   ", swatch.code)
+            } else {
+               " ".to_owned()
+            },
+            color:   None,
+            symbols: Vec::new(),
          });
       }
-      Some(Rendered {
-         pieces,
-         tint: None,
-      })
+      Some(Drawing { pieces, wash: None })
    }
 
-   async fn deferred(_tag: u32, id: u64) {
-      let content = find_message(id)
+   async fn later(_tag: u32, id: u64) {
+      let content = past::message(id)
          .await
          .and_then(|message| message.content())
          .unwrap_or_default();
       remember(id, swatches_in(&content, Options::load().short_hex));
    }
 
-   async fn setting_changed(_key: OptionsKey, _options: Options) {
+   async fn changed(_key: OptionsKey, _options: Options) {
       forget_all();
    }
 }

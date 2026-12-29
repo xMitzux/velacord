@@ -1,4 +1,4 @@
-use crate::velacord::plugin::host::local_offset;
+use velacord_sdk::app;
 
 pub const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const DAY_MS: i64 = 86_400_000;
@@ -22,7 +22,7 @@ pub const fn snowflake_ms(id: u64) -> u64 {
 }
 
 fn shifted(at: u64) -> i64 {
-   let offset = local_offset(at).unwrap_or(0);
+   let offset = app::utc_offset(at).unwrap_or(0);
    i64::try_from(at)
       .unwrap_or(i64::MAX)
       .saturating_add(i64::from(offset) * 1000)
@@ -117,7 +117,10 @@ pub fn iso_ms(text: &str) -> Option<u64> {
    let mut millis = 0;
    let mut zone = rest;
    if let Some(fraction) = rest.strip_prefix('.') {
-      let digits = fraction.chars().take_while(char::is_ascii_digit).collect::<String>();
+      let digits = fraction
+         .chars()
+         .take_while(char::is_ascii_digit)
+         .collect::<String>();
       let padded = format!("{digits:0<3}");
       millis = padded.get(0..3)?.parse::<i64>().ok()?;
       zone = &fraction[digits.len()..];
@@ -125,7 +128,10 @@ pub fn iso_ms(text: &str) -> Option<u64> {
    let offset_minutes = match zone.chars().next() {
       Some(sign @ ('+' | '-')) => {
          let hours = zone.get(1..3)?.parse::<i64>().ok()?;
-         let minutes = zone.get(4..6).and_then(|part| part.parse::<i64>().ok()).unwrap_or(0);
+         let minutes = zone
+            .get(4..6)
+            .and_then(|part| part.parse::<i64>().ok())
+            .unwrap_or(0);
          let total = hours * 60 + minutes;
          if sign == '+' { total } else { -total }
       },

@@ -78,27 +78,21 @@ fn created() -> Option<SystemTime> {
       safe fn GetCurrentProcess() -> *mut c_void;
       fn GetProcessTimes(
          process: *mut c_void,
-         created: *mut u64,
-         exited: *mut u64,
-         kernel: *mut u64,
-         user: *mut u64,
+         began: &mut u64,
+         ended: &mut u64,
+         in_system: &mut u64,
+         in_code: &mut u64,
       ) -> i32;
    }
 
-   let [mut created, mut exited, mut kernel, mut user] = [0; 4];
-   let known = unsafe {
-      GetProcessTimes(
-         GetCurrentProcess(),
-         &raw mut created,
-         &raw mut exited,
-         &raw mut kernel,
-         &raw mut user,
-      )
-   };
-   if known == 0 {
+   let mut times = [0; 4];
+   let [began, ended, in_system, in_code] = &mut times;
+   let known =
+      unsafe { GetProcessTimes(GetCurrentProcess(), began, ended, in_system, in_code) != 0 };
+   if !known {
       return None;
    }
-   let ticks = created.checked_sub(TICKS_BEFORE_1970)?;
+   let ticks = times[0].checked_sub(TICKS_BEFORE_1970)?;
    UNIX_EPOCH.checked_add(Duration::from_nanos(ticks.checked_mul(100)?))
 }
 

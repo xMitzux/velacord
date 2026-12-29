@@ -51,7 +51,11 @@ pub fn causes(findings: &Findings) -> Vec<Cause> {
    if findings.trouble.is_some() || (findings.discord.slow() && !internet) {
       found.push(Cause::Discord);
    }
-   if findings.held.as_ref().is_some_and(|held| held.ms >= SLOW_PLUGIN_MS) {
+   if findings
+      .held
+      .as_ref()
+      .is_some_and(|held| held.ms >= SLOW_PLUGIN_MS)
+   {
       found.push(Cause::Plugin);
    }
    if found.is_empty() && findings.late > 0 {
@@ -64,11 +68,16 @@ pub fn causes(findings: &Findings) -> Vec<Cause> {
 }
 
 pub fn middle(mut answers: Vec<Answer>) -> Answer {
-   answers.sort_by_key(|answer| match answer {
-      Answer::Took(ms) => *ms,
-      Answer::Failed => u64::MAX,
+   answers.sort_by_key(|answer| {
+      match answer {
+         Answer::Took(ms) => *ms,
+         Answer::Failed => u64::MAX,
+      }
    });
-   answers.get(answers.len() / 2).copied().unwrap_or(Answer::Failed)
+   answers
+      .get(answers.len() / 2)
+      .copied()
+      .unwrap_or(Answer::Failed)
 }
 
 pub fn seconds(ms: u64) -> String {

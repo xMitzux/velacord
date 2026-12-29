@@ -32,7 +32,7 @@ struct Calls {
 static CALLS: OnceLock<Calls> = OnceLock::new();
 static TURN: Mutex<()> = Mutex::new(());
 
-pub fn install(ix: &crate::located::LazyIndex<'_>) {
+pub fn install(ix: &crate::located::LazyMap<'_>) {
    let found = match crate::located::get("resend::resend", || resend::resend(ix)) {
       Ok(found) => found,
       Err(err) => {
@@ -41,7 +41,10 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
       },
    };
    if found.voice_handle >= HANDLE_ARGS {
-      log::warn!("resend: the voice state resend takes its client as argument {}", found.voice_handle);
+      log::warn!(
+         "resend: the voice state resend takes its client as argument {}",
+         found.voice_handle
+      );
       return;
    }
    let calls = unsafe {
@@ -54,7 +57,8 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
    };
    if CALLS.set(calls).is_ok() {
       log::info!(
-         "resend: voice state @ {:#x} (state +{:#x}, client in argument {}), presence @ {:#x} (drop @ {:#x})",
+         "resend: voice state @ {:#x} (state +{:#x}, client in argument {}), presence @ {:#x} \
+          (drop @ {:#x})",
          found.voice,
          found.voice_state,
          found.voice_handle,
@@ -79,7 +83,8 @@ fn voice_channel(arc: usize, state: usize) -> Option<u64> {
 }
 
 fn account(arc: usize, index: usize) -> String {
-   crate::client_commands::user_in(arc).map_or_else(|| format!("account {}", index + 1), |user| user.to_string())
+   crate::client_commands::user_in(arc)
+      .map_or_else(|| format!("account {}", index + 1), |user| user.to_string())
 }
 
 pub fn voice_state() -> bool {
@@ -88,7 +93,10 @@ pub fn voice_state() -> bool {
       return false;
    };
    let mut sent = false;
-   for (index, arc) in crate::client_commands::live_clients().into_iter().enumerate() {
+   for (index, arc) in crate::client_commands::live_clients()
+      .into_iter()
+      .enumerate()
+   {
       let Some(channel) = voice_channel(arc, calls.voice_state) else {
          continue;
       };

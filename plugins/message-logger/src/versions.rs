@@ -1,30 +1,29 @@
 use std::cell::RefCell;
 
-use crate::{
-   exports::velacord::plugin::ui_handler::Event,
-   velacord::plugin::{
-      json::{
-         Kind,
-         Value,
-      },
-      settings,
-      ui::{
-         Align,
-         ButtonStyle,
-         Component,
-         Dialog,
-         DialogSize,
-         Mounted,
-         Node,
-         Select,
-         SelectEntry,
-         Space,
-         TextStyle,
-         Toggle,
-         copy,
-         open_dialog,
-         toast,
-      },
+use velacord_sdk::{
+   Tree,
+   data::Kind,
+   options::{
+      self,
+      Value,
+   },
+   screen::{
+      self,
+      Dialog,
+      DialogSize,
+      Shown,
+   },
+   view::{
+      Align,
+      ButtonLook,
+      Check,
+      Gap,
+      Lettering,
+      Node,
+      Offer,
+      Part,
+      Pick,
+      Touch,
    },
 };
 
@@ -64,7 +63,7 @@ pub struct Version {
 }
 
 struct Window {
-   _mounted: Mounted,
+   _mounted: Shown,
    place:    Node,
    shown:    Node,
    in_chat:  Node,
@@ -92,7 +91,9 @@ fn days_since_1970(year: u64, month: u64, day: u64) -> Option<u64> {
 }
 
 fn read_time(stamp: &str) -> Option<u64> {
-   let clock = stamp.strip_suffix('Z').or_else(|| stamp.strip_suffix("+00:00"))?;
+   let clock = stamp
+      .strip_suffix('Z')
+      .or_else(|| stamp.strip_suffix("+00:00"))?;
    let (date, time) = clock.split_once('T')?;
    let mut date = date.splitn(3, '-').map(|part| part.parse::<u64>().ok());
    let days = days_since_1970(date.next()??, date.next()??, date.next()??)?;
@@ -104,9 +105,9 @@ fn read_time(stamp: &str) -> Option<u64> {
 }
 
 pub fn written_at(id: u64, snapshot: &str) -> Option<u64> {
-   let edited = Value::parse(snapshot)?.get("edited_timestamp");
+   let edited = Tree::parse(snapshot)?.at("edited_timestamp");
    match edited {
-      Some(stamp) if stamp.kind() != Kind::Null => read_time(&stamp.text()?),
+      Some(stamp) if stamp.sort() != Kind::Nothing => read_time(&stamp.as_text()?),
       _ => Some(sent_at(id)),
    }
 }
@@ -152,39 +153,45 @@ fn about(version: &Version, last: bool) -> String {
    }
 }
 
-fn tabs(versions: &[Version], picked: usize) -> Select {
-   Select {
-      entries:  versions
+fn tabs(versions: &[Version], picked: usize) -> Pick {
+   Pick {
+      offers: versions
          .iter()
          .enumerate()
          .map(|(at, version)| {
-            SelectEntry {
+            Offer {
                value: at.to_string(),
                label: tab_label(version),
             }
          })
          .collect(),
-      selected: Some(picked.to_string()),
+      chosen: Some(picked.to_string()),
    }
 }
 
 fn version_node(versions: &[Version], at: usize) -> Option<Node> {
    let version = versions.get(at)?;
-   let column = node(0, &Component::Column(stack(Space::Xs, Align::Stretch)))?;
-   column.insert(&text(&about(version, at + 1 == versions.len()), TextStyle::Muted)?, None);
+   let column = node(0, &Part::Column(stack(Gap::Tiny, Align::Stretch)))?;
+   column.put(
+      &text(&about(version, at + 1 == versions.len()), Lettering::Quiet)?,
+      None,
+   );
    if version.text.trim().is_empty() {
-      column.insert(&text("No text in this version", TextStyle::Muted)?, None);
+      column.put(&text("No text in this version", Lettering::Quiet)?, None);
    } else {
-      column.insert(&text(&version.text, TextStyle::Body)?, None);
+      column.put(&text(&version.text, Lettering::Normal)?, None);
    }
    for name in &version.removed {
-      column.insert(&text(&format!("This edit removed {name}"), TextStyle::Muted)?, None);
+      column.put(
+         &text(&format!("This edit removed {name}"), Lettering::Quiet)?,
+         None,
+      );
    }
    Some(column)
 }
 
-fn chat_switch(on: bool) -> Component {
-   Component::Toggle(Toggle {
+fn chat_switch(on: bool) -> Part {
+   Part::Toggle(Check {
       label: "Show earlier versions in the chat too".to_owned(),
       on,
    })
@@ -195,7 +202,10 @@ pub async fn open(id: u64) {
    let Some(entry) = STATE.with_borrow(|state| state.seen.get(&id).cloned()) else {
       return;
    };
-   let latest = entry.message.as_deref().and_then(|snapshot| written_at(id, snapshot));
+   let latest = entry
+      .message
+      .as_deref()
+      .and_then(|snapshot| written_at(id, snapshot));
    let mut versions = versions(id, &entry, latest);
    NAMES.with_borrow(|names| {
       let names = InGuild {
@@ -208,32 +218,41 @@ pub async fn open(id: u64) {
    });
    let picked = versions.len() - 1;
    let built = (|| {
-      let root = node(Hook::VersionsRoot.into(), &Component::Column(stack(Space::Md, Align::Stretch)))?;
+      let root = node(
+         Hook::VersionsRoot.into(),
+         &Part::Column(stack(Gap::Medium, Align::Stretch)),
+      )?;
       if versions.len() > 1 {
          let tabs = tabs(&versions, picked);
          let picker = if versions.len() > TABS_LIMIT {
-            Node::create_select(Hook::VersionsTab.into(), &tabs)
+            Node::new(Hook::VersionsTab.into(), &Part::Dropdown(tabs))
          } else {
-            Node::create_segmented(Hook::VersionsTab.into(), &tabs)
-               .or_else(|_| Node::create_select(Hook::VersionsTab.into(), &tabs))
+            Node::new(Hook::VersionsTab.into(), &Part::Segments(tabs.clone()))
+               .or_else(|_| Node::new(Hook::VersionsTab.into(), &Part::Dropdown(tabs)))
          };
-         root.insert(&picker.ok()?, None);
+         root.put(&picker.ok()?, None);
       }
-      let place = node(0, &Component::Column(stack(Space::None, Align::Stretch)))?;
+      let place = node(0, &Part::Column(stack(Gap::None, Align::Stretch)))?;
       let shown = version_node(&versions, picked)?;
-      place.insert(&shown, None);
-      root.insert(&place, None);
-      root.insert(&node(0, &Component::Divider)?, None);
-      let in_chat = node(Hook::VersionsInChat.into(), &chat_switch(Options::load().keep_edits))?;
-      root.insert(&in_chat, None);
-      let footer = node(0, &Component::Row(stack(Space::Sm, Align::Center)))?;
-      footer.insert(&button(Hook::VersionsCopy, "Copy this version", ButtonStyle::Secondary)?, None);
+      place.put(&shown, None);
+      root.put(&place, None);
+      root.put(&node(0, &Part::Line)?, None);
+      let in_chat = node(
+         Hook::VersionsInChat.into(),
+         &chat_switch(Options::load().keep_edits),
+      )?;
+      root.put(&in_chat, None);
+      let footer = node(0, &Part::Row(stack(Gap::Small, Align::Middle)))?;
+      footer.put(
+         &button(Hook::VersionsCopy, "Copy this version", ButtonLook::Second)?,
+         None,
+      );
       let dialog = Dialog {
          title:    "Edit history".to_owned(),
          subtitle: None,
          size:     DialogSize::Medium,
       };
-      let mounted = open_dialog(&dialog, &root, Some(&footer)).ok()?;
+      let mounted = screen::open_dialog(&dialog, &root, Some(&footer)).ok()?;
       Some((mounted, place, shown, in_chat))
    })();
    match built {
@@ -247,7 +266,7 @@ pub async fn open(id: u64) {
             picked,
          }));
       },
-      None => toast("Couldn't open the edit history"),
+      None => screen::toast("Couldn't open the edit history"),
    }
 }
 
@@ -259,45 +278,51 @@ fn pick(at: usize) {
       let Some(fresh) = version_node(&window.versions, at) else {
          return;
       };
-      window.place.remove(&window.shown);
-      window.place.insert(&fresh, None);
+      window.place.take(&window.shown);
+      window.place.put(&fresh, None);
       window.shown = fresh;
       window.picked = at;
    });
 }
 
-pub fn ui_event(tag: Hook, event: Event) {
+pub fn ui_event(tag: Hook, event: Touch) {
    match (tag, event) {
-      (Hook::VersionsRoot, Event::Dismissed) => WINDOW.set(None),
-      (Hook::VersionsTab, Event::Input(value)) => {
+      (Hook::VersionsRoot, Touch::Closed) => WINDOW.set(None),
+      (Hook::VersionsTab, Touch::Typed(value)) => {
          if let Ok(at) = value.parse() {
             pick(at);
          }
       },
-      (Hook::VersionsCopy, Event::Press) => {
+      (Hook::VersionsCopy, Touch::Pressed) => {
          let picked = WINDOW.with_borrow(|window| {
             let window = window.as_ref()?;
-            window.versions.get(window.picked).map(|version| version.text.clone())
+            window
+               .versions
+               .get(window.picked)
+               .map(|version| version.text.clone())
          });
          match picked {
             Some(picked) if !picked.trim().is_empty() => {
-               copy(&picked);
-               toast("Copied this version");
+               screen::copy(&picked);
+               screen::toast("Copied this version");
             },
-            _ => toast("Nothing to copy"),
+            _ => screen::toast("Nothing to copy"),
          }
       },
-      (Hook::VersionsInChat, Event::Toggled(on)) => {
-         if settings::set(KEEP_EDITS, &settings::Value::Switch(on)) {
+      (Hook::VersionsInChat, Touch::Switched(on)) => {
+         if options::change(KEEP_EDITS, &Value::Switch(on)) {
             redraw_all();
          } else {
-            toast("Couldn't save this setting");
+            screen::toast("Couldn't save this setting");
          }
          WINDOW.with_borrow(|window| {
             if let Some(window) = window.as_ref()
-               && window.in_chat.update(&chat_switch(Options::load().keep_edits)).is_err()
+               && window
+                  .in_chat
+                  .change(&chat_switch(Options::load().keep_edits))
+                  .is_err()
             {
-               toast("Open this window again to see the switch");
+               screen::toast("Open this window again to see the switch");
             }
          });
       },
@@ -325,8 +350,18 @@ mod tests {
    fn discord_times_are_read_to_the_millisecond() {
       assert_eq!(read_time("1970-01-01T00:00:00+00:00"), Some(0));
       assert_eq!(read_time("2024-02-29T12:00:00.5Z"), Some(1_709_208_000_500));
-      assert_eq!(read_time("2026-12-26T16:07:12.123456+00:00"), Some(1_798_301_232_123));
-      for wrong in ["", "2026-12-26", "2026-13-01T00:00:00Z", "2026-12-26T16:07:12", "2026-12-26T16:07:12+02:00", "xT1:2:3Z"] {
+      assert_eq!(
+         read_time("2026-12-26T16:07:12.123456+00:00"),
+         Some(1_798_301_232_123)
+      );
+      for wrong in [
+         "",
+         "2026-12-26",
+         "2026-13-01T00:00:00Z",
+         "2026-12-26T16:07:12",
+         "2026-12-26T16:07:12+02:00",
+         "xT1:2:3Z",
+      ] {
          assert_eq!(read_time(wrong), None, "{wrong}");
       }
    }
@@ -342,7 +377,10 @@ mod tests {
          ..Entry::default()
       };
       let found = versions(ID, &entry, None);
-      let seen = found.iter().map(|version| (version.text.as_str(), version.at, version.sent)).collect::<Vec<_>>();
+      let seen = found
+         .iter()
+         .map(|version| (version.text.as_str(), version.at, version.sent))
+         .collect::<Vec<_>>();
       assert_eq!(seen, [
          ("one", Some(sent_at(ID)), true),
          ("two", Some(5_000), false),

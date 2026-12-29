@@ -3,52 +3,38 @@ use std::cell::{
    RefCell,
 };
 
-use velacord::plugin::{
+use velacord_sdk::{
+   app,
    commands::{
+      self,
       Branch,
+      Call,
       Command,
-      CommandOption,
-      CommandShape,
-      Invocation,
-      OptionKind,
-      OptionValue,
-      Outcome,
-      Subcommand,
-      Suggestion,
-      declare_command,
+      Form,
+      Given,
+      Hint,
+      Step,
+      Takes,
    },
-   discord::get,
-   discord_write::{
-      Write,
-      WriteMethod,
-      send,
+   rest::{
+      self,
+      Method,
    },
-   host::{
-      current_user,
-      now,
-      sleep,
+   screen,
+   status::{
+      Field,
+      TRIES,
+      bytes_of,
+      change,
+      custom_in,
+      fields,
+      number_of,
+      push_bytes,
+      push_fixed64,
+      retry_after,
+      status_in,
    },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   types::Place,
-   ui::toast,
-};
-use velacord_sdk::status::{
-   Field,
-   TRIES,
-   bytes_of,
-   change,
-   custom_in,
-   fields,
-   number_of,
-   push_bytes,
-   push_fixed64,
-   retry_after,
-   status_in,
+   store,
 };
 
 const SETTINGS_PATH: &str = "/users/@me/settings-proto/1";
@@ -88,13 +74,15 @@ fn read_current(settings: &str) -> Option<Current> {
    let custom = custom_in(settings)?;
    let custom = fields(&custom)?;
    let expires = number_of(&custom, 4).unwrap_or(0);
-   let expired = expires != 0 && expires <= now();
+   let expired = expires != 0 && expires <= app::clock();
    let (text, emoji_id, emoji_name) = if expired {
       (None, None, None)
    } else {
       (
          text_of(&custom, 1),
-         number_of(&custom, 2).filter(|id| *id != 0).map(|id| id.to_string()),
+         number_of(&custom, 2)
+            .filter(|id| *id != 0)
+            .map(|id| id.to_string()),
          text_of(&custom, 3),
       )
    };
@@ -111,7 +99,11 @@ fn custom_of(preset: &Preset) -> Vec<u8> {
    if let Some(text) = &preset.text {
       push_bytes(&mut custom, 1, text.as_bytes());
    }
-   if let Some(id) = preset.emoji_id.as_ref().and_then(|id| id.parse::<u64>().ok()) {
+   if let Some(id) = preset
+      .emoji_id
+      .as_ref()
+      .and_then(|id| id.parse::<u64>().ok())
+   {
       push_fixed64(&mut custom, 2, id);
    }
    if let Some(name) = &preset.emoji_name {
@@ -131,10 +123,13 @@ fn label(status: &str) -> &str {
 }
 
 fn summary(preset: &Preset) -> String {
-   let emoji = preset
-      .emoji_name
-      .as_ref()
-      .map(|name| if preset.emoji_id.is_some() { format!(":{name}:") } else { name.clone() });
+   let emoji = preset.emoji_name.as_ref().map(|name| {
+      if preset.emoji_id.is_some() {
+         format!(":{name}:")
+      } else {
+         name.clone()
+      }
+   });
    let custom = [emoji, preset.text.clone()]
       .into_iter()
       .flatten()
@@ -148,17 +143,14 @@ fn summary(preset: &Preset) -> String {
 }
 
 fn load_presets() -> Vec<Preset> {
-   storage::get(PRESETS_KEY)
-      .and_then(|text| Value::parse(&text))
-      .and_then(Vec::<Preset>::from_json)
-      .unwrap_or_default()
+   store::load(PRESETS_KEY).unwrap_or_default()
 }
 
 fn save_presets(presets: &[Preset]) -> bool {
-   match storage::set(PRESETS_KEY, &presets.to_vec().to_json()) {
+   match store::save(PRESETS_KEY, &presets.to_vec()) {
       Ok(()) => true,
       Err(err) => {
-         write(Level::Warn, &format!("status-presets: not saved: {err:?}"));
+         app::warn(&format!("status-presets: not saved: {err:?}"));
          false
       },
    }
@@ -169,29 +161,32 @@ fn same_name(left: &str, right: &str) -> bool {
 }
 
 async fn fetch_settings() -> Option<String> {
-   let response = get(SETTINGS_PATH.to_owned()).await.ok()?;
+   let response = rest::get(SETTINGS_PATH.to_owned()).await.ok()?;
    if !(200..300).contains(&response.status) {
-      write(Level::Warn, &format!("status-presets: settings returned {}", response.status));
+      app::warn(&format!(
+         "status-presets: settings returned {}",
+         response.status
+      ));
       return None;
    }
-   Value::parse(&response.body)?.get("settings")?.text()
+   response.body.tree()?.text("settings")
 }
 
 async fn save(name: String) {
    let name = name.trim().chars().take(LONGEST_NAME).collect::<String>();
    if name.is_empty() {
-      toast("Give the preset a name");
+      screen::toast("Give the preset a name");
       return;
    }
    let Some(current) = fetch_settings().await.as_deref().and_then(read_current) else {
-      toast("Couldn't read your current status. Try again in a moment.");
+      screen::toast("Couldn't read your current status. Try again in a moment.");
       return;
    };
    let preset = Preset {
-      name: name.clone(),
-      status: current.status,
-      text: current.text,
-      emoji_id: current.emoji_id,
+      name:       name.clone(),
+      status:     current.status,
+      text:       current.text,
+      emoji_id:   current.emoji_id,
       emoji_name: current.emoji_name,
    };
    let mut presets = load_presets();
@@ -201,62 +196,69 @@ async fn save(name: String) {
    presets.push(preset);
    presets.sort_by_key(|preset| preset.name.to_lowercase());
    if !save_presets(&presets) {
-      toast("Couldn't save the preset");
+      screen::toast("Couldn't save the preset");
    } else if replaced {
-      toast(&format!("Updated \"{name}\": {shown}"));
+      screen::toast(&format!("Updated \"{name}\": {shown}"));
    } else {
-      toast(&format!("Saved \"{name}\": {shown}"));
+      screen::toast(&format!("Saved \"{name}\": {shown}"));
    }
 }
 
 async fn apply(name: String) {
-   let Some(preset) = load_presets().into_iter().find(|preset| same_name(&preset.name, &name)) else {
-      toast("There is no preset with that name");
+   let Some(preset) = load_presets()
+      .into_iter()
+      .find(|preset| same_name(&preset.name, &name))
+   else {
+      screen::toast("There is no preset with that name");
       return;
    };
-   let account = current_user();
+   let account = app::me();
    let load = LOADS.get().wrapping_add(1);
    LOADS.set(load);
    for attempt in 0..TRIES {
-      let changed = fetch_settings()
-         .await
-         .and_then(|settings| change(&settings, &preset.status, Some(&custom_of(&preset)), now()));
-      if LOADS.get() != load || current_user() != account {
+      let changed = fetch_settings().await.and_then(|settings| {
+         change(
+            &settings,
+            &preset.status,
+            Some(&custom_of(&preset)),
+            app::clock(),
+         )
+      });
+      if LOADS.get() != load || app::me() != account {
          return;
       }
       let Some(body) = changed else {
-         toast("Couldn't read your current status. Try again in a moment.");
+         screen::toast("Couldn't read your current status. Try again in a moment.");
          return;
       };
-      let result = send(Write {
-         method: WriteMethod::Patch,
-         path:   SETTINGS_PATH.to_owned(),
-         body:   Some(body),
-      })
-      .await;
+      let result = rest::send(Method::Patch, SETTINGS_PATH.to_owned(), Some(body)).await;
       match result {
          Ok(response) if (200..300).contains(&response.status) => {
-            toast(&format!("Status set to \"{}\": {}", preset.name, summary(&preset)));
+            screen::toast(&format!(
+               "Status set to \"{}\": {}",
+               preset.name,
+               summary(&preset)
+            ));
             return;
          },
          Ok(response) if response.status == 429 => {
             if attempt == 0 {
-               toast("Discord wants a short break. Your status changes in a moment.");
+               screen::toast("Discord wants a short break. Your status changes in a moment.");
             }
-            sleep(retry_after(&response.body)).await;
+            app::sleep(retry_after(&response.body.text())).await;
          },
          Ok(response) => {
-            write(Level::Warn, &format!("status-presets: HTTP {}", response.status));
+            app::warn(&format!("status-presets: HTTP {}", response.status));
             break;
          },
          Err(err) => {
-            write(Level::Warn, &format!("status-presets: {err:?}"));
-            toast("Couldn't reach Discord to change your status");
+            app::warn(&format!("status-presets: {err:?}"));
+            screen::toast("Couldn't reach Discord to change your status");
             return;
          },
       }
    }
-   toast("Discord didn't accept that status. Try again in a moment.");
+   screen::toast("Discord didn't accept that status. Try again in a moment.");
 }
 
 fn delete(name: &str) {
@@ -264,65 +266,74 @@ fn delete(name: &str) {
    let before = presets.len();
    presets.retain(|preset| !same_name(&preset.name, name));
    if presets.len() == before {
-      toast("There is no preset with that name");
+      screen::toast("There is no preset with that name");
    } else if save_presets(&presets) {
-      toast(&format!("Deleted \"{}\"", name.trim()));
+      screen::toast(&format!("Deleted \"{}\"", name.trim()));
    } else {
-      toast("Couldn't delete the preset");
+      screen::toast("Couldn't delete the preset");
    }
 }
 
-fn list() -> Outcome {
+fn list() -> commands::Answer {
    let presets = load_presets();
    if presets.is_empty() {
-      return Outcome::Reply("You have no status presets yet. Save your current status with /statuspreset save.".to_owned());
+      return commands::Answer::Reply(
+         "You have no status presets yet. Save your current status with /statuspreset save."
+            .to_owned(),
+      );
    }
    let lines = presets
       .iter()
       .map(|preset| format!("**{}**: {}", preset.name, summary(preset)))
       .collect::<Vec<_>>()
       .join("\n");
-   Outcome::Reply(lines)
+   commands::Answer::Reply(lines)
 }
 
-fn name_option(description: &str, autocomplete: bool) -> CommandOption {
-   CommandOption {
+fn name_option(description: &str, autocomplete: bool) -> commands::Field {
+   commands::Field {
       name: "name".to_owned(),
-      description: description.to_owned(),
-      kind: OptionKind::Text,
-      required: true,
-      max_length: Some(LONGEST_NAME as u32),
-      autocomplete,
+      about: description.to_owned(),
+      takes: Takes::Text,
+      needed: true,
+      longest: Some(LONGEST_NAME as u32),
+      hints: autocomplete,
       ..Default::default()
    }
 }
 
-fn shape() -> CommandShape {
-   let leaf = |name: &str, description: &str, options: Vec<CommandOption>| {
-      Branch::Subcommand(Subcommand {
-         name: name.to_owned(),
-         description: description.to_owned(),
-         options,
+fn shape() -> Form {
+   let leaf = |name: &str, description: &str, options: Vec<commands::Field>| {
+      Branch::Step(Step {
+         name:   name.to_owned(),
+         about:  description.to_owned(),
+         fields: options,
       })
    };
-   CommandShape::Subcommands(vec![
-      leaf("save", "Saves your current status and custom status as a preset", vec![name_option(
-         "A name for this preset",
-         false,
+   Form::Branches(vec![
+      leaf(
+         "save",
+         "Saves your current status and custom status as a preset",
+         vec![name_option("A name for this preset", false)],
+      ),
+      leaf("load", "Sets your status from a saved preset", vec![
+         name_option("The preset to use", true),
+      ]),
+      leaf("delete", "Deletes a saved preset", vec![name_option(
+         "The preset to delete",
+         true,
       )]),
-      leaf("load", "Sets your status from a saved preset", vec![name_option("The preset to use", true)]),
-      leaf("delete", "Deletes a saved preset", vec![name_option("The preset to delete", true)]),
       leaf("list", "Lists your saved presets", Vec::new()),
    ])
 }
 
-fn name_argument(invocation: &Invocation) -> String {
+fn name_argument(invocation: &Call) -> String {
    invocation
-      .arguments
+      .given
       .iter()
       .find_map(|argument| {
-         match &argument.value {
-            OptionValue::Text(text) if argument.name == "name" => Some(text.clone()),
+         match &argument.1 {
+            Given::Text(text) if argument.0 == "name" => Some(text.clone()),
             _ => None,
          }
       })
@@ -332,45 +343,44 @@ fn name_argument(invocation: &Invocation) -> String {
 struct StatusPresets;
 
 #[velacord_sdk::plugin(
-   grants: [discord_write],
    description: "Saves your status and custom status as presets you can switch back to with /statuspreset",
    version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for StatusPresets {
-   async fn init() -> Result<(), String> {
-      let command = declare_command(0, "statuspreset", "Saves and loads status presets", None, &shape())
-         .map_err(|_| "The /statuspreset command could not be added".to_owned())?;
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
+         0u32,
+         "statuspreset",
+         "Saves and loads status presets",
+         None,
+         &shape(),
+      )
+      .map_err(|_| "The /statuspreset command could not be added".to_owned())?;
       COMMAND.set(Some(command));
       Ok(())
    }
 
-   async fn invoked(_tag: u32, invocation: Invocation, _place: Place) -> Outcome {
+   async fn run(_tag: u32, invocation: Call) -> commands::Answer {
       let name = name_argument(&invocation);
       match invocation.path.last().map(String::as_str) {
          Some("save") => save(name).await,
          Some("load") => apply(name).await,
          Some("delete") => delete(&name),
          Some("list") => return list(),
-         _ => toast("Pick save, load, delete or list"),
+         _ => screen::toast("Pick save, load, delete or list"),
       }
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn option_suggestions(
-      _tag: u32,
-      _invocation: Invocation,
-      _option: String,
-      typed: String,
-      _place: Place,
-   ) -> Vec<Suggestion> {
+   async fn hints(_tag: u32, _call: Call, _field: String, typed: String) -> Vec<Hint> {
       let typed = typed.trim().to_lowercase();
       load_presets()
          .into_iter()
          .filter(|preset| preset.name.to_lowercase().contains(&typed))
          .take(MOST_SUGGESTIONS)
          .map(|preset| {
-            Suggestion {
+            Hint {
                label: format!("{} ({})", preset.name, summary(&preset)),
                value: preset.name,
             }

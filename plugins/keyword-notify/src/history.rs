@@ -1,16 +1,11 @@
 use std::collections::VecDeque;
 
-use crate::{
+use velacord_sdk::{
    FromJson,
-   ToJson,
-   velacord::plugin::{
-      json::Value,
-      log::{
-         Level,
-         write,
-      },
-      storage,
-   },
+   ToJson as _,
+   Tree,
+   app,
+   store,
 };
 
 const MATCHES: &str = "history";
@@ -38,17 +33,22 @@ pub struct History {
 }
 
 fn save(key: &str, json: &str) {
-   if let Err(err) = storage::set(key, json) {
-      write(Level::Warn, &format!("keyword-notify: {key} was not saved: {}", err.name()));
+   if let Err(err) = store::write(key, json) {
+      app::warn(&format!(
+         "keyword-notify: {key} was not saved: {}",
+         err.name()
+      ));
    }
 }
 
 fn read<T: FromJson>(key: &str) -> Vec<T> {
-   let Some(text) = storage::get(key) else {
+   let Some(text) = store::read(key) else {
       return Vec::new();
    };
    Vec::parse(&text).unwrap_or_else(|| {
-      write(Level::Warn, &format!("keyword-notify: the saved {key} could not be read"));
+      app::warn(&format!(
+         "keyword-notify: the saved {key} could not be read"
+      ));
       Vec::new()
    })
 }
@@ -57,10 +57,7 @@ impl History {
    pub fn load() -> Self {
       Self {
          matches: read(MATCHES),
-         seen:    read::<Value>(SEEN)
-            .iter()
-            .filter_map(Value::unsigned)
-            .collect(),
+         seen:    read::<Tree>(SEEN).iter().filter_map(Tree::as_id).collect(),
       }
    }
 
@@ -90,6 +87,6 @@ impl History {
 
    pub fn clear(&mut self) {
       self.matches.clear();
-      storage::delete(MATCHES);
+      store::forget(MATCHES);
    }
 }

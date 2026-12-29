@@ -1,51 +1,46 @@
 mod clock;
-mod kit;
-
 use std::{
    cell::RefCell,
    collections::HashSet,
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   discord::{
-      RequestError,
-      get,
-   },
-   entities::{
-      Message,
-      StickerFormat,
-   },
-   json::Value,
-   log::{
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Tree,
+   Trouble,
+   app::{
+      self,
       Level,
-      write,
    },
-   stores::{
-      Cell,
-      sql,
-   },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      ButtonStyle,
+   build,
+   data::Kind,
+   menus::{
+      self,
       Choice,
-      Component,
+      Entry,
+      Menu,
+      Row,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   rest,
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      Image,
-      MessageAction,
-      Mounted,
+   },
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      add_message_action,
-      copy,
-      open_dialog,
-      toast,
+      Part,
+      Picture,
+      Touch,
    },
 };
 
@@ -72,7 +67,7 @@ struct CustomEmoji {
 struct Sticker {
    id:     u64,
    name:   String,
-   format: StickerFormat,
+   format: u8,
 }
 
 enum Item {
@@ -112,18 +107,18 @@ impl Origin {
 }
 
 struct Shown {
-   _mounted: Mounted,
+   _mounted: screen::Shown,
    _nodes:   Vec<Node>,
    links:    Vec<String>,
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
    static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
 }
 
-fn snowflake_of(value: &Value) -> Option<u64> {
-   value.unsigned().or_else(|| value.text()?.parse().ok())
+fn snowflake_of(value: &Tree) -> Option<u64> {
+   value.as_id().or_else(|| value.as_text()?.parse().ok())
 }
 
 fn emojis_in_text(content: &str) -> Vec<(u64, String, bool)> {
@@ -141,7 +136,9 @@ fn emojis_in_text(content: &str) -> Vec<(u64, String, bool)> {
       };
       if let Some((name, id)) = body.split_once(':')
          && (2..=32).contains(&name.len())
-         && name.chars().all(|letter| letter.is_ascii_alphanumeric() || letter == '_')
+         && name
+            .chars()
+            .all(|letter| letter.is_ascii_alphanumeric() || letter == '_')
          && let Ok(id) = id.parse::<u64>()
       {
          found.push((id, name.to_owned(), animated));
@@ -164,7 +161,11 @@ fn collect(message: &Message) -> Vec<Item> {
          }));
       }
    }
-   for sticker in message.sticker_items() {
+   for sticker in message
+      .list("sticker_items")
+      .iter()
+      .filter_map(menus::Sticker::of)
+   {
       if seen.insert(sticker.id) {
          items.push(Item::Sticker(Sticker {
             id:     sticker.id,
@@ -173,26 +174,19 @@ fn collect(message: &Message) -> Vec<Item> {
          }));
       }
    }
-   let reactions = message
-      .json()
-      .get("reactions")
-      .map(|list| list.items())
-      .unwrap_or_default();
+   let reactions = message.list("reactions");
    for reaction in reactions {
-      let Some(emoji) = reaction.get("emoji") else {
+      let Some(emoji) = reaction.at("emoji") else {
          continue;
       };
-      let Some(id) = emoji.get("id").as_ref().and_then(snowflake_of) else {
+      let Some(id) = emoji.at("id").as_ref().and_then(snowflake_of) else {
          continue;
       };
       if seen.insert(id) {
          items.push(Item::Emoji(CustomEmoji {
             id,
-            name: emoji
-               .get("name")
-               .and_then(|name| name.text())
-               .unwrap_or_else(|| "emoji".to_owned()),
-            animated: emoji.get("animated").and_then(|flag| flag.boolean()).unwrap_or(false),
+            name: emoji.text("name").unwrap_or_else(|| "emoji".to_owned()),
+            animated: emoji.truth("animated").unwrap_or(false),
             seen: Seen::Reaction,
          }));
       }
@@ -202,43 +196,37 @@ fn collect(message: &Message) -> Vec<Item> {
 }
 
 fn has_any(message: &Message) -> bool {
-   if !message.sticker_items().is_empty() {
+   if !message.list("sticker_items").is_empty() {
       return true;
    }
    if !emojis_in_text(&message.content().unwrap_or_default()).is_empty() {
       return true;
    }
-   message
-      .json()
-      .get("reactions")
-      .map(|list| list.items())
-      .unwrap_or_default()
-      .iter()
-      .any(|reaction| {
-         reaction
-            .get("emoji")
-            .and_then(|emoji| emoji.get("id"))
-            .as_ref()
-            .and_then(snowflake_of)
-            .is_some()
-      })
+   message.list("reactions").iter().any(|reaction| {
+      reaction
+         .at("emoji")
+         .and_then(|emoji| emoji.at("id"))
+         .as_ref()
+         .and_then(snowflake_of)
+         .is_some()
+   })
 }
 
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
-      Cell::Real(_) | Cell::Null => None,
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
+      Cell::Number(_) | Cell::Nothing => None,
    }
    .filter(|text| !text.is_empty())
 }
 
 async fn first_cell(query: &str, args: Vec<String>) -> Option<String> {
-   match sql(query.to_owned(), args).await {
+   match past::ask(query.to_owned(), args).await {
       Ok(found) => cell_text(found.rows.first()?.first()),
       Err(err) => {
-         write(Level::Debug, &format!("emoji-origin: cache: {err}"));
+         app::log(Level::Debug, &format!("emoji-origin: cache: {err}"));
          None
       },
    }
@@ -272,38 +260,46 @@ async fn cached_owner(table: &str, field: &str, id: u64) -> Option<u64> {
 }
 
 async fn member_origin(owner: u64) -> Origin {
-   let name = server_name(owner).await.unwrap_or_else(|| "one of your servers".to_owned());
+   let name = server_name(owner)
+      .await
+      .unwrap_or_else(|| "one of your servers".to_owned());
    Origin::Member(name)
 }
 
 enum Asked {
-   Answer(Value),
+   Answer(Tree),
    Missing,
    Stop,
 }
 
 async fn ask(path: String) -> Asked {
-   match get(path.clone()).await {
+   match rest::get(path.clone()).await {
       Ok(response) if response.status == 200 => {
-         Value::parse(&response.body).map_or(Asked::Missing, Asked::Answer)
+         response.body.tree().map_or(Asked::Missing, Asked::Answer)
       },
       Ok(response) if response.status == 429 => Asked::Stop,
       Ok(response) => {
-         write(Level::Debug, &format!("emoji-origin: {path} answered {}", response.status));
+         app::log(
+            Level::Debug,
+            &format!("emoji-origin: {path} answered {}", response.status),
+         );
          Asked::Missing
       },
-      Err(RequestError::NoSessionYet) => Asked::Stop,
+      Err(Trouble::NotReady) => Asked::Stop,
       Err(err) => {
-         write(Level::Debug, &format!("emoji-origin: {path}: {}", err.name()));
+         app::log(
+            Level::Debug,
+            &format!("emoji-origin: {path}: {}", err.name()),
+         );
          Asked::Missing
       },
    }
 }
 
-fn named(value: Option<Value>) -> Option<String> {
+fn named(value: Option<Tree>) -> Option<String> {
    value?
-      .get("name")?
-      .text()
+      .at("name")?
+      .as_text()
       .filter(|name| !name.trim().is_empty())
 }
 
@@ -317,12 +313,16 @@ async fn emoji_origin(id: u64, lookups: &mut usize) -> Origin {
    *lookups -= 1;
    match ask(format!("/emojis/{id}/source")).await {
       Asked::Answer(source) => {
-         let kind = source.get("type").and_then(|kind| kind.text()).unwrap_or_default();
+         let kind = source.text("type").unwrap_or_default();
          if kind.eq_ignore_ascii_case("APPLICATION") {
-            return Origin::App(named(source.get("application")));
+            return Origin::App(named(source.at("application")));
          }
-         let guild = source.get("guild");
-         if let Some(owner) = guild.as_ref().and_then(|guild| guild.get("id")).as_ref().and_then(snowflake_of)
+         let guild = source.at("guild");
+         if let Some(owner) = guild
+            .as_ref()
+            .and_then(|guild| guild.at("id"))
+            .as_ref()
+            .and_then(snowflake_of)
             && server_name(owner).await.is_some()
          {
             return member_origin(owner).await;
@@ -347,10 +347,13 @@ async fn sticker_origin(id: u64, lookups: &mut usize) -> Origin {
    *lookups -= 1;
    match ask(format!("/stickers/{id}")).await {
       Asked::Answer(sticker) => {
-         if sticker.get("pack_id").is_some_and(|pack| pack.kind() != velacord::plugin::json::Kind::Null) {
+         if sticker
+            .at("pack_id")
+            .is_some_and(|pack| pack.sort() != Kind::Nothing)
+         {
             return Origin::Standard;
          }
-         let Some(owner) = sticker.get("guild_id").as_ref().and_then(snowflake_of) else {
+         let Some(owner) = sticker.at("guild_id").as_ref().and_then(snowflake_of) else {
             return Origin::Unknown;
          };
          if let Some(name) = server_name(owner).await {
@@ -379,25 +382,35 @@ fn emoji_link(emoji: &CustomEmoji) -> String {
 }
 
 fn sticker_link(sticker: &Sticker) -> String {
-   let ending = if sticker.format == StickerFormat::Gif { "gif" } else { "png" };
-   format!("https://media.discordapp.net/stickers/{}.{ending}", sticker.id)
+   let ending = if sticker.format == menus::Sticker::GIF {
+      "gif"
+   } else {
+      "png"
+   };
+   format!(
+      "https://media.discordapp.net/stickers/{}.{ending}",
+      sticker.id
+   )
 }
 
-const fn format_name(format: StickerFormat) -> &'static str {
+const fn format_name(format: u8) -> &'static str {
    match format {
-      StickerFormat::Png => "Picture (PNG)",
-      StickerFormat::Apng => "Animated picture (APNG)",
-      StickerFormat::Lottie => "Animation (Lottie)",
-      StickerFormat::Gif => "Animated GIF",
+      menus::Sticker::APNG => "Animated picture (APNG)",
+      menus::Sticker::LOTTIE => "Animation (Lottie)",
+      menus::Sticker::GIF => "Animated GIF",
+      _ => "Picture (PNG)",
    }
 }
 
 fn picture(url: &str) -> Option<Node> {
-   Node::create(0, &Component::Image(Image {
-      url:    url.to_owned(),
-      width:  PICTURE_SIZE,
-      height: PICTURE_SIZE,
-   }))
+   Node::new(
+      0,
+      &Part::Picture(Picture {
+         url:    url.to_owned(),
+         width:  PICTURE_SIZE,
+         height: PICTURE_SIZE,
+      }),
+   )
    .ok()
 }
 
@@ -405,77 +418,90 @@ fn item_card(index: usize, item: &Item, origin: &Origin) -> Option<(Node, String
    let (title, link, preview, facts) = match item {
       Item::Emoji(emoji) => {
          let link = emoji_link(emoji);
-         let mut facts = vec![
-            format!("Animated: {}", if emoji.animated { "yes" } else { "no" }),
-         ];
+         let mut facts = vec![format!(
+            "Animated: {}",
+            if emoji.animated { "yes" } else { "no" }
+         )];
          if emoji.seen == Seen::Reaction {
             facts.push("Used as a reaction".to_owned());
          }
-         (format!(":{}:", emoji.name), link.clone(), Some(format!("{link}?size=96")), facts)
+         (
+            format!(":{}:", emoji.name),
+            link.clone(),
+            Some(format!("{link}?size=96")),
+            facts,
+         )
       },
       Item::Sticker(sticker) => {
          let link = sticker_link(sticker);
-         let preview = (sticker.format != StickerFormat::Lottie).then(|| format!("{link}?size=160"));
+         let preview =
+            (sticker.format != menus::Sticker::LOTTIE).then(|| format!("{link}?size=160"));
          let facts = vec![format!("Sticker, {}", format_name(sticker.format))];
          (sticker.name.clone(), link, preview, facts)
       },
    };
-   let card = kit::card(None, None)?;
-   let head = kit::row(0, Space::Md)?;
+   let card = build::card(None, None)?;
+   let head = build::row(0, Gap::Medium)?;
    if let Some(preview) = preview {
-      kit::add(&head, picture(&preview));
+      build::add(&head, picture(&preview));
    }
-   let words = kit::column(0, Space::Xs)?;
-   kit::add(&words, kit::text(&title, TextStyle::Heading));
-   kit::add(&words, kit::text(&origin.line(), TextStyle::Label));
-   head.insert(&words, None);
-   kit::add(&card, Some(head));
-   kit::add(&card, kit::text(&format!("ID: {}", item.id()), TextStyle::Muted));
-   for fact in facts {
-      kit::add(&card, kit::text(&fact, TextStyle::Body));
-   }
-   kit::add(
+   let words = build::column(0, Gap::Tiny)?;
+   build::add(&words, build::text(&title, Lettering::Title));
+   build::add(&words, build::text(&origin.line(), Lettering::Label));
+   head.put(&words, None);
+   build::add(&card, Some(head));
+   build::add(
       &card,
-      kit::text(
+      build::text(&format!("ID: {}", item.id()), Lettering::Quiet),
+   );
+   for fact in facts {
+      build::add(&card, build::text(&fact, Lettering::Normal));
+   }
+   build::add(
+      &card,
+      build::text(
          &format!("Created {}", clock::date(clock::snowflake_ms(item.id()))),
-         TextStyle::Body,
+         Lettering::Normal,
       ),
    );
-   let buttons = kit::row(0, Space::Sm)?;
+   let buttons = build::row(0, Gap::Small)?;
    let tag = COPY_LINK + u32::try_from(index).unwrap_or(0);
-   kit::add(&buttons, kit::button(tag, "Copy link", ButtonStyle::Secondary));
-   kit::add(&card, Some(buttons));
+   build::add(
+      &buttons,
+      build::button(tag, "Copy link", ButtonLook::Second),
+   );
+   build::add(&card, Some(buttons));
    Some((card, link))
 }
 
 fn show(items: &[Item], origins: &[Origin]) -> Option<()> {
-   let root = kit::column(0, Space::Md)?;
+   let root = build::column(0, Gap::Medium)?;
    let mut links = Vec::new();
    for (index, (item, origin)) in items.iter().zip(origins).enumerate() {
       match item_card(index, item, origin) {
          Some((card, link)) => {
-            root.insert(&card, None);
+            root.put(&card, None);
             links.push(link);
          },
          None => links.push(String::new()),
       }
    }
-   kit::add(
+   build::add(
       &root,
-      kit::text(
+      build::text(
          "Servers you are in are known from this device. Others are asked from Discord when possible.",
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
-   let footer = kit::row(0, Space::Sm)?;
-   kit::add(&footer, kit::button(CLOSE, "Close", ButtonStyle::Secondary));
+   let footer = build::row(0, Gap::Small)?;
+   build::add(&footer, build::button(CLOSE, "Close", ButtonLook::Second));
    let count = items.len();
    let subtitle = if count == 1 {
       "1 emoji or sticker".to_owned()
    } else {
       format!("{count} emojis and stickers")
    };
-   let mounted = open_dialog(
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    "Emoji details".to_owned(),
          subtitle: Some(subtitle),
@@ -484,7 +510,7 @@ fn show(items: &[Item], origins: &[Origin]) -> Option<()> {
       &root,
       Some(&footer),
    )
-   .inspect_err(|err| write(Level::Warn, &format!("emoji-origin: dialog: {}", err.name())))
+   .inspect_err(|err| app::warn(&format!("emoji-origin: dialog: {}", err.name())))
    .ok()?;
    SHOWN.set(Some(Shown {
       _mounted: mounted,
@@ -497,40 +523,39 @@ fn show(items: &[Item], origins: &[Origin]) -> Option<()> {
 struct EmojiOrigin;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read],
    description: "Adds an Emoji details message action that shows where custom emojis, stickers and reactions come from and when they were made",
    version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for EmojiOrigin {
-   async fn init() -> Result<(), String> {
-      let action = add_message_action(ROW, &MessageAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let action = menus::add(ROW, Menu::Message, &Row {
+         face:       Choice {
             label:  "Emoji details".to_owned(),
-            icon:   Some(Icon::Mana("EmojiGrinningFaceWithBigEyes".to_owned())),
+            icon:   Some(Icon::Named("EmojiGrinningFaceWithBigEyes".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       })
       .map_err(|err| err.name().to_owned())?;
       ACTION.set(Some(action));
       Ok(())
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       has_any(message)
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       let items = collect(message);
       if items.is_empty() {
-         toast("This message has no custom emojis or stickers");
+         screen::toast("This message has no custom emojis or stickers");
          return;
       }
-      toast("Looking up where they come from");
+      screen::toast("Looking up where they come from");
       let mut lookups = MOST_LOOKUPS;
       let mut origins = Vec::with_capacity(items.len());
       for item in &items {
@@ -542,14 +567,14 @@ impl Plugin for EmojiOrigin {
       }
       SHOWN.set(None);
       if show(&items, &origins).is_none() {
-         toast("The emoji details could not be opened");
+         screen::toast("The emoji details could not be opened");
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (CLOSE, Event::Press) | (_, Event::Dismissed) => SHOWN.set(None),
-         (tag, Event::Press) if tag >= COPY_LINK => {
+         (CLOSE, Touch::Pressed) | (_, Touch::Closed) => SHOWN.set(None),
+         (tag, Touch::Pressed) if tag >= COPY_LINK => {
             let link = SHOWN.with_borrow(|shown| {
                shown
                   .as_ref()?
@@ -559,10 +584,10 @@ impl Plugin for EmojiOrigin {
             });
             match link {
                Some(link) => {
-                  copy(&link);
-                  toast("Link copied");
+                  screen::copy(&link);
+                  screen::toast("Link copied");
                },
-               None => toast("That link is no longer available"),
+               None => screen::toast("That link is no longer available"),
             }
          },
          _ => {},

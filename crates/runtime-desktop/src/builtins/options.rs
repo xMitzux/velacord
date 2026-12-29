@@ -5,14 +5,14 @@ use std::sync::atomic::{
 
 use phoenix_runtime::arguments::{
    Argument,
+   ArgumentRule,
    Choice,
-   Parameter,
    Value,
 };
 use phoenix_sigs::locate::commands::{
    Bound,
-   BuiltinChoices,
    CHOICE_INTEGER,
+   CommandChoices,
    OptionLayout,
 };
 
@@ -76,7 +76,7 @@ impl Trust {
    }
 }
 
-pub fn newest(choices: &BuiltinChoices, list: usize) -> Option<usize> {
+pub fn newest(choices: &CommandChoices, list: usize) -> Option<usize> {
    let list = if choices.list.indirect {
       let [behind] = peek(list)?;
       behind
@@ -92,7 +92,7 @@ pub fn newest(choices: &BuiltinChoices, list: usize) -> Option<usize> {
    os::read_memory(newest, choices.option.size).map(|_| newest)
 }
 
-pub fn has_choices(choices: &BuiltinChoices, option: usize) -> bool {
+pub fn has_choices(choices: &CommandChoices, option: usize) -> bool {
    let Some([_, first, count]) = peek(option + choices.option.choices_at) else {
       return false;
    };
@@ -102,18 +102,18 @@ pub fn has_choices(choices: &BuiltinChoices, option: usize) -> bool {
       && peek(first + choices.choice.value_at).is_some_and(is_integer)
 }
 
-pub fn has_no_choices(choices: &BuiltinChoices, option: usize) -> bool {
+pub fn has_no_choices(choices: &CommandChoices, option: usize) -> bool {
    peek(option + choices.option.choices_at) == Some([0, WORD, 0])
 }
 
-pub unsafe fn limit(heap: Heap, layout: &OptionLayout, option: *mut u8, parameter: &Parameter) {
+pub unsafe fn limit(heap: Heap, layout: &OptionLayout, option: *mut u8, parameter: &ArgumentRule) {
    let number = |limit: Option<f64>| limit.map(|limit| limit.to_ne_bytes().to_vec());
    let length = |limit: Option<u32>| limit.map(|limit| limit.to_ne_bytes().to_vec());
    for (bound, value) in [
-      (&layout.value.min, number(parameter.min_value)),
-      (&layout.value.max, number(parameter.max_value)),
-      (&layout.length.min, length(parameter.min_length)),
-      (&layout.length.max, length(parameter.max_length)),
+      (&layout.value.min, number(parameter.floor_value)),
+      (&layout.value.max, number(parameter.ceiling_value)),
+      (&layout.length.min, length(parameter.min_chars)),
+      (&layout.length.max, length(parameter.max_chars)),
    ] {
       if let Some(value) = value {
          unsafe { set_bound(bound, option, &value) };
@@ -146,7 +146,7 @@ unsafe fn set_bound(bound: &Bound, option: *mut u8, value: &[u8]) {
    }
 }
 
-pub fn offered(command: &str, parameter: &Parameter) -> Vec<Choice> {
+pub fn offered(command: &str, parameter: &ArgumentRule) -> Vec<Choice> {
    if !parameter.suggested {
       return parameter.choices.clone();
    }
@@ -178,7 +178,7 @@ fn value(heap: Heap, layout: Option<&OptionLayout>, value: &Value) -> Option<Par
 
 pub unsafe fn list(
    heap: Heap,
-   choices: &BuiltinChoices,
+   choices: &CommandChoices,
    layout: Option<&OptionLayout>,
    option: *mut u8,
    offered: &[Choice],
@@ -319,7 +319,7 @@ mod tests {
       let list = [0, 2, first];
       assert_eq!(newest(&choices, address(&list)), Some(first + OPTION));
       let pointer = [address(&list), 0, 0];
-      let behind = BuiltinChoices {
+      let behind = CommandChoices {
          list: ListLayout {
             indirect: true,
             ..choices.list
@@ -409,9 +409,9 @@ mod tests {
       option[2] = 1;
       option[3] = 77;
       let mut size = parameter("size", ParameterKind::Number);
-      size.min_value = Some(1.5);
-      size.max_value = Some(9.0);
-      size.max_length = Some(12);
+      size.floor_value = Some(1.5);
+      size.ceiling_value = Some(9.0);
+      size.max_chars = Some(12);
       size.channel_types = vec![0, 5];
       let place = option.as_mut_ptr().cast::<u8>();
       unsafe { limit(heap(), &layout, place, &size) };

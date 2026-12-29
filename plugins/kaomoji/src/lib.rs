@@ -1,27 +1,18 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
+use velacord_sdk::{
+   app,
    commands::{
+      self,
+      Call,
       Command,
-      CommandOption,
-      CommandShape,
-      Invocation,
-      OptionKind,
-      OptionValue,
-      Outcome,
-      Suggestion,
-      declare_command,
+      Field,
+      Form,
+      Given,
+      Hint,
+      Takes,
    },
-   log::{
-      Level,
-      write,
-   },
-   types::Place,
-   ui::{
-      copy,
-      insert_composer,
-      toast,
-   },
+   screen,
 };
 
 const MOST_SUGGESTIONS: usize = 25;
@@ -105,23 +96,23 @@ thread_local! {
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
 }
 
-fn face_of(invocation: &Invocation) -> Option<String> {
-   invocation.arguments.iter().find_map(|argument| {
-      match &argument.value {
-         OptionValue::Text(text) if argument.name == "face" => Some(text.trim().to_owned()),
+fn face_of(invocation: &Call) -> Option<String> {
+   invocation.given.iter().find_map(|argument| {
+      match &argument.1 {
+         Given::Text(text) if argument.0 == "face" => Some(text.trim().to_owned()),
          _ => None,
       }
    })
 }
 
-fn matches(typed: &str) -> Vec<Suggestion> {
+fn matches(typed: &str) -> Vec<Hint> {
    let typed = typed.trim().to_lowercase();
    FACES
       .iter()
       .filter(|(mood, face)| typed.is_empty() || mood.contains(&typed) || face.contains(&typed))
       .take(MOST_SUGGESTIONS)
       .map(|(mood, face)| {
-         Suggestion {
+         Hint {
             label: format!("{face}  {mood}"),
             value: (*face).to_owned(),
          }
@@ -151,51 +142,50 @@ fn resolve(picked: &str) -> String {
 struct Kaomoji;
 
 #[velacord_sdk::plugin(
-   grants: [],
    description: "Adds /kaomoji to pick from dozens of text faces like (◕‿◕) or ʕ•ᴥ•ʔ by mood, ready in the message box",
    version: "1.0.0",
    author: "Velacord",
 )]
 impl Plugin for Kaomoji {
-   async fn init() -> Result<(), String> {
-      let shape = CommandShape::Options(vec![CommandOption {
+   async fn start() -> Result<(), String> {
+      let shape = Form::Fields(vec![Field {
          name: "face".to_owned(),
-         description: "Type a mood like happy, love, sad, cat or bear and pick a face".to_owned(),
-         kind: OptionKind::Text,
-         required: true,
-         autocomplete: true,
+         about: "Type a mood like happy, love, sad, cat or bear and pick a face".to_owned(),
+         takes: Takes::Text,
+         needed: true,
+         hints: true,
          ..Default::default()
       }]);
-      let command = declare_command(0, "kaomoji", "Put a text face into the message box", None, &shape)
-         .map_err(|err| format!("no /kaomoji: {err:?}"))?;
+      let command = commands::add(
+         0u32,
+         "kaomoji",
+         "Put a text face into the message box",
+         None,
+         &shape,
+      )
+      .map_err(|err| format!("no /kaomoji: {err:?}"))?;
       COMMAND.set(Some(command));
       Ok(())
    }
 
-   async fn option_suggestions(
-      _tag: u32,
-      _invocation: Invocation,
-      _option: String,
-      typed: String,
-      _place: Place,
-   ) -> Vec<Suggestion> {
+   async fn hints(_tag: u32, _call: Call, _field: String, typed: String) -> Vec<Hint> {
       matches(&typed)
    }
 
-   async fn invoked(_tag: u32, invocation: Invocation, _place: Place) -> Outcome {
+   async fn run(_tag: u32, invocation: Call) -> commands::Answer {
       let Some(picked) = face_of(&invocation).filter(|face| !face.is_empty()) else {
-         toast("Pick a face from the list");
-         return Outcome::None;
+         screen::toast("Pick a face from the list");
+         return commands::Answer::Nothing;
       };
       let face = resolve(&picked);
-      match insert_composer(&format!("{} ", escaped(&face))) {
+      match screen::write(&format!("{} ", escaped(&face))) {
          Ok(()) => {},
          Err(err) => {
-            write(Level::Info, &format!("kaomoji: insert: {}", err.name()));
-            copy(&face);
-            toast("Face copied");
+            app::note(&format!("kaomoji: insert: {}", err.name()));
+            screen::copy(&face);
+            screen::toast("Face copied");
          },
       }
-      Outcome::None
+      commands::Answer::Nothing
    }
 }

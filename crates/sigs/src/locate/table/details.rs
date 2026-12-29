@@ -9,7 +9,7 @@ use super::{
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Isa,
    },
    locate::{
@@ -26,7 +26,6 @@ use crate::{
       fields,
       folder_icon,
       folder_menu as folder,
-      frames,
       front_account,
       gif_menu,
       gpui,
@@ -37,6 +36,7 @@ use crate::{
       hookable,
       http,
       image,
+      join_calls as join,
       mana_theme as theme,
       media_viewer,
       mention_color,
@@ -61,20 +61,19 @@ use crate::{
       titlebar,
       user_panel as panel,
       views as named_views,
-      voice_join as join,
       voice_name as voice,
       voice_request,
       voice_slot,
    },
 };
 
-pub(super) fn entries(ix: &Index<'_>, funcs: impl IntoIterator<Item = usize>) -> Found<String> {
+pub(super) fn entries(ix: &CodeMap<'_>, funcs: impl IntoIterator<Item = usize>) -> Found<String> {
    let entries = funcs.into_iter().map(|func| hookable(ix, func));
    Ok(entries.collect::<Found<Vec<_>>>()?.join(", "))
 }
 
 pub(super) fn with_entry<T: Debug>(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    found: T,
    entry: impl Fn(&T) -> usize,
 ) -> Found<String> {
@@ -82,11 +81,11 @@ pub(super) fn with_entry<T: Debug>(
    shown(Ok(found))
 }
 
-fn layouts(ix: &Index<'_>) -> Found<GpuiLayout> {
+fn layouts(ix: &CodeMap<'_>) -> Found<GpuiLayout> {
    gpui_layout::gpui_layouts(ix, &gpui::gpui(ix)?)
 }
 
-pub(super) fn gateway_handler(ix: &Index<'_>, event: &str) -> Found<usize> {
+pub(super) fn gateway_handler(ix: &CodeMap<'_>, event: &str) -> Found<usize> {
    let events = ix.registry()?;
    let id = events
       .id(event)
@@ -94,17 +93,17 @@ pub(super) fn gateway_handler(ix: &Index<'_>, event: &str) -> Found<usize> {
    Ok(events.entry(id).handler)
 }
 
-pub(super) fn ready_source(ix: &Index<'_>) -> Found<ReadySource> {
+pub(super) fn ready_source(ix: &CodeMap<'_>) -> Found<ReadySource> {
    ready_event::source(ix, gateway_handler(ix, "READY")?)
 }
 
-pub(super) fn ready(ix: &Index<'_>) -> Found<String> {
+pub(super) fn ready(ix: &CodeMap<'_>) -> Found<String> {
    let source = ready_source(ix)?;
    let [handler, text] = [source.handler, source.text].map(|func| hookable(ix, func));
    Ok(format!("{} (text {})", handler?, text?))
 }
 
-pub(super) fn gpui_builders(ix: &Index<'_>) -> Found<String> {
+pub(super) fn gpui_builders(ix: &CodeMap<'_>) -> Found<String> {
    let found = gpui::gpui(ix)?;
    if found.div.push.is_some() && found.text.finish.is_some() {
       return shown(Ok(found));
@@ -112,7 +111,7 @@ pub(super) fn gpui_builders(ix: &Index<'_>) -> Found<String> {
    Err(format!("a builder is missing from {found:x?}"))
 }
 
-pub(super) fn text_styles(ix: &Index<'_>) -> Found<String> {
+pub(super) fn text_styles(ix: &CodeMap<'_>) -> Found<String> {
    let style = layouts(ix)?.style;
    let (Some(weight), Some(slant)) = (style.text.weight, style.text.slant) else {
       return Err(format!("no weight or slant in {style:x?}"));
@@ -128,14 +127,14 @@ pub(super) fn text_styles(ix: &Index<'_>) -> Found<String> {
 }
 
 #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
-pub(super) fn composer_buttons(ix: &Index<'_>) -> Found<String> {
+pub(super) fn composer_buttons(ix: &CodeMap<'_>) -> Found<String> {
    let bar = composer::composer_buttons(ix)?;
    let emoji = composer::composer_emoji(ix, bar)?;
    let emoji = emoji.map(|emoji| format!(", emoji button {emoji:#x}"));
    Ok(format!("{bar:#x}{}", emoji.unwrap_or_default()))
 }
 
-pub(super) fn text_fields(ix: &Index<'_>) -> Found<String> {
+pub(super) fn text_fields(ix: &CodeMap<'_>) -> Found<String> {
    let found = fields::text_fields(ix)?;
    let addresses = [
       ("single", found.line.state),
@@ -160,22 +159,22 @@ pub(super) fn text_fields(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn voice_join(ix: &Index<'_>) -> Found<String> {
-   let found = join::voice_join(ix)?;
+pub(super) fn join_calls(ix: &CodeMap<'_>) -> Found<String> {
+   let found = join::join_calls(ix)?;
    entries(ix, found.joins.iter().copied())?;
    shown(Ok(found))
 }
 
-pub(super) fn reaction_polls(ix: &Index<'_>) -> Found<String> {
-   let polls = reactions::reaction_polls(ix)?;
+pub(super) fn reaction_checks(ix: &CodeMap<'_>) -> Found<String> {
+   let polls = reactions::reaction_checks(ix)?;
    let polls = polls
       .iter()
       .map(|found| Ok(format!("{} {found:x?}", hookable(ix, found.poll)?)));
    Ok(polls.collect::<Found<Vec<_>>>()?.join(", "))
 }
 
-pub(super) fn burst_entry(ix: &Index<'_>) -> Found<String> {
-   let found = reactions::burst_entry(ix, &reactions::reaction_polls(ix)?)?;
+pub(super) fn super_entry(ix: &CodeMap<'_>) -> Found<String> {
+   let found = reactions::super_entry(ix, &reactions::reaction_checks(ix)?)?;
    let entry = hookable(ix, found.entry)?;
    Ok(format!(
       "entry {entry}, has reacted {}",
@@ -183,7 +182,7 @@ pub(super) fn burst_entry(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn sticker_server_icons(ix: &Index<'_>) -> Found<String> {
+pub(super) fn sticker_server_icons(ix: &CodeMap<'_>) -> Found<String> {
    let found = sticker::server_icons(ix)?;
    let (rail, header) = (hookable(ix, found.rail)?, hookable(ix, found.header)?);
    Ok(format!(
@@ -192,11 +191,11 @@ pub(super) fn sticker_server_icons(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn stream_quality(ix: &Index<'_>) -> Found<String> {
+pub(super) fn stream_quality(ix: &CodeMap<'_>) -> Found<String> {
    let found = stream::stream_quality(ix)?;
    let (kind, gate) = match found.hd {
-      stream::HdGate::Check(func) => ("check", func),
-      stream::HdGate::Feature(func) => ("feature", func),
+      stream::HdCheck::Check(func) => ("check", func),
+      stream::HdCheck::Feature(func) => ("feature", func),
    };
    let (gate, perks) = (hookable(ix, gate)?, hookable(ix, found.perks)?);
    Ok(format!(
@@ -205,7 +204,7 @@ pub(super) fn stream_quality(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn stream_shape(ix: &Index<'_>) -> Found<String> {
+pub(super) fn stream_shape(ix: &CodeMap<'_>) -> Found<String> {
    let found = stream_picture::shape(ix)?;
    Ok(format!(
       "{}, stream=+{:#x}",
@@ -214,7 +213,7 @@ pub(super) fn stream_shape(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn stream_menus(ix: &Index<'_>) -> Found<String> {
+pub(super) fn stream_menus(ix: &CodeMap<'_>) -> Found<String> {
    let menu = menu::message_context_menu(ix)?;
    let found = stream_menu::stream_menus(ix, menu.item.bytes, menu.calls.make)?;
    let (quality, camera, start) = (found.quality?, found.camera?, found.start?);
@@ -225,19 +224,19 @@ pub(super) fn stream_menus(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-fn server_menu(ix: &Index<'_>) -> Found<(usize, menu::ItemMenu)> {
+fn server_menu(ix: &CodeMap<'_>) -> Found<(usize, menu::ItemMenu)> {
    let item = menu::message_context_menu(ix)?.item.bytes;
    let server = menu::target_menus(ix, item)?.guild?;
    let items = server.plain.ok_or("the server menu has no item rows")?;
    Ok((server.build, items))
 }
 
-pub(super) fn folder_menu(ix: &Index<'_>) -> Found<String> {
+pub(super) fn folder_menu(ix: &CodeMap<'_>) -> Found<String> {
    let (build, items) = server_menu(ix)?;
    shown(folder::folder_menu(ix, build, items))
 }
 
-pub(super) fn stream_upscaler(ix: &Index<'_>) -> Found<String> {
+pub(super) fn stream_upscaler(ix: &CodeMap<'_>) -> Found<String> {
    let found = stream_picture::upscale(ix)?;
    let mode = hookable(ix, found.mode)?;
    Ok(format!(
@@ -246,7 +245,7 @@ pub(super) fn stream_upscaler(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn target_menus(ix: &Index<'_>) -> Found<String> {
+pub(super) fn target_menus(ix: &CodeMap<'_>) -> Found<String> {
    let item = menu::message_context_menu(ix)?.item.bytes;
    let menus = menu::target_menus(ix, item)?;
    let refusals = [
@@ -262,38 +261,38 @@ pub(super) fn target_menus(ix: &Index<'_>) -> Found<String> {
    shown(Ok(menus))
 }
 
-pub(super) fn builtin_commands(ix: &Index<'_>) -> Found<String> {
-   let table = commands::builtin_table(ix)?;
-   let code = commands::builtin_code(ix, &table)?;
-   let run = commands::builtin_run(ix, &code)?;
+pub(super) fn builtin_commands(ix: &CodeMap<'_>) -> Found<String> {
+   let table = commands::command_table(ix)?;
+   let code = commands::command_code(ix, &table)?;
+   let run = commands::command_runner(ix, &code)?;
    let submit = commands::submit(ix)?;
-   let lookup = commands::builtin_lookup(ix, &table, &run, submit)?;
-   let used = commands::builtin_analytics(ix, &lookup)?;
+   let lookup = commands::command_lookup(ix, &table, &run, submit)?;
+   let used = commands::command_analytics(ix, &lookup)?;
    let names = table.names.join(" ");
    Ok(format!(
       "{names} {code:x?} {run:x?} {submit:x?} {lookup:x?} {used:x?}"
    ))
 }
 
-pub(super) fn builtin_lists(ix: &Index<'_>) -> Found<String> {
-   let table = commands::builtin_table(ix)?;
-   let code = commands::builtin_code(ix, &table)?;
-   let choices = commands::builtin_choices(ix, &code)?;
-   let options = commands::builtin_option_layout(ix, &choices)?;
-   let sections = commands::builtin_sections(ix, &table, &code)?;
+pub(super) fn builtin_lists(ix: &CodeMap<'_>) -> Found<String> {
+   let table = commands::command_table(ix)?;
+   let code = commands::command_code(ix, &table)?;
+   let choices = commands::command_choices(ix, &code)?;
+   let options = commands::command_option_layout(ix, &choices)?;
+   let sections = commands::command_sections(ix, &table, &code)?;
    Ok(format!("{choices:x?} {options:x?} {sections:x?}"))
 }
 
-pub(super) fn member_node_row(ix: &Index<'_>) -> Found<String> {
+pub(super) fn member_node_row(ix: &CodeMap<'_>) -> Found<String> {
    let row = rows::member_row(ix)?;
    match row.name {
-      rows::MemberName::Calls { .. } => shown(rows::node_row(ix, row.func)),
-      rows::MemberName::Builder { .. } => Ok("rows are nodes".to_owned()),
-      rows::MemberName::Closure { .. } => Ok("not located on arm64".to_owned()),
+      rows::NameSpot::Calls { .. } => shown(rows::node_row(ix, row.func)),
+      rows::NameSpot::Builder { .. } => Ok("rows are nodes".to_owned()),
+      rows::NameSpot::Closure { .. } => Ok("not located on arm64".to_owned()),
    }
 }
 
-pub(super) fn message_json(ix: &Index<'_>) -> Found<String> {
+pub(super) fn message_json(ix: &CodeMap<'_>) -> Found<String> {
    let value = match message::message_json(ix) {
       Ok(found) => return shown(Ok(found)),
       Err(err) => err,
@@ -304,9 +303,9 @@ pub(super) fn message_json(ix: &Index<'_>) -> Found<String> {
    }
 }
 
-pub(super) fn window_decorations(ix: &Index<'_>) -> Found<String> {
+pub(super) fn window_decorations(ix: &CodeMap<'_>) -> Found<String> {
    if ix.image.format != Format::Elf {
-      return Ok(titlebar::LINUX_ONLY.to_owned());
+      return Ok(titlebar::ONLY_LINUX.to_owned());
    }
    let found = titlebar::decorations(ix)?;
    let wayland = hookable(ix, found.wayland)?;
@@ -316,7 +315,7 @@ pub(super) fn window_decorations(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn shortcuts(ix: &Index<'_>) -> Found<String> {
+pub(super) fn shortcuts(ix: &CodeMap<'_>) -> Found<String> {
    let found = gpui::keystroke_dispatch(ix)?;
    Ok(format!(
       "dispatch {:#x}, drop {:#x}",
@@ -324,15 +323,15 @@ pub(super) fn shortcuts(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn window_validation(ix: &Index<'_>) -> Found<String> {
+pub(super) fn window_validation(ix: &CodeMap<'_>) -> Found<String> {
    let found = gpui::window_validation(ix)?;
    Ok(format!(
       "+{:#x}, forced by {:#x}",
-      found.offset, found.message
+      found.disp, found.message
    ))
 }
 
-pub(super) fn settings_label(ix: &Index<'_>) -> Found<String> {
+pub(super) fn settings_label(ix: &CodeMap<'_>) -> Found<String> {
    let found = settings::settings_label(ix)?;
    Ok(format!(
       "{:#x} (id {:#x}, suffix {:#x})",
@@ -340,7 +339,7 @@ pub(super) fn settings_label(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn settings_visibility(ix: &Index<'_>) -> Found<String> {
+pub(super) fn settings_visibility(ix: &CodeMap<'_>) -> Found<String> {
    let guards = settings::settings_visibility(ix)?;
    let guards = guards.iter().map(|guard| {
       let (byte, page) = (guard.imm8(), guard.page());
@@ -349,7 +348,7 @@ pub(super) fn settings_visibility(ix: &Index<'_>) -> Found<String> {
    Ok(guards.collect::<Vec<_>>().join(", "))
 }
 
-pub(super) fn settings_section(ix: &Index<'_>) -> Found<String> {
+pub(super) fn settings_section(ix: &CodeMap<'_>) -> Found<String> {
    let found = settings::settings_section(ix)?;
    let captured = match found.args {
       settings::SectionArgs::Captured => ", captured arguments",
@@ -361,7 +360,7 @@ pub(super) fn settings_section(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn sidebar_rows(ix: &Index<'_>) -> Found<String> {
+pub(super) fn sidebar_rows(ix: &CodeMap<'_>) -> Found<String> {
    let page = settings::settings_section(ix)?.page_at;
    let rows = settings::settings_sidebar_rows(ix, page)?;
    let sidebar = hookable(ix, rows.draw)?;
@@ -378,7 +377,7 @@ pub(super) fn sidebar_rows(ix: &Index<'_>) -> Found<String> {
    Ok(format!("{rows:x?}, hooks {sidebar}, {selected}, {push}"))
 }
 
-pub(super) fn settings_title(ix: &Index<'_>) -> Found<String> {
+pub(super) fn settings_title(ix: &CodeMap<'_>) -> Found<String> {
    let page = settings::settings_section(ix)?.page_at;
    let found = settings::settings_title(ix, page)?;
    let header = hookable(ix, found.header.draw)?;
@@ -393,10 +392,10 @@ pub(super) fn settings_title(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn settings_page_select(ix: &Index<'_>) -> Found<String> {
+pub(super) fn page_select(ix: &CodeMap<'_>) -> Found<String> {
    let page = settings::settings_section(ix)?.page_at;
-   let changed = settings::settings_page_changed(ix, page)?;
-   let found = settings::settings_page_select(ix, page, changed)?;
+   let changed = settings::page_switched(ix, page)?;
+   let found = settings::page_select(ix, page, changed)?;
    Ok(format!(
       "setter {:#x}, select {}",
       found.set_page,
@@ -404,7 +403,7 @@ pub(super) fn settings_page_select(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn mana_theme(ix: &Index<'_>) -> Found<String> {
+pub(super) fn mana_theme(ix: &CodeMap<'_>) -> Found<String> {
    let found = theme::mana_theme(ix)?;
    let set_global = hookable(ix, found.set.global)?;
    let pool_set = found
@@ -427,7 +426,7 @@ pub(super) fn mana_theme(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn scene_draw(ix: &Index<'_>) -> Found<String> {
+pub(super) fn scene_draw(ix: &CodeMap<'_>) -> Found<String> {
    let found = theme::scene_draw(ix)?;
    let entry = if found.entry == found.draw {
       None
@@ -451,16 +450,7 @@ pub(super) fn scene_draw(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn window_frames(ix: &Index<'_>) -> Found<String> {
-   let found = frames::window_frames(ix)?;
-   let present = hookable(ix, found.present)?;
-   Ok(format!(
-      "present {present}, needs_present +{:#x}, damage_switch {:#x}",
-      found.needs_present, found.damage_switch
-   ))
-}
-
-pub(super) fn optimistic_delete(ix: &Index<'_>) -> Found<String> {
+pub(super) fn optimistic_delete(ix: &CodeMap<'_>) -> Found<String> {
    let found = settings::optimistic_delete_of(ix)?;
    let deletes = found.remover.funcs.iter().map(|func| format!("{func:#x}"));
    let deletes = deletes.collect::<Vec<_>>().join(", ");
@@ -472,7 +462,7 @@ pub(super) fn optimistic_delete(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn pending_delete(ix: &Index<'_>) -> Found<String> {
+pub(super) fn pending_delete(ix: &CodeMap<'_>) -> Found<String> {
    let found = pending::pending_delete(ix)?;
    let remove = found.remove.map(|remove| format!("remove {remove:#x}"));
    let remove = remove.unwrap_or_else(|| "no replay removal".to_owned());
@@ -486,7 +476,7 @@ pub(super) fn pending_delete(ix: &Index<'_>) -> Found<String> {
    Ok(format!("record {:#x}, {remove}{copy}", found.record))
 }
 
-pub(super) fn views(ix: &Index<'_>) -> Found<String> {
+pub(super) fn views(ix: &CodeMap<'_>) -> Found<String> {
    const KNOWN: [&str; 2] = ["user_panel_view::PanelView", "pane::ChatPaneView"];
    let found = named_views::views(ix)?;
    let known = KNOWN.iter().filter_map(|name| {
@@ -509,11 +499,11 @@ pub(super) fn views(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-fn user_panels(ix: &Index<'_>) -> Found<panel::UserPanel> {
+fn user_panels(ix: &CodeMap<'_>) -> Found<panel::UserPanel> {
    panel::user_panels(ix, modal::div_id(ix)?)
 }
 
-pub(super) fn user_panel(ix: &Index<'_>) -> Found<String> {
+pub(super) fn user_panel(ix: &CodeMap<'_>) -> Found<String> {
    let found = user_panels(ix)?;
    let render = hookable(ix, found.render)?;
    let pair = if found.account_pair {
@@ -527,7 +517,7 @@ pub(super) fn user_panel(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn front_session(ix: &Index<'_>) -> Found<String> {
+pub(super) fn front_session(ix: &CodeMap<'_>) -> Found<String> {
    let panel = user_panels(ix)?;
    let found = front_account::front_session(ix, panel.render, panel.args)?;
    Ok(format!(
@@ -536,7 +526,7 @@ pub(super) fn front_session(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn user_panel_slot(ix: &Index<'_>) -> Found<String> {
+pub(super) fn user_panel_slot(ix: &CodeMap<'_>) -> Found<String> {
    let found = voice_slot::voice_slot(ix, user_panels(ix)?.render)?;
    let gate = if found.gate.is_none() {
       "needs"
@@ -546,7 +536,7 @@ pub(super) fn user_panel_slot(ix: &Index<'_>) -> Found<String> {
    Ok(format!("{:#x}, {gate} a call", found.slot))
 }
 
-pub(super) fn mention_colors(ix: &Index<'_>) -> Found<String> {
+pub(super) fn mention_colors(ix: &CodeMap<'_>) -> Found<String> {
    let found = mention_color::mention_color(ix)?;
    if found.span_at.is_none() && found.run.is_none() {
       return Err("mentions keep their color, their span lookup is inlined".to_owned());
@@ -554,7 +544,7 @@ pub(super) fn mention_colors(ix: &Index<'_>) -> Found<String> {
    shown(Ok(found))
 }
 
-pub(super) fn voice_name(ix: &Index<'_>) -> Found<String> {
+pub(super) fn voice_name(ix: &CodeMap<'_>) -> Found<String> {
    let found = voice::voice_name(ix)?;
    if found.model.is_none() {
       return Err("the names in voice have no known style".to_owned());
@@ -562,17 +552,17 @@ pub(super) fn voice_name(ix: &Index<'_>) -> Found<String> {
    shown(Ok(found))
 }
 
-pub(super) fn plugin_requests(ix: &Index<'_>) -> Found<String> {
+pub(super) fn plugin_requests(ix: &CodeMap<'_>) -> Found<String> {
    shown(http::plugin_requests(ix, &http::http_transport(ix)?))
 }
 
-pub(super) fn voice_join_request(ix: &Index<'_>) -> Found<String> {
+pub(super) fn voice_join_request(ix: &CodeMap<'_>) -> Found<String> {
    with_entry(ix, voice_request::voice_request(ix)?, |found| found.session)
 }
 
-pub(super) fn call_idle(ix: &Index<'_>) -> Found<String> {
+pub(super) fn call_idle(ix: &CodeMap<'_>) -> Found<String> {
    let (dm, afk) = (idle::dm_idle(ix)?, idle::guild_afk(ix)?);
-   let polls = [dm, afk.move_poll, afk.disconnect_poll].map(|poll| hookable(ix, poll));
+   let polls = [dm, afk.move_check, afk.leave_check].map(|poll| hookable(ix, poll));
    let [dm, moves, disconnects] = polls;
    Ok(format!(
       "dm {}, afk move {}, afk disconnect {}",
@@ -580,7 +570,7 @@ pub(super) fn call_idle(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn pending_counts(ix: &Index<'_>) -> Found<String> {
+pub(super) fn pending_counts(ix: &CodeMap<'_>) -> Found<String> {
    let found = counts::pending_counts(ix)?;
    let badges = entries(ix, found.badges.funcs())?;
    let friends = hookable(ix, found.counters.friends)?;
@@ -590,7 +580,7 @@ pub(super) fn pending_counts(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn favorite_media(ix: &Index<'_>) -> Found<String> {
+pub(super) fn favorite_media(ix: &CodeMap<'_>) -> Found<String> {
    let found = media::favorite_media(ix)?;
    let video = found.video.iter().map(|video| video.draw);
    let funcs = [
@@ -603,27 +593,27 @@ pub(super) fn favorite_media(ix: &Index<'_>) -> Found<String> {
    shown(Ok(found))
 }
 
-pub(super) fn emoji_menu(ix: &Index<'_>) -> Found<String> {
+pub(super) fn emoji_menu(ix: &CodeMap<'_>) -> Found<String> {
    let found = emoji::emoji_menu(ix, &gif_menu::gif_menu(ix)?)?;
    with_entry(ix, found, |found| found.build)
 }
 
-pub(super) fn emoji_picker_menu(ix: &Index<'_>) -> Found<String> {
+pub(super) fn emoji_picker_menu(ix: &CodeMap<'_>) -> Found<String> {
    let (_, items) = server_menu(ix)?;
    let found = emoji::picker_menu(ix, items.make, items.bytes)?;
    entries(ix, [found.rows, found.emoji_picked, found.sticker_picked])?;
    shown(Ok(found))
 }
 
-pub(super) fn emoji_shape(ix: &Index<'_>) -> Found<String> {
+pub(super) fn emoji_shape(ix: &CodeMap<'_>) -> Found<String> {
    with_entry(ix, emoji::emoji_shape(ix)?, |found| found.build)
 }
 
-pub(super) fn avatar_viewer(ix: &Index<'_>) -> Found<String> {
-   let found = media_viewer::avatar_viewer(ix)?;
+pub(super) fn picture_viewer(ix: &CodeMap<'_>) -> Found<String> {
+   let found = media_viewer::picture_viewer(ix)?;
    let fields = [
       ("items", found.items),
-      ("hide options", found.hide_options),
+      ("hide options", found.without_menu),
       ("copy", found.copy),
       ("save", found.save),
    ];
@@ -633,7 +623,7 @@ pub(super) fn avatar_viewer(ix: &Index<'_>) -> Found<String> {
    Ok(format!("build {}, {fields}", hookable(ix, found.build)?))
 }
 
-pub(super) fn dm_list_rows(ix: &Index<'_>) -> Found<String> {
+pub(super) fn dm_list_rows(ix: &CodeMap<'_>) -> Found<String> {
    let found = dm_list::dm_list(ix)?;
    let row = hookable(ix, found.row)?;
    Ok(format!(
@@ -642,7 +632,7 @@ pub(super) fn dm_list_rows(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn picture_fit(ix: &Index<'_>) -> Found<String> {
+pub(super) fn picture_fit(ix: &CodeMap<'_>) -> Found<String> {
    let builders = image::img_builders(ix, layouts(ix)?.div.interactivity.bytes)?;
    hex(
       builders
@@ -651,7 +641,7 @@ pub(super) fn picture_fit(ix: &Index<'_>) -> Found<String> {
    )
 }
 
-pub(super) fn folder_grid(ix: &Index<'_>) -> Found<String> {
+pub(super) fn folder_grid(ix: &CodeMap<'_>) -> Found<String> {
    let found = folder_icon::folder_grid(ix)?;
    let fade = found.check(ix.isa, || Ok(scale_fade::scale_fade(ix)?.layout))?;
    let grid = hookable(ix, found.draw)?;
@@ -663,16 +653,16 @@ pub(super) fn folder_grid(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn server_list_heights(ix: &Index<'_>) -> Found<String> {
+pub(super) fn server_list_heights(ix: &CodeMap<'_>) -> Found<String> {
    let found = rail::list(ix)?;
    let render = hookable(ix, found.render)?;
    Ok(format!(
       "render {render}, list at self+{:#x} (borrow +{:#x}), remeasure {:#x}",
-      found.field, found.borrow, found.remeasure
+      found.field, found.borrow, found.measure_anew
    ))
 }
 
-pub(super) fn server_tooltip(ix: &Index<'_>) -> Found<String> {
+pub(super) fn server_tooltip(ix: &CodeMap<'_>) -> Found<String> {
    let found = tooltip::tooltip(ix)?;
    let render = hookable(ix, found.render)?;
    Ok(format!(
@@ -681,20 +671,20 @@ pub(super) fn server_tooltip(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn body_layout(ix: &Index<'_>) -> Found<String> {
-   let sidebar = channel::channel_sidebar(ix)?;
+pub(super) fn body_layout(ix: &CodeMap<'_>) -> Found<String> {
+   let sidebar = channel::channel_column(ix)?;
    let found = body_layout::body_layout(ix, &sidebar, &layouts(ix)?.style)?;
    Ok(format!("{} {found:x?}", hookable(ix, found.func)?))
 }
 
-pub(super) fn channel_sidebar(ix: &Index<'_>) -> Found<String> {
-   let found = channel::channel_sidebar(ix)?;
+pub(super) fn channel_column(ix: &CodeMap<'_>) -> Found<String> {
+   let found = channel::channel_column(ix)?;
    let gate = match found.gate {
-      channel::HandleGate::Field(patch) => {
+      channel::ResizeGate::Field(patch) => {
          let code = &patch.patched[..patch.len];
          format!("covered flag {:#x} -> {code:x?}", patch.site)
       },
-      channel::HandleGate::Call { covered, site } => {
+      channel::ResizeGate::Call { covered, site } => {
          format!("covered {} (call {site:#x})", hookable(ix, covered)?)
       },
    };
@@ -706,11 +696,11 @@ pub(super) fn channel_sidebar(ix: &Index<'_>) -> Found<String> {
    let [width, column, publish] = hooks;
    Ok(format!(
       "width {}, column {} (call {:#x}), publish {}{inline}, {gate}, rail {:#x}",
-      width?, column?, found.column_site, publish?, found.rail
+      width?, column?, found.column_at, publish?, found.rail
    ))
 }
 
-pub(super) fn channel_row(ix: &Index<'_>) -> Found<String> {
+pub(super) fn channel_row(ix: &CodeMap<'_>) -> Found<String> {
    let found = channel::channel_row(ix)?;
    let (mut frame, mut entry) = (found.state.frame.to_string(), String::new());
    if ix.isa == Isa::Aarch64 {
@@ -735,7 +725,7 @@ pub(super) fn channel_row(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn channel_line(ix: &Index<'_>) -> Found<String> {
+pub(super) fn channel_line(ix: &CodeMap<'_>) -> Found<String> {
    let found = line::channel_line(ix)?;
    let (func, name) = (hookable(ix, found.func)?, hookable(ix, found.name)?);
    let [first, second] = found.buttons;
@@ -746,7 +736,7 @@ pub(super) fn channel_line(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn channel_buttons(ix: &Index<'_>) -> Found<String> {
+pub(super) fn channel_buttons(ix: &CodeMap<'_>) -> Found<String> {
    let found = line::channel_buttons(ix)?;
    let func = hookable(ix, found.func)?;
    Ok(format!(
@@ -755,13 +745,13 @@ pub(super) fn channel_buttons(ix: &Index<'_>) -> Found<String> {
    ))
 }
 
-pub(super) fn channel_row_start(ix: &Index<'_>) -> Found<String> {
+pub(super) fn channel_row_start(ix: &CodeMap<'_>) -> Found<String> {
    let found = channel::channel_row_start(ix)?;
    Ok(format!("call {:#x}, slot +{:#x}", found.call, found.slot))
 }
 
 #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
-pub(super) fn channel_toolbar(ix: &Index<'_>) -> Found<String> {
+pub(super) fn channel_toolbar(ix: &CodeMap<'_>) -> Found<String> {
    let found = channel::channel_toolbar(ix)?;
    let (button, append) = (hookable(ix, found.button.make)?, hookable(ix, found.add)?);
    let flag = if found.button.takes_flag {

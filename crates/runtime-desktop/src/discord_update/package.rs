@@ -38,7 +38,7 @@ use sha2::{
 use tar::Archive;
 
 use super::{
-   Distro,
+   DiscordRelease,
    State,
    builds::fits_here,
    canceled,
@@ -168,28 +168,28 @@ fn remove(path: &Path) {
    }
 }
 
-pub fn stage(distro: &Distro) -> Result<(), String> {
-   fits_here(distro)?;
+pub fn stage(new_discord: &DiscordRelease) -> Result<(), String> {
+   fits_here(new_discord)?;
    #[cfg(windows)]
-   if distro.manual && super::channel_install() {
+   if new_discord.manual && super::channel_install() {
       return Err("Discord's own updater picks this install's builds".to_owned());
    }
    let folder = folder()?;
    fs::create_dir_all(&folder).map_err(|err| format!("{}: {err}", folder.display()))?;
-   stage_in(&folder, distro, |range| {
-      fetch::get_with(&distro.url, vec![("Range".to_owned(), range)])
+   stage_in(&folder, new_discord, |range| {
+      fetch::get_with(&new_discord.url, vec![("Range".to_owned(), range)])
    })
 }
 
 fn stage_in(
    folder: &Path,
-   distro: &Distro,
+   new_discord: &DiscordRelease,
    get: impl FnMut(String) -> Result<Vec<u8>, FetchError>,
 ) -> Result<(), String> {
-   let name = if distro.manual {
+   let name = if new_discord.manual {
       MANUAL
    } else {
-      &distro.version
+      &new_discord.version
    };
    let ready = folder.join(name);
    let label = folder.join(MANUAL_LABEL);
@@ -199,18 +199,18 @@ fn stage_in(
       let unfinished = path.extension().is_some_and(|ending| ending == PARTIAL);
       path == label || path.is_dir() && !unfinished
    });
-   let staged = download(distro, &package, get).and_then(|()| {
-      set(State::Unpacking(distro.clone()));
+   let staged = download(new_discord, &package, get).and_then(|()| {
+      set(State::Unpacking(new_discord.clone()));
       unpack(&package, &partial)?;
       #[cfg(target_os = "linux")]
-      fs::write(partial.join(STAMP), format!("{}\n", distro.version))
+      fs::write(partial.join(STAMP), format!("{}\n", new_discord.version))
          .map_err(|err| err.to_string())?;
       remove(&ready);
       fs::rename(&partial, &ready).map_err(|err| err.to_string())
    });
    match &staged {
-      Ok(()) if distro.manual => {
-         if let Err(err) = fs::write(&label, &distro.label) {
+      Ok(()) if new_discord.manual => {
+         if let Err(err) = fs::write(&label, &new_discord.label) {
             log::info!("discord update: {}: {err}", label.display());
          }
          clear(folder, |path| path == ready || path == label);
@@ -225,7 +225,7 @@ fn stage_in(
 }
 
 fn download(
-   distro: &Distro,
+   new_discord: &DiscordRelease,
    package: &Path,
    mut get: impl FnMut(String) -> Result<Vec<u8>, FetchError>,
 ) -> Result<(), String> {
@@ -234,25 +234,25 @@ fn download(
    let mut hash = Sha256::new();
    let started = Instant::now();
    let mut done = 0;
-   while done < distro.size {
-      let last = (done + PIECE).min(distro.size) - 1;
+   while done < new_discord.size {
+      let last = (done + PIECE).min(new_discord.size) - 1;
       let piece = piece(|| get(format!("bytes={done}-{last}")), done)?;
       let len = piece.len() as u64;
-      if len == 0 || len > distro.size - done {
+      if len == 0 || len > new_discord.size - done {
          return Err(format!("Discord's server sent {len} bytes at {done}"));
       }
       hash.update(&piece);
       file.write_all(&piece).map_err(|err| err.to_string())?;
       done += len;
       set(State::Downloading {
-         distro: distro.clone(),
+         new_discord: new_discord.clone(),
          done,
          started,
       });
    }
    file.flush().map_err(|err| err.to_string())?;
    let hash = hex(&hash.finalize());
-   match &distro.sha256 {
+   match &new_discord.sha256 {
       Some(expected) if !hash.eq_ignore_ascii_case(expected) => {
          Err("Discord's package doesn't match the expected SHA-256 hash".to_owned())
       },
@@ -377,8 +377,8 @@ mod tests {
       package
    }
 
-   fn distro(package: &[u8], manual: bool) -> Distro {
-      Distro {
+   fn new_discord(package: &[u8], manual: bool) -> DiscordRelease {
+      DiscordRelease {
          version: VERSION.to_owned(),
          label: "a build".to_owned(),
          url: String::new(),
@@ -426,7 +426,7 @@ mod tests {
          ]);
          Ok(package.clone())
       };
-      stage_in(&folder.0, &distro(&package, false), get).unwrap();
+      stage_in(&folder.0, &new_discord(&package, false), get).unwrap();
       assert_eq!(folder.names(), [VERSION]);
       assert_eq!(folder.text("2.0.9/Discord.exe"), "program");
       assert_eq!(folder.text("2.0.9/locales/de.pak"), "words");
@@ -446,7 +446,7 @@ mod tests {
       folder.add("2.0.8/old", "old");
       let package = packed(&[("files/a", "new")]);
       let get = |_| Ok(package.clone());
-      stage_in(&folder.0, &distro(&package, true), get).unwrap();
+      stage_in(&folder.0, &new_discord(&package, true), get).unwrap();
       assert_eq!(folder.names(), [MANUAL, MANUAL_LABEL]);
       assert_eq!(folder.text(MANUAL_LABEL), "a build");
       assert_eq!(folder.text("manual/a"), "new");
@@ -459,12 +459,16 @@ mod tests {
       let package = packed(&[("files/a", "new")]);
       let mut other = package.clone();
       other[100] ^= 1;
-      let staged = stage_in(&folder.0, &distro(&package, false), |_| Ok(other.clone()));
+      let staged = stage_in(&folder.0, &new_discord(&package, false), |_| {
+         Ok(other.clone())
+      });
       assert!(staged.unwrap_err().contains("SHA-256"));
       assert_eq!(folder.names(), ["2.0.8"]);
 
       let broken = vec![0xFF; 64];
-      let staged = stage_in(&folder.0, &distro(&broken, false), |_| Ok(broken.clone()));
+      let staged = stage_in(&folder.0, &new_discord(&broken, false), |_| {
+         Ok(broken.clone())
+      });
       assert!(
          staged
             .unwrap_err()
@@ -488,7 +492,7 @@ mod tests {
       ]);
       let mut asked = Vec::new();
       let to = folder.0.join("package");
-      let whole = distro(&package, false);
+      let whole = new_discord(&package, false);
       download(&whole, &to, |range| {
          asked.push(range);
          answers.pop_front().unwrap()
@@ -503,7 +507,7 @@ mod tests {
    fn a_download_gives_up() {
       let folder = Folder::new("lost");
       let to = folder.0.join("package");
-      let whole = distro(&[1, 2, 3], false);
+      let whole = new_discord(&[1, 2, 3], false);
       let mut asked = 0;
       let failed = download(&whole, &to, |_| {
          asked += 1;

@@ -1,35 +1,34 @@
-mod kit;
 mod rest;
 mod shared;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   entities::Message,
-   json::Value,
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      ButtonStyle,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Tree,
+   Trouble,
+   build,
+   menus::{
+      self,
       Choice,
-      Component,
-      Image,
-      MenuAction,
-      MenuTarget,
-      Mounted,
+      Entry,
+      Menu,
+      On,
+      Row,
+   },
+   screen::{
+      self,
+      Shown,
+   },
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      UiError,
-      add_menu_action,
-      add_message_action,
-      copy,
-      open_page,
-      toast,
+      Part,
+      Picture,
+      Touch,
    },
 };
 
@@ -81,8 +80,18 @@ impl Sticker {
 
    fn preview(&self) -> Option<String> {
       match self.format {
-         PNG | APNG => Some(format!("https://media.discordapp.net/stickers/{}.png?size=96", self.id)),
-         GIF => Some(format!("https://media.discordapp.net/stickers/{}.gif?size=96", self.id)),
+         PNG | APNG => {
+            Some(format!(
+               "https://media.discordapp.net/stickers/{}.png?size=96",
+               self.id
+            ))
+         },
+         GIF => {
+            Some(format!(
+               "https://media.discordapp.net/stickers/{}.gif?size=96",
+               self.id
+            ))
+         },
          _ => None,
       }
    }
@@ -99,33 +108,33 @@ impl Sticker {
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    _root:    Node,
    links:    Vec<String>,
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
 }
 
-fn adder(sticker: &Value) -> Option<String> {
-   let user = sticker.get("user")?;
+fn adder(sticker: &Tree) -> Option<String> {
+   let user = sticker.at("user")?;
    word(&user, "global_name").or_else(|| word(&user, "username").map(|name| format!("@{name}")))
 }
 
-fn stickers_in(list: &Value) -> Vec<Sticker> {
+fn stickers_in(list: &Tree) -> Vec<Sticker> {
    list
       .items()
       .iter()
       .filter_map(|sticker| {
          Some(Sticker {
-            id:          snowflake(sticker.get("id"))?,
+            id:          snowflake(sticker.at("id"))?,
             name:        word(sticker, "name").unwrap_or_else(|| "Sticker".to_owned()),
             description: word(sticker, "description"),
             emoji:       word(sticker, "tags"),
             format:      number(sticker, "format_type").unwrap_or(PNG),
-            available:   sticker.get("available").and_then(|value| value.boolean()).unwrap_or(true),
+            available:   sticker.truth("available").unwrap_or(true),
             added_by:    adder(sticker),
          })
       })
@@ -133,30 +142,39 @@ fn stickers_in(list: &Value) -> Vec<Sticker> {
 }
 
 fn sticker_node(sticker: &Sticker, index: u32) -> Option<Node> {
-   let line = kit::row(0, Space::Md)?;
+   let line = build::row(0, Gap::Medium)?;
    match sticker.preview() {
       Some(url) => {
-         if let Ok(picture) = Node::create(0, &Component::Image(Image {
-            url,
-            width: 72,
-            height: 72,
-         })) {
-            line.insert(&picture, None);
+         if let Ok(picture) = Node::new(
+            0,
+            &Part::Picture(Picture {
+               url,
+               width: 72,
+               height: 72,
+            }),
+         ) {
+            line.put(&picture, None);
          }
       },
-      None => kit::add(&line, kit::text("No preview", TextStyle::Muted)),
+      None => build::add(&line, build::text("No preview", Lettering::Quiet)),
    }
-   let words = kit::column(0, Space::Xs)?;
-   let head = kit::row(0, Space::Xs)?;
-   kit::add(&head, kit::text(&sticker.name, TextStyle::Label));
-   kit::add(&head, kit::badge(sticker.format_label(), BLUE));
+   let words = build::column(0, Gap::Tiny)?;
+   let head = build::row(0, Gap::Tiny)?;
+   build::add(&head, build::text(&sticker.name, Lettering::Label));
+   build::add(&head, build::badge(sticker.format_label(), BLUE));
    if !sticker.available {
-      kit::add(&head, kit::badge("Unavailable", RED));
+      build::add(&head, build::badge("Unavailable", RED));
    }
-   kit::add(&head, kit::button(ROWS + index, "Copy link", ButtonStyle::Ghost));
-   words.insert(&head, None);
+   build::add(
+      &head,
+      build::button(ROWS + index, "Copy link", ButtonLook::Bare),
+   );
+   words.put(&head, None);
    if let Some(description) = &sticker.description {
-      kit::add(&words, kit::text(&shorten(description, 140), TextStyle::Body));
+      build::add(
+         &words,
+         build::text(&shorten(description, 140), Lettering::Normal),
+      );
    }
    let mut facts = Vec::new();
    if let Some(emoji) = &sticker.emoji {
@@ -166,17 +184,17 @@ fn sticker_node(sticker: &Sticker, index: u32) -> Option<Node> {
       Some(person) => format!("Added {} by {person}", created_on(sticker.id)),
       None => format!("Added {}", created_on(sticker.id)),
    });
-   kit::add(&words, kit::text(&facts.join(" · "), TextStyle::Muted));
-   line.insert(&words, None);
+   build::add(&words, build::text(&facts.join(" · "), Lettering::Quiet));
+   line.put(&words, None);
    Some(line)
 }
 
 async fn open_inventory(guild: u64) {
-   toast("Loading stickers");
+   screen::toast("Loading stickers");
    let info = match fetch(&format!("/guilds/{guild}"), "this server's stickers").await {
       Ok(info) => info,
       Err(reason) => {
-         toast(&reason);
+         screen::toast(&reason);
          return;
       },
    };
@@ -185,28 +203,36 @@ async fn open_inventory(guild: u64) {
    let limit = LIMITS.get(tier).copied().unwrap_or(LIMITS[0]);
    let mut stickers = match fetch(&format!("/guilds/{guild}/stickers"), "the sticker list").await {
       Ok(list) => stickers_in(&list),
-      Err(_) => info.get("stickers").map(|list| stickers_in(&list)).unwrap_or_default(),
+      Err(_) => {
+         info
+            .at("stickers")
+            .map(|list| stickers_in(&list))
+            .unwrap_or_default()
+      },
    };
    stickers.sort_by_key(|sticker| sticker.id);
    let unavailable = stickers.iter().filter(|sticker| !sticker.available).count();
    PAGE.set(None);
    let opened = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      let grid = kit::row(0, Space::Sm)?;
-      kit::add(
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      let grid = build::row(0, Gap::Small)?;
+      build::add(
          &grid,
-         kit::stat(
+         build::stat(
             "Stickers",
             &format!("{} / {limit}", stickers.len()),
             Some(&format!("{} left", limit.saturating_sub(stickers.len()))),
             Some(VIOLET),
          ),
       );
-      kit::add(&grid, kit::stat("Boost level", &tier.to_string(), None, None));
+      build::add(
+         &grid,
+         build::stat("Boost level", &tier.to_string(), None, None),
+      );
       if unavailable > 0 {
-         kit::add(
+         build::add(
             &grid,
-            kit::stat(
+            build::stat(
                "Unavailable",
                &unavailable.to_string(),
                Some("Usually after the server lost boosts"),
@@ -214,27 +240,30 @@ async fn open_inventory(guild: u64) {
             ),
          );
       }
-      root.insert(&grid, None);
-      let holder = kit::scroll()?;
-      let list = kit::column(0, Space::Md)?;
+      root.put(&grid, None);
+      let holder = build::scroll()?;
+      let list = build::column(0, Gap::Medium)?;
       let mut links = Vec::new();
       if stickers.is_empty() {
-         kit::add(
+         build::add(
             &list,
-            kit::tinted("This server has no stickers.", TextStyle::Muted, GREY),
+            build::colored("This server has no stickers.", Lettering::Quiet, GREY),
          );
       }
       for (index, sticker) in (0u32..).zip(stickers.iter().take(LIST_CAP)) {
          links.push(sticker.link());
-         kit::add(&list, sticker_node(sticker, index));
-         kit::add(&list, kit::divider());
+         build::add(&list, sticker_node(sticker, index));
+         build::add(&list, build::line());
       }
       if stickers.len() > LIST_CAP {
-         kit::add(&list, kit::text(&more_line(stickers.len() - LIST_CAP), TextStyle::Muted));
+         build::add(
+            &list,
+            build::text(&more_line(stickers.len() - LIST_CAP), Lettering::Quiet),
+         );
       }
-      holder.insert(&list, None);
-      root.insert(&holder, None);
-      let mounted = open_page(&format!("Stickers in {server}"), &root).ok()?;
+      holder.put(&list, None);
+      root.put(&holder, None);
+      let mounted = screen::open_page(&format!("Stickers in {server}"), &root).ok()?;
       Some(Page {
          _mounted: mounted,
          _root: root,
@@ -243,39 +272,38 @@ async fn open_inventory(guild: u64) {
    })();
    match opened {
       Some(page) => PAGE.set(Some(page)),
-      None => toast("Couldn't open the sticker inventory"),
+      None => screen::toast("Couldn't open the sticker inventory"),
    }
 }
 
-fn menu_row() -> MenuAction {
-   MenuAction {
-      row:         Choice {
+fn menu_row() -> Row {
+   Row {
+      face:       Choice {
          label:  "Sticker inventory".to_owned(),
-         icon:   Some(Icon::Mana("Sticker".to_owned())),
+         icon:   Some(Icon::Named("Sticker".to_owned())),
          danger: false,
       },
-      priority:    0,
-      conditional: false,
-      children:    Vec::new(),
+      order:      0,
+      asks_first: false,
+      children:   Vec::new(),
    }
 }
 
 struct StickerInventory;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read],
    description: "Adds a Sticker inventory row that shows a server's sticker slots and every sticker with a preview",
    version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for StickerInventory {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let entry = menu_row();
-      let action = match add_menu_action(MENU, MenuTarget::Guild, &entry) {
-         Err(UiError::NotOnThisPlatform) => {
-            add_message_action(MENU, &MenuAction {
-               conditional: true,
+      let action = match menus::add(MENU, On::Guild, &entry) {
+         Err(Trouble::OtherSystem) => {
+            menus::add(MENU, Menu::Message, &Row {
+               asks_first: true,
                ..entry
             })
          },
@@ -286,25 +314,25 @@ impl Plugin for StickerInventory {
       Ok(())
    }
 
-   async fn menu_action(_tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+   async fn row_chosen(_tag: u32, _child: Option<u32>, _target: On, id: u64) {
       open_inventory(id).await;
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       message.guild().is_some()
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       match message.guild() {
          Some(guild) => open_inventory(guild).await,
-         None => toast("This message is not in a server"),
+         None => screen::toast("This message is not in a server"),
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (tag, Event::Press) if tag >= ROWS => {
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (tag, Touch::Pressed) if tag >= ROWS => {
             let link = PAGE.with_borrow(|page| {
                page
                   .as_ref()?
@@ -313,8 +341,8 @@ impl Plugin for StickerInventory {
                   .cloned()
             });
             if let Some(link) = link {
-               copy(&link);
-               toast("Sticker link copied");
+               screen::copy(&link);
+               screen::toast("Sticker link copied");
             }
          },
          _ => {},

@@ -3,20 +3,15 @@ use std::{
    collections::HashMap,
 };
 
-use crate::{
+use velacord_sdk::{
    FromJson,
+   app,
+   web,
+};
+
+use crate::{
    Language,
    Translated,
-   velacord::plugin::{
-      http::{
-         Method,
-         Request,
-      },
-      log::{
-         Level,
-         write,
-      },
-   },
    web::{
       ask,
       escaped,
@@ -24,19 +19,20 @@ use crate::{
 };
 
 const TRANSLATE: &str = "https://translate-pa.googleapis.com/v1/translate?";
-const LANGUAGES: &str = "https://translate-pa.googleapis.com/v1/supportedLanguages?client=gtx&display_language=en&key=";
+const LANGUAGES: &str =
+   "https://translate-pa.googleapis.com/v1/supportedLanguages?client=gtx&display_language=en&key=";
 const PUBLIC_KEY: &str = "AIzaSyDLEeFI5OtFBwYBIoK_jj5m32rZK5CkCXA";
 
 #[derive(velacord_sdk::FromJson)]
 struct TranslateAnswer {
    translation: String,
-   #[json(rename = "sourceLanguage")]
+   #[json(name = "sourceLanguage")]
    source:      Option<String>,
 }
 
 #[derive(velacord_sdk::FromJson)]
 struct LanguagesAnswer {
-   #[json(rename = "sourceLanguages")]
+   #[json(name = "sourceLanguages")]
    sources: Vec<NamedLanguage>,
 }
 
@@ -50,9 +46,9 @@ thread_local! {
    static NAMES: RefCell<HashMap<String, String>> = RefCell::default();
 }
 
-fn get(url: String) -> Request {
-   Request {
-      method: Method::Get,
+fn get(url: String) -> web::Request {
+   web::Request {
+      method: web::Method::Get,
       url,
       headers: Vec::new(),
       body: None,
@@ -66,7 +62,7 @@ async fn read<T: FromJson>(url: String) -> Result<T, String> {
    }
    answer
       .json
-      .and_then(T::from_json)
+      .and_then(|tree| T::from_tree(&tree))
       .ok_or_else(|| "Google's answer could not be read".to_owned())
 }
 
@@ -104,7 +100,7 @@ pub async fn language_name(code: &str) -> String {
                }
             });
          },
-         Err(reason) => write(Level::Info, &format!("translate: no language names: {reason}")),
+         Err(reason) => app::note(&format!("translate: no language names: {reason}")),
       }
    }
    known_name(code).unwrap_or_else(|| code.to_owned())

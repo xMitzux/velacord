@@ -41,12 +41,12 @@ use crate::{
    gpui::{
       self,
       Piece,
-      RawAnyElement,
+      RawElement,
    },
    host::word_at,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    members::{
       CHANNELS,
@@ -99,7 +99,7 @@ fn redraw_when_still() {
    }
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    if !gpui::supports_accessories() {
       log::warn!("desktop channels: GPUI text/push primitives unavailable, skipping");
       return;
@@ -177,16 +177,16 @@ fn hook_label(image: &Image<'static>, row: &ChannelRow) {
 
 #[cfg(arm64_desktop)]
 unsafe extern "C" fn set_label(
-   out: *mut c_void,
-   item: *mut c_void,
-   name: *mut c_void,
+   made: *mut c_void,
+   row: *mut c_void,
+   text: *mut c_void,
    from: usize,
 ) -> *mut c_void {
    const CALL_BYTES: usize = 4;
 
-   let item = unsafe { SET_LABEL.function()(out, item, name) };
+   let item = unsafe { SET_LABEL.function()(made, row, text) };
    if let Some(row) = ROW.get().filter(|row| row.naming.call + CALL_BYTES == from) {
-      let frame = name.cast_const().cast::<u8>().wrapping_sub(row.name);
+      let frame = text.cast_const().cast::<u8>().wrapping_sub(row.name);
       unsafe { decorate(item, frame) };
    }
    item
@@ -273,7 +273,7 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
    });
 }
 
-const unsafe fn part_of(item: *mut c_void, slot: usize) -> *mut RawAnyElement {
+const unsafe fn part_of(item: *mut c_void, slot: usize) -> *mut RawElement {
    unsafe { item.byte_add(slot) }.cast()
 }
 
@@ -346,12 +346,12 @@ mod tests {
          text:  String::new(),
          color: None,
          icons: vec![Icon {
-            frames:   vec!["a.svg"; frames].into(),
-            frame_ms: 100,
-            color:    None,
-            uri:      uri.map(Into::into),
-            radius:   0,
-            tip:      None,
+            frames:     vec!["a.svg"; frames].into(),
+            frame_time: 100,
+            color:      None,
+            uri:        uri.map(Into::into),
+            radius:     0,
+            tip:        None,
          }],
       }
    }
@@ -389,7 +389,7 @@ mod tests {
             start:  None,
          }
       };
-      let slots = channel::RenderArgs {
+      let slots = channel::PaintArgs {
          window: 8,
          app:    16,
       };

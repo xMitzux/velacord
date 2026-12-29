@@ -3,52 +3,37 @@ use std::{
    collections::HashMap,
 };
 
-use exports::velacord::plugin::gateway_send_handler::Verdict;
-use velacord::plugin::{
-   discord::{
-      Endpoint,
-      Interceptor,
+use velacord_sdk::{
+   Tree,
+   Verdict,
+   app,
+   data::Kind,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   rest::{
+      self,
       Method,
-      Pattern,
       Request,
       Route,
-      observe,
+      Target,
    },
-   entities::Body,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   screen::{
+      self,
+      Note,
    },
-   gateway_send::{
-      SendHook,
-      intercept,
+   wire::{
+      self,
+      Op,
    },
-   host::{
-      current_user,
-      defer,
-      local_offset,
-      now,
-      sleep,
-   },
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   stores::{
-      Cell,
-      sql,
-   },
-   ui::notify,
-};
-use velacord_sdk::{
-   Event,
-   SendOp,
 };
 
 const OWN_CHANGE_MS: u64 = 60_000;
@@ -56,29 +41,31 @@ const OWN_VOICE_MS: u64 = 8_000;
 const SETTLE_MS: u32 = 2_500;
 const NOT_READY_RETRY_MS: u32 = 10_000;
 const DAY_MS: i64 = 86_400_000;
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const MONTHS: [&str; 12] = [
+   "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "timeouts",
       title = "Timeouts",
-      description = "Tell you when a server times you out and when the timeout is lifted early",
-      default = true
+      about = "Tell you when a server times you out and when the timeout is lifted early",
+      usual = true
    )]
    timeouts:  bool,
-   #[setting(
+   #[option(
       key = "nicknames",
       title = "Nickname changes",
-      description = "Tell you when someone else changes your nickname in a server",
-      default = true
+      about = "Tell you when someone else changes your nickname in a server",
+      usual = true
    )]
    nicknames: bool,
-   #[setting(
+   #[option(
       key = "voice",
       title = "Voice actions",
-      description = "Tell you when a moderator mutes, deafens, moves or disconnects you in voice",
-      default = true
+      about = "Tell you when a moderator mutes, deafens, moves or disconnects you in voice",
+      usual = true
    )]
    voice:     bool,
 }
@@ -114,24 +101,26 @@ struct State {
    voice:     Option<Voice>,
    own_nick:  HashMap<u64, u64>,
    own_voice: u64,
-   hooks:     Vec<Subscription>,
-   observer:  Option<Interceptor>,
-   sender:    Option<SendHook>,
+   hooks:     Vec<Listener>,
+   observer:  Option<rest::Watch>,
+   sender:    Option<wire::Watch>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-fn number(value: &Value) -> Option<u64> {
-   value.unsigned().or_else(|| value.text()?.trim().parse().ok())
+fn number(value: &Tree) -> Option<u64> {
+   value
+      .as_id()
+      .or_else(|| value.as_text()?.trim().parse().ok())
 }
 
 fn text_of(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
 }
@@ -194,40 +183,47 @@ fn parse_time(text: &str) -> Option<u64> {
       },
       _ => 0,
    };
-   let seconds = days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - zone_minutes * 60;
+   let seconds = days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second
+      - zone_minutes * 60;
    u64::try_from(seconds).ok().map(|seconds| seconds * 1000)
 }
 
 fn stamp(at: u64) -> String {
-   let offset = i64::from(local_offset(at).unwrap_or(0)) * 1000;
+   let offset = i64::from(app::utc_offset(at).unwrap_or(0)) * 1000;
    let local = i64::try_from(at).unwrap_or(0) + offset;
    let (year, month, day) = civil_from_days(local.div_euclid(DAY_MS));
    let month_name = MONTHS.get(month).copied().unwrap_or("");
    let ms = local.rem_euclid(DAY_MS);
-   format!("{day} {month_name} {year}, {:02}:{:02}", ms / 3_600_000, ms / 60_000 % 60)
+   format!(
+      "{day} {month_name} {year}, {:02}:{:02}",
+      ms / 3_600_000,
+      ms / 60_000 % 60
+   )
 }
 
-fn membership_of(member: &Value) -> Membership {
+fn membership_of(member: &Tree) -> Membership {
    let nick = member
-      .get("nick")
-      .filter(|nick| nick.kind() == Kind::Text)
-      .and_then(|nick| nick.text())
+      .at("nick")
+      .filter(|nick| nick.sort() == Kind::Text)
+      .and_then(|nick| nick.as_text())
       .filter(|nick| !nick.is_empty());
    let timeout_until = member
-      .get("communication_disabled_until")
-      .and_then(|until| until.text())
+      .text("communication_disabled_until")
       .and_then(|until| parse_time(&until));
-   Membership { nick, timeout_until }
+   Membership {
+      nick,
+      timeout_until,
+   }
 }
 
 async fn learn_everything() {
    let me = loop {
-      if let Some(me) = current_user() {
+      if let Some(me) = app::me() {
          break me;
       }
-      sleep(NOT_READY_RETRY_MS).await;
+      app::sleep(NOT_READY_RETRY_MS).await;
    };
-   match sql(
+   match past::ask(
       "SELECT k, CAST(v AS TEXT) FROM members WHERE k LIKE ?".to_owned(),
       vec![format!("%:{me:020}")],
    )
@@ -240,7 +236,7 @@ async fn learn_everything() {
             .filter_map(|row| {
                let key = text_of(row.first())?;
                let guild = key.split(':').next()?.trim().parse::<u64>().ok()?;
-               let member = Value::parse(&text_of(row.get(1))?)?;
+               let member = Tree::parse(&text_of(row.get(1))?)?;
                Some((guild, membership_of(&member)))
             })
             .collect::<Vec<_>>();
@@ -250,13 +246,13 @@ async fn learn_everything() {
             }
          });
       },
-      Err(err) => write(Level::Warn, &format!("mod-watch: reading memberships: {err}")),
+      Err(err) => app::warn(&format!("mod-watch: reading memberships: {err}")),
    }
    STATE.with_borrow_mut(|state| state.learned = true);
 }
 
 async fn lookup(query: &str, key: String) -> Option<String> {
-   let rows = sql(query.to_owned(), vec![key]).await.ok()?;
+   let rows = past::ask(query.to_owned(), vec![key]).await.ok()?;
    text_of(rows.rows.first()?.first()).filter(|text| !text.is_empty())
 }
 
@@ -281,26 +277,29 @@ fn quoted(name: Option<&String>) -> String {
    name.map_or_else(|| "no nickname".to_owned(), |name| format!("\"{name}\""))
 }
 
-async fn member_updated(json: Value) {
-   let Some(me) = current_user() else {
+async fn member_updated(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
-   if json.get("user").and_then(|user| number(&user.get("id")?)) != Some(me) {
+   if json.at("user").and_then(|user| number(&user.at("id")?)) != Some(me) {
       return;
    }
-   let Some(guild) = json.get("guild_id").and_then(|id| number(&id)) else {
+   let Some(guild) = json.at("guild_id").and_then(|id| number(&id)) else {
       return;
    };
    let fresh = membership_of(&json);
    let before = STATE.with_borrow_mut(|state| {
       let learned = state.learned;
-      state.members.insert(guild, fresh.clone()).filter(|_| learned)
+      state
+         .members
+         .insert(guild, fresh.clone())
+         .filter(|_| learned)
    });
    let Some(before) = before else {
       return;
    };
    let options = Options::load();
-   let current = now();
+   let current = app::clock();
    if options.timeouts {
       let was_active = before.timeout_until.is_some_and(|until| until > current);
       let is_active = fresh.timeout_until.is_some_and(|until| until > current);
@@ -308,50 +307,50 @@ async fn member_updated(json: Value) {
          && (!was_active || before.timeout_until != Some(until))
       {
          let name = server_name(guild).await;
-         notify(
+         screen::notify(&Note::new(
             &format!("You were timed out in {name}"),
-            Some(&format!("You can't send messages, react or talk there until {}.", stamp(until))),
-            false,
-         );
+            &format!(
+               "You can't send messages, react or talk there until {}.",
+               stamp(until)
+            ),
+         ));
       } else if was_active && !is_active {
          let name = server_name(guild).await;
-         notify(
+         screen::notify(&Note::new(
             &format!("Your timeout in {name} was lifted"),
-            Some("You can send messages there again."),
-            false,
-         );
+            "You can send messages there again.",
+         ));
       }
    }
    if options.nicknames && before.nick != fresh.nick {
-      sleep(SETTLE_MS).await;
+      app::sleep(SETTLE_MS).await;
       let own = STATE.with_borrow(|state| {
          state
             .own_nick
             .get(&guild)
-            .is_some_and(|at| now().saturating_sub(*at) < OWN_CHANGE_MS)
+            .is_some_and(|at| app::clock().saturating_sub(*at) < OWN_CHANGE_MS)
       });
       if !own {
          let name = server_name(guild).await;
-         notify(
+         screen::notify(&Note::new(
             &format!("Your nickname in {name} was changed"),
-            Some(&format!(
+            &format!(
                "It is now {}, it was {}. Someone with the rights to do so changed it.",
                quoted(fresh.nick.as_ref()),
                quoted(before.nick.as_ref())
-            )),
-            false,
-         );
+            ),
+         ));
       }
    }
 }
 
-fn voice_of(json: &Value) -> Option<Voice> {
+fn voice_of(json: &Tree) -> Option<Voice> {
    Some(Voice {
-      session: json.get("session_id")?.text()?,
-      channel: json.get("channel_id").and_then(|id| number(&id)),
-      guild:   json.get("guild_id").and_then(|id| number(&id)),
-      mute:    json.get("mute").and_then(|mute| mute.boolean()).unwrap_or(false),
-      deaf:    json.get("deaf").and_then(|deaf| deaf.boolean()).unwrap_or(false),
+      session: json.text("session_id")?,
+      channel: json.at("channel_id").and_then(|id| number(&id)),
+      guild:   json.at("guild_id").and_then(|id| number(&id)),
+      mute:    json.truth("mute").unwrap_or(false),
+      deaf:    json.truth("deaf").unwrap_or(false),
    })
 }
 
@@ -368,18 +367,20 @@ async fn place_name(voice: &Voice) -> String {
    }
 }
 
-async fn voice_updated(json: Value) {
-   let Some(me) = current_user() else {
+async fn voice_updated(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
-   if json.get("user_id").and_then(|id| number(&id)) != Some(me) {
+   if json.at("user_id").and_then(|id| number(&id)) != Some(me) {
       return;
    }
    let Some(fresh) = voice_of(&json) else {
       return;
    };
    let before = STATE.with_borrow_mut(|state| state.voice.replace(fresh.clone()));
-   let Some(before) = before.filter(|before| before.session == fresh.session && before.channel.is_some()) else {
+   let Some(before) =
+      before.filter(|before| before.session == fresh.session && before.channel.is_some())
+   else {
       return;
    };
    if !Options::load().voice {
@@ -387,97 +388,105 @@ async fn voice_updated(json: Value) {
    }
    if fresh.channel == before.channel {
       if fresh.mute && !before.mute {
-         notify("You were server muted", Some(&format!("A moderator muted you in {}.", place_name(&fresh).await)), false);
+         screen::notify(&Note::new(
+            "You were server muted",
+            &format!("A moderator muted you in {}.", place_name(&fresh).await),
+         ));
       } else if !fresh.mute && before.mute {
-         notify("Your server mute was lifted", Some(&format!("You can talk in {} again.", place_name(&fresh).await)), false);
+         screen::notify(&Note::new(
+            "Your server mute was lifted",
+            &format!("You can talk in {} again.", place_name(&fresh).await),
+         ));
       }
       if fresh.deaf && !before.deaf {
-         notify("You were server deafened", Some(&format!("A moderator deafened you in {}.", place_name(&fresh).await)), false);
+         screen::notify(&Note::new(
+            "You were server deafened",
+            &format!("A moderator deafened you in {}.", place_name(&fresh).await),
+         ));
       } else if !fresh.deaf && before.deaf {
-         notify("Your server deafen was lifted", Some(&format!("You can hear {} again.", place_name(&fresh).await)), false);
+         screen::notify(&Note::new(
+            "Your server deafen was lifted",
+            &format!("You can hear {} again.", place_name(&fresh).await),
+         ));
       }
       return;
    }
-   sleep(SETTLE_MS).await;
-   let own = STATE.with_borrow(|state| now().saturating_sub(state.own_voice) < OWN_VOICE_MS);
+   app::sleep(SETTLE_MS).await;
+   let own = STATE.with_borrow(|state| app::clock().saturating_sub(state.own_voice) < OWN_VOICE_MS);
    if own {
       return;
    }
    if fresh.channel.is_some() {
-      notify("You were moved to another voice channel", Some(&format!("You are now in {}.", place_name(&fresh).await)), false);
+      screen::notify(&Note::new(
+         "You were moved to another voice channel",
+         &format!("You are now in {}.", place_name(&fresh).await),
+      ));
    } else {
-      notify(
+      screen::notify(&Note::new(
          "You were disconnected from voice",
-         Some(&format!("Someone removed you from {}.", place_name(&before).await)),
-         false,
-      );
+         &format!("Someone removed you from {}.", place_name(&before).await),
+      ));
    }
 }
 
 fn nick_route() -> Route {
-   Route {
-      method:   Some(Method::Patch),
-      endpoint: Endpoint::Path(Pattern {
-         prefix: "/guilds/".to_owned(),
-         suffix: None,
-      }),
-   }
+   Route::to(Target::Path("/guilds/".to_owned())).only(Method::Patch)
 }
 
 fn nick_guild(request: &Request) -> Option<u64> {
    let rest = request.path.strip_prefix("/guilds/")?;
    let (guild, tail) = rest.split_once('/')?;
-   tail.starts_with("members/@me").then(|| guild.parse().ok())?
+   tail
+      .starts_with("members/@me")
+      .then(|| guild.parse().ok())?
 }
 
 struct ModWatch;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read, gateway_send],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Tells you when a server times you out, changes your nickname, or a moderator mutes, moves or disconnects you in voice",
    version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for ModWatch {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = Vec::new();
-      for (hook, event) in [(Hook::MemberUpdate, Event::GuildMemberUpdate), (Hook::VoiceState, Event::VoiceStateUpdate)] {
-         match subscribe(hook.into(), event.name(), all) {
+      for (hook, event) in [
+         (Hook::MemberUpdate, Event::GuildMemberUpdate),
+         (Hook::VoiceState, Event::VoiceStateUpdate),
+      ] {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Info, &format!("mod-watch: no {}: {err:?}", event.name())),
+            Err(err) => app::note(&format!("mod-watch: no {}: {err:?}", event.name())),
          }
       }
       if hooks.is_empty() {
          return Err("no server events".to_owned());
       }
-      let sender = intercept(Hook::OwnVoice.into(), SendOp::VoiceStateUpdate.op())
-         .inspect_err(|err| write(Level::Info, &format!("mod-watch: own voice changes unseen: {err:?}")))
+      let sender = wire::follow(Hook::OwnVoice, Op::Voice)
+         .inspect_err(|err| app::note(&format!("mod-watch: own voice changes unseen: {err:?}")))
          .ok();
-      let observer = observe(Hook::OwnNick.into(), &nick_route());
+      let observer = rest::follow(Hook::OwnNick, &nick_route());
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.observer = Some(observer);
          state.sender = sender;
       });
-      defer(Hook::Learn.into(), 0);
+      app::later(Hook::Learn, 0);
       Ok(())
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       if tag == Hook::Learn {
          learn_everything().await;
       }
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       match tag {
          Hook::MemberUpdate => member_updated(json).await,
          Hook::VoiceState => voice_updated(json).await,
@@ -485,19 +494,19 @@ impl Plugin for ModWatch {
       }
    }
 
-   fn gateway_send(_tag: Hook, op: u32, _d: String) -> Verdict {
-      if op == SendOp::VoiceStateUpdate.op() {
-         STATE.with_borrow_mut(|state| state.own_voice = now());
+   fn leaving(_tag: Hook, op: u32, _d: String) -> Verdict {
+      if op == Op::Voice.number() {
+         STATE.with_borrow_mut(|state| state.own_voice = app::clock());
       }
       Verdict::Keep
    }
 
-   async fn discord_response(tag: Hook, request: Request, status: u16, _body: &Body) {
+   async fn answered(tag: Hook, request: Request, status: u16, _body: &Tree) {
       if tag != Hook::OwnNick || !(200..300).contains(&status) {
          return;
       }
       if let Some(guild) = nick_guild(&request) {
-         STATE.with_borrow_mut(|state| state.own_nick.insert(guild, now()));
+         STATE.with_borrow_mut(|state| state.own_nick.insert(guild, app::clock()));
       }
    }
 }

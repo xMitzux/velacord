@@ -35,12 +35,12 @@ pub fn fade_after(label: Option<(*mut c_void, Option<StartSlot>)>) {
 }
 
 unsafe extern "C" fn set_start(
-   out: *mut c_void,
-   item: *mut c_void,
-   element: *mut c_void,
+   made: *mut c_void,
+   row: *mut c_void,
+   icon: *mut c_void,
 ) -> *mut c_void {
-   let faded = FADED.take().filter(|&(faded, _)| faded == out);
-   let item = unsafe { SET_START.function()(out, item, element) };
+   let faded = FADED.take().filter(|&(faded, _)| faded == made);
+   let item = unsafe { SET_START.function()(made, row, icon) };
    if let Some((_, slot)) = faded {
       unsafe { fade(item, slot, false) };
    }

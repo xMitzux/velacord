@@ -1,97 +1,27 @@
-use crate::velacord::plugin::{
-   ui::{
-      Align,
+use velacord_sdk::{
+   build,
+   view::{
       Button,
-      ButtonStyle,
-      Card,
-      Component,
+      ButtonLook,
+      Gap,
       Node,
-      Scroll,
-      Space,
-      Stack,
-      Text,
-      TextStyle,
+      Part,
    },
 };
 
-pub fn column(tag: u32, gap: Space) -> Option<Node> {
-   Node::create(
-      tag,
-      &Component::Column(Stack {
-         gap,
-         align: Align::Stretch,
-         wrap: false,
-      }),
-   )
-   .ok()
-}
-
 pub fn row() -> Option<Node> {
-   Node::create(
-      0,
-      &Component::Row(Stack {
-         gap:   Space::Md,
-         align: Align::Center,
-         wrap:  true,
-      }),
-   )
-   .ok()
+   build::row(0, Gap::Medium)
 }
 
-pub fn button(tag: u32, label: &str, style: ButtonStyle, disabled: bool) -> Option<Node> {
-   Node::create(
+pub fn button(tag: u32, label: &str, style: ButtonLook, disabled: bool) -> Option<Node> {
+   build::node(
       tag,
-      &Component::Button(Button {
+      &Part::Button(Button {
          label: label.to_owned(),
          icon: None,
-         style,
+         look: style,
          active: false,
          disabled,
       }),
    )
-   .ok()
-}
-
-pub fn line(value: &str, style: TextStyle, color: Option<u32>) -> Component {
-   Component::Text(Text {
-      value: value.to_owned(),
-      style,
-      color,
-   })
-}
-
-pub fn text(value: &str, style: TextStyle) -> Option<Node> {
-   Node::create(0, &line(value, style, None)).ok()
-}
-
-pub fn scroll() -> Option<Node> {
-   Node::create(
-      0,
-      &Component::Scroll(Scroll {
-         max_height: None,
-         columns:    1,
-      }),
-   )
-   .ok()
-}
-
-pub fn card(title: Option<&str>, accent: Option<u32>) -> Option<Node> {
-   Node::create_card(0, &Card {
-      title:  title.map(str::to_owned),
-      accent,
-   })
-   .ok()
-   .or_else(|| {
-      let fallback = column(0, Space::Sm)?;
-      if let Some(title) = title {
-         add(&fallback, text(title, TextStyle::Heading));
-      }
-      Some(fallback)
-   })
-}
-
-pub fn add(parent: &Node, child: Option<Node>) {
-   if let Some(child) = child {
-      parent.insert(&child, None);
-   }
 }

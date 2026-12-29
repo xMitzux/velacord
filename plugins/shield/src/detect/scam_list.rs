@@ -70,12 +70,18 @@ impl ScamList {
    }
 
    pub fn from_json(text: &str) -> Option<Self> {
-      let (fetched_at, rest) = text.trim().strip_prefix("{\"fetchedAt\":")?.split_once(',')?;
+      let (fetched_at, rest) = text
+         .trim()
+         .strip_prefix("{\"fetchedAt\":")?
+         .split_once(',')?;
       let fetched_at = fetched_at.trim().parse().ok()?;
       let list = if let Some(domains) = rest.strip_prefix("\"domains\":") {
          Self::from_list(domains.strip_suffix('}')?, fetched_at)?
       } else {
-         let packed = rest.strip_prefix("\"hosts\":\"")?.strip_suffix("\"}")?.as_bytes();
+         let packed = rest
+            .strip_prefix("\"hosts\":\"")?
+            .strip_suffix("\"}")?
+            .as_bytes();
          let mut hosts = Vec::with_capacity(packed.len() / DIGITS);
          for digits in packed.chunks(DIGITS) {
             hosts.push(unpacked(digits)?);
@@ -104,7 +110,7 @@ fn unpacked(digits: &[u8]) -> Option<u64> {
 }
 
 fn fingerprint(host: &str) -> u64 {
-   host
-      .bytes()
-      .fold(0xCBF2_9CE4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01B3))
+   host.bytes().fold(0xCBF2_9CE4_8422_2325, |hash, byte| {
+      (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01B3)
+   })
 }

@@ -17,9 +17,9 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::stream::{
-   HdGate,
+   HdCheck,
+   QualityGates,
    STREAM_FEATURES,
-   StreamQuality,
 };
 
 use crate::{
@@ -28,7 +28,7 @@ use crate::{
       function_at,
    },
    located::{
-      LazyIndex,
+      LazyMap,
       STREAM_QUALITY,
       STREAM_SHAPE,
    },
@@ -74,7 +74,7 @@ pub struct Shape {
 static ALLOWED: Original<AllowedFn> = Original::new();
 static PERKS: Original<PerksFn> = Original::new();
 static SETTLE: Original<SettleFn> = Original::new();
-static QUALITY: OnceLock<StreamQuality> = OnceLock::new();
+static QUALITY: OnceLock<QualityGates> = OnceLock::new();
 static IS_STREAM: OnceLock<isize> = OnceLock::new();
 static PICK: OnceLock<PickFn> = OnceLock::new();
 static IS_UNLOCKED: Flag = Flag::off();
@@ -85,19 +85,19 @@ static SHOWN: Mutex<Option<(u32, u32, Instant)>> = Mutex::new(None);
 static TURN: AtomicU32 = AtomicU32::new(0);
 static RENEW: Flag = Flag::off();
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = match STREAM_QUALITY.get(ix) {
       Ok(found) => QUALITY.get_or_init(|| found),
       Err(err) => return log::warn!("stream quality: {err}"),
    };
-   let (HdGate::Check(check) | HdGate::Feature(check)) = found.hd;
+   let (HdCheck::Check(check) | HdCheck::Feature(check)) = found.hd;
    unsafe {
       ALLOWED.at_entry(image, check, is_allowed, "stream hd");
       PERKS.at_builder(image, found.perks, perks_made, "stream perks");
    }
 }
 
-pub fn install_shape(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install_shape(image: &Image<'static>, ix: &LazyMap<'_>) {
    match STREAM_SHAPE.get(ix) {
       Ok(found) => {
          IS_STREAM.get_or_init(|| found.is_stream);
@@ -230,10 +230,10 @@ pub fn unlock(on: bool) {
    IS_UNLOCKED.turn(on);
 }
 
-fn is_quality(gate: HdGate, what: u8) -> bool {
+fn is_quality(gate: HdCheck, what: u8) -> bool {
    match gate {
-      HdGate::Check(_) => true,
-      HdGate::Feature(_) => STREAM_FEATURES.contains(&what),
+      HdCheck::Check(_) => true,
+      HdCheck::Feature(_) => STREAM_FEATURES.contains(&what),
    }
 }
 
@@ -273,12 +273,12 @@ mod tests {
    fn only_stream_features_are_opened() {
       let other = (0..=u8::MAX).find(|what| !STREAM_FEATURES.contains(what));
       let other = other.expect("Discord has more features");
-      assert!(is_quality(HdGate::Check(1), other));
-      assert!(!is_quality(HdGate::Feature(1), other));
+      assert!(is_quality(HdCheck::Check(1), other));
+      assert!(!is_quality(HdCheck::Feature(1), other));
       assert!(
          STREAM_FEATURES
             .iter()
-            .all(|&what| is_quality(HdGate::Feature(1), what))
+            .all(|&what| is_quality(HdCheck::Feature(1), what))
       );
    }
 

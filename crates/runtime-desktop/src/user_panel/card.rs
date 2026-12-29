@@ -9,8 +9,8 @@ use crate::{
    composer::buttons::account_row,
    gpui::{
       self,
-      RawAnyElement,
       RawDiv,
+      RawElement,
       W_FULL,
       gpui_px,
       gpui_rems,
@@ -74,7 +74,7 @@ impl Colors {
          line:   color_to_hsla(palette.border, None),
          icon:   color_to_hsla(palette.icon, None),
          accent: color_to_hsla(palette.accent, None),
-         muted:  color_to_hsla(palette.text_muted, None),
+         muted:  color_to_hsla(palette.quiet_text, None),
       }
    }
 }
@@ -213,7 +213,7 @@ fn heading(panel: &Panel) -> Option<RawDiv> {
    Some(holding(row, picture.into_iter().chain([words])))
 }
 
-fn framed(picture: RawAnyElement, corners: f32) -> Option<RawDiv> {
+fn framed(picture: RawElement, corners: f32) -> Option<RawDiv> {
    let frame = styled(gpui::raw_div()?, |style| {
       style.lengths(&style.at.size, gpui_px(PICTURE));
       style.lengths(&style.at.border.corners, gpui_px(corners));
@@ -245,7 +245,7 @@ fn bar(value: f32, progress: &Progress, colors: &Colors) -> Option<RawDiv> {
    let track = styled(line(W_FULL, faded(colors.line, TRACK))?, |style| {
       style.float(style.at.flex.shrink, 1.0);
    });
-   let done = line(gpui::fraction(value), colors.accent)?;
+   let done = line(gpui::share_done(value), colors.accent)?;
    let row = styled(gpui::h_row(BESIDE, false)?, |style| {
       style.length(style.at.size[WIDE], W_FULL);
       style.length(style.at.size[TALL], gpui_px(PROGRESS));

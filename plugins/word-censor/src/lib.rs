@@ -1,55 +1,39 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::rewrite_handler::Verdict;
-use velacord::plugin::{
-   discord::{
-      Interceptor,
+use velacord_sdk::{
+   Tree,
+   app,
+   data::Kind,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   rest::{
+      self,
+      Endpoint,
       Method,
       Request,
-      Response,
       Route,
    },
-   discord_write::intercept_responses,
-   entities::Body,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-   },
-   host::current_user,
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   rewrite::{
-      intercept,
-      set_raw_json,
-   },
-   ui::toast,
-};
-use velacord_sdk::{
-   Api,
-   Event,
+   screen,
 };
 
-const PLUGIN: &str = "word-censor";
 const CREATED: u32 = 1;
 const UPDATED: u32 = 2;
 const LOADED: u32 = 3;
 const MOST_WORDS: usize = 300;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
 enum Cover {
    #[default]
-   #[choice(value = "stars", label = "Stars ****")]
+   #[offer(value = "stars", label = "Stars ****")]
    Stars,
-   #[choice(value = "dots", label = "Dots ••••")]
+   #[offer(value = "dots", label = "Dots ••••")]
    Dots,
-   #[choice(value = "blocks", label = "Blocks ████")]
+   #[offer(value = "blocks", label = "Blocks ████")]
    Blocks,
 }
 
@@ -63,37 +47,37 @@ impl Cover {
    }
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "words",
       title = "Words to hide",
-      description = "One per line or separated by commas. Upper and lower case don't matter",
-      default = "",
-      multiline
+      about = "One per line or separated by commas. Upper and lower case don't matter",
+      usual = "",
+      lines
    )]
-   words:       String,
-   #[setting(
+   words:  String,
+   #[option(
       key = "cover",
       title = "Cover them with",
-      description = "What shows in place of each letter",
-      default = Cover::Stars
+      about = "What shows in place of each letter",
+      usual = Cover::Stars
    )]
-   cover:       Cover,
-   #[setting(
+   cover:  Cover,
+   #[option(
       key = "firstLetter",
       title = "Keep the first letter",
-      description = "Shows the first letter so you can still tell which word it was",
-      default = false
+      about = "Shows the first letter so you can still tell which word it was",
+      usual = false
    )]
-   first:       bool,
-   #[setting(
+   first:  bool,
+   #[option(
       key = "inside",
       title = "Also inside longer words",
-      description = "When off, only whole words are covered, so a short word doesn't hit longer harmless words",
-      default = false
+      about = "When off, only whole words are covered, so a short word doesn't hit longer harmless words",
+      usual = false
    )]
-   inside:      bool,
+   inside: bool,
 }
 
 #[derive(Default)]
@@ -102,8 +86,8 @@ struct State {
    cover:        Cover,
    first:        bool,
    inside:       bool,
-   hooks:        Vec<Subscription>,
-   interceptors: Vec<Interceptor>,
+   hooks:        Vec<Listener>,
+   interceptors: Vec<rest::Watch>,
 }
 
 thread_local! {
@@ -153,7 +137,12 @@ fn protected_spans(letters: &[char]) -> Vec<bool> {
          end += 1;
       }
       let token = letters[start..end].iter().collect::<String>();
-      if token.contains("://") || token.contains("<:") || token.contains("<a:") || token.contains("<@") || token.contains("<#") {
+      if token.contains("://")
+         || token.contains("<:")
+         || token.contains("<a:")
+         || token.contains("<@")
+         || token.contains("<#")
+      {
          for flag in &mut protected[start..end] {
             *flag = true;
          }
@@ -169,7 +158,10 @@ fn censor(content: &str) -> Option<String> {
          return None;
       }
       let letters = content.chars().collect::<Vec<_>>();
-      let folded = letters.iter().map(|letter| fold(*letter)).collect::<Vec<_>>();
+      let folded = letters
+         .iter()
+         .map(|letter| fold(*letter))
+         .collect::<Vec<_>>();
       let protected = protected_spans(&letters);
       let mut covered = vec![false; letters.len()];
       let mut keep = vec![false; letters.len()];
@@ -233,26 +225,27 @@ fn quoted(text: &str) -> String {
    out + rest + "\""
 }
 
-fn mine(message: &Value) -> bool {
+fn mine(message: &Tree) -> bool {
    let author = message
-      .get("author")
-      .and_then(|author| author.get("id"))
-      .and_then(|id| id.unsigned().or_else(|| id.text()?.parse().ok()));
-   author.is_some() && author == current_user()
+      .at("author")
+      .and_then(|author| author.at("id"))
+      .and_then(|id| id.as_id().or_else(|| id.as_text()?.parse().ok()));
+   author.is_some() && author == app::me()
 }
 
-fn clean(message: &Value) -> bool {
+fn clean(message: &Tree) -> bool {
    let mut changed = false;
    if !mine(message)
-      && let Some(content) = message.get("content").and_then(|content| content.text())
+      && let Some(content) = message.text("content")
       && let Some(covered) = censor(&content)
    {
-      changed |= message.set("content", &quoted(&covered));
+      changed |= message.change("content", &quoted(&covered));
    }
-   if let Some(reference) = message.get("referenced_message").filter(|reference| reference.kind() == Kind::Object)
-      && clean(&reference)
+   if let Some(reference) = message
+      .at("referenced_message")
+      .filter(|reference| reference.sort() == Kind::Object)
    {
-      changed |= message.set("referenced_message", &reference.to_text());
+      changed |= clean(&reference);
    }
    changed
 }
@@ -260,29 +253,26 @@ fn clean(message: &Value) -> bool {
 struct WordCensor;
 
 #[velacord_sdk::plugin(
-   grants: [rewrite, discord_write],
-   settings: Options,
+   options: Options,
    description: "Covers words you pick with stars in other people's messages, only on your screen",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for WordCensor {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       apply(&Options::load());
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let hooks = vec![
-         intercept(CREATED, Event::MessageCreate.name(), all).map_err(|err| format!("no message events: {err:?}"))?,
-         intercept(UPDATED, Event::MessageUpdate.name(), all).map_err(|err| format!("no message events: {err:?}"))?,
+         events::listen_first(CREATED, Event::MessageCreate, all)
+            .map_err(|err| format!("no message events: {err:?}"))?,
+         events::listen_first(UPDATED, Event::MessageUpdate, all)
+            .map_err(|err| format!("no message events: {err:?}"))?,
       ];
-      let interceptors = vec![intercept_responses(LOADED, &Route {
-         method:   Some(Method::Get),
-         endpoint: Api::Messages.into(),
-      })];
+      let interceptors = vec![rest::hold_answers(
+         LOADED,
+         &Route::to(Endpoint::Messages).only(Method::Get),
+      )];
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.interceptors = interceptors;
@@ -290,47 +280,32 @@ impl Plugin for WordCensor {
       Ok(())
    }
 
-   fn rewrite(_tag: u32, payload: &Payload) -> Verdict {
+   fn passes(_tag: u32, payload: &Heard) -> bool {
       if STATE.with_borrow(|state| state.words.is_empty()) {
-         return Verdict::Keep;
+         return true;
       }
-      let json = payload.json();
-      if clean(&json)
-         && let Err(err) = set_raw_json(payload, &json.to_text())
-      {
-         write(Level::Info, &format!("{PLUGIN}: rewrite: {err:?}"));
-      }
-      Verdict::Keep
+      clean(payload);
+      true
    }
 
-   async fn discord_rewrite_response(_tag: u32, _request: Request, status: u16, body: &Body) -> Option<Response> {
+   async fn held(_tag: u32, _request: Request, status: u16, body: &Tree) -> Option<(u16, String)> {
       if !(200..300).contains(&status) || STATE.with_borrow(|state| state.words.is_empty()) {
          return None;
       }
-      let list = Value::parse(&body.text()?)?;
-      if list.kind() != Kind::Array {
-         return None;
+      if body.sort() == Kind::List {
+         for message in body.items() {
+            clean(&message);
+         }
       }
-      let items = list.items();
-      let mut changed = false;
-      for message in &items {
-         changed |= clean(message);
-      }
-      if !changed {
-         return None;
-      }
-      Some(Response {
-         status,
-         body: format!("[{}]", items.iter().map(Value::to_text).collect::<Vec<_>>().join(",")),
-      })
+      None
    }
 
-   async fn setting_changed(key: OptionsKey, options: Options) {
+   async fn changed(key: OptionsKey, options: Options) {
       apply(&options);
       if key == OptionsKey::Words {
          let count = STATE.with_borrow(|state| state.words.len());
          if count > 0 {
-            toast(&format!(
+            screen::toast(&format!(
                "Covering {count} {} in new and freshly loaded messages",
                if count == 1 { "word" } else { "words" }
             ));

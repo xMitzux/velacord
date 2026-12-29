@@ -15,7 +15,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -38,7 +38,7 @@ static REMOVE: Original<RemoveFn> = Original::new();
 static REMOVE_AND_TELL: Original<RemoveFn> = Original::new();
 static TELL: OnceLock<Tell> = OnceLock::new();
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = match located::get("pending::pending_delete", || pending::pending_delete(ix)) {
       Ok(found) => found,
       Err(err) => {

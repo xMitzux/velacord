@@ -1,43 +1,40 @@
 mod clock;
-mod kit;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Tree,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      Outcome,
-      register,
+      Form,
    },
-   entities::Message,
-   host::now,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   navigation::open_message,
-   storage,
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      ButtonStyle,
+   menus::{
+      self,
       Choice,
-      MessageAction,
-      Mounted,
-      Node,
-      Space,
-      TextStyle,
-      add_message_action,
-      copy,
-      open_page,
-      open_url,
-      toast,
+      Entry,
+      Menu,
+      Row,
    },
+   screen::{
+      self,
+      Shown,
+   },
+   store,
+   travel,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
+      Node,
+      Touch,
+   },
+   wording,
 };
 
 const PLUGIN: &str = "reading-list";
@@ -51,13 +48,13 @@ const DONE_BASE: u32 = 20_000;
 const JUMP_BASE: u32 = 30_000;
 const MOST_KEPT: usize = 300;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "doneOnOpen",
       title = "Take a link off the list when you open it",
-      description = "When off, links stay until you press Done",
-      default = false
+      about = "When off, links stay until you press Done",
+      usual = false
    )]
    done_on_open: bool,
 }
@@ -76,9 +73,9 @@ struct Link {
 #[derive(Default)]
 struct State {
    links:   Vec<Link>,
-   action:  Option<Action>,
+   action:  Option<Entry>,
    command: Option<Command>,
-   page:    Option<(Mounted, Node)>,
+   page:    Option<(Shown, Node)>,
    shown:   Vec<String>,
 }
 
@@ -101,28 +98,33 @@ fn quoted(text: &str) -> String {
    out + rest + "\""
 }
 
-fn id_of(value: Option<Value>) -> Option<u64> {
+fn id_of(value: Option<Tree>) -> Option<u64> {
    let value = value?;
-   value.unsigned().or_else(|| value.text()?.parse().ok())
+   value.as_id().or_else(|| value.as_text()?.parse().ok())
 }
 
 fn load() -> Vec<Link> {
-   let Some(list) = storage::get(KEY).and_then(|text| Value::parse(&text)) else {
+   let Some(list) = store::load::<Tree>(KEY) else {
       return Vec::new();
    };
    list
       .items()
       .iter()
       .filter_map(|item| {
-         let text = |key: &str| item.get(key).and_then(|value| value.text()).unwrap_or_default();
+         let text = |key: &str| {
+            item
+               .field(key)
+               .and_then(|value| value.as_text())
+               .unwrap_or_default()
+         };
          Some(Link {
-            url:     item.get("url")?.text()?,
+            url:     item.text("url")?,
             title:   text("title"),
             author:  text("author"),
-            message: id_of(item.get("message")).unwrap_or(0),
-            channel: id_of(item.get("channel")).unwrap_or(0),
-            guild:   id_of(item.get("guild")).filter(|guild| *guild != 0),
-            added:   id_of(item.get("added")).unwrap_or(0),
+            message: id_of(item.at("message")).unwrap_or(0),
+            channel: id_of(item.at("channel")).unwrap_or(0),
+            guild:   id_of(item.at("guild")).filter(|guild| *guild != 0),
+            added:   id_of(item.at("added")).unwrap_or(0),
          })
       })
       .collect()
@@ -144,10 +146,10 @@ fn save(links: &[Link]) -> bool {
          )
       })
       .collect::<Vec<_>>();
-   match storage::set(KEY, &format!("[{}]", items.join(","))) {
+   match store::write(KEY, &format!("[{}]", items.join(","))) {
       Ok(()) => true,
       Err(err) => {
-         write(Level::Warn, &format!("{PLUGIN}: saving: {err:?}"));
+         app::warn(&format!("{PLUGIN}: saving: {err:?}"));
          false
       },
    }
@@ -182,26 +184,25 @@ fn site_of(link: &str) -> String {
 
 fn title_for(message: &Message, link: &str) -> String {
    message
-      .embeds()
+      .list("embeds")
       .iter()
       .find_map(|embed| {
-         let url = embed.url()?;
+         let url = embed.text("url")?;
          if url != link && !url.starts_with(link) && !link.starts_with(&url) {
             return None;
          }
-         embed.title().filter(|title| !title.is_empty())
+         embed.text("title").filter(|title| !title.is_empty())
       })
       .unwrap_or_default()
 }
 
 fn author_of(message: &Message) -> String {
    message
-      .json()
-      .get("author")
+      .at("author")
       .and_then(|author| {
          ["global_name", "username"]
             .iter()
-            .find_map(|key| author.get(key)?.text().filter(|name| !name.is_empty()))
+            .find_map(|key| author.field(key)?.as_text().filter(|name| !name.is_empty()))
       })
       .unwrap_or_else(|| "Someone".to_owned())
 }
@@ -209,15 +210,15 @@ fn author_of(message: &Message) -> String {
 fn add(message: &Message) {
    let found = links_in(&message.content().unwrap_or_default());
    if found.is_empty() {
-      toast("This message has no links");
+      screen::toast("This message has no links");
       return;
    }
-   let (Some(id), Some(channel)) = (message.id(), message.channel()) else {
-      toast("This message can't be saved yet");
+   let (Some(id), Some(channel)) = (message.id("id"), message.channel()) else {
+      screen::toast("This message can't be saved yet");
       return;
    };
    let author = author_of(message);
-   let at = now();
+   let at = app::clock();
    let outcome = STATE.with_borrow_mut(|state| {
       let mut added = 0;
       for url in &found {
@@ -239,10 +240,10 @@ fn add(message: &Message) {
       (added, added == 0 || save(&state.links))
    });
    match outcome {
-      (0, _) => toast("Already on your reading list"),
-      (_, false) => toast("Couldn't save your reading list"),
-      (1, true) => toast("Added to your reading list"),
-      (count, true) => toast(&format!("Added {count} links to your reading list")),
+      (0, _) => screen::toast("Already on your reading list"),
+      (_, false) => screen::toast("Couldn't save your reading list"),
+      (1, true) => screen::toast("Added to your reading list"),
+      (count, true) => screen::toast(&format!("Added {count} links to your reading list")),
    }
 }
 
@@ -252,55 +253,85 @@ fn open() {
       state.links.clone()
    });
    if links.is_empty() {
-      toast("Your reading list is empty. Use Read later on a message with a link");
+      screen::toast("Your reading list is empty. Use Read later on a message with a link");
       return;
    }
    let built = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      let body = kit::scroll()?;
-      let column = kit::column(0, Space::Md)?;
-      let actions = kit::row(0, Space::Sm)?;
-      kit::add(&actions, kit::button(COPY_ALL, "Copy all links", ButtonStyle::Secondary));
-      column.insert(&actions, None);
-      let card = kit::card(Some(&kit::count(links.len(), "link to read", "links to read")), None)?;
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      let body = build::scroll()?;
+      let column = build::column(0, Gap::Medium)?;
+      let actions = build::row(0, Gap::Small)?;
+      build::add(
+         &actions,
+         build::button(COPY_ALL, "Copy all links", ButtonLook::Second),
+      );
+      column.put(&actions, None);
+      let card = build::card(
+         Some(&wording::count(
+            links.len(),
+            "link to read",
+            "links to read",
+         )),
+         None,
+      )?;
       for (index, link) in links.iter().enumerate() {
          let offset = u32::try_from(index).ok()?;
-         let line = kit::row(0, Space::Sm)?;
-         let words = kit::column(0, Space::Xs)?;
-         let headline = if link.title.is_empty() { kit::clip(&link.url, 100) } else { kit::clip(&link.title, 100) };
-         kit::add(&words, kit::text(&headline, TextStyle::Body));
-         kit::add(
+         let line = build::row(0, Gap::Small)?;
+         let words = build::column(0, Gap::Tiny)?;
+         let headline = if link.title.is_empty() {
+            wording::clip(&link.url, 100)
+         } else {
+            wording::clip(&link.title, 100)
+         };
+         build::add(&words, build::text(&headline, Lettering::Normal));
+         build::add(
             &words,
-            kit::text(
-               &format!("{} · from {} · saved {}", site_of(&link.url), link.author, clock::short(link.added)),
-               TextStyle::Muted,
+            build::text(
+               &format!(
+                  "{} · from {} · saved {}",
+                  site_of(&link.url),
+                  link.author,
+                  clock::short(link.added)
+               ),
+               Lettering::Quiet,
             ),
          );
-         line.insert(&words, None);
-         kit::add(&line, kit::button(OPEN_BASE + offset, "Open", ButtonStyle::Primary));
-         kit::add(&line, kit::button(DONE_BASE + offset, "Done", ButtonStyle::Secondary));
+         line.put(&words, None);
+         build::add(
+            &line,
+            build::button(OPEN_BASE + offset, "Open", ButtonLook::Main),
+         );
+         build::add(
+            &line,
+            build::button(DONE_BASE + offset, "Done", ButtonLook::Second),
+         );
          if link.channel != 0 {
-            kit::add(&line, kit::button(JUMP_BASE + offset, "Go to message", ButtonStyle::Ghost));
+            build::add(
+               &line,
+               build::button(JUMP_BASE + offset, "Go to message", ButtonLook::Bare),
+            );
          }
-         card.insert(&line, None);
+         card.put(&line, None);
       }
-      column.insert(&card, None);
-      body.insert(&column, None);
-      root.insert(&body, None);
+      column.put(&card, None);
+      body.put(&column, None);
+      root.put(&body, None);
       Some(root)
    })();
    let Some(root) = built else {
-      toast("Your reading list could not be opened");
+      screen::toast("Your reading list could not be opened");
       return;
    };
-   match open_page("Reading list", &root) {
-      Ok(mounted) => STATE.with_borrow_mut(|state| {
-         state.shown = links.iter().map(|link| link.url.clone()).collect();
-         state.page = Some((mounted, root));
-      }),
+   match screen::open_page("Reading list", &root) {
+      Ok(mounted) => {
+         STATE.with_borrow_mut(|state| {
+            state.shown = links.iter().map(|link| link.url.clone()).collect();
+            state.page = Some((mounted, root));
+         })
+      },
       Err(err) => {
-         write(Level::Warn, &format!("{PLUGIN}: page: {}", err.name()));
-         toast("Your reading list could not be opened");
+         app::warn(&format!("{PLUGIN}: page: {}", err.name()));
+         screen::toast("Your reading list could not be opened");
       },
    }
 }
@@ -316,7 +347,7 @@ fn finish(url: &str) -> usize {
    STATE.with_borrow_mut(|state| {
       state.links.retain(|link| link.url != url);
       if !save(&state.links) {
-         toast("Couldn't save your reading list");
+         screen::toast("Couldn't save your reading list");
       }
       state.links.len()
    })
@@ -325,31 +356,37 @@ fn finish(url: &str) -> usize {
 struct ReadingList;
 
 #[velacord_sdk::plugin(
-   grants: [navigation, http],
+   web: true,
    warning: "Saves the links you add, with the sender's name and the message and channel IDs, on this PC. Opens a saved link in your browser when you press Open. It contacts no site by itself",
-   settings: Options,
+   options: Options,
    description: "Adds Read later to messages with links and keeps them on a reading list you open with /readinglist",
    version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for ReadingList {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let links = load();
-      let action = add_message_action(ACTION, &MessageAction {
-         row:         Choice {
+      let action = menus::add(ACTION, Menu::Message, &Row {
+         face:       Choice {
             label:  "Read later".to_owned(),
-            icon:   Some(Icon::Mana("Bookmark".to_owned())),
+            icon:   Some(Icon::Named("Bookmark".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       })
       .map_err(|err| err.name().to_owned())?;
-      let command = register(COMMAND, "readinglist", "Show the links you saved for later", None)
-         .inspect_err(|err| write(Level::Info, &format!("{PLUGIN}: no command: {}", err.name())))
-         .ok();
+      let command = commands::add(
+         COMMAND,
+         "readinglist",
+         "Show the links you saved for later",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("{PLUGIN}: no command: {}", err.name())))
+      .ok();
       STATE.with_borrow_mut(|state| {
          state.links = links;
          state.action = Some(action);
@@ -358,68 +395,85 @@ impl Plugin for ReadingList {
       Ok(())
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
-      message.content().is_some_and(|text| text.contains("http://") || text.contains("https://"))
+   fn message_fits(_tag: u32, message: &Message) -> bool {
+      message
+         .content()
+         .is_some_and(|text| text.contains("http://") || text.contains("https://"))
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       add(message);
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open();
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
-      if !matches!(event, Event::Press) {
-         if tag == PAGE_ROOT && matches!(event, Event::Dismissed) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
+      if !matches!(event, Touch::Pressed) {
+         if tag == PAGE_ROOT && matches!(event, Touch::Closed) {
             STATE.with_borrow_mut(|state| state.page = None);
          }
          return;
       }
       match tag {
          COPY_ALL => {
-            let links = STATE.with_borrow(|state| state.links.iter().map(|link| link.url.clone()).collect::<Vec<_>>());
-            copy(&links.join("\n"));
-            toast(&format!("Copied {}", kit::count(links.len(), "link", "links")));
+            let links = STATE.with_borrow(|state| {
+               state
+                  .links
+                  .iter()
+                  .map(|link| link.url.clone())
+                  .collect::<Vec<_>>()
+            });
+            screen::copy(&links.join("\n"));
+            screen::toast(&format!(
+               "Copied {}",
+               wording::count(links.len(), "link", "links")
+            ));
          },
-         tag if tag >= JUMP_BASE => match picked(tag, JUMP_BASE) {
-            Some(link) => {
-               if open_message(link.guild, link.channel, link.message).is_err() {
-                  toast("Couldn't jump to that message");
-               }
-            },
-            None => toast("That link is no longer listed"),
+         tag if tag >= JUMP_BASE => {
+            match picked(tag, JUMP_BASE) {
+               Some(link) => {
+                  if travel::to_message(link.guild, link.channel, link.message).is_err() {
+                     screen::toast("Couldn't jump to that message");
+                  }
+               },
+               None => screen::toast("That link is no longer listed"),
+            }
          },
-         tag if tag >= DONE_BASE => match picked(tag, DONE_BASE) {
-            Some(link) => {
-               let left = finish(&link.url);
-               toast("Done");
-               if left == 0 {
-                  STATE.with_borrow_mut(|state| state.page = None);
-               } else {
-                  open();
-               }
-            },
-            None => toast("That link is no longer listed"),
-         },
-         tag if tag >= OPEN_BASE => match picked(tag, OPEN_BASE) {
-            Some(link) => {
-               if open_url(&link.url).is_err() {
-                  toast("Couldn't open that link");
-                  return;
-               }
-               if Options::load().done_on_open {
+         tag if tag >= DONE_BASE => {
+            match picked(tag, DONE_BASE) {
+               Some(link) => {
                   let left = finish(&link.url);
+                  screen::toast("Done");
                   if left == 0 {
                      STATE.with_borrow_mut(|state| state.page = None);
                   } else {
                      open();
                   }
-               }
-            },
-            None => toast("That link is no longer listed"),
+               },
+               None => screen::toast("That link is no longer listed"),
+            }
+         },
+         tag if tag >= OPEN_BASE => {
+            match picked(tag, OPEN_BASE) {
+               Some(link) => {
+                  if screen::open_link(&link.url).is_err() {
+                     screen::toast("Couldn't open that link");
+                     return;
+                  }
+                  if Options::load().done_on_open {
+                     let left = finish(&link.url);
+                     if left == 0 {
+                        STATE.with_borrow_mut(|state| state.page = None);
+                     } else {
+                        open();
+                     }
+                  }
+               },
+               None => screen::toast("That link is no longer listed"),
+            }
          },
          _ => {},
       }

@@ -43,7 +43,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    os,
    switches::locked,
@@ -72,11 +72,11 @@ struct NewClient {
    client: usize,
 }
 
-type RunnerFn = unsafe fn(*const usize, *const u8, usize) -> BoxedFuture;
+type PickRunnerFn = unsafe fn(*const usize, *const u8, usize) -> BoxedFuture;
 type PendingReplyFn = unsafe extern "C" fn(*mut u8, *const usize, u64) -> *mut u8;
 type ClientNewFn = unsafe fn(*mut u8, *mut c_void) -> NewClient;
 
-static RUNNER: OnceLock<RunnerFn> = OnceLock::new();
+static RUNNER: OnceLock<PickRunnerFn> = OnceLock::new();
 static PENDING_REPLY: Original<PendingReplyFn> = Original::new();
 static CLIENT_NEW: Original<ClientNewFn> = Original::new();
 
@@ -107,7 +107,7 @@ pub enum Front {
    Unknown(&'static str),
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    match located::COMMANDS.get(ix) {
       Ok(found) => use_runner(image, &found),
       Err(err) if err.contains("no JSON command dispatcher") => log::info!("commands: {err}"),
@@ -535,15 +535,15 @@ mod tests {
    #[test]
    fn a_failed_or_broken_answer_draws_nothing() {
       for answer in [
-         r#"{"error":"failed"}"#,
-         r#"{"ok":null,"error":"failed"}"#,
-         r#"{"ok":null,"ok":null}"#,
-         r#"{"ok":}"#,
-         r#"{"ok":null}false"#,
-         r#"{"ok":1e400}"#,
-         "[null]",
          "{}",
          "null",
+         "[null]",
+         r#"{"ok":}"#,
+         r#"{"ok":1e400}"#,
+         r#"{"ok":null}false"#,
+         r#"{"ok":null,"ok":null}"#,
+         r#"{"ok":null,"error":"failed"}"#,
+         r#"{"error":"failed"}"#,
       ] {
          assert_eq!(replied_in(REPLY, answer), None, "{answer}");
       }

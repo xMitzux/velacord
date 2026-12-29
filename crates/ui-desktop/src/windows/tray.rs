@@ -276,6 +276,7 @@ fn open_window() -> Result<HWND, Error> {
       if RegisterClassExW(&raw const class) == 0 {
          log::info!("tray: {}", last_error("RegisterClassExW"));
       }
+      let (no_parent, no_menu) = (ptr::null_mut(), ptr::null_mut());
       let window = CreateWindowExW(
          0,
          class_name.as_ptr(),
@@ -285,8 +286,8 @@ fn open_window() -> Result<HWND, Error> {
          0,
          0,
          0,
-         ptr::null_mut(),
-         ptr::null_mut(),
+         no_parent,
+         no_menu,
          program,
          ptr::null(),
       );

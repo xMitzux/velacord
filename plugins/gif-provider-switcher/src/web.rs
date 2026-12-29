@@ -1,16 +1,9 @@
-use crate::{
+use velacord_sdk::{
    FromJson,
-   velacord::plugin::{
-      http::{
-         FetchError,
-         Method,
-         Request,
-         fetch,
-      },
-      log::{
-         Level,
-         write,
-      },
+   app,
+   web::{
+      self,
+      WebTrouble,
    },
 };
 
@@ -30,10 +23,9 @@ pub fn escaped(text: &str) -> String {
 }
 
 pub fn note_missing_page(service: &str, reason: &str) {
-   write(
-      Level::Info,
-      &format!("gif-provider-switcher: {service} sent only a part of the results: {reason}"),
-   );
+   app::note(&format!(
+      "gif-provider-switcher: {service} sent only a part of the results: {reason}"
+   ));
 }
 
 pub async fn read<T: FromJson>(address: &str, parameters: &[(&str, &str)]) -> Result<T, String> {
@@ -42,25 +34,26 @@ pub async fn read<T: FromJson>(address: &str, parameters: &[(&str, &str)]) -> Re
       .map(|(name, value)| format!("{name}={}", escaped(value)))
       .collect::<Vec<_>>()
       .join("&");
-   let request = Request {
-      method:  Method::Get,
+   let request = web::Request {
+      method:  web::Method::Get,
       url:     format!("{address}?{query}"),
       headers: Vec::new(),
       body:    None,
    };
-   let response = fetch(request).await.map_err(|err| {
+   let response = web::fetch(request).await.map_err(|err| {
       match err {
-         FetchError::BadUrl => "the address was refused",
-         FetchError::Timeout => "no answer in time",
-         FetchError::TooLarge => "the answer was too large",
-         FetchError::Network(_) => "no connection",
+         WebTrouble::BadUrl => "the address was refused",
+         WebTrouble::TooSlow => "no answer in time",
+         WebTrouble::TooBig => "the answer was too large",
+         WebTrouble::Broken(_) => "no connection",
       }
       .to_owned()
    })?;
    if response.status != 200 {
       return Err(format!("status {}", response.status));
    }
-   T::parse(&String::from_utf8_lossy(&response.body)).ok_or_else(|| "the answer could not be read".to_owned())
+   T::parse(&String::from_utf8_lossy(&response.body))
+      .ok_or_else(|| "the answer could not be read".to_owned())
 }
 
 #[cfg(test)]

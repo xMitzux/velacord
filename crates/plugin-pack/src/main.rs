@@ -1,5 +1,5 @@
+mod api_check;
 mod pack;
-mod wit_check;
 
 use std::{
    env,
@@ -16,19 +16,19 @@ use misstep::{
 
 const USAGE: &str = "\
 usage: plugin-pack [--dev] <plugin folder>... --out <folder>
-       plugin-pack wit-check <released wit folder> <wit folder>";
+       plugin-pack api-check <released api folder> <api folder>";
 
 fn main() -> misstep::Result<()> {
    misstep::install_panic_hook();
    let words: Vec<String> = env::args().skip(1).collect();
-   if let Some(("wit-check", folders)) = words
+   if let Some(("api-check", folders)) = words
       .split_first()
       .map(|(first, rest)| (first.as_str(), rest))
    {
       let [released, current] = folders else {
          return Err(Report::msg(USAGE));
       };
-      return wit_check::run(Path::new(released), Path::new(current));
+      return api_check::run(Path::new(released), Path::new(current));
    }
 
    let (mut dev, mut out, mut plugins) = (false, None, Vec::new());

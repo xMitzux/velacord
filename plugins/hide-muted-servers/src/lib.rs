@@ -9,39 +9,27 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      defer,
-      now,
-      sleep,
-      velacord_version,
-   },
-   json::{
-      Kind,
-      Value,
+use velacord_sdk::{
+   Tree,
+   app,
+   data::Kind,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
    lists::{
-      Rules,
-      SideList,
-      abilities,
-      rules_for,
+      self,
+      RuleSet,
+      Which,
    },
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
-   ui::toast,
+   screen,
+   store,
 };
 
 const RELOAD_EVERY_MS: u32 = 300_000;
@@ -50,13 +38,13 @@ const SETTINGS_UPDATE: &str = "USER_GUILD_SETTINGS_UPDATE";
 const TOLD_UNSUPPORTED: &str = "toldUnsupported";
 const UNSUPPORTED: &str = "Hiding servers is not supported in this Discord version";
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "keep",
       title = "Always show these servers",
-      description = "Muted servers in this list stay in your server list",
-      default = "",
+      about = "Muted servers in this list stay in your server list",
+      usual = "",
       ids = "servers"
    )]
    keep: String,
@@ -72,9 +60,9 @@ enum Hook {
 struct State {
    muted:  BTreeMap<u64, Option<u64>>,
    keep:   BTreeSet<u64>,
-   rules:  Option<Rules>,
+   rules:  Option<RuleSet>,
    hidden: Option<Vec<u64>>,
-   hooks:  Vec<Subscription>,
+   hooks:  Vec<Listener>,
 }
 
 thread_local! {
@@ -92,16 +80,16 @@ fn ids_in(text: &str) -> BTreeSet<u64> {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
       _ => None,
    }
 }
 
-fn id_of(value: &Value) -> Option<u64> {
+fn id_of(value: &Tree) -> Option<u64> {
    value
-      .text()
+      .as_text()
       .and_then(|text| text.trim().parse().ok())
-      .or_else(|| value.unsigned())
+      .or_else(|| value.as_id())
 }
 
 fn new_year(year: i64) -> i64 {
@@ -138,26 +126,30 @@ fn iso_millis(text: &str) -> Option<u64> {
    u64::try_from((days * 86_400 + seconds - offset) * 1000).ok()
 }
 
-fn muted_until(settings: &Value) -> Option<Option<u64>> {
-   if settings.get("muted").and_then(|muted| muted.boolean()) != Some(true) {
+fn muted_until(settings: &Tree) -> Option<Option<u64>> {
+   if settings.truth("muted") != Some(true) {
       return None;
    }
    let Some(end) = settings
-      .get("mute_config")
-      .and_then(|config| config.get("end_time"))
-      .filter(|end| end.kind() != Kind::Null)
+      .at("mute_config")
+      .and_then(|config| config.at("end_time"))
+      .filter(|end| end.sort() != Kind::Nothing)
    else {
       return Some(None);
    };
-   Some(Some(iso_millis(&end.text()?)?))
+   Some(Some(iso_millis(&end.as_text()?)?))
 }
 
 async fn muted_servers() -> Option<BTreeMap<u64, Option<u64>>> {
-   let rows = match sql("SELECT CAST(v AS TEXT) FROM user_guild_settings".to_owned(), Vec::new()).await
+   let rows = match past::ask(
+      "SELECT CAST(v AS TEXT) FROM user_guild_settings".to_owned(),
+      Vec::new(),
+   )
+   .await
    {
       Ok(rows) => rows,
       Err(err) => {
-         write(Level::Warn, &format!("reading server settings: {err}"));
+         app::warn(&format!("reading server settings: {err}"));
          return None;
       },
    };
@@ -165,9 +157,9 @@ async fn muted_servers() -> Option<BTreeMap<u64, Option<u64>>> {
       rows
          .rows
          .iter()
-         .filter_map(|row| Value::parse(&cell_text(row.first())?))
+         .filter_map(|row| Tree::parse(&cell_text(row.first())?))
          .filter_map(|settings| {
-            let server = settings.get("guild_id").as_ref().and_then(id_of)?;
+            let server = settings.at("guild_id").as_ref().and_then(id_of)?;
             Some((server, muted_until(&settings)?))
          })
          .collect(),
@@ -175,7 +167,7 @@ async fn muted_servers() -> Option<BTreeMap<u64, Option<u64>>> {
 }
 
 fn wanted(state: &State) -> Vec<u64> {
-   let at = now();
+   let at = app::clock();
    state
       .muted
       .iter()
@@ -199,7 +191,7 @@ fn apply() -> Option<usize> {
             Some(count)
          },
          Err(err) => {
-            write(Level::Warn, &format!("hiding muted servers: {}", err.name()));
+            app::warn(&format!("hiding muted servers: {}", err.name()));
             None
          },
       }
@@ -214,9 +206,9 @@ async fn reload() {
    apply();
 }
 
-fn settings_changed(payload: &Payload) {
-   let json = payload.json();
-   let Some(server) = json.get("guild_id").as_ref().and_then(id_of) else {
+fn settings_changed(payload: &Heard) {
+   let json = payload;
+   let Some(server) = json.at("guild_id").as_ref().and_then(id_of) else {
       return;
    };
    let until = muted_until(&json);
@@ -230,16 +222,14 @@ fn settings_changed(payload: &Payload) {
 }
 
 fn tell_unsupported_once() {
-   let version = velacord_version();
-   let told = storage::get(TOLD_UNSUPPORTED)
-      .and_then(|text| Value::parse(&text))
-      .and_then(|told| told.text());
+   let version = app::version();
+   let told = store::load::<Tree>(TOLD_UNSUPPORTED).and_then(|told| told.as_text());
    if told.as_deref() == Some(version.as_str()) {
       return;
    }
-   toast(UNSUPPORTED);
-   if let Err(err) = storage::set(TOLD_UNSUPPORTED, &format!("\"{version}\"")) {
-      write(Level::Warn, &format!("remembering the notice: {}", err.name()));
+   screen::toast(UNSUPPORTED);
+   if let Err(err) = store::write(TOLD_UNSUPPORTED, &format!("\"{version}\"")) {
+      app::warn(&format!("remembering the notice: {}", err.name()));
    }
 }
 
@@ -255,8 +245,7 @@ struct HideMutedServers;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Hides the servers you muted from your server list",
    version: "1.0.2",
@@ -264,20 +253,16 @@ struct HideMutedServers;
    enabled: false,
 )]
 impl Plugin for HideMutedServers {
-   async fn init() -> Result<(), String> {
-      if !abilities(SideList::Servers).hide {
-         write(Level::Info, "this Discord build cannot hide servers");
+   async fn start() -> Result<(), String> {
+      if !lists::powers(Which::Servers).hide {
+         app::note("this Discord build cannot hide servers");
          tell_unsupported_once();
          return Ok(());
       }
-      let list_rules = rules_for(SideList::Servers).map_err(|err| err.name().to_owned())?;
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let hooks = subscribe(Hook::SettingsChanged.into(), SETTINGS_UPDATE, all)
-         .inspect_err(|err| write(Level::Info, &format!("no {SETTINGS_UPDATE} events: {err:?}")))
+      let list_rules = lists::rules(Which::Servers).map_err(|err| err.name().to_owned())?;
+      let all = Only::ALL;
+      let hooks = events::listen(Hook::SettingsChanged, SETTINGS_UPDATE, all)
+         .inspect_err(|err| app::note(&format!("no {SETTINGS_UPDATE} events: {err:?}")))
          .ok()
          .into_iter()
          .collect();
@@ -290,39 +275,39 @@ impl Plugin for HideMutedServers {
       });
       let round = ROUND.get() + 1;
       ROUND.set(round);
-      defer(Hook::Reload.into(), round);
+      app::later(Hook::Reload, round);
       Ok(())
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       if tag != Hook::Reload {
          return;
       }
       while ROUND.get() == id {
          reload().await;
-         sleep(RELOAD_EVERY_MS).await;
+         app::sleep(RELOAD_EVERY_MS).await;
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       let ready = STATE.with_borrow_mut(|state| {
          state.keep = ids_in(&options.keep);
          state.rules.is_some()
       });
       if !ready {
-         toast(UNSUPPORTED);
+         screen::toast(UNSUPPORTED);
          return;
       }
       if let Some(muted) = muted_servers().await {
          STATE.with_borrow_mut(|state| state.muted = muted);
       }
       match apply() {
-         Some(count) => toast(&plural(count)),
-         None => toast("Discord did not let Velacord change the server list"),
+         Some(count) => screen::toast(&plural(count)),
+         None => screen::toast("Discord did not let Velacord change the server list"),
       }
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       if tag == Hook::SettingsChanged {
          settings_changed(payload);
       }

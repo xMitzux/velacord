@@ -1,5 +1,36 @@
 use std::cell::RefCell;
 
+use velacord_sdk::{
+   ToJson as _,
+   app,
+   build,
+   menus::Choice,
+   rest::{
+      self,
+      Method,
+   },
+   screen::{
+      self,
+      Dialog,
+      DialogSize,
+      Shown,
+   },
+   view::{
+      Badge,
+      ButtonLook,
+      Gap,
+      Input,
+      InputLook,
+      Lettering,
+      Node,
+      Offer,
+      Part,
+      Pick,
+      Picture,
+      Touch,
+   },
+};
+
 use super::{
    Hook,
    catalog::{
@@ -13,45 +44,6 @@ use super::{
       Nameplate,
       is_picture,
       visible,
-   },
-   kit,
-};
-use crate::{
-   ToJson as _,
-   exports::velacord::plugin::ui_handler::Event,
-   velacord::plugin::{
-      discord::get,
-      discord_write::{
-         Write,
-         WriteMethod,
-         send,
-      },
-      host::current_user,
-      json::Value,
-      log::{
-         Level,
-         write,
-      },
-      ui::{
-         Badge,
-         ButtonStyle,
-         Choice,
-         Component,
-         Dialog,
-         DialogSize,
-         Image,
-         Input,
-         InputStyle,
-         Mounted,
-         Node,
-         Select,
-         SelectEntry,
-         Space,
-         TextStyle,
-         choose,
-         open_dialog,
-         toast,
-      },
    },
 };
 
@@ -103,7 +95,7 @@ const EFFECTS: [(u32, &str, usize); 7] = [
 ];
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    summary:  Node,
    lines:    Option<Node>,
    holder:   Node,
@@ -154,7 +146,8 @@ pub fn picture_id(link: &str) -> Option<String> {
 }
 
 fn picture_link(id: Option<&String>) -> String {
-   id.map(|id| format!("https://i.imgur.com/{id}")).unwrap_or_default()
+   id.map(|id| format!("https://i.imgur.com/{id}"))
+      .unwrap_or_default()
 }
 
 fn hex(color: u32) -> String {
@@ -245,70 +238,73 @@ fn tag(number: u32) -> u32 {
    Hook::Page(number).into()
 }
 
-fn input(number: u32, initial: &str, placeholder: &str, style: InputStyle) -> Option<Node> {
-   Node::create(
+fn input(number: u32, initial: &str, placeholder: &str, style: InputLook) -> Option<Node> {
+   Node::new(
       tag(number),
-      &Component::Input(Input {
-         initial: initial.to_owned(),
-         placeholder: placeholder.to_owned(),
-         style,
-         multiline: false,
+      &Part::Input(Input {
+         text:       initial.to_owned(),
+         hint:       placeholder.to_owned(),
+         look:       style,
+         many_lines: false,
       }),
    )
    .ok()
 }
 
 fn labelled(parent: &Node, label: &str, control: Option<Node>) {
-   let (Some(group), Some(control)) = (kit::column(0, Space::Xs), control) else {
+   let (Some(group), Some(control)) = (build::column(0, Gap::Tiny), control) else {
       return;
    };
-   kit::add(&group, kit::text(label, TextStyle::Label));
-   group.insert(&control, None);
-   parent.insert(&group, None);
+   build::add(&group, build::text(label, Lettering::Label));
+   group.put(&control, None);
+   parent.put(&group, None);
 }
 
-fn entry(value: String, label: &str) -> SelectEntry {
-   SelectEntry {
+fn entry(value: String, label: &str) -> Offer {
+   Offer {
       value,
       label: label.to_owned(),
    }
 }
 
-fn font_picker(chosen: Option<u32>) -> Select {
+fn font_picker(chosen: Option<u32>) -> Pick {
    let fonts = FONTS.iter().map(|(id, name)| entry(id.to_string(), name));
-   Select {
-      entries:  std::iter::once(entry(USUAL.to_owned(), "No name style"))
+   Pick {
+      offers: std::iter::once(entry(USUAL.to_owned(), "No name style"))
          .chain(fonts)
          .collect(),
-      selected: Some(chosen.map_or_else(|| USUAL.to_owned(), |id| id.to_string())),
+      chosen: Some(chosen.map_or_else(|| USUAL.to_owned(), |id| id.to_string())),
    }
 }
 
-fn effect_picker(chosen: Option<u32>) -> Select {
-   Select {
-      entries:  EFFECTS
+fn effect_picker(chosen: Option<u32>) -> Pick {
+   Pick {
+      offers: EFFECTS
          .iter()
          .map(|(id, name, _)| entry(id.to_string(), name))
          .collect(),
-      selected: Some(chosen.unwrap_or(EFFECTS[0].0).to_string()),
+      chosen: Some(chosen.unwrap_or(EFFECTS[0].0).to_string()),
    }
 }
 
-fn kind_picker(chosen: Kind) -> Select {
-   Select {
-      entries:  Kind::ALL
+fn kind_picker(chosen: Kind) -> Pick {
+   Pick {
+      offers: Kind::ALL
          .iter()
          .map(|kind| entry(kind.key().to_owned(), kind.label()))
          .collect(),
-      selected: Some(chosen.key().to_owned()),
+      chosen: Some(chosen.key().to_owned()),
    }
 }
 
 fn sample(color: u32) -> Option<Node> {
-   Node::create_badge(0, &Badge {
-      text:  hex(color),
-      color: Some(color),
-   })
+   Node::new(
+      0,
+      &Part::Badge(Badge {
+         text:  hex(color),
+         color: Some(color),
+      }),
+   )
    .ok()
 }
 
@@ -329,7 +325,10 @@ fn summary_lines(draft: &Draft) -> Vec<(String, Vec<u32>)> {
                .iter()
                .find(|(id, ..)| *id == style.effect)
                .map_or("chosen", |(_, name, _)| name);
-            (format!("Name style: {font}, {effect}"), style.colors.clone())
+            (
+               format!("Name style: {font}, {effect}"),
+               style.colors.clone(),
+            )
          },
          None => (format!("Name style: {none}"), Vec::new()),
       },
@@ -366,18 +365,18 @@ fn summary_lines(draft: &Draft) -> Vec<(String, Vec<u32>)> {
 }
 
 fn build_summary(draft: &Draft) -> Option<Node> {
-   let column = kit::column(0, Space::Xs)?;
+   let column = build::column(0, Gap::Tiny)?;
    for (line, colors) in summary_lines(draft) {
-      let row = kit::row(0, Space::Sm)?;
-      kit::add(&row, kit::text(&line, TextStyle::Body));
+      let row = build::row(0, Gap::Small)?;
+      build::add(&row, build::text(&line, Lettering::Normal));
       for color in colors {
-         kit::add(&row, sample(color));
+         build::add(&row, sample(color));
       }
-      column.insert(&row, None);
+      column.put(&row, None);
    }
    let used = draft.new_bio().chars().count();
    let room = format!("Your bio will use {used} of {LONGEST_BIO} characters");
-   kit::add(&column, kit::text(&room, TextStyle::Muted));
+   build::add(&column, build::text(&room, Lettering::Quiet));
    Some(column)
 }
 
@@ -388,11 +387,11 @@ fn picture(entry: &Entry) -> Option<Node> {
       Kind::Nameplate => (128, 24),
       Kind::Effect | Kind::Frame => (32, 63),
    };
-   Node::create(0, &Component::Image(Image { url, width, height })).ok()
+   Node::new(0, &Part::Picture(Picture { url, width, height })).ok()
 }
 
 fn build_list(draft: &mut Draft) -> Option<Node> {
-   let list = kit::column(0, Space::Sm)?;
+   let list = build::column(0, Gap::Small)?;
    draft.shown.clear();
    let Some(entries) = &draft.entries else {
       let line = if draft.failed {
@@ -400,7 +399,7 @@ fn build_list(draft: &mut Draft) -> Option<Node> {
       } else {
          "Loading the items from Discord"
       };
-      kit::add(&list, kit::text(line, TextStyle::Muted));
+      build::add(&list, build::text(line, Lettering::Quiet));
       return Some(list);
    };
    let kind = draft.kind();
@@ -412,24 +411,27 @@ fn build_list(draft: &mut Draft) -> Option<Node> {
       .filter(|entry| query.is_empty() || entry.name.to_lowercase().contains(&query))
       .collect::<Vec<_>>();
    if found.is_empty() {
-      kit::add(&list, kit::text("Nothing matches your search", TextStyle::Muted));
+      build::add(
+         &list,
+         build::text("Nothing matches your search", Lettering::Quiet),
+      );
    }
    for (index, entry) in (0u32..).zip(found.iter().take(LIST_CAP)) {
       draft.shown.push(entry.sku);
-      let row = kit::row(0, Space::Sm)?;
+      let row = build::row(0, Gap::Small)?;
       let (label, style) = if Some(entry.sku) == chosen {
-         ("Chosen", ButtonStyle::Primary)
+         ("Chosen", ButtonLook::Main)
       } else {
-         ("Choose", ButtonStyle::Secondary)
+         ("Choose", ButtonLook::Second)
       };
-      kit::add(&row, kit::button(tag(ROWS + index), label, style));
-      kit::add(&row, picture(entry));
-      kit::add(&row, kit::text(&entry.name, TextStyle::Body));
-      list.insert(&row, None);
+      build::add(&row, build::button(tag(ROWS + index), label, style));
+      build::add(&row, picture(entry));
+      build::add(&row, build::text(&entry.name, Lettering::Normal));
+      list.put(&row, None);
    }
    if found.len() > LIST_CAP {
       let more = format!("{} more, search to find them", found.len() - LIST_CAP);
-      kit::add(&list, kit::text(&more, TextStyle::Muted));
+      build::add(&list, build::text(&more, Lettering::Quiet));
    }
    Some(list)
 }
@@ -439,9 +441,9 @@ fn swap(place: &Node, old: &mut Option<Node>, fresh: Option<Node>) {
       return;
    };
    if let Some(old) = old.take() {
-      place.remove(&old);
+      place.take(&old);
    }
-   place.insert(&fresh, None);
+   place.put(&fresh, None);
    *old = Some(fresh);
 }
 
@@ -461,36 +463,61 @@ fn refresh(items_too: bool) {
 }
 
 fn build(draft: &Draft) -> Option<Page> {
-   let root = kit::column(tag(ROOT), Space::Md)?;
-   let body = kit::scroll()?;
-   let page = kit::column(0, Space::Md)?;
+   let root = build::column(tag(ROOT), Gap::Medium)?;
+   let body = build::scroll()?;
+   let page = build::column(0, Gap::Medium)?;
 
-   let yours = kit::card(Some("Your extras"), None)?;
-   kit::add(
+   let yours = build::card(Some("Your extras"), None)?;
+   build::add(
       &yours,
-      kit::text(
+      build::text(
          "People with a plugin that reads them see your extras. Everyone else sees your normal profile.",
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
-   let summary = kit::column(0, Space::None)?;
-   yours.insert(&summary, None);
-   let actions = kit::row(0, Space::Sm)?;
-   kit::add(&actions, kit::button(tag(SAVE), "Save to my bio", ButtonStyle::Primary));
-   kit::add(&actions, kit::button(tag(REMOVE), "Remove from my bio", ButtonStyle::Secondary));
-   yours.insert(&actions, None);
-   page.insert(&yours, None);
+   let summary = build::column(0, Gap::None)?;
+   yours.put(&summary, None);
+   let actions = build::row(0, Gap::Small)?;
+   build::add(
+      &actions,
+      build::button(tag(SAVE), "Save to my bio", ButtonLook::Main),
+   );
+   build::add(
+      &actions,
+      build::button(tag(REMOVE), "Remove from my bio", ButtonLook::Second),
+   );
+   yours.put(&actions, None);
+   page.put(&yours, None);
 
-   let colors = kit::card(Some("Profile colors"), None)?;
+   let colors = build::card(Some("Profile colors"), None)?;
    let text = |color: Option<u32>| color.map(hex).unwrap_or_default();
-   labelled(&colors, "Upper color", input(MAIN, &text(draft.main), "#5865f2", InputStyle::Plain));
-   labelled(&colors, "Lower color", input(SECOND, &text(draft.second), "#eb459e", InputStyle::Plain));
-   kit::add(&colors, kit::text("Leave both empty for no colors", TextStyle::Muted));
-   page.insert(&colors, None);
+   labelled(
+      &colors,
+      "Upper color",
+      input(MAIN, &text(draft.main), "#5865f2", InputLook::Normal),
+   );
+   labelled(
+      &colors,
+      "Lower color",
+      input(SECOND, &text(draft.second), "#eb459e", InputLook::Normal),
+   );
+   build::add(
+      &colors,
+      build::text("Leave both empty for no colors", Lettering::Quiet),
+   );
+   page.put(&colors, None);
 
-   let name = kit::card(Some("Name style"), None)?;
-   labelled(&name, "Font", Node::create_select(tag(FONT), &font_picker(draft.font)).ok());
-   labelled(&name, "Effect", Node::create_select(tag(EFFECT), &effect_picker(draft.effect)).ok());
+   let name = build::card(Some("Name style"), None)?;
+   labelled(
+      &name,
+      "Font",
+      Node::new(tag(FONT), &Part::Dropdown(font_picker(draft.font))).ok(),
+   );
+   labelled(
+      &name,
+      "Effect",
+      Node::new(tag(EFFECT), &Part::Dropdown(effect_picker(draft.effect))).ok(),
+   );
    let list = draft
       .name_colors
       .iter()
@@ -500,52 +527,74 @@ fn build(draft: &Draft) -> Option<Page> {
    labelled(
       &name,
       "Colors",
-      input(NAME_COLORS, &list, "#2aaeb6, #ffc340", InputStyle::Plain),
+      input(NAME_COLORS, &list, "#2aaeb6, #ffc340", InputLook::Normal),
    );
-   kit::add(
+   build::add(
       &name,
-      kit::text("Gradient takes 2 colors, Gummy and Prism up to 5, the others 1", TextStyle::Muted),
+      build::text(
+         "Gradient takes 2 colors, Gummy and Prism up to 5, the others 1",
+         Lettering::Quiet,
+      ),
    );
-   page.insert(&name, None);
+   page.put(&name, None);
 
-   let pictures = kit::card(Some("Avatar and banner"), None)?;
+   let pictures = build::card(Some("Avatar and banner"), None)?;
    labelled(
       &pictures,
       "Imgur link for your avatar",
-      input(AVATAR, &picture_link(draft.look.avatar.as_ref()), "https://i.imgur.com/abc1234.gif", InputStyle::Plain),
+      input(
+         AVATAR,
+         &picture_link(draft.look.avatar.as_ref()),
+         "https://i.imgur.com/abc1234.gif",
+         InputLook::Normal,
+      ),
    );
    labelled(
       &pictures,
       "Imgur link for your banner",
-      input(BANNER, &picture_link(draft.look.banner.as_ref()), "https://i.imgur.com/abc1234.gif", InputStyle::Plain),
-   );
-   kit::add(
-      &pictures,
-      kit::text(
-         "Only people who turned on \"Show custom avatars and banners\" see them. Albums don't work, use the link of one picture.",
-         TextStyle::Muted,
+      input(
+         BANNER,
+         &picture_link(draft.look.banner.as_ref()),
+         "https://i.imgur.com/abc1234.gif",
+         InputLook::Normal,
       ),
    );
-   page.insert(&pictures, None);
+   build::add(
+      &pictures,
+      build::text(
+         "Only people who turned on \"Show custom avatars and banners\" see them. Albums don't work, use the link of one picture.",
+         Lettering::Quiet,
+      ),
+   );
+   page.put(&pictures, None);
 
-   let items = kit::card(Some("Decoration, nameplate, effect and frame"), None)?;
-   kit::add(&items, Node::create_segmented(tag(KIND), &kind_picker(draft.kind())).ok());
-   kit::add(&items, input(SEARCH, "", "Search by name", InputStyle::Search));
-   let none = kit::row(0, Space::Sm)?;
-   kit::add(&none, kit::button(tag(NO_ITEM), "Choose none", ButtonStyle::Secondary));
-   items.insert(&none, None);
-   let holder = kit::column(0, Space::None)?;
-   items.insert(&holder, None);
-   page.insert(&items, None);
+   let items = build::card(Some("Decoration, nameplate, effect and frame"), None)?;
+   build::add(
+      &items,
+      Node::new(tag(KIND), &Part::Segments(kind_picker(draft.kind()))).ok(),
+   );
+   build::add(
+      &items,
+      input(SEARCH, "", "Search by name", InputLook::Search),
+   );
+   let none = build::row(0, Gap::Small)?;
+   build::add(
+      &none,
+      build::button(tag(NO_ITEM), "Choose none", ButtonLook::Second),
+   );
+   items.put(&none, None);
+   let holder = build::column(0, Gap::None)?;
+   items.put(&holder, None);
+   page.put(&items, None);
 
-   body.insert(&page, None);
-   root.insert(&body, None);
+   body.put(&page, None);
+   root.put(&body, None);
    let dialog = Dialog {
       title:    "Profile extras".to_owned(),
       subtitle: Some("Hidden in your bio, nothing changes until you save".to_owned()),
       size:     DialogSize::Side,
    };
-   let mounted = open_dialog(&dialog, &root, None).ok()?;
+   let mounted = screen::open_dialog(&dialog, &root, None).ok()?;
    Some(Page {
       _mounted: mounted,
       summary,
@@ -556,18 +605,18 @@ fn build(draft: &Draft) -> Option<Page> {
 }
 
 async fn own_bio() -> Option<String> {
-   let me = current_user()?;
-   let response = get(format!("/users/{me}/profile")).await.ok()?;
+   let me = app::me()?;
+   let response = rest::get(format!("/users/{me}/profile")).await.ok()?;
    if !(200..300).contains(&response.status) {
       return None;
    }
-   let profile = Value::parse(&response.body)?.get("user_profile")?;
-   Some(profile.get("bio").and_then(|bio| bio.text()).unwrap_or_default())
+   let profile = response.body.tree()?.at("user_profile")?;
+   Some(profile.text("bio").unwrap_or_default())
 }
 
 pub async fn open() {
    let Some(bio) = own_bio().await else {
-      toast("Couldn't read your profile. Try again in a moment.");
+      screen::toast("Couldn't read your profile. Try again in a moment.");
       return;
    };
    let look = Look::read(&[&bio]);
@@ -587,7 +636,7 @@ pub async fn open() {
       };
    });
    let Some(page) = DRAFT.with_borrow(build) else {
-      toast("The window couldn't be opened");
+      screen::toast("The window couldn't be opened");
       return;
    };
    let old = PAGE.with_borrow_mut(|open| open.replace(page));
@@ -618,22 +667,25 @@ fn answer(status: u16, body: &str) -> &'static str {
 }
 
 async fn put(bio: String) -> bool {
-   let sent = send(Write {
-      method: WriteMethod::Patch,
-      path:   "/users/@me/profile".to_owned(),
-      body:   Some(format!("{{\"bio\":{}}}", bio.to_json())),
-   })
+   let sent = rest::send(
+      Method::Patch,
+      "/users/@me/profile".to_owned(),
+      Some(format!("{{\"bio\":{}}}", bio.to_json())),
+   )
    .await;
    match sent {
       Ok(response) if (200..300).contains(&response.status) => true,
       Ok(response) => {
-         write(Level::Warn, &format!("saving the bio: Discord answered {}", response.status));
-         toast(answer(response.status, &response.body));
+         app::warn(&format!(
+            "saving the bio: Discord answered {}",
+            response.status
+         ));
+         screen::toast(answer(response.status, &response.body.text()));
          false
       },
       Err(err) => {
-         write(Level::Warn, &format!("saving the bio: {}", err.name()));
-         toast("Couldn't reach Discord");
+         app::warn(&format!("saving the bio: {}", err.name()));
+         screen::toast("Couldn't reach Discord");
          false
       },
    }
@@ -649,7 +701,7 @@ fn row(label: &str) -> Choice {
 
 async fn save(remove: bool) {
    let Some(bio) = own_bio().await else {
-      toast("Couldn't read your profile. Try again in a moment.");
+      screen::toast("Couldn't read your profile. Try again in a moment.");
       return;
    };
    let look = if remove {
@@ -659,19 +711,23 @@ async fn save(remove: bool) {
    };
    let fresh = with_code(&bio, &look);
    if fresh == bio {
-      toast(if remove { "There are no extras in your bio" } else { "Your bio already has these extras" });
+      screen::toast(if remove {
+         "There are no extras in your bio"
+      } else {
+         "Your bio already has these extras"
+      });
       return;
    }
    let length = fresh.chars().count();
    if length > LONGEST_BIO {
-      toast(&format!(
+      screen::toast(&format!(
          "Your bio would be {} characters too long. Shorten your text or choose fewer extras.",
          length - LONGEST_BIO
       ));
       return;
    }
    if !remove {
-      let picked = choose(
+      let picked = screen::ask(
          Some("Save to your Discord bio?".to_owned()),
          Some(
             "This adds invisible characters to the end of your real bio. Your text stays the same, and you can remove them here at any time."
@@ -689,7 +745,7 @@ async fn save(remove: bool) {
    }
    DRAFT.with_borrow_mut(|draft| draft.bio = fresh);
    refresh(false);
-   toast(if remove {
+   screen::toast(if remove {
       "Removed your extras from your bio"
    } else {
       "Saved to your bio"
@@ -700,61 +756,61 @@ fn colors_in(text: &str) -> Vec<u32> {
    text.split([',', ' ']).filter_map(color).take(5).collect()
 }
 
-pub async fn event(number: u32, event: Event) {
+pub async fn event(number: u32, event: Touch) {
    match (number, event) {
-      (ROOT, Event::Dismissed) => {
+      (ROOT, Touch::Closed) => {
          let old = PAGE.with_borrow_mut(Option::take);
          drop(old);
       },
-      (SAVE, Event::Press) => save(false).await,
-      (REMOVE, Event::Press) => save(true).await,
-      (MAIN, Event::Input(text) | Event::Submit(text)) => {
+      (SAVE, Touch::Pressed) => save(false).await,
+      (REMOVE, Touch::Pressed) => save(true).await,
+      (MAIN, Touch::Typed(text) | Touch::Entered(text)) => {
          DRAFT.with_borrow_mut(|draft| draft.main = color(&text));
          refresh(false);
       },
-      (SECOND, Event::Input(text) | Event::Submit(text)) => {
+      (SECOND, Touch::Typed(text) | Touch::Entered(text)) => {
          DRAFT.with_borrow_mut(|draft| draft.second = color(&text));
          refresh(false);
       },
-      (FONT, Event::Input(choice)) => {
+      (FONT, Touch::Typed(choice)) => {
          DRAFT.with_borrow_mut(|draft| draft.font = choice.parse().ok());
          refresh(false);
       },
-      (EFFECT, Event::Input(choice)) => {
+      (EFFECT, Touch::Typed(choice)) => {
          DRAFT.with_borrow_mut(|draft| draft.effect = choice.parse().ok());
          refresh(false);
       },
-      (AVATAR, Event::Input(text) | Event::Submit(text)) => {
+      (AVATAR, Touch::Typed(text) | Touch::Entered(text)) => {
          DRAFT.with_borrow_mut(|draft| {
             draft.look.avatar = picture_id(&text);
             draft.odd_avatar = draft.look.avatar.is_none() && !text.trim().is_empty();
          });
          refresh(false);
       },
-      (BANNER, Event::Input(text) | Event::Submit(text)) => {
+      (BANNER, Touch::Typed(text) | Touch::Entered(text)) => {
          DRAFT.with_borrow_mut(|draft| {
             draft.look.banner = picture_id(&text);
             draft.odd_banner = draft.look.banner.is_none() && !text.trim().is_empty();
          });
          refresh(false);
       },
-      (NAME_COLORS, Event::Input(text) | Event::Submit(text)) => {
+      (NAME_COLORS, Touch::Typed(text) | Touch::Entered(text)) => {
          DRAFT.with_borrow_mut(|draft| draft.name_colors = colors_in(&text));
          refresh(false);
       },
-      (KIND, Event::Input(key)) => {
+      (KIND, Touch::Typed(key)) => {
          DRAFT.with_borrow_mut(|draft| draft.kind = Kind::from_key(&key));
          refresh(true);
       },
-      (SEARCH, Event::Input(text) | Event::Submit(text)) => {
+      (SEARCH, Touch::Typed(text) | Touch::Entered(text)) => {
          DRAFT.with_borrow_mut(|draft| draft.query = text);
          refresh(true);
       },
-      (NO_ITEM, Event::Press) => {
+      (NO_ITEM, Touch::Pressed) => {
          DRAFT.with_borrow_mut(|draft| draft.pick(draft.kind(), None));
          refresh(true);
       },
-      (row, Event::Press) if row >= ROWS => {
+      (row, Touch::Pressed) if row >= ROWS => {
          DRAFT.with_borrow_mut(|draft| {
             let picked = usize::try_from(row - ROWS)
                .ok()
@@ -789,7 +845,9 @@ mod tests {
       assert_eq!(color("eb459e"), Some(0xEB_459E));
       assert_eq!(color("#fff"), None);
       assert_eq!(color(""), None);
-      assert_eq!(colors_in("#2aaeb6, #ffc340 nope"), vec![0x2A_AEB6, 0xFF_C340]);
+      assert_eq!(colors_in("#2aaeb6, #ffc340 nope"), vec![
+         0x2A_AEB6, 0xFF_C340
+      ]);
    }
 
    #[test]
@@ -825,17 +883,32 @@ mod tests {
    fn a_name_style_gets_the_colors_its_effect_needs() {
       assert_eq!(name_style(None, Some(2), &[1]), None);
       assert_eq!(name_style(Some(7), None, &[1, 2]).unwrap().colors, vec![1]);
-      assert_eq!(name_style(Some(7), Some(2), &[1]).unwrap().colors, vec![1, 1]);
-      assert_eq!(name_style(Some(7), Some(7), &[1, 2, 3]).unwrap().colors, vec![1, 2, 3]);
-      assert_eq!(name_style(Some(7), Some(1), &[]).unwrap().colors, vec![0xFF_FFFF]);
+      assert_eq!(name_style(Some(7), Some(2), &[1]).unwrap().colors, vec![
+         1, 1
+      ]);
+      assert_eq!(
+         name_style(Some(7), Some(7), &[1, 2, 3]).unwrap().colors,
+         vec![1, 2, 3]
+      );
+      assert_eq!(name_style(Some(7), Some(1), &[]).unwrap().colors, vec![
+         0xFF_FFFF
+      ]);
    }
 
    #[test]
    fn the_summary_always_has_the_same_height() {
       let mut draft = Draft::default();
       let empty = summary_lines(&draft);
-      assert!(empty.iter().all(|(line, colors)| line.ends_with("none") && colors.is_empty()));
-      draft.look = Look { colors: Some((1, 2)), effect: Some(5), ..Look::default() };
+      assert!(
+         empty
+            .iter()
+            .all(|(line, colors)| line.ends_with("none") && colors.is_empty())
+      );
+      draft.look = Look {
+         colors: Some((1, 2)),
+         effect: Some(5),
+         ..Look::default()
+      };
       draft.odd_avatar = true;
       let filled = summary_lines(&draft);
       assert_eq!(filled.len(), empty.len());
@@ -845,8 +918,14 @@ mod tests {
 
    #[test]
    fn saving_again_replaces_the_old_code_and_removing_leaves_the_text() {
-      let first = Look { colors: Some((1, 2)), ..Look::default() };
-      let second = Look { colors: Some((3, 4)), ..Look::default() };
+      let first = Look {
+         colors: Some((1, 2)),
+         ..Look::default()
+      };
+      let second = Look {
+         colors: Some((3, 4)),
+         ..Look::default()
+      };
       let bio = with_code("My bio", &first);
       let changed = with_code(&bio, &second);
       assert_eq!(Look::read(&[&changed]), second);

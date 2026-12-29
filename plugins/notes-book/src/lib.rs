@@ -1,26 +1,26 @@
-mod kit;
 mod rest;
 mod shared;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      Outcome,
-      register,
+      Form,
    },
-   types::Place,
-   ui::{
-      ButtonStyle,
-      Mounted,
+   screen::{
+      self,
+      Shown,
+   },
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      copy,
-      open_page,
-      toast,
+      Touch,
    },
 };
 
@@ -54,7 +54,7 @@ impl Note {
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    holder:   Node,
    list:     Option<Node>,
    notes:    Vec<Note>,
@@ -68,17 +68,17 @@ thread_local! {
 }
 
 fn note_node(note: &Note, index: u32) -> Option<Node> {
-   let card = kit::card(None, None)?;
-   let head = kit::row(0, Space::Sm)?;
-   kit::add(&head, kit::text(&note.name, TextStyle::Label));
-   kit::add(&head, kit::button(ROWS + index, "Copy", ButtonStyle::Ghost));
-   card.insert(&head, None);
-   kit::add(&card, kit::text(&note.text, TextStyle::Body));
+   let card = build::card(None, None)?;
+   let head = build::row(0, Gap::Small)?;
+   build::add(&head, build::text(&note.name, Lettering::Label));
+   build::add(&head, build::button(ROWS + index, "Copy", ButtonLook::Bare));
+   card.put(&head, None);
+   build::add(&card, build::text(&note.text, Lettering::Normal));
    Some(card)
 }
 
 fn build_list(page: &mut Page) -> Option<Node> {
-   let list = kit::column(0, Space::Sm)?;
+   let list = build::column(0, Gap::Small)?;
    let query = page.query.trim().to_lowercase();
    let found = page
       .notes
@@ -97,14 +97,17 @@ fn build_list(page: &mut Page) -> Option<Node> {
       } else {
          "No note matches your search."
       };
-      kit::add(&list, kit::text(empty, TextStyle::Muted));
+      build::add(&list, build::text(empty, Lettering::Quiet));
    }
    for (index, note) in (0u32..).zip(found.iter().take(LIST_CAP)) {
       page.shown.push(note.text.clone());
-      kit::add(&list, note_node(note, index));
+      build::add(&list, note_node(note, index));
    }
    if found.len() > LIST_CAP {
-      kit::add(&list, kit::text(&more_line(found.len() - LIST_CAP), TextStyle::Muted));
+      build::add(
+         &list,
+         build::text(&more_line(found.len() - LIST_CAP), Lettering::Quiet),
+      );
    }
    Some(list)
 }
@@ -118,9 +121,9 @@ fn redraw() {
          return;
       };
       if let Some(old) = page.list.take() {
-         page.holder.remove(&old);
+         page.holder.take(&old);
       }
-      page.holder.insert(&list, None);
+      page.holder.put(&list, None);
       page.list = Some(list);
    });
 }
@@ -132,49 +135,50 @@ async fn load_notes() -> Result<Vec<Note>, String> {
       let Ok(user) = key.parse::<u64>() else {
          continue;
       };
-      let Some(text) = value.text().filter(|text| !text.trim().is_empty()) else {
+      let Some(text) = value.as_text().filter(|text| !text.trim().is_empty()) else {
          continue;
       };
-      let name = user_name(user).await.unwrap_or_else(|| format!("User {user}"));
-      notes.push(Note {
-         user,
-         name,
-         text,
-      });
+      let name = user_name(user)
+         .await
+         .unwrap_or_else(|| format!("User {user}"));
+      notes.push(Note { user, name, text });
    }
    notes.sort_by_key(|note| note.name.to_lowercase());
    Ok(notes)
 }
 
 async fn open_notes() {
-   toast("Loading your notes");
+   screen::toast("Loading your notes");
    let notes = match load_notes().await {
       Ok(notes) => notes,
       Err(reason) => {
-         toast(&reason);
+         screen::toast(&reason);
          return;
       },
    };
    PAGE.set(None);
    let opened = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      kit::add(
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      build::add(
          &root,
-         kit::text(
+         build::text(
             &format!(
                "{} \u{b7} Read only. Edit a note from the person's profile.",
                plural(notes.len(), "note", "notes")
             ),
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
-      let tools = kit::row(0, Space::Sm)?;
-      kit::add(&tools, kit::search(SEARCH, "", "Search names and notes"));
-      kit::add(&tools, kit::button(COPY_ALL, "Copy all notes", ButtonStyle::Secondary));
-      root.insert(&tools, None);
-      let holder = kit::scroll()?;
-      root.insert(&holder, None);
-      let mounted = open_page("Your notes", &root).ok()?;
+      let tools = build::row(0, Gap::Small)?;
+      build::add(&tools, build::search(SEARCH, "", "Search names and notes"));
+      build::add(
+         &tools,
+         build::button(COPY_ALL, "Copy all notes", ButtonLook::Second),
+      );
+      root.put(&tools, None);
+      let holder = build::scroll()?;
+      root.put(&holder, None);
+      let mounted = screen::open_page("Your notes", &root).ok()?;
       let mut page = Page {
          _mounted: mounted,
          holder,
@@ -184,13 +188,13 @@ async fn open_notes() {
          shown: Vec::new(),
       };
       let list = build_list(&mut page)?;
-      page.holder.insert(&list, None);
+      page.holder.put(&list, None);
       page.list = Some(list);
       Some(page)
    })();
    match opened {
       Some(page) => PAGE.set(Some(page)),
-      None => toast("Couldn't open your notes"),
+      None => screen::toast("Couldn't open your notes"),
    }
 }
 
@@ -199,43 +203,53 @@ fn copy_all() {
       page.as_ref().map_or((0, String::new()), |page| {
          (
             page.notes.len(),
-            page.notes.iter().map(Note::block).collect::<Vec<_>>().join("\n\n"),
+            page
+               .notes
+               .iter()
+               .map(Note::block)
+               .collect::<Vec<_>>()
+               .join("\n\n"),
          )
       })
    });
    if count == 0 {
-      toast("There are no notes to copy");
+      screen::toast("There are no notes to copy");
       return;
    }
-   copy(&text);
-   toast(&format!("Copied {}", plural(count, "note", "notes")));
+   screen::copy(&text);
+   screen::toast(&format!("Copied {}", plural(count, "note", "notes")));
 }
 
 struct NotesBook;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read],
    description: "Adds a /notes command that shows every note you wrote about people in one searchable list",
    version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for NotesBook {
-   async fn init() -> Result<(), String> {
-      let command = register(COMMAND, "notes", "Show all the notes you wrote about people", None)
-         .map_err(|err| format!("no /notes: {}", err.name()))?;
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
+         COMMAND,
+         "notes",
+         "Show all the notes you wrote about people",
+         None,
+         &Form::Words,
+      )
+      .map_err(|err| format!("no /notes: {}", err.name()))?;
       REGISTERED.set(Some(command));
       Ok(())
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open_notes().await;
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (SEARCH, Event::Input(text) | Event::Submit(text)) => {
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (SEARCH, Touch::Typed(text) | Touch::Entered(text)) => {
             PAGE.with_borrow_mut(|page| {
                if let Some(page) = page.as_mut() {
                   page.query = text;
@@ -243,8 +257,8 @@ impl Plugin for NotesBook {
             });
             redraw();
          },
-         (COPY_ALL, Event::Press) => copy_all(),
-         (tag, Event::Press) if tag >= ROWS => {
+         (COPY_ALL, Touch::Pressed) => copy_all(),
+         (tag, Touch::Pressed) if tag >= ROWS => {
             let note = PAGE.with_borrow(|page| {
                page
                   .as_ref()?
@@ -253,8 +267,8 @@ impl Plugin for NotesBook {
                   .cloned()
             });
             if let Some(note) = note {
-               copy(&note);
-               toast("Note copied");
+               screen::copy(&note);
+               screen::toast("Note copied");
             }
          },
          _ => {},

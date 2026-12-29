@@ -12,10 +12,10 @@ use phoenix_hook::{
 };
 
 use super::{
-   Index,
+   CodeMap,
    Isa,
    Op,
-   StrSlot,
+   TextSlot,
    op::{
       self,
       Detail,
@@ -23,7 +23,7 @@ use super::{
 };
 use crate::Found;
 
-pub const PARTS_VERSION: u32 = 1;
+pub const PARTS_VERSION: u32 = 2;
 
 pub(super) type Keys = Cow<'static, [u64]>;
 
@@ -63,7 +63,7 @@ const fn halves(key: u64) -> [usize; 2] {
    ]
 }
 
-impl Index<'_> {
+impl CodeMap<'_> {
    fn key(&self, site: usize, target: usize) -> Option<u64> {
       let [site, target] = [site, target].map(|at| u32::try_from(at.checked_sub(self.base)?).ok());
       Some(u64::from(target?) << 32 | u64::from(site?))
@@ -142,9 +142,8 @@ impl Index<'_> {
          let same = calls.chunk_by(|one, other| one >> 32 == other >> 32);
          targets.extend(same.map(|same| self.base + halves(same[0])[1]));
       }
-      targets.sort_unstable();
-      targets.dedup();
-      let (mut leaves, mut splits) = (Vec::new(), Vec::new());
+      crate::distinct(&mut targets);
+      let mut leaves = Vec::new();
       let mut behind = 0;
       for target in targets {
          let next = self.functions[behind..].iter();
@@ -152,13 +151,9 @@ impl Index<'_> {
          let last = self.functions[..behind].last();
          match last.filter(|&&(_, end)| target < end) {
             None if self.image.is_code(target) => leaves.push(target),
-            Some(&(start, _)) if start != target && self.opens_thumb(target) => {
-               splits.push(target);
-            },
             _ => {},
          }
       }
-      self.split(&splits);
       let unlisted = self.unlisted(&leaves);
       if unlisted.is_empty() {
          return known;
@@ -169,35 +164,6 @@ impl Index<'_> {
       Tables::joined(vec![known, more])
    }
 
-   fn opens_thumb(&self, at: usize) -> bool {
-      const PUSH: u8 = 0xB5;
-      const PUSH_WIDE: [u8; 2] = [0x2D, 0xE9];
-      const LINK: u8 = 0x40;
-      if self.isa != Isa::Thumb2 {
-         return false;
-      }
-      match self.image.read(at, 4) {
-         Some(&[_, PUSH, ..]) => true,
-         Some(&[first, second, _, regs]) => [first, second] == PUSH_WIDE && regs & LINK != 0,
-         _ => false,
-      }
-   }
-
-   fn split(&mut self, splits: &[usize]) {
-      let mut starts = splits.iter().copied().peekable();
-      if starts.peek().is_none() {
-         return;
-      }
-      let functions = std::mem::take(&mut self.functions);
-      for (mut start, end) in functions {
-         while let Some(at) = starts.next_if(|&at| at < end) {
-            self.functions.push((start, at));
-            start = at;
-         }
-         self.functions.push((start, end));
-      }
-   }
-
    fn unlisted(&self, leaves: &[usize]) -> Vec<(usize, usize)> {
       let spans = leaves.iter().enumerate().filter_map(|(at, &start)| {
          let listed = self
@@ -205,7 +171,7 @@ impl Index<'_> {
             .partition_point(|&(listed, _)| listed <= start);
          let listed = self.functions.get(listed).map(|&(listed, _)| listed);
          let mut segments = self.image.segments.iter();
-         let segment = segments.find(|segment| segment.executable && segment.contains(start))?;
+         let segment = segments.find(|segment| segment.holds_code && segment.contains(start))?;
          let leaf = leaves.get(at + 1).copied();
          let ends = [listed, leaf, Some(segment.end())];
          let end = ends.into_iter().flatten().min()?;
@@ -240,22 +206,22 @@ pub(super) fn across<T: Send>(spans: &Spans, work: impl Fn(&Spans) -> T + Sync) 
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Parts {
-   pub version:       u32,
-   pub base:          usize,
-   pub functions:     *const [usize; 2],
-   pub functions_len: usize,
-   pub calls:         *const u64,
-   pub calls_len:     usize,
-   pub addrs:         *const u64,
-   pub addrs_len:     usize,
-   pub strs:          *const StrSlot,
-   pub strs_len:      usize,
+   pub version:        u32,
+   pub strs_len:       usize,
+   pub strs:           *const TextSlot,
+   pub addr_count:     usize,
+   pub addrs:          *const u64,
+   pub call_count:     usize,
+   pub calls:          *const u64,
+   pub function_count: usize,
+   pub functions:      *const [usize; 2],
+   pub base:           usize,
 }
 
 pub(super) struct Lists {
    pub functions: Vec<(usize, usize)>,
    pub tables:    Tables,
-   pub strs:      Cow<'static, [StrSlot]>,
+   pub strs:      Cow<'static, [TextSlot]>,
 }
 
 impl Parts {
@@ -279,7 +245,7 @@ impl Parts {
             self.base
          ));
       }
-      let functions = unsafe { list(self.functions, self.functions_len) };
+      let functions = unsafe { list(self.functions, self.function_count) };
       Ok(Lists {
          functions: functions
             .iter()
@@ -287,8 +253,8 @@ impl Parts {
             .map(<(usize, usize)>::from)
             .collect(),
          tables:    Tables {
-            calls: Cow::Borrowed(unsafe { list(self.calls, self.calls_len) }),
-            addrs: Cow::Borrowed(unsafe { list(self.addrs, self.addrs_len) }),
+            calls: Cow::Borrowed(unsafe { list(self.calls, self.call_count) }),
+            addrs: Cow::Borrowed(unsafe { list(self.addrs, self.addr_count) }),
          },
          strs:      Cow::Borrowed(unsafe { list(self.strs, self.strs_len) }),
       })
@@ -302,22 +268,22 @@ pub struct Shared<'ix> {
 }
 
 impl<'ix> Shared<'ix> {
-   pub(super) fn new(index: &'ix Index<'_>) -> Self {
+   pub(super) fn new(index: &'ix CodeMap<'_>) -> Self {
       let functions = index.functions.iter().copied();
       let functions = functions.map(<[usize; 2]>::from).collect::<Vec<_>>();
       let (Tables { calls, addrs }, strs) = (index.tables(), index.strs());
       Self {
          parts:      Parts {
-            version:       PARTS_VERSION,
-            base:          index.base,
-            functions:     functions.as_ptr(),
-            functions_len: functions.len(),
-            calls:         calls.as_ptr(),
-            calls_len:     calls.len(),
-            addrs:         addrs.as_ptr(),
-            addrs_len:     addrs.len(),
-            strs:          strs.as_ptr(),
-            strs_len:      strs.len(),
+            version:        PARTS_VERSION,
+            base:           index.base,
+            functions:      functions.as_ptr(),
+            function_count: functions.len(),
+            calls:          calls.as_ptr(),
+            call_count:     calls.len(),
+            addrs:          addrs.as_ptr(),
+            addr_count:     addrs.len(),
+            strs:           strs.as_ptr(),
+            strs_len:       strs.len(),
          },
          _functions: functions,
          _index:     PhantomData,

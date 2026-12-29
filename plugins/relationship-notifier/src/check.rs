@@ -1,21 +1,17 @@
 use std::collections::BTreeSet;
 
-use crate::{
-   lists::{
-      COMPARED,
-      Entries,
-      Kind,
-      Lists,
-      Saved,
-   },
-   velacord::plugin::{
-      discord::get,
-      json::Value,
-      log::{
-         Level,
-         write,
-      },
-   },
+use velacord_sdk::{
+   Tree,
+   app,
+   rest,
+};
+
+use crate::lists::{
+   COMPARED,
+   Entries,
+   Kind,
+   Lists,
+   Saved,
 };
 
 const LONGEST_BREAK_MS: u64 = 3 * 24 * 60 * 60 * 1000;
@@ -23,39 +19,34 @@ const LONG_LIST: usize = 6;
 const FRIEND: i64 = 1;
 const GROUP: i64 = 3;
 
-async fn ask(path: &str) -> Option<Value> {
-   match get(path.to_owned()).await {
-      Ok(answer) if answer.status == 200 => Value::parse(&answer.body),
+async fn ask(path: &str) -> Option<Tree> {
+   match rest::get(path.to_owned()).await {
+      Ok(answer) if answer.status == 200 => answer.body.tree(),
       Ok(answer) => {
-         write(
-            Level::Info,
-            &format!("Discord didn't confirm the lists, status {}", answer.status),
-         );
+         app::note(&format!(
+            "Discord didn't confirm the lists, status {}",
+            answer.status
+         ));
          None
       },
       Err(err) => {
-         write(
-            Level::Info,
-            &format!("Discord didn't confirm the lists: {}", err.name()),
-         );
+         app::note(&format!("Discord didn't confirm the lists: {}", err.name()));
          None
       },
    }
 }
 
-fn ids(list: &Value, only: Option<i64>) -> BTreeSet<u64> {
+fn ids(list: &Tree, only: Option<i64>) -> BTreeSet<u64> {
    list
       .items()
       .iter()
-      .filter(|item| {
-         only.is_none() || item.get("type").and_then(|kind| kind.integer()) == only
-      })
-      .filter_map(|item| item.get("id")?.unsigned())
+      .filter(|item| only.is_none() || item.whole("type") == only)
+      .filter_map(|item| item.id("id"))
       .collect()
 }
 
 async fn still_there(kind: Kind, me: u64) -> Option<BTreeSet<u64>> {
-   if ask("/users/@me").await?.get("id")?.unsigned() != Some(me) {
+   if ask("/users/@me").await?.at("id")?.as_id() != Some(me) {
       return None;
    }
    let (path, only) = match kind {
@@ -92,10 +83,10 @@ pub async fn missing_since(
          continue;
       }
       let confirmed = if looks_incomplete(before.len(), current.len(), missing.len()) {
-         write(
-            Level::Info,
-            &format!("the {} list looks incomplete, nothing is reported", kind.word()),
-         );
+         app::note(&format!(
+            "the {} list looks incomplete, nothing is reported",
+            kind.word()
+         ));
          None
       } else {
          still_there(kind, me).await

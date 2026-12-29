@@ -33,7 +33,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -81,13 +81,13 @@ pub fn clear_last_name_node() {
    LAST_NAME.set(ptr::null_mut());
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    if let Err(err) = try_install(image, ix) {
       log::warn!("desktop headers: {err}, skipping");
    }
 }
 
-fn try_install(image: &Image<'static>, ix: &LazyIndex<'_>) -> Result<(), String> {
+fn try_install(image: &Image<'static>, ix: &LazyMap<'_>) -> Result<(), String> {
    const NAME: &str = "desktop headers: name producer hook failed";
    const CHILD: &str = "desktop headers: child_node hook failed";
 

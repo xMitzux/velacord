@@ -3,47 +3,40 @@ use std::{
    collections::HashSet,
 };
 
-use velacord::plugin::{
-   discord_write::{
-      Write,
-      WriteMethod,
-      send,
-   },
-   entities::Message,
-   host::{
-      current_user,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
-   types::Icon,
-   ui::{
-      Action,
+use velacord_sdk::{
+   Icon,
+   Message,
+   app,
+   menus::{
+      self,
       Choice,
-      MessageAction,
-      add_message_action,
-      toast,
+      Entry,
+      Menu,
+      Row,
    },
+   rest::{
+      self,
+      Method,
+   },
+   screen,
 };
 
 const WAIT_BEFORE_DELETE_MS: u32 = 800;
 const LONGEST_FILLER: usize = 2000;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "filler",
       title = "Text to write over the message",
-      description = "The message is changed to this right before it is deleted",
-      default = "."
+      about = "The message is changed to this right before it is deleted",
+      usual = "."
    )]
    filler: String,
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
    static IN_FLIGHT: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
 }
 
@@ -64,12 +57,12 @@ fn quoted(text: &str) -> String {
 }
 
 fn own(message: &Message) -> bool {
-   let me = current_user();
-   me.is_some() && message.author().and_then(|author| author.id()) == me
+   let me = app::me();
+   me.is_some() && message.author() == me
 }
 
-async fn call(method: WriteMethod, path: String, body: Option<String>) -> Result<(), String> {
-   match send(Write { method, path, body }).await {
+async fn call(method: Method, path: String, body: Option<String>) -> Result<(), String> {
+   match rest::send(method, path, body).await {
       Ok(response) if (200..300).contains(&response.status) => Ok(()),
       Ok(response) => Err(format!("HTTP {}", response.status)),
       Err(err) => Err(format!("{err:?}")),
@@ -89,13 +82,15 @@ fn filler() -> String {
 async fn wipe_and_delete(channel: u64, id: u64) -> Result<(), &'static str> {
    let path = format!("/channels/{channel}/messages/{id}");
    let body = format!(r#"{{"content":{},"attachments":[]}}"#, quoted(&filler()));
-   call(WriteMethod::Patch, path.clone(), Some(body)).await.map_err(|err| {
-      write(Level::Warn, &format!("silent-delete: wipe: {err}"));
-      "Couldn't write over this message, so it was not deleted"
-   })?;
-   sleep(WAIT_BEFORE_DELETE_MS).await;
-   call(WriteMethod::Delete, path, None).await.map_err(|err| {
-      write(Level::Warn, &format!("silent-delete: delete: {err}"));
+   call(Method::Patch, path.clone(), Some(body))
+      .await
+      .map_err(|err| {
+         app::warn(&format!("silent-delete: wipe: {err}"));
+         "Couldn't write over this message, so it was not deleted"
+      })?;
+   app::sleep(WAIT_BEFORE_DELETE_MS).await;
+   call(Method::Delete, path, None).await.map_err(|err| {
+      app::warn(&format!("silent-delete: delete: {err}"));
       "The message was written over but couldn't be deleted. Please delete it yourself."
    })
 }
@@ -103,39 +98,38 @@ async fn wipe_and_delete(channel: u64, id: u64) -> Result<(), &'static str> {
 struct SilentDelete;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [discord_write],
+   options: Options,
    description: "Writes over your message before deleting it, so message loggers keep the new text instead of what you wrote",
    version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for SilentDelete {
-   async fn init() -> Result<(), String> {
-      let row = MessageAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let row = Row {
+         face:       Choice {
             label:  "Write over and delete".to_owned(),
-            icon:   Some(Icon::Mana("Trash".to_owned())),
+            icon:   Some(Icon::Named("Trash".to_owned())),
             danger: true,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       };
-      ACTION.set(Some(add_message_action(0, &row)?));
+      ACTION.set(Some(menus::add(0u32, Menu::Message, &row)?));
       Ok(())
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       own(message)
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
-      let (Some(channel), Some(id)) = (message.channel(), message.id()) else {
-         toast("Couldn't read this message");
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
+      let (Some(channel), Some(id)) = (message.channel(), message.id("id")) else {
+         screen::toast("Couldn't read this message");
          return;
       };
       if !own(message) {
-         toast("You can only do this with your own messages");
+         screen::toast("You can only do this with your own messages");
          return;
       }
       if !IN_FLIGHT.with_borrow_mut(|pending| pending.insert(id)) {
@@ -144,8 +138,8 @@ impl Plugin for SilentDelete {
       let result = wipe_and_delete(channel, id).await;
       IN_FLIGHT.with_borrow_mut(|pending| pending.remove(&id));
       match result {
-         Ok(()) => toast("Message written over and deleted"),
-         Err(problem) => toast(problem),
+         Ok(()) => screen::toast("Message written over and deleted"),
+         Err(problem) => screen::toast(problem),
       }
    }
 }

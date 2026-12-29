@@ -1,106 +1,102 @@
+use std::{
+   ops::RangeInclusive,
+   sync::Arc,
+};
+
 use wasmtime::component::{
    Accessor,
    HasSelf,
 };
 
 use crate::{
+   Platform,
    RecordingRefusal,
    permissions::Permission,
    wasm::{
       Guest,
-      bindings::velacord::plugin::recording::{
-         self,
-         RecordingError,
+      Shared,
+      bindings::velacord::api::replay::{
+         Host,
+         HostWithStore,
       },
       calls::owner,
       media::allowed,
-      session::off_thread,
+      session::aside,
+      trouble::{
+         Trouble,
+         platform,
+      },
    },
 };
 
-const SECONDS: std::ops::RangeInclusive<u32> = 10..=300;
+const SECONDS: RangeInclusive<u32> = 10..=300;
 
-impl From<RecordingRefusal> for RecordingError {
-   fn from(refusal: RecordingRefusal) -> Self {
-      match refusal {
-         RecordingRefusal::NotOnThisPlatform => Self::NotOnThisPlatform,
-         RecordingRefusal::Busy => Self::Busy,
-         RecordingRefusal::NothingYet => Self::NothingYet,
-         RecordingRefusal::Failed => Self::Failed,
-      }
+async fn record<R: Send + 'static>(
+   plugin: &Arc<Shared>,
+   work: impl FnOnce(&dyn Platform, &str) -> Result<R, RecordingRefusal> + Send + 'static,
+) -> Result<R, Trouble> {
+   if !allowed(plugin, Permission::Recording) {
+      return Err(Trouble::NotAllowed);
    }
+   let platform = platform()?;
+   let name = plugin.name.clone();
+   let done = aside(plugin, move || work(platform, &name)).await;
+   Ok(done.ok_or(Trouble::Failed)??)
 }
 
-impl recording::Host for Guest {
-   fn set_microphone(&mut self, on: bool) {
-      if !allowed(&self.plugin, Permission::Recording) {
-         return;
-      }
-      if let Some(platform) = crate::platform() {
-         platform.record_microphone(&self.plugin.name, on);
-      }
-   }
-
+impl Host for Guest {
    fn folder(&mut self) -> String {
       if !allowed(&self.plugin, Permission::Recording) {
          return String::new();
       }
       crate::platform().map_or_else(String::new, |platform| platform.recordings_folder())
    }
+
+   fn with_microphone(&mut self, on: bool) {
+      if allowed(&self.plugin, Permission::Recording)
+         && let Some(platform) = crate::platform()
+      {
+         platform.record_microphone(&self.plugin.name, on);
+      }
+   }
 }
 
-impl<T: Send> recording::HostWithStore<T> for HasSelf<Guest> {
-   async fn start(
+impl<T: Send> HostWithStore<T> for HasSelf<Guest> {
+   async fn pick_folder(accessor: &Accessor<T, Self>) -> Result<String, Trouble> {
+      record(&owner(accessor), |platform, _| {
+         platform.pick_recordings_folder()
+      })
+      .await
+   }
+
+   async fn begin(
       accessor: &Accessor<T, Self>,
       seconds: u32,
       microphone: bool,
-   ) -> Result<(), RecordingError> {
-      let plugin = owner(accessor);
-      if !allowed(&plugin, Permission::Recording) || !SECONDS.contains(&seconds) {
-         return Err(RecordingError::Refused);
+   ) -> Result<(), Trouble> {
+      if !SECONDS.contains(&seconds) {
+         return Err(Trouble::NotAllowed);
       }
-      let platform = crate::platform().ok_or(RecordingError::NotOnThisPlatform)?;
-      let name = plugin.name.clone();
-      off_thread(&plugin, move || {
-         platform.start_recording(&name, seconds, microphone)
+      record(&owner(accessor), move |platform, name| {
+         platform.start_recording(name, seconds, microphone)
       })
       .await
-      .ok_or(RecordingError::Failed)?
-      .map_err(Into::into)
    }
 
-   async fn save(accessor: &Accessor<T, Self>) -> Result<String, RecordingError> {
-      let plugin = owner(accessor);
-      if !allowed(&plugin, Permission::Recording) {
-         return Err(RecordingError::Refused);
-      }
-      let platform = crate::platform().ok_or(RecordingError::NotOnThisPlatform)?;
-      let name = plugin.name.clone();
-      off_thread(&plugin, move || platform.save_recording(&name))
-         .await
-         .ok_or(RecordingError::Failed)?
-         .map_err(Into::into)
+   async fn keep(accessor: &Accessor<T, Self>) -> Result<String, Trouble> {
+      record(&owner(accessor), |platform, name| {
+         platform.save_recording(name)
+      })
+      .await
    }
 
-   async fn choose_folder(accessor: &Accessor<T, Self>) -> Result<String, RecordingError> {
-      let plugin = owner(accessor);
-      if !allowed(&plugin, Permission::Recording) {
-         return Err(RecordingError::Refused);
-      }
-      let platform = crate::platform().ok_or(RecordingError::NotOnThisPlatform)?;
-      off_thread(&plugin, move || platform.pick_recordings_folder())
-         .await
-         .ok_or(RecordingError::Failed)?
-         .map_err(Into::into)
-   }
-
-   async fn stop(accessor: &Accessor<T, Self>) {
+   async fn end(accessor: &Accessor<T, Self>) {
       let plugin = owner(accessor);
       let Some(platform) = crate::platform() else {
          return;
       };
       let name = plugin.name.clone();
-      if off_thread(&plugin, move || platform.stop_recording(&name))
+      if aside(&plugin, move || platform.stop_recording(&name))
          .await
          .is_none()
       {

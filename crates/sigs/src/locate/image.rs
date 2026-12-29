@@ -9,8 +9,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Isa,
       Native,
       Op,
@@ -39,7 +39,6 @@ pub struct ImgBuilders {
    pub fit:       Option<usize>,
 }
 
-#[cfg(desktop_locators)]
 #[derive(
    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -48,7 +47,6 @@ pub enum ForgetMedia {
    Inlined(ForgetSteps),
 }
 
-#[cfg(desktop_locators)]
 #[derive(
    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -61,8 +59,7 @@ pub struct ForgetSteps {
    pub drop_set:  usize,
 }
 
-#[cfg(desktop_locators)]
-pub fn forget_media(ix: &Index<'_>, app: &AppBorrow) -> Found<ForgetMedia> {
+pub fn forget_media(ix: &CodeMap<'_>, app: &AppBorrow) -> Found<ForgetMedia> {
    const REACH: usize = 12;
    let arg = |index| ix.isa.arg(index).ok_or("no argument register");
    let (urls, count, cx) = (arg(0)?, arg(1)?, arg(2)?);
@@ -75,13 +72,13 @@ pub fn forget_media(ix: &Index<'_>, app: &AppBorrow) -> Found<ForgetMedia> {
          }
          let Some(Place {
             base: owner,
-            offset,
+            disp,
             size: 8,
          }) = ix.changed(step)
          else {
             continue;
          };
-         if usize::try_from(offset) != Ok(app.depth) {
+         if usize::try_from(disp) != Ok(app.depth) {
             continue;
          }
          let (mut list, mut length, mut given) = (None, None, false);
@@ -92,18 +89,18 @@ pub fn forget_media(ix: &Index<'_>, app: &AppBorrow) -> Found<ForgetMedia> {
                Op::Load {
                   reg,
                   base,
-                  offset,
+                  disp,
                   size: 8,
                } if calls.is_empty() && reg == urls => {
-                  list = Some((base, offset));
+                  list = Some((base, disp));
                },
                Op::Load {
                   reg,
                   base,
-                  offset,
+                  disp,
                   size: 8,
                } if calls.is_empty() && reg == count => {
-                  length = Some((base, offset - 8));
+                  length = Some((base, disp - 8));
                },
                Op::Move { dst, src } if calls.is_empty() && dst == cx => given = src == owner,
                _ => {},
@@ -121,24 +118,21 @@ pub fn forget_media(ix: &Index<'_>, app: &AppBorrow) -> Found<ForgetMedia> {
          }
       }
    }
-   found.sort_unstable();
-   found.dedup();
+   crate::distinct(&mut found);
    match found[..] {
       [forget] => Ok(forget),
       _ => Err(format!("{} functions forget loaded media", found.len())),
    }
 }
 
-#[cfg(desktop_locators)]
 #[derive(Clone, Copy)]
 enum Kept {
    Reg(Reg),
    Slot(Reg, isize),
 }
 
-#[cfg(desktop_locators)]
 fn forget_steps(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    steps: &[Step],
    entered: usize,
    owner: Reg,
@@ -164,23 +158,22 @@ fn forget_steps(
          Op::Store {
             value: Value::Reg(value),
             base,
-            offset,
+            disp,
             size: 8,
-         } if value == owner && base != owner => Some(Kept::Slot(base, offset)),
+         } if value == owner && base != owner => Some(Kept::Slot(base, disp)),
          _ => None,
       }
    });
    let local = Body::new(ix, steps.to_vec()).regs;
-   let calls = steps
-      .iter()
-      .enumerate()
-      .filter_map(|(at, step)| {
-         match step.op {
-            Op::Call(to) => Some((at, to)),
-            _ => None,
-         }
-      })
-      .collect::<Vec<_>>();
+   let called = (0..).zip(steps);
+   let called = called.filter_map(|(at, step)| {
+      if let Op::Call(to) = step.op {
+         Some((at, to))
+      } else {
+         None
+      }
+   });
+   let calls: Vec<(usize, usize)> = called.collect();
    let last = calls.iter().position(|&(_, to)| to == app.finish)?;
    let (&(decoded_at, decoded), seed_at, rest) = match &calls[..=last] {
       [decoded, rest @ ..] if rest.len() == 5 => (decoded, None, rest),
@@ -197,7 +190,7 @@ fn forget_steps(
    else {
       return None;
    };
-   let on_stack = |regs: &[flow::Regs], at: usize| {
+   let on_stack = |regs: &[flow::HeldRegs], at: usize| {
       match regs[at][usize::from(first)] {
          Val::Stack(slot) => Some(slot),
          _ => None,
@@ -219,12 +212,12 @@ fn forget_steps(
          .is_some_and(|step| {
             match value {
                Kept::Reg(src) => step.op == Op::Move { dst: arg, src },
-               Kept::Slot(base, offset) => {
+               Kept::Slot(base, disp) => {
                   step.op
                      == Op::Load {
                         reg: arg,
                         base,
-                        offset,
+                        disp,
                         size: 8,
                      }
                },
@@ -234,11 +227,11 @@ fn forget_steps(
    let overwritten = |kept: Kept, upto: usize| {
       match kept {
          Kept::Reg(reg) => steps[..upto].iter().any(|step| step.writes & 1 << reg != 0),
-         Kept::Slot(base, offset) => {
+         Kept::Slot(base, disp) => {
             steps[1..upto].iter().any(|step| {
                step.writes & 1 << base != 0
-                  || matches!(step.op, Op::Store { base: to, offset: at, value, .. }
-                  if to == base && at == offset && value != Value::Reg(owner))
+                  || matches!(step.op, Op::Store { base: to, disp: at, value, .. }
+                  if to == base && at == disp && value != Value::Reg(owner))
             })
          },
       }
@@ -255,9 +248,9 @@ fn forget_steps(
          Op::Load {
             reg,
             base,
-            offset,
+            disp,
             size: 8,
-         } => Some((reg, (base, offset))),
+         } => Some((reg, (base, disp))),
          Op::Move { dst, src } => held.get(&src).map(|&from| (dst, from)),
          _ => None,
       };
@@ -295,8 +288,12 @@ fn forget_steps(
    })
 }
 
-#[cfg(desktop_locators)]
-fn empty_set(ix: &Index<'_>, steps: &[Step], regs: &[flow::Regs], set: isize) -> Option<usize> {
+fn empty_set(
+   ix: &CodeMap<'_>,
+   steps: &[Step],
+   regs: &[flow::HeldRegs],
+   set: isize,
+) -> Option<usize> {
    const KEYS: isize = 0x20;
    let keyed = steps
       .iter()
@@ -305,12 +302,12 @@ fn empty_set(ix: &Index<'_>, steps: &[Step], regs: &[flow::Regs], set: isize) ->
          match step.op {
             Op::Store {
                base,
-               offset,
+               disp,
                size: 8,
                ..
             } => {
                match regs[usize::from(base)] {
-                  Val::Stack(slot) => Some(slot + offset - set),
+                  Val::Stack(slot) => Some(slot + disp - set),
                   _ => None,
                }
             },
@@ -345,7 +342,7 @@ fn empty_set(ix: &Index<'_>, steps: &[Step], regs: &[flow::Regs], set: isize) ->
    .then_some(empty_set)
 }
 
-pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> {
+pub fn img_builders(ix: &CodeMap<'_>, interactivity: usize) -> Found<ImgBuilders> {
    let (new, callers) = image_new(ix, interactivity)?;
    let journeys = callers
       .into_iter()
@@ -382,7 +379,7 @@ pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> 
    })
 }
 
-fn style_box(ix: &Index<'_>, votes: &[(usize, usize)]) -> Found<usize> {
+fn style_box(ix: &CodeMap<'_>, votes: &[(usize, usize)]) -> Found<usize> {
    let svg = super::svg::svg_builders(ix).map(|svg| svg.style);
    let named = votes.iter().find(|&&(_, field)| Ok(field) == svg);
    match (votes, named) {
@@ -417,7 +414,7 @@ impl Journey {
       let mut images = Vec::<isize>::new();
       let mut pointers = HashMap::<Reg, usize>::new();
       for line in body.lines() {
-         let on_stack = |place: Place| Some(stacked(line.reg(place.base))? + place.offset);
+         let on_stack = |place: Place| Some(stacked(line.reg(place.base))? + place.disp);
          let stored = line.op().stores().next().map(|(_, place)| place);
          journey
             .boxes
@@ -457,7 +454,7 @@ impl Journey {
    }
 }
 
-fn fit(ix: &Index<'_>, new: usize, interactivity: usize, size: usize) -> Option<usize> {
+fn fit(ix: &CodeMap<'_>, new: usize, interactivity: usize, size: usize) -> Option<usize> {
    const CONTAIN: u64 = 1;
    let body = ix.func(new).ok()?.flat_body();
    let copied = Val::Imm(interactivity as u64);
@@ -470,7 +467,7 @@ fn fit(ix: &Index<'_>, new: usize, interactivity: usize, size: usize) -> Option<
          && place.size <= 2
          && line.number(value) == Some(CONTAIN)
       {
-         ones.extend(stacked(line.reg(place.base)).map(|at| at + place.offset));
+         ones.extend(stacked(line.reg(place.base)).map(|at| at + place.disp));
       }
    }
    let fields = starts
@@ -484,7 +481,7 @@ fn fit(ix: &Index<'_>, new: usize, interactivity: usize, size: usize) -> Option<
       .lone()
 }
 
-fn element_size(ix: &Index<'_>, callee: usize, interactivity: usize) -> Option<usize> {
+fn element_size(ix: &CodeMap<'_>, callee: usize, interactivity: usize) -> Option<usize> {
    const HEAD: usize = 16;
    const LARGEST_EXTRA: usize = 0x400;
    let len = ix.isa.arg(2)?;
@@ -501,7 +498,7 @@ fn element_size(ix: &Index<'_>, callee: usize, interactivity: usize) -> Option<u
    (hands_on && fits).then_some(size)
 }
 
-fn outlined_twin(ix: &Index<'_>, taker: usize, interactivity: usize) -> Option<usize> {
+fn outlined_twin(ix: &CodeMap<'_>, taker: usize, interactivity: usize) -> Option<usize> {
    const HEAD: usize = 24;
    const TWIN_HEAD: usize = 16;
    let len = ix.isa.arg(2)?;
@@ -527,7 +524,7 @@ fn outlined_twin(ix: &Index<'_>, taker: usize, interactivity: usize) -> Option<u
    twins.lone().map(|twin| twin.start)
 }
 
-fn image_new(ix: &Index<'_>, interactivity: usize) -> Found<(usize, Vec<usize>)> {
+fn image_new(ix: &CodeMap<'_>, interactivity: usize) -> Found<(usize, Vec<usize>)> {
    const LEAST_USERS: usize = 8;
    let paths = [&b".svg"[..], b".png"]
       .into_iter()
@@ -556,7 +553,7 @@ fn image_new(ix: &Index<'_>, interactivity: usize) -> Found<(usize, Vec<usize>)>
    Ok((users[0].0, users.iter().map(|&(_, user)| user).collect()))
 }
 
-fn is_asset_path(ix: &Index<'_>, text: Val, len: Val) -> bool {
+fn is_asset_path(ix: &CodeMap<'_>, text: Val, len: Val) -> bool {
    const LENS: std::ops::RangeInclusive<u64> = 5..=200;
    let (Val::Addr(at), Val::Imm(len)) = (text, len) else {
       return false;
@@ -570,7 +567,7 @@ fn is_asset_path(ix: &Index<'_>, text: Val, len: Val) -> bool {
       })
 }
 
-fn takes_cx(ix: &Index<'_>, new: usize) -> Found<bool> {
+fn takes_cx(ix: &CodeMap<'_>, new: usize) -> Found<bool> {
    let cx = ix.isa.takes_after_slot(2)?;
    let steps = ix.func(new)?.flat_steps();
    Ok(reads_before_writing(ix.isa, Some(ix.image), &steps, cx))
@@ -591,19 +588,20 @@ fn reads(image: Option<&Image<'_>>, step: &Step, reg: Reg) -> bool {
    let named = match step.op {
       Op::Move { src, .. } => src == reg,
       Op::Cmp { reg: tested, .. } => tested == reg,
-      Op::LoadIndexed { index, .. } => index == reg,
-      Op::Branch(_) => {
-         matches!(
-            step.native,
-            Native::Arm64(Insn::Cbz { rt, .. } | Insn::Tbz { rt, .. }) if rt == reg
-         )
+      Op::LoadAt { index, .. } => index == reg,
+      Op::Fork(_) => {
+         if let Native::Arm64(Insn::Tbz { rt, .. } | Insn::Cbz { rt, .. }) = step.native {
+            rt == reg
+         } else {
+            false
+         }
       },
       Op::Other => {
          let is_x86 = matches!(step.native, Native::X86(_));
          let code = image.filter(|_| is_x86);
          let code = code.and_then(|image| image.read(step.at, usize::from(step.len)));
          let read = code.map(|code| x86_bytes_read_reg(code, step.at as u64, reg));
-         step.writeback.is_some_and(|(base, _)| base == reg)
+         step.moved_base.is_some_and(|(base, _)| base == reg)
             || read.unwrap_or_else(|| step.sets(reg))
       },
       _ => false,
@@ -653,8 +651,8 @@ mod tests {
          len: 4,
          op,
          writes,
-         native: Native::Thumb(0),
-         writeback: None,
+         native: Native::Arm64(Insn::Ret),
+         moved_base: None,
       }
    }
 
@@ -666,24 +664,24 @@ mod tests {
    fn branches_on(native: Insn) -> bool {
       let branch = Step {
          native: Native::Arm64(native),
-         ..plain(Op::Branch(0x2000))
+         ..plain(Op::Fork(0x2000))
       };
       reads_before_writing(Isa::Aarch64, None, &[branch, plain(CALL)], THIRD)
    }
 
    #[test]
    fn saving_the_argument_ahead_of_a_call_reads_it() {
-      let (base, offset, size) = (31, -16, 8);
+      let (base, disp, size) = (31, -16, 8);
       let saved_twice = Op::StorePair {
          values: [THIRD, 30],
          base,
-         offset,
+         disp,
          size,
       };
       let saved = Op::Store {
          value: Value::Reg(THIRD),
          base,
-         offset: 8,
+         disp: 8,
          size,
       };
       let copied = Op::Move {
@@ -698,32 +696,32 @@ mod tests {
    #[test]
    fn any_operand_reads_the_argument() {
       let base = THIRD;
-      let (offset, size, scale) = (0, 8, 8);
+      let (disp, size, scale) = (0, 8, 8);
       let indexed = |base, index| {
-         Op::LoadIndexed {
+         Op::LoadAt {
             reg: 0,
             base,
             index,
             scale,
-            offset,
+            disp,
             size,
          }
       };
       let pair = Op::LoadPair {
          regs: [0, 1],
          base,
-         offset,
+         disp,
          size,
       };
       let compared = Op::CmpMem {
          base,
-         offset: 8,
+         disp: 8,
          size,
          value: 0,
       };
       let tested = Op::TestMem {
          base,
-         offset,
+         disp,
          size: 1,
          value: 1,
       };
@@ -737,7 +735,7 @@ mod tests {
          },
          compared,
          tested,
-         Op::Atomic { base, offset },
+         Op::Atomic { base, disp },
       ] {
          assert!(uses(Isa::Aarch64, &[op, CALL], THIRD), "{op:?}");
       }
@@ -795,7 +793,7 @@ mod tests {
       let loaded = Op::Load {
          reg,
          base: 0,
-         offset: 0,
+         disp: 0,
          size: 8,
       };
       let copied = Op::Move { dst: 1, src: reg };

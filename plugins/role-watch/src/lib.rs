@@ -6,40 +6,32 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   discord::{
-      Endpoint,
-      Interceptor,
-      Pattern,
+use velacord_sdk::{
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   rest::{
+      self,
+      Method,
       Request,
       Route,
-      observe,
+      Target,
    },
-   entities::Body,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   screen::{
+      self,
+      Note,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   stores::{
-      Cell,
-      sql,
-   },
-   ui::notify,
 };
-use velacord_sdk::Event;
 
 const OWN_CHANGE_MS: u64 = 60_000;
 const SETTLE_MS: u32 = 3_000;
@@ -65,36 +57,36 @@ const NOTABLE: &[(u64, &str, bool)] = &[
    (1 << 30, "manage emojis and stickers", false),
 ];
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "added",
       title = "New roles",
-      description = "Tell you when a server gives you a role",
-      default = true
+      about = "Tell you when a server gives you a role",
+      usual = true
    )]
-   added:        bool,
-   #[setting(
+   added:       bool,
+   #[option(
       key = "removed",
       title = "Lost roles",
-      description = "Tell you when a server takes a role away from you",
-      default = true
+      about = "Tell you when a server takes a role away from you",
+      usual = true
    )]
-   removed:      bool,
-   #[setting(
+   removed:     bool,
+   #[option(
       key = "strongOnly",
       title = "Only roles with strong rights",
-      description = "Only tell you about roles that can manage, ban, kick or ping everyone",
-      default = false
+      about = "Only tell you about roles that can manage, ban, kick or ping everyone",
+      usual = false
    )]
-   strong_only:  bool,
-   #[setting(
+   strong_only: bool,
+   #[option(
       key = "permissions",
       title = "Changed rights",
-      description = "Tell you when the rights of a role you have change",
-      default = true
+      about = "Tell you when the rights of a role you have change",
+      usual = true
    )]
-   permissions:  bool,
+   permissions: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -126,8 +118,8 @@ struct Server {
 struct State {
    servers:    HashMap<u64, Server>,
    own_change: HashMap<u64, u64>,
-   hooks:      Vec<Subscription>,
-   observers:  Vec<Interceptor>,
+   hooks:      Vec<Listener>,
+   observers:  Vec<rest::Watch>,
    learned:    bool,
 }
 
@@ -135,45 +127,52 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
-fn number(value: &Value) -> Option<u64> {
-   value.unsigned().or_else(|| value.text()?.trim().parse().ok())
+fn number(value: &Tree) -> Option<u64> {
+   value
+      .as_id()
+      .or_else(|| value.as_text()?.trim().parse().ok())
 }
 
 fn text_of(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
 }
 
-fn parse_role(role: &Value) -> Option<(u64, Role)> {
-   let id = number(&role.get("id")?)?;
-   let name = role.get("name").and_then(|name| name.text()).unwrap_or_default();
-   let perms = role.get("permissions").and_then(|perms| number(&perms)).unwrap_or(0);
+fn parse_role(role: &Tree) -> Option<(u64, Role)> {
+   let id = number(&role.at("id")?)?;
+   let name = role.text("name").unwrap_or_default();
+   let perms = role
+      .at("permissions")
+      .and_then(|perms| number(&perms))
+      .unwrap_or(0);
    Some((id, Role { name, perms }))
 }
 
-fn roles_of(list: Option<Value>) -> HashMap<u64, Role> {
-   list.map(|list| list.items().iter().filter_map(parse_role).collect()).unwrap_or_default()
+fn roles_of(list: Option<Tree>) -> HashMap<u64, Role> {
+   list
+      .map(|list| list.items().iter().filter_map(parse_role).collect())
+      .unwrap_or_default()
 }
 
-fn ids_of(list: &Value) -> BTreeSet<u64> {
+fn ids_of(list: &Tree) -> BTreeSet<u64> {
    list.items().iter().filter_map(number).collect()
 }
 
-fn server_name(guild: &Value) -> String {
+fn server_name(guild: &Tree) -> String {
    guild
-      .get("properties")
-      .and_then(|properties| properties.get("name"))
-      .or_else(|| guild.get("name"))
-      .and_then(|name| name.text())
+      .at("properties")
+      .and_then(|properties| properties.at("name"))
+      .or_else(|| guild.at("name"))
+      .and_then(|name| name.as_text())
       .unwrap_or_else(|| "a server".to_owned())
 }
 
 async fn learn_guild_from_cache(guild: u64, me: u64) {
-   let Ok(rows) = sql(
+   let Ok(rows) = past::ask(
       "SELECT CAST(v AS TEXT) FROM guilds WHERE k = ? LIMIT 1".to_owned(),
       vec![format!("{guild:020}")],
    )
@@ -181,23 +180,27 @@ async fn learn_guild_from_cache(guild: u64, me: u64) {
    else {
       return;
    };
-   let Some(value) = rows.rows.first().and_then(|row| text_of(row.first())).and_then(|text| Value::parse(&text))
+   let Some(value) = rows
+      .rows
+      .first()
+      .and_then(|row| text_of(row.first()))
+      .and_then(|text| Tree::parse(&text))
    else {
       return;
    };
-   let my_roles = sql(
+   let my_roles = past::ask(
       "SELECT json_extract(CAST(v AS TEXT), '$.roles') FROM members WHERE k = ? LIMIT 1".to_owned(),
       vec![format!("{guild:020}:{me:020}")],
    )
    .await
    .ok()
    .and_then(|rows| text_of(rows.rows.first()?.first()))
-   .and_then(|text| Value::parse(&text))
+   .and_then(|text| Tree::parse(&text))
    .map(|list| ids_of(&list));
    let server = Server {
       name: server_name(&value),
       my_roles,
-      roles: roles_of(value.get("roles")),
+      roles: roles_of(value.at("roles")),
    };
    STATE.with_borrow_mut(|state| {
       let entry = state.servers.entry(guild).or_default();
@@ -213,19 +216,21 @@ async fn learn_guild_from_cache(guild: u64, me: u64) {
 
 async fn learn_everything() {
    let me = loop {
-      if let Some(me) = current_user() {
+      if let Some(me) = app::me() {
          break me;
       }
-      sleep(NOT_READY_RETRY_MS).await;
+      app::sleep(NOT_READY_RETRY_MS).await;
    };
-   let guilds = match sql("SELECT k FROM guilds".to_owned(), Vec::new()).await {
-      Ok(rows) => rows
-         .rows
-         .iter()
-         .filter_map(|row| text_of(row.first())?.trim().parse::<u64>().ok())
-         .collect::<Vec<_>>(),
+   let guilds = match past::ask("SELECT k FROM guilds".to_owned(), Vec::new()).await {
+      Ok(rows) => {
+         rows
+            .rows
+            .iter()
+            .filter_map(|row| text_of(row.first())?.trim().parse::<u64>().ok())
+            .collect::<Vec<_>>()
+      },
       Err(err) => {
-         write(Level::Warn, &format!("role-watch: reading servers: {err}"));
+         app::warn(&format!("role-watch: reading servers: {err}"));
          Vec::new()
       },
    };
@@ -261,7 +266,9 @@ fn rights(perms: u64, strong_only: bool) -> Vec<String> {
 }
 
 fn strong(perms: u64) -> bool {
-   NOTABLE.iter().any(|(bit, _, strong)| *strong && perms & bit != 0)
+   NOTABLE
+      .iter()
+      .any(|(bit, _, strong)| *strong && perms & bit != 0)
 }
 
 fn changed_here_recently(guild: u64) -> bool {
@@ -269,7 +276,7 @@ fn changed_here_recently(guild: u64) -> bool {
       state
          .own_change
          .get(&guild)
-         .is_some_and(|at| now().saturating_sub(*at) < OWN_CHANGE_MS)
+         .is_some_and(|at| app::clock().saturating_sub(*at) < OWN_CHANGE_MS)
    })
 }
 
@@ -280,20 +287,20 @@ fn role_label(role: Option<&Role>, id: u64) -> String {
       .map_or_else(|| format!("A role ({id})"), |name| format!("@{name}"))
 }
 
-async fn member_updated(json: Value) {
-   let Some(me) = current_user() else {
+async fn member_updated(json: &Tree) {
+   let Some(me) = app::me() else {
       return;
    };
-   let Some(user) = json.get("user").and_then(|user| number(&user.get("id")?)) else {
+   let Some(user) = json.at("user").and_then(|user| number(&user.at("id")?)) else {
       return;
    };
    if user != me {
       return;
    }
-   let Some(guild) = json.get("guild_id").and_then(|id| number(&id)) else {
+   let Some(guild) = json.at("guild_id").and_then(|id| number(&id)) else {
       return;
    };
-   let Some(now_roles) = json.get("roles").map(|roles| ids_of(&roles)) else {
+   let Some(now_roles) = json.at("roles").map(|roles| ids_of(&roles)) else {
       return;
    };
    let before = STATE.with_borrow_mut(|state| {
@@ -310,7 +317,7 @@ async fn member_updated(json: Value) {
    if added.is_empty() && removed.is_empty() {
       return;
    }
-   sleep(SETTLE_MS).await;
+   app::sleep(SETTLE_MS).await;
    if changed_here_recently(guild) {
       return;
    }
@@ -319,16 +326,23 @@ async fn member_updated(json: Value) {
       let server = state.servers.get(&guild);
       let look = |id: &u64| (*id, server.and_then(|server| server.roles.get(id)).cloned());
       (
-         server.map(|server| server.name.clone()).filter(|name| !name.is_empty()),
+         server
+            .map(|server| server.name.clone())
+            .filter(|name| !name.is_empty()),
          added.iter().map(look).collect::<Vec<_>>(),
          removed.iter().map(look).collect::<Vec<_>>(),
       )
    });
    let server_name = server_name.unwrap_or_else(|| "a server".to_owned());
    if options.added {
-      let perms = added_roles.iter().fold(0, |all, (_, role)| all | role.as_ref().map_or(0, |role| role.perms));
+      let perms = added_roles.iter().fold(0, |all, (_, role)| {
+         all | role.as_ref().map_or(0, |role| role.perms)
+      });
       if !options.strong_only || strong(perms) {
-         let names = added_roles.iter().map(|(id, role)| role_label(role.as_ref(), *id)).collect::<Vec<_>>();
+         let names = added_roles
+            .iter()
+            .map(|(id, role)| role_label(role.as_ref(), *id))
+            .collect::<Vec<_>>();
          let strong_rights = rights(perms, true);
          let body = if strong_rights.is_empty() {
             listed(&names)
@@ -344,35 +358,44 @@ async fn member_updated(json: Value) {
          } else {
             format!("You got {} new roles in {server_name}", names.len())
          };
-         notify(&title, Some(&body), false);
+         screen::notify(&Note::new(&title, &body));
       }
    }
    if options.removed {
-      let perms = removed_roles.iter().fold(0, |all, (_, role)| all | role.as_ref().map_or(0, |role| role.perms));
+      let perms = removed_roles.iter().fold(0, |all, (_, role)| {
+         all | role.as_ref().map_or(0, |role| role.perms)
+      });
       if !options.strong_only || strong(perms) {
-         let names = removed_roles.iter().map(|(id, role)| role_label(role.as_ref(), *id)).collect::<Vec<_>>();
+         let names = removed_roles
+            .iter()
+            .map(|(id, role)| role_label(role.as_ref(), *id))
+            .collect::<Vec<_>>();
          let title = if names.len() == 1 {
             format!("You lost a role in {server_name}")
          } else {
             format!("You lost {} roles in {server_name}", names.len())
          };
-         notify(&title, Some(&listed(&names)), false);
+         screen::notify(&Note::new(&title, &listed(&names)));
       }
    }
 }
 
-async fn role_updated(json: Value) {
-   let Some(guild) = json.get("guild_id").and_then(|id| number(&id)) else {
+async fn role_updated(json: &Tree) {
+   let Some(guild) = json.at("guild_id").and_then(|id| number(&id)) else {
       return;
    };
-   let Some((id, role)) = json.get("role").as_ref().and_then(parse_role) else {
+   let Some((id, role)) = json.at("role").as_ref().and_then(parse_role) else {
       return;
    };
    let (before, mine, server_name) = STATE.with_borrow_mut(|state| {
       let learned = state.learned;
       let server = state.servers.entry(guild).or_default();
       let before = server.roles.insert(id, role.clone()).filter(|_| learned);
-      let mine = id == guild || server.my_roles.as_ref().is_some_and(|roles| roles.contains(&id));
+      let mine = id == guild
+         || server
+            .my_roles
+            .as_ref()
+            .is_some_and(|roles| roles.contains(&id));
       (before, mine, server.name.clone())
    });
    let Some(before) = before else {
@@ -390,7 +413,7 @@ async fn role_updated(json: Value) {
    if gained.is_empty() && lost.is_empty() {
       return;
    }
-   sleep(SETTLE_MS).await;
+   app::sleep(SETTLE_MS).await;
    if changed_here_recently(guild) {
       return;
    }
@@ -411,21 +434,14 @@ async fn role_updated(json: Value) {
    if !lost.is_empty() {
       parts.push(format!("You can no longer {}.", listed(&lost)));
    }
-   notify(
+   screen::notify(&Note::new(
       &format!("The rights of your role {role_name} in {server_name} changed"),
-      Some(&parts.join(" ")),
-      false,
-   );
+      &parts.join(" "),
+   ));
 }
 
-fn guild_route(method: velacord::plugin::discord::Method) -> Route {
-   Route {
-      method:   Some(method),
-      endpoint: Endpoint::Path(Pattern {
-         prefix: "/guilds/".to_owned(),
-         suffix: None,
-      }),
-   }
+fn guild_route(method: Method) -> Route {
+   Route::to(Target::Path("/guilds/".to_owned())).only(method)
 }
 
 fn touched_guild(path: &str) -> Option<u64> {
@@ -438,20 +454,15 @@ fn touched_guild(path: &str) -> Option<u64> {
 struct RoleWatch;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Tells you when a server gives you a role, takes one away, or changes what your roles allow",
    version: "1.0.0",
    author: "Velacord",
 )]
 impl Plugin for RoleWatch {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for (hook, event) in [
          (Hook::GuildCreate, Event::GuildCreate.name()),
@@ -460,37 +471,32 @@ impl Plugin for RoleWatch {
          (Hook::RoleUpdate, "GUILD_ROLE_UPDATE"),
          (Hook::RoleDelete, "GUILD_ROLE_DELETE"),
       ] {
-         match subscribe(hook.into(), event, all) {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Info, &format!("role-watch: no {event}: {err:?}")),
+            Err(err) => app::note(&format!("role-watch: no {event}: {err:?}")),
          }
       }
       if hooks.is_empty() {
          return Err("no server events".to_owned());
       }
-      let observers = [
-         velacord::plugin::discord::Method::Patch,
-         velacord::plugin::discord::Method::Put,
-         velacord::plugin::discord::Method::Delete,
-         velacord::plugin::discord::Method::Post,
-      ]
-      .into_iter()
-      .map(|method| observe(Hook::OwnChange.into(), &guild_route(method)))
-      .collect();
+      let observers = [Method::Patch, Method::Put, Method::Delete, Method::Post]
+         .into_iter()
+         .map(|method| rest::follow(Hook::OwnChange, &guild_route(method)))
+         .collect();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.observers = observers;
       });
-      defer(Hook::Learn.into(), 0);
+      app::later(Hook::Learn, 0);
       Ok(())
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       match tag {
          Hook::Learn => learn_everything().await,
          Hook::LearnGuild => {
-            sleep(GUILD_LEARN_DELAY_MS).await;
-            if let Some(me) = current_user() {
+            app::sleep(GUILD_LEARN_DELAY_MS).await;
+            if let Some(me) = app::me() {
                learn_guild_from_cache(id, me).await;
             }
          },
@@ -498,31 +504,38 @@ impl Plugin for RoleWatch {
       }
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       match tag {
          Hook::GuildCreate => {
-            let Some(guild) = json.get("id").and_then(|id| number(&id)) else {
+            let Some(guild) = json.at("id").and_then(|id| number(&id)) else {
                return;
             };
             let known = STATE.with_borrow(|state| state.servers.contains_key(&guild));
             if !known {
-               defer(Hook::LearnGuild.into(), guild);
+               app::later(Hook::LearnGuild, guild);
             }
          },
          Hook::MemberUpdate => member_updated(json).await,
          Hook::RoleCreate => {
-            let Some(guild) = json.get("guild_id").and_then(|id| number(&id)) else {
+            let Some(guild) = json.at("guild_id").and_then(|id| number(&id)) else {
                return;
             };
-            if let Some((id, role)) = json.get("role").as_ref().and_then(parse_role) {
-               STATE.with_borrow_mut(|state| state.servers.entry(guild).or_default().roles.insert(id, role));
+            if let Some((id, role)) = json.at("role").as_ref().and_then(parse_role) {
+               STATE.with_borrow_mut(|state| {
+                  state
+                     .servers
+                     .entry(guild)
+                     .or_default()
+                     .roles
+                     .insert(id, role)
+               });
             }
          },
          Hook::RoleUpdate => role_updated(json).await,
          Hook::RoleDelete => {
-            let guild = json.get("guild_id").and_then(|id| number(&id));
-            let role = json.get("role_id").and_then(|id| number(&id));
+            let guild = json.at("guild_id").and_then(|id| number(&id));
+            let role = json.at("role_id").and_then(|id| number(&id));
             if let (Some(guild), Some(role)) = (guild, role) {
                STATE.with_borrow_mut(|state| {
                   if let Some(server) = state.servers.get_mut(&guild) {
@@ -538,12 +551,12 @@ impl Plugin for RoleWatch {
       }
    }
 
-   async fn discord_response(tag: Hook, request: Request, status: u16, _body: &Body) {
+   async fn answered(tag: Hook, request: Request, status: u16, _body: &Tree) {
       if tag != Hook::OwnChange || !(200..300).contains(&status) {
          return;
       }
       if let Some(guild) = request.guild.or_else(|| touched_guild(&request.path)) {
-         STATE.with_borrow_mut(|state| state.own_change.insert(guild, now()));
+         STATE.with_borrow_mut(|state| state.own_change.insert(guild, app::clock()));
       }
    }
 }

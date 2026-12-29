@@ -25,24 +25,13 @@ fn offset_seconds(zone: &str) -> Option<i64> {
 pub fn unix_ms(stamp: &str) -> Option<u64> {
    let (date, rest) = stamp.split_once('T')?;
    let mut date = date.splitn(3, '-').map(str::parse::<i64>);
-   let (year, month, day) = (
-      date.next()?.ok()?,
-      date.next()?.ok()?,
-      date.next()?.ok()?,
-   );
+   let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
    let zone_at = rest.find(['Z', '+', '-'])?;
    let (time, zone) = rest.split_at(zone_at);
    let whole_seconds = time.split('.').next()?;
    let mut time = whole_seconds.splitn(3, ':').map(str::parse::<i64>);
-   let (hour, minute, second) = (
-      time.next()?.ok()?,
-      time.next()?.ok()?,
-      time.next()?.ok()?,
-   );
-   let seconds = days_since_1970(year, month, day) * 86_400
-      + hour * 3600
-      + minute * 60
-      + second
+   let (hour, minute, second) = (time.next()?.ok()?, time.next()?.ok()?, time.next()?.ok()?);
+   let seconds = days_since_1970(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second
       - offset_seconds(zone)?;
    u64::try_from(seconds).ok()?.checked_mul(1000)
 }
@@ -67,9 +56,15 @@ mod tests {
    #[test]
    fn stamps_turn_into_milliseconds() {
       assert_eq!(unix_ms("1970-01-01T00:00:00Z"), Some(0));
-      assert_eq!(unix_ms("2000-03-01T00:00:00.000000+00:00"), Some(951_868_800_000));
+      assert_eq!(
+         unix_ms("2000-03-01T00:00:00.000000+00:00"),
+         Some(951_868_800_000)
+      );
       assert_eq!(unix_ms("2000-02-29T23:30:00-00:30"), Some(951_868_800_000));
-      assert_eq!(unix_ms("2024-02-29T12:00:00+02:00"), Some(1_709_200_800_000));
+      assert_eq!(
+         unix_ms("2024-02-29T12:00:00+02:00"),
+         Some(1_709_200_800_000)
+      );
       assert_eq!(unix_ms("soon"), None);
    }
 

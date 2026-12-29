@@ -1,61 +1,51 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::{
-   rewrite_handler::Verdict,
-   ui_handler::Event as UiEvent,
-};
-use velacord::plugin::{
-   discord::{
-      Endpoint,
-      Interceptor,
+use velacord_sdk::{
+   Spot,
+   Tree,
+   Trouble,
+   data,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   options::{
+      self,
+      Control,
+      OptionRow,
+   },
+   rest::{
+      self,
       Method,
-      Pattern,
       Request,
-      Response,
       Route,
+      Target,
    },
-   discord_write::intercept_responses,
-   entities::Body,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
+   screen::{
+      self,
+      Shown,
    },
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   rewrite::intercept,
-   settings::{
-      Kind,
-      Spec,
-      define,
-      request_restart,
-   },
-   storage,
-   types::Place,
-   ui::{
+   store,
+   view::{
+      self,
       Align,
       Button,
-      ButtonStyle,
+      ButtonLook,
       Card,
-      Component,
+      Gap,
       Input,
-      InputStyle,
-      Mounted,
+      InputLook,
+      Lettering,
       Node,
-      Space,
+      Part,
       Stack,
       Stat,
-      Text,
-      TextStyle,
-      UiError,
-      copy,
-      open_page,
-      toast,
+      Words,
    },
 };
-use velacord_sdk::Event;
 
 const OVERRIDES_KEY: &str = "overrides";
 const OPEN_KEY: &str = "openExperiments";
@@ -77,7 +67,7 @@ struct Override {
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    _root:    Node,
    list:     Node,
    rows:     Vec<Node>,
@@ -86,8 +76,8 @@ struct Page {
 
 #[derive(Default)]
 struct State {
-   _hook:        Option<Subscription>,
-   _interceptor: Option<Interceptor>,
+   _hook:        Option<Listener>,
+   _interceptor: Option<rest::Watch>,
    received:     Vec<(u64, i64)>,
    page:         Option<Page>,
    name:         String,
@@ -109,7 +99,10 @@ fn murmur3(text: &str) -> u32 {
       let mut block = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
       block = block.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
       hash ^= block;
-      hash = hash.rotate_left(13).wrapping_mul(5).wrapping_add(0xe654_6b64);
+      hash = hash
+         .rotate_left(13)
+         .wrapping_mul(5)
+         .wrapping_add(0xe654_6b64);
    }
    if !tail.is_empty() {
       let mut block = 0u32;
@@ -128,27 +121,29 @@ fn murmur3(text: &str) -> u32 {
 }
 
 fn overrides() -> Vec<Override> {
-   storage::get(OVERRIDES_KEY)
-      .and_then(|json| Vec::<Override>::parse(&json))
-      .unwrap_or_default()
+   store::load::<Vec<Override>>(OVERRIDES_KEY).unwrap_or_default()
 }
 
 fn save(list: &[Override]) -> bool {
-   storage::set(OVERRIDES_KEY, &list.to_json()).is_ok()
+   store::save(OVERRIDES_KEY, list).is_ok()
 }
 
-fn bucket_of(entry: &Value) -> Option<i64> {
-   entry.items().get(2).and_then(|bucket| bucket.integer())
+fn bucket_of(entry: &Tree) -> Option<i64> {
+   entry.items().get(2).and_then(|bucket| bucket.as_whole())
 }
 
-fn hash_of(entry: &Value) -> Option<u64> {
-   entry.items().first().and_then(|hash| hash.unsigned())
+fn hash_of(entry: &Tree) -> Option<u64> {
+   entry.items().first().and_then(|hash| hash.as_id())
 }
 
-fn rewritten_entry(entry: &Value, bucket: i64) -> String {
-   let mut parts = entry.items().iter().map(|part| part.to_text()).collect::<Vec<_>>();
+fn rewritten_entry(entry: &Tree, bucket: i64) -> String {
+   let mut parts = entry
+      .items()
+      .iter()
+      .map(|part| part.json(false))
+      .collect::<Vec<_>>();
    if parts.len() < 3 {
-      return entry.to_text();
+      return entry.json(false);
    }
    parts[2] = bucket.to_string();
    format!("[{}]", parts.join(","))
@@ -158,8 +153,8 @@ fn fresh_entry(item: &Override) -> String {
    format!("[{},0,{},-1,0,0,0,0]", item.hash, item.bucket)
 }
 
-fn apply(assignments: &Value, wanted: &[Override]) -> Option<String> {
-   if assignments.kind() != JsonKind::Array {
+fn apply(assignments: &Tree, wanted: &[Override]) -> Option<String> {
+   if assignments.sort() != data::Kind::List {
       return None;
    }
    let entries = assignments.items();
@@ -172,7 +167,7 @@ fn apply(assignments: &Value, wanted: &[Override]) -> Option<String> {
             seen.push(item.hash);
             parts.push(rewritten_entry(entry, item.bucket));
          },
-         None => parts.push(entry.to_text()),
+         None => parts.push(entry.json(false)),
       }
    }
    for item in wanted.iter().filter(|item| !seen.contains(&item.hash)) {
@@ -181,7 +176,7 @@ fn apply(assignments: &Value, wanted: &[Override]) -> Option<String> {
    Some(format!("[{}]", parts.join(",")))
 }
 
-fn remember_received(assignments: &Value) {
+fn remember_received(assignments: &Tree) {
    let received = assignments
       .items()
       .iter()
@@ -190,8 +185,8 @@ fn remember_received(assignments: &Value) {
    STATE.with_borrow_mut(|state| state.received = received);
 }
 
-fn patch(holder: &Value, key: &str) {
-   let Some(assignments) = holder.get(key) else {
+fn patch(holder: &Tree, key: &str) {
+   let Some(assignments) = holder.field(key) else {
       return;
    };
    remember_received(&assignments);
@@ -200,42 +195,42 @@ fn patch(holder: &Value, key: &str) {
       return;
    }
    if let Some(json) = apply(&assignments, &wanted) {
-      holder.set(key, &json);
+      holder.change(key, &json);
    }
 }
 
-fn stack(gap: Space, align: Align) -> Stack {
+fn stack(gap: Gap, align: Align) -> Stack {
    Stack {
       gap,
       align,
-      wrap: false,
+      wraps: false,
    }
 }
 
-fn text(value: String, style: TextStyle) -> Component {
-   Component::Text(Text {
-      value,
-      style,
-      color: None,
+fn text(value: String, style: Lettering) -> Part {
+   Part::Words(Words {
+      text:      value,
+      lettering: style,
+      color:     None,
    })
 }
 
-fn button(label: &str, style: ButtonStyle) -> Component {
-   Component::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      style,
-      active: false,
+fn button(label: &str, style: ButtonLook) -> Part {
+   Part::Button(Button {
+      label:    label.to_owned(),
+      icon:     None,
+      look:     style,
+      active:   false,
       disabled: false,
    })
 }
 
-fn input(placeholder: &str) -> Component {
-   Component::Input(Input {
-      initial:     String::new(),
-      placeholder: placeholder.to_owned(),
-      style:       InputStyle::Plain,
-      multiline:   false,
+fn input(placeholder: &str) -> Part {
+   Part::Input(Input {
+      text:       String::new(),
+      hint:       placeholder.to_owned(),
+      look:       InputLook::Normal,
+      many_lines: false,
    })
 }
 
@@ -243,15 +238,21 @@ const VIOLET: u32 = 0x7C_5CF6;
 const BLUE: u32 = 0x5B_8DEF;
 const GOLD: u32 = 0xF6_C453;
 
-fn card(title: Option<&str>, accent: Option<u32>) -> Result<Node, UiError> {
-   Node::create_card(PAGE, &Card {
-      title: title.map(str::to_owned),
-      accent,
-   })
+fn card(title: Option<&str>, accent: Option<u32>) -> Result<Node, Trouble> {
+   Node::new(
+      PAGE,
+      &Part::Card(Card {
+         title: title.map(str::to_owned),
+         edge:  accent,
+      }),
+   )
    .or_else(|_| {
-      let fallback = Node::create(PAGE, &Component::Column(stack(Space::Sm, Align::Stretch)))?;
+      let fallback = Node::new(PAGE, &Part::Column(stack(Gap::Small, Align::Stretch)))?;
       if let Some(title) = title {
-         fallback.insert(&Node::create(PAGE, &text(title.to_owned(), TextStyle::Heading))?, None);
+         fallback.put(
+            &Node::new(PAGE, &text(title.to_owned(), Lettering::Title))?,
+            None,
+         );
       }
       Ok(fallback)
    })
@@ -260,14 +261,18 @@ fn card(title: Option<&str>, accent: Option<u32>) -> Result<Node, UiError> {
 fn summary_stat() -> Stat {
    let count = STATE.with_borrow(|state| state.received.len());
    Stat {
-      label:  "Experiments from Discord".to_owned(),
-      value:  if count == 0 { "\u{2014}".to_owned() } else { count.to_string() },
-      hint:   Some(if count == 0 {
+      label: "Experiments from Discord".to_owned(),
+      value: if count == 0 {
+         "\u{2014}".to_owned()
+      } else {
+         count.to_string()
+      },
+      hint:  Some(if count == 0 {
          "It arrives when Discord connects".to_owned()
       } else {
          "given to this account".to_owned()
       }),
-      accent: Some(VIOLET),
+      color: Some(VIOLET),
    }
 }
 
@@ -280,27 +285,42 @@ fn summary_text() -> String {
    }
 }
 
-fn override_row(index: u32, item: &Override) -> Result<Node, UiError> {
-   let row = Node::create(PAGE, &Component::Row(stack(Space::Md, Align::Center)))?;
-   let column = Node::create(PAGE, &Component::Column(stack(Space::Xs, Align::Start)))?;
-   column.insert(&Node::create(PAGE, &text(item.label.clone(), TextStyle::Label))?, None);
+fn override_row(index: u32, item: &Override) -> Result<Node, Trouble> {
+   let row = Node::new(PAGE, &Part::Row(stack(Gap::Medium, Align::Middle)))?;
+   let column = Node::new(PAGE, &Part::Column(stack(Gap::Tiny, Align::Start)))?;
+   column.put(
+      &Node::new(PAGE, &text(item.label.clone(), Lettering::Label))?,
+      None,
+   );
    let received = STATE.with_borrow(|state| {
-      state.received.iter().find(|(hash, _)| *hash == item.hash).map(|(_, bucket)| *bucket)
+      state
+         .received
+         .iter()
+         .find(|(hash, _)| *hash == item.hash)
+         .map(|(_, bucket)| *bucket)
    });
    let detail = match received {
-      Some(bucket) => format!("Treatment {} (Discord gave you {bucket}) · ID {}", item.bucket, item.hash),
+      Some(bucket) => {
+         format!(
+            "Treatment {} (Discord gave you {bucket}) · ID {}",
+            item.bucket, item.hash
+         )
+      },
       None => format!("Treatment {} · ID {}", item.bucket, item.hash),
    };
-   column.insert(&Node::create(PAGE, &text(detail, TextStyle::Muted))?, None);
-   row.insert(&column, None);
-   row.insert(
-      &Node::create(REMOVE_BASE + index, &button("Remove override", ButtonStyle::Danger))?,
+   column.put(&Node::new(PAGE, &text(detail, Lettering::Quiet))?, None);
+   row.put(&column, None);
+   row.put(
+      &Node::new(
+         REMOVE_BASE + index,
+         &button("Remove override", ButtonLook::Danger),
+      )?,
       None,
    );
    Ok(row)
 }
 
-fn fill_list() -> Result<(), UiError> {
+fn fill_list() -> Result<(), Trouble> {
    let list = overrides();
    let summary = summary_text();
    let stat = summary_stat();
@@ -310,70 +330,88 @@ fn fill_list() -> Result<(), UiError> {
       };
       page
          .summary
-         .update_stat(&stat)
-         .or_else(|_| page.summary.update(&text(summary, TextStyle::Label)))?;
+         .change(&Part::Stat(stat))
+         .or_else(|_| page.summary.change(&text(summary, Lettering::Label)))?;
       for row in page.rows.drain(..) {
-         page.list.remove(&row);
+         page.list.take(&row);
       }
       if list.is_empty() {
-         let empty = Node::create(PAGE, &text("No overrides yet. Add one above.".to_owned(), TextStyle::Muted))?;
-         page.list.insert(&empty, None);
+         let empty = Node::new(
+            PAGE,
+            &text(
+               "No overrides yet. Add one above.".to_owned(),
+               Lettering::Quiet,
+            ),
+         )?;
+         page.list.put(&empty, None);
          page.rows.push(empty);
       }
       for (index, item) in list.iter().enumerate() {
          if index > 0 {
-            let line = Node::create(PAGE, &Component::Divider)?;
-            page.list.insert(&line, None);
+            let line = Node::new(PAGE, &Part::Line)?;
+            page.list.put(&line, None);
             page.rows.push(line);
          }
          let row = override_row(u32::try_from(index).unwrap_or(0), item)?;
-         page.list.insert(&row, None);
+         page.list.put(&row, None);
          page.rows.push(row);
       }
       Ok(())
    })
 }
 
-fn build_page() -> Result<Page, UiError> {
-   let root = Node::create(PAGE, &Component::Column(stack(Space::Md, Align::Stretch)))?;
+fn build_page() -> Result<Page, Trouble> {
+   let root = Node::new(PAGE, &Part::Column(stack(Gap::Medium, Align::Stretch)))?;
    let overview = card(Some("Experiments"), Some(VIOLET))?;
-   let summary = Node::create_stat(PAGE, &summary_stat())
-      .or_else(|_| Node::create(PAGE, &text(summary_text(), TextStyle::Label)))?;
-   overview.insert(&summary, None);
-   overview.insert(
-      &Node::create(
+   let summary = Node::new(PAGE, &Part::Stat(summary_stat()))
+      .or_else(|_| Node::new(PAGE, &text(summary_text(), Lettering::Label)))?;
+   overview.put(&summary, None);
+   overview.put(
+      &Node::new(
          PAGE,
          &text(
             "Pick the treatment Discord should use for an experiment. Changes apply after a restart. Features that also need the server stay off."
                .to_owned(),
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       )?,
       None,
    );
-   root.insert(&overview, None);
+   root.put(&overview, None);
    let adder = card(Some("Add an override"), Some(BLUE))?;
-   let add = Node::create(PAGE, &Component::Row(Stack {
-      gap:   Space::Sm,
-      align: Align::Center,
-      wrap:  true,
-   }))?;
-   add.insert(&Node::create(NAME_INPUT, &input("Experiment name or ID"))?, None);
-   add.insert(&Node::create(BUCKET_INPUT, &input("Treatment, like 1"))?, None);
-   add.insert(&Node::create(ADD, &button("Add override", ButtonStyle::Primary))?, None);
-   adder.insert(&add, None);
-   root.insert(&adder, None);
-   let yours = card(Some("Your overrides"), Some(GOLD))?;
-   let list = Node::create(PAGE, &Component::Column(stack(Space::Sm, Align::Stretch)))?;
-   yours.insert(&list, None);
-   root.insert(&yours, None);
-   let footer = Node::create(PAGE, &Component::Row(stack(Space::Sm, Align::Center)))?;
-   footer.insert(
-      &Node::create(COPY_LIST, &button("Copy my experiment list", ButtonStyle::Secondary))?,
+   let add = Node::new(
+      PAGE,
+      &Part::Row(Stack {
+         gap:   Gap::Small,
+         align: Align::Middle,
+         wraps: true,
+      }),
+   )?;
+   add.put(
+      &Node::new(NAME_INPUT, &input("Experiment name or ID"))?,
       None,
    );
-   root.insert(&footer, None);
-   let mounted = open_page("Experiments", &root)?;
+   add.put(&Node::new(BUCKET_INPUT, &input("Treatment, like 1"))?, None);
+   add.put(
+      &Node::new(ADD, &button("Add override", ButtonLook::Main))?,
+      None,
+   );
+   adder.put(&add, None);
+   root.put(&adder, None);
+   let yours = card(Some("Your overrides"), Some(GOLD))?;
+   let list = Node::new(PAGE, &Part::Column(stack(Gap::Small, Align::Stretch)))?;
+   yours.put(&list, None);
+   root.put(&yours, None);
+   let footer = Node::new(PAGE, &Part::Row(stack(Gap::Small, Align::Middle)))?;
+   footer.put(
+      &Node::new(
+         COPY_LIST,
+         &button("Copy my experiment list", ButtonLook::Second),
+      )?,
+      None,
+   );
+   root.put(&footer, None);
+   let mounted = screen::open_page("Experiments", &root)?;
    Ok(Page {
       _mounted: mounted,
       _root: root,
@@ -393,33 +431,34 @@ fn open() {
       Ok(page) => {
          STATE.with_borrow_mut(|state| state.page = Some(page));
          if fill_list().is_err() {
-            toast("Could not show your overrides");
+            screen::toast("Could not show your overrides");
          }
       },
-      Err(_) => toast("Could not open the experiments page"),
+      Err(_) => screen::toast("Could not open the experiments page"),
    }
 }
 
 fn changed(message: &str) {
-   request_restart();
-   toast(message);
+   options::needs_restart(true);
+   screen::toast(message);
    if fill_list().is_err() {
-      toast("Could not show your overrides");
+      screen::toast("Could not show your overrides");
    }
 }
 
 fn add_override() {
-   let (name, bucket) = STATE.with_borrow(|state| (state.name.trim().to_owned(), state.bucket.trim().to_owned()));
+   let (name, bucket) =
+      STATE.with_borrow(|state| (state.name.trim().to_owned(), state.bucket.trim().to_owned()));
    if name.is_empty() {
-      toast("Type an experiment name or ID first");
+      screen::toast("Type an experiment name or ID first");
       return;
    }
    let Ok(bucket) = bucket.parse::<i64>() else {
-      toast("The treatment must be a whole number, like 1");
+      screen::toast("The treatment must be a whole number, like 1");
       return;
    };
    if !(-1..=1000).contains(&bucket) {
-      toast("The treatment must be between -1 and 1000");
+      screen::toast("The treatment must be between -1 and 1000");
       return;
    }
    let hash = name
@@ -435,21 +474,21 @@ fn add_override() {
    if save(&list) {
       changed("Override saved. Restart Discord to use it");
    } else {
-      toast("Could not save the override");
+      screen::toast("Could not save the override");
    }
 }
 
 fn remove_override(index: usize) {
    let mut list = overrides();
    if index >= list.len() {
-      toast("That override is already gone");
+      screen::toast("That override is already gone");
       return;
    }
    list.remove(index);
    if save(&list) {
       changed("Override removed. Restart Discord to undo it");
    } else {
-      toast("Could not remove the override");
+      screen::toast("Could not remove the override");
    }
 }
 
@@ -462,17 +501,16 @@ fn copy_list() {
          .collect::<Vec<_>>()
    });
    if lines.is_empty() {
-      toast("No experiment data yet. Restart Discord and try again");
+      screen::toast("No experiment data yet. Restart Discord and try again");
       return;
    }
-   copy(&lines.join("\n"));
-   toast("Experiment list copied");
+   screen::copy(&lines.join("\n"));
+   screen::toast("Experiment list copied");
 }
 
 struct Experiments;
 
 #[velacord_sdk::plugin(
-   grants: [rewrite, discord_write],
    description: "Lets you pick the treatment Discord uses for any experiment on your account",
    warning: "Experiments can break parts of Discord. Your overrides are saved on this PC",
    version: "1.1.1",
@@ -480,26 +518,19 @@ struct Experiments;
    enabled: false,
 )]
 impl Plugin for Experiments {
-   async fn init() -> Result<(), String> {
-      define(&[Spec {
-         key:         OPEN_KEY.to_owned(),
-         title:       "Open experiments".to_owned(),
-         description: Some("Add or remove experiment overrides".to_owned()),
-         kind:        Kind::Button(None),
+   async fn start() -> Result<(), String> {
+      options::show(&[OptionRow {
+         key:     OPEN_KEY.to_owned(),
+         title:   "Open experiments".to_owned(),
+         about:   Some("Add or remove experiment overrides".to_owned()),
+         control: Control::Button(None),
       }]);
-      let hook = intercept(READY_HOOK, Event::Ready.name(), Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      })
-      .map_err(|err| err.name().to_owned())?;
-      let interceptor = intercept_responses(RESPONSE_HOOK, &Route {
-         method:   Some(Method::Get),
-         endpoint: Endpoint::Path(Pattern {
-            prefix: "/experiments".to_owned(),
-            suffix: None,
-         }),
-      });
+      let hook = events::listen_first(READY_HOOK, Event::Ready, Only::ALL)
+         .map_err(|err| err.name().to_owned())?;
+      let interceptor = rest::hold_answers(
+         RESPONSE_HOOK,
+         &Route::to(Target::Path("/experiments".to_owned())).only(Method::Get),
+      );
       STATE.with_borrow_mut(|state| {
          state._hook = Some(hook);
          state._interceptor = Some(interceptor);
@@ -507,48 +538,49 @@ impl Plugin for Experiments {
       Ok(())
    }
 
-   fn rewrite(tag: u32, payload: &Payload) -> Verdict {
+   fn passes(tag: u32, payload: &Heard) -> bool {
       if tag == READY_HOOK {
-         patch(&payload.json(), "experiments");
+         patch(payload, "experiments");
       }
-      Verdict::Keep
+      true
    }
 
-   async fn discord_rewrite_response(
-      tag: u32,
-      _request: Request,
-      status: u16,
-      body: &Body,
-   ) -> Option<Response> {
+   async fn held(tag: u32, _request: Request, status: u16, body: &Tree) -> Option<(u16, String)> {
       if tag != RESPONSE_HOOK || !(200..300).contains(&status) {
          return None;
       }
-      patch(&body.json()?, "assignments");
+      patch(&body.at("")?, "assignments");
       None
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == OPEN_KEY {
          open();
       }
    }
 
-   async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
+   async fn touched(tag: u32, event: view::Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE, UiEvent::Dismissed) => STATE.with_borrow_mut(|state| state.page = None),
-         (NAME_INPUT, UiEvent::Input(value)) => STATE.with_borrow_mut(|state| state.name = value),
-         (BUCKET_INPUT, UiEvent::Input(value)) => STATE.with_borrow_mut(|state| state.bucket = value),
-         (NAME_INPUT, UiEvent::Submit(value)) => {
+         (PAGE, view::Touch::Closed) => STATE.with_borrow_mut(|state| state.page = None),
+         (NAME_INPUT, view::Touch::Typed(value)) => {
+            STATE.with_borrow_mut(|state| state.name = value)
+         },
+         (BUCKET_INPUT, view::Touch::Typed(value)) => {
+            STATE.with_borrow_mut(|state| state.bucket = value)
+         },
+         (NAME_INPUT, view::Touch::Entered(value)) => {
             STATE.with_borrow_mut(|state| state.name = value);
             add_override();
          },
-         (BUCKET_INPUT, UiEvent::Submit(value)) => {
+         (BUCKET_INPUT, view::Touch::Entered(value)) => {
             STATE.with_borrow_mut(|state| state.bucket = value);
             add_override();
          },
-         (ADD, UiEvent::Press) => add_override(),
-         (COPY_LIST, UiEvent::Press) => copy_list(),
-         (tag, UiEvent::Press) if tag >= REMOVE_BASE => remove_override((tag - REMOVE_BASE) as usize),
+         (ADD, view::Touch::Pressed) => add_override(),
+         (COPY_LIST, view::Touch::Pressed) => copy_list(),
+         (tag, view::Touch::Pressed) if tag >= REMOVE_BASE => {
+            remove_override((tag - REMOVE_BASE) as usize)
+         },
          _ => {},
       }
    }

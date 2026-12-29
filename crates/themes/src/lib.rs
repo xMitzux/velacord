@@ -10,23 +10,23 @@ mod variables;
 
 pub use color::Color;
 pub use params::{
-   Param,
-   ParamKind,
+   Knob,
+   KnobKind,
    Picked,
 };
 pub use spec::{
-   ResolvedPalette,
-   ThemeMeta,
+   FinalPalette,
+   ThemeAbout,
    ThemeMode,
    ThemeSpec,
 };
 pub use store::{
-   InstalledTheme,
-   ThemeConfig,
-   list_themes,
-   load_active_spec,
-   load_config,
-   read_contained_theme,
-   save_config,
-   valid_theme_file,
+   ThemeChoice,
+   ThemeEntry,
+   active_spec,
+   installed_themes,
+   is_theme_file,
+   load_choice,
+   read_theme,
+   save_choice,
 };

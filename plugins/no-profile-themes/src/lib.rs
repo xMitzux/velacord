@@ -1,32 +1,24 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::rewrite_handler::Verdict;
-use velacord::plugin::{
-   discord::{
+use velacord_sdk::{
+   Tree,
+   app,
+   data::Sweep,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
+   },
+   rest::{
+      self,
       Endpoint,
-      Interceptor,
       Method,
-      Pattern,
       Request,
-      Response,
       Route,
+      Target,
    },
-   discord_write::intercept_responses,
-   entities::Body,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-   },
-   host::current_user,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   rewrite::intercept,
 };
-use velacord_sdk::Api;
 
 const FINERY: [&str; 8] = [
    "avatar_decoration",
@@ -50,12 +42,12 @@ const PEOPLE: [&str; 17] = [
    "CHANNEL_UPDATE",
    "CHANNEL_RECIPIENT_ADD",
    "GUILD_CREATE",
-   "GUILD_MEMBER_ADD",
-   "GUILD_MEMBER_UPDATE",
-   "GUILD_MEMBERS_CHUNK",
    "GUILD_MEMBER_LIST_UPDATE",
+   "GUILD_MEMBERS_CHUNK",
    "PASSIVE_UPDATE_V2",
    "THREAD_MEMBERS_UPDATE",
+   "GUILD_MEMBER_UPDATE",
+   "GUILD_MEMBER_ADD",
    "MESSAGE_REACTION_ADD",
    "TYPING_START",
    "VOICE_STATE_UPDATE",
@@ -71,35 +63,35 @@ enum Hook {
    Answer,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "keepOwn",
       title = "Keep my own",
-      description = "You still see the decoration on your own profile. Restart Discord after a change",
-      default = true
+      about = "You still see the decoration on your own profile. Restart Discord after a change",
+      usual = true
    )]
    keep_own: bool,
 }
 
 thread_local! {
-   static EVENTS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
-   static ANSWERS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+   static EVENTS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+   static ANSWERS: RefCell<Vec<rest::Watch>> = const { RefCell::new(Vec::new()) };
 }
 
 fn finery() -> Vec<String> {
    FINERY.map(str::to_owned).to_vec()
 }
 
-fn user_in(json: &Value, key: &str) -> Option<u64> {
-   json.get(key)?.get("id")?.unsigned()
+fn user_in(json: &Tree, key: &str) -> Option<u64> {
+   json.field(key)?.id("id")
 }
 
-fn undress(json: &Value, spared: Option<u64>) -> bool {
-   json.clear_deep(&finery(), spared)
+fn undress(json: &Tree, spared: Option<u64>) -> bool {
+   json.sweep(&finery(), Sweep::Empty, spared)
 }
 
-fn undress_message(message: &Value, spared: Option<u64>) {
+fn undress_message(message: &Tree, spared: Option<u64>) {
    if spared.is_none() || user_in(message, "author") != spared {
       undress(message, spared);
       return;
@@ -111,7 +103,7 @@ fn undress_message(message: &Value, spared: Option<u64>) {
    }
 }
 
-fn undress_sign_in(event: &Value, spared: Option<u64>) {
+fn undress_sign_in(event: &Tree, spared: Option<u64>) {
    let Some(me) = spared else {
       undress(event, None);
       return;
@@ -121,8 +113,8 @@ fn undress_sign_in(event: &Value, spared: Option<u64>) {
          undress(&part, spared);
          continue;
       }
-      for member in part.items().iter().flat_map(Value::items) {
-         let own = member.get("user_id").and_then(|user| user.unsigned()) == Some(me);
+      for member in part.items().iter().flat_map(Tree::items) {
+         let own = member.id("user_id") == Some(me);
          if !own {
             undress(&member, None);
          }
@@ -130,26 +122,22 @@ fn undress_sign_in(event: &Value, spared: Option<u64>) {
    }
 }
 
-fn path(prefix: &str) -> Endpoint {
-   Endpoint::Path(Pattern {
-      prefix: prefix.to_owned(),
-      suffix: None,
-   })
+fn path(prefix: &str) -> Target {
+   Target::Path(prefix.to_owned())
 }
 
 struct NoProfileThemes;
 
 #[velacord_sdk::plugin(
-   grants: [rewrite, discord_write],
    description: "Shows other people without avatar decorations, profile effects, profile colors, nameplates and styled names",
    version: "0.3.2",
    author: "Velacord",
    enabled: false,
    tags: Hook,
-   settings: Options,
+   options: Options,
 )]
 impl Plugin for NoProfileThemes {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let groups: [(Hook, &[&str]); 3] = [
          (Hook::SignIn, &SIGN_IN),
          (Hook::People, &PEOPLE),
@@ -157,18 +145,14 @@ impl Plugin for NoProfileThemes {
       ];
       for (tag, events) in groups {
          for event in events {
-            let everywhere = Filter {
-               channel: None,
-               guild:   None,
-               author:  None,
-            };
-            match intercept(tag.into(), event, everywhere) {
+            let everywhere = Only::ALL;
+            match events::listen_first(tag, event, everywhere) {
                Ok(hook) => EVENTS.with_borrow_mut(|hooks| hooks.push(hook)),
                Err(err) => {
-                  write(
-                     Level::Info,
-                     &format!("{event} is not cleaned in this Discord version: {}", err.name()),
-                  );
+                  app::note(&format!(
+                     "{event} is not cleaned in this Discord version: {}",
+                     err.name()
+                  ));
                },
             }
          }
@@ -178,28 +162,23 @@ impl Plugin for NoProfileThemes {
       }
       let answers = [
          path("/users/"),
-         Api::Messages.into(),
-         Api::Search.into(),
-         Api::Pins.into(),
+         Endpoint::Messages.into(),
+         Endpoint::Search.into(),
+         Endpoint::Pins.into(),
       ]
       .into_iter()
-      .map(|endpoint| {
-         intercept_responses(Hook::Answer.into(), &Route {
-            method: Some(Method::Get),
-            endpoint,
-         })
-      })
+      .map(|endpoint| rest::hold_answers(Hook::Answer, &Route::to(endpoint).only(Method::Get)))
       .collect();
       ANSWERS.set(answers);
       Ok(())
    }
 
-   fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
-      let event = payload.json();
+   fn passes(tag: Hook, payload: &Heard) -> bool {
+      let event = payload;
       let me = if tag == Hook::SignIn {
-         user_in(&event, "user").or_else(current_user)
+         user_in(&event, "user").or_else(app::me)
       } else {
-         current_user()
+         app::me()
       };
       let spared = me.filter(|_| Options::load().keep_own);
       match tag {
@@ -209,23 +188,16 @@ impl Plugin for NoProfileThemes {
             undress(&event, spared);
          },
       }
-      Verdict::Keep
+      true
    }
 
-   async fn discord_rewrite_response(
-      _tag: Hook,
-      _request: Request,
-      status: u16,
-      body: &Body,
-   ) -> Option<Response> {
+   async fn held(_tag: Hook, _request: Request, status: u16, body: &Tree) -> Option<(u16, String)> {
       if status != 200 {
          return None;
       }
-      let answer = body.json()?;
-      let spared = current_user().filter(|_| Options::load().keep_own);
-      undress(&answer, spared).then(|| Response {
-         status,
-         body: answer.to_text(),
-      })
+      let answer = body.at("")?;
+      let spared = app::me().filter(|_| Options::load().keep_own);
+      undress(&answer, spared);
+      None
    }
 }

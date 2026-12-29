@@ -24,8 +24,8 @@ use crate::{
    client_commands,
    gpui::{
       self,
-      RawAnyElement,
-      RcFnVtbl,
+      ClosureTable,
+      RawElement,
    },
    modal,
    os,
@@ -41,7 +41,7 @@ static LAST: Mutex<Last> = Mutex::new(Last {
    menu:   None,
    hidden: None,
 });
-static ROW: RcFnVtbl = RcFnVtbl::zst(row_pressed as *const c_void);
+static ROW: ClosureTable = ClosureTable::zst(row_pressed as *const c_void);
 
 struct Last {
    menu:   Option<Waiting>,
@@ -63,9 +63,9 @@ impl Waiting {
 }
 
 pub struct Press {
-   pub item:   String,
-   pub window: *mut c_void,
    pub app:    *mut c_void,
+   pub window: *mut c_void,
+   pub item:   String,
 }
 
 fn last() -> MutexGuard<'static, Last> {
@@ -76,7 +76,7 @@ pub fn set_active(active: bool) {
    ACTIVE.turn(active);
 }
 
-pub fn wrap_row(row: *mut RawAnyElement, message: u64) {
+pub fn wrap_row(row: *mut RawElement, message: u64) {
    if message == 0 || !ACTIVE.is_on() {
       return;
    }
@@ -171,14 +171,14 @@ unsafe fn row_pressed(
    row: *const u8,
    event: *mut u8,
    phase: u8,
-   hitbox: *const c_void,
+   hit_area: *const c_void,
    window: *const c_void,
    app: *mut u8,
 ) {
    const LEFT: u8 = 2;
    const RIGHT: u8 = 3;
    let handled = panic::catch_unwind(|| {
-      if phase != modal::PHASE_CAPTURE || !modal::hovered(hitbox, window) {
+      if phase != modal::PHASE_CAPTURE || !modal::hovered(hit_area, window) {
          return;
       }
       let message = row.addr() as u64;
@@ -224,12 +224,12 @@ pub mod pane {
    };
 
    use phoenix_hook::x86::read_memory;
-   use phoenix_sigs::locate::chat::PaneCommands;
+   use phoenix_sigs::locate::chat::PaneActions;
 
    use crate::{
       detour::function_at,
       located::{
-         LazyIndex,
+         LazyMap,
          PANE_COMMANDS,
       },
    };
@@ -241,14 +241,14 @@ pub mod pane {
    const STACK: usize = 4096;
    const MOST: usize = 4096;
 
-   static COMMANDS: OnceLock<PaneCommands> = OnceLock::new();
+   static COMMANDS: OnceLock<PaneActions> = OnceLock::new();
    static HANDLES: LazyLock<Mutex<HashMap<u64, Handle>>> = LazyLock::new(Mutex::default);
 
    fn handles() -> MutexGuard<'static, HashMap<u64, Handle>> {
       HANDLES.lock().unwrap_or_else(PoisonError::into_inner)
    }
 
-   pub fn install(ix: &LazyIndex<'_>) {
+   pub fn install(ix: &LazyMap<'_>) {
       match PANE_COMMANDS.get(ix) {
          Ok(commands) => {
             COMMANDS.get_or_init(|| commands);
@@ -275,7 +275,7 @@ pub mod pane {
          .iter()
          .filter(|&&frame| frame != 0)
          .filter_map(|&frame| read_memory(frame, STACK));
-      if let Some(handle) = stacks.find_map(|stack| handle_in(&stack, &commands.pane_type)) {
+      if let Some(handle) = stacks.find_map(|stack| handle_in(&stack, &commands.pane_kind)) {
          if handles.len() == MOST {
             handles.clear();
          }

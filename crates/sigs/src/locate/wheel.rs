@@ -3,7 +3,7 @@ use phoenix_hook::image::Format;
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Isa,
       Op,
       Step,
@@ -11,44 +11,44 @@ use crate::{
    pick::Pick,
 };
 
-pub const LINUX_ONLY: &str = "Linux only";
-pub const X86_ONLY: &str = "arm64 not supported yet";
+pub const ONLY_LINUX: &str = "Linux only";
+pub const ONLY_INTEL: &str = "arm64 not supported yet";
 
-pub const PER_LINE: f64 = 53.0 / 3.0;
+pub const LINE_STEP: f64 = 53.0 / 3.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Wheel {
    pub list:        usize,
-   pub glide:       Option<usize>,
-   pub per_line:    usize,
+   pub gliding:     Option<usize>,
+   pub line_step:   usize,
    pub step:        Option<f64>,
    pub line_height: usize,
 }
 
-pub fn wheel(ix: &Index<'_>) -> Found<Wheel> {
+pub fn wheel(ix: &CodeMap<'_>) -> Found<Wheel> {
    if ix.image.format != Format::Elf {
-      return Err(LINUX_ONLY.to_owned());
+      return Err(ONLY_LINUX.to_owned());
    }
    if ix.isa == Isa::Aarch64 {
-      return Err(X86_ONLY.to_owned());
+      return Err(ONLY_INTEL.to_owned());
    }
-   let per_line = ix
-      .text(&PER_LINE.to_le_bytes())
+   let line_step = ix
+      .text(&LINE_STEP.to_le_bytes())
       .into_iter()
       .filter(|&at| !ix.loaders(at..at + 8).is_empty())
       .agreed("53/3 px per wheel line")?;
    let scales_in = |file: &str| {
-      let users = ix.loaders(per_line..per_line + 8);
+      let users = ix.loaders(line_step..line_step + 8);
       users.and(&ix.source(file)).one(file)
    };
    let list = scales_in("virtual_list/scroll.rs")?;
    let steps = list.steps();
    Ok(Wheel {
       list: list.start,
-      glide: scales_in("components/wheel_glide.rs")
+      gliding: scales_in("components/wheel_glide.rs")
          .ok()
          .map(|func| func.start),
-      per_line,
+      line_step,
       step: notch(ix, &steps),
       line_height: line_height(ix, &steps)?,
    })
@@ -64,7 +64,7 @@ const fn read_constant(step: &Step) -> Option<usize> {
    }
 }
 
-fn notch(ix: &Index<'_>, steps: &[Step]) -> Option<f64> {
+fn notch(ix: &CodeMap<'_>, steps: &[Step]) -> Option<f64> {
    let mut steps_back = steps
       .iter()
       .filter_map(read_constant)
@@ -75,7 +75,7 @@ fn notch(ix: &Index<'_>, steps: &[Step]) -> Option<f64> {
    steps_back.into_iter().lone().map(|back| -back)
 }
 
-fn line_height(ix: &Index<'_>, steps: &[Step]) -> Found<usize> {
+fn line_height(ix: &CodeMap<'_>, steps: &[Step]) -> Found<usize> {
    const THREE_LINES: f32 = 3.0;
    const FALLBACK_TAG: u64 = 9;
    let loads_three =

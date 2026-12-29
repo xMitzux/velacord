@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       Place,
@@ -34,7 +34,7 @@ pub struct ViewNotify {
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct RenderArgs {
+pub struct PaintArgs {
    pub window: usize,
    pub app:    Option<usize>,
 }
@@ -46,18 +46,18 @@ struct ViewStack {
 }
 
 impl ViewStack {
-   fn locate(ix: &Index<'_>) -> Found<Self> {
+   fn locate(ix: &CodeMap<'_>) -> Found<Self> {
       Self::among(ix, &animation_frame(ix)?)
    }
 
-   fn among(ix: &Index<'_>, frame: &Func<'_>) -> Found<Self> {
+   fn among(ix: &CodeMap<'_>, frame: &Func<'_>) -> Found<Self> {
       let calls = frame.calls().into_iter();
       calls
          .filter_map(|callee| Self::read_by(ix, callee))
          .alike("Window::current_view")
    }
 
-   fn read_by(ix: &Index<'_>, reader: usize) -> Option<Self> {
+   fn read_by(ix: &CodeMap<'_>, reader: usize) -> Option<Self> {
       let window = Term::Arg(ix.isa.arg(0)?);
       let high = if ix.isa == Isa::Aarch64 { 1 } else { 2 };
       let (mut filled, mut last) = (None, None);
@@ -89,15 +89,15 @@ impl ViewStack {
    }
 }
 
-fn animation_frame<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+fn animation_frame<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
    ix.func(modal::animation_frame(ix)?)
 }
 
-pub fn current_view(ix: &Index<'_>) -> Found<usize> {
+pub fn current_view(ix: &CodeMap<'_>) -> Found<usize> {
    ViewStack::locate(ix).map(|stack| stack.reader)
 }
 
-pub fn view_notify(ix: &Index<'_>) -> Found<ViewNotify> {
+pub fn view_notify(ix: &CodeMap<'_>) -> Found<ViewNotify> {
    const CAPTURE: (usize, usize) = (12, 4);
    const CALL_ONCE: usize = 24;
    let frame = animation_frame(ix)?;
@@ -122,7 +122,7 @@ pub fn view_notify(ix: &Index<'_>) -> Found<ViewNotify> {
    })
 }
 
-fn notified_by(ix: &Index<'_>, callback: usize) -> Option<usize> {
+fn notified_by(ix: &CodeMap<'_>, callback: usize) -> Option<usize> {
    let [app, generation, index] = [ix.isa.arg(0)?, ix.isa.arg(1)?, ix.isa.arg(2)?];
    let capture = Term::Arg(app);
    let wanted = [Term::Arg(index), capture.field(0, 4), capture.field(4, 4)];
@@ -192,18 +192,18 @@ fn short_steps(func: &Func<'_>) -> Option<Vec<Step>> {
    Some(func.flat_steps()).filter(|steps| steps.len() <= MOST)
 }
 
-pub fn render_args(ix: &Index<'_>, render: &Func<'_>) -> Option<RenderArgs> {
+pub fn render_args(ix: &CodeMap<'_>, render: &Func<'_>) -> Option<PaintArgs> {
    let steps = render.flat_steps();
    let window = direct_arg(ix, &steps, current_view(ix).ok()?)?;
    let app = rows::dm_app_accessor(ix).and_then(|accessor| direct_arg(ix, &steps, accessor));
-   Some(RenderArgs {
+   Some(PaintArgs {
       window,
       app: app.filter(|&app| app == window + 1),
    })
 }
 
 struct Windows<'ix> {
-   ix:    &'ix Index<'ix>,
+   ix:    &'ix CodeMap<'ix>,
    stack: ViewStack,
    known: HashMap<(usize, usize), Vec<usize>>,
 }
@@ -250,7 +250,7 @@ impl Windows<'_> {
    }
 }
 
-pub fn window_arg(ix: &Index<'_>, func: usize) -> Found<usize> {
+pub fn window_arg(ix: &CodeMap<'_>, func: usize) -> Found<usize> {
    const DEPTH: usize = 4;
    let mut windows = Windows {
       ix,
@@ -261,7 +261,7 @@ pub fn window_arg(ix: &Index<'_>, func: usize) -> Found<usize> {
    taken.alike("Window argument")
 }
 
-pub fn shared_window_arg(ix: &Index<'_>, func: usize) -> Found<usize> {
+pub fn shared_window_arg(ix: &CodeMap<'_>, func: usize) -> Found<usize> {
    if let Ok(window) = window_arg(ix, func) {
       return Ok(window);
    }
@@ -286,7 +286,7 @@ pub fn shared_window_arg(ix: &Index<'_>, func: usize) -> Found<usize> {
       .alike("Window argument shared with Window::current_view")
 }
 
-fn takes_window(ix: &Index<'_>, callee: usize, position: usize, stack: ViewStack) -> bool {
+fn takes_window(ix: &CodeMap<'_>, callee: usize, position: usize, stack: ViewStack) -> bool {
    let (Ok(func), Some(reg)) = (ix.func(callee), ix.isa.arg(position)) else {
       return false;
    };
@@ -310,7 +310,7 @@ fn takes_window(ix: &Index<'_>, callee: usize, position: usize, stack: ViewStack
 }
 
 fn hands_window(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    caller: &Func<'_>,
    (taker, reg): (usize, Reg),
    reader: usize,
@@ -336,7 +336,7 @@ fn hands_window(
       .any(|term| *term != Term::Unknown && windows.contains(term))
 }
 
-pub fn direct_arg(ix: &Index<'_>, steps: &[Step], callee: usize) -> Option<usize> {
+pub fn direct_arg(ix: &CodeMap<'_>, steps: &[Step], callee: usize) -> Option<usize> {
    let first = ix.isa.arg(0)?;
    let last = steps
       .iter()
@@ -350,7 +350,7 @@ pub fn direct_arg(ix: &Index<'_>, steps: &[Step], callee: usize) -> Option<usize
    positions.into_iter().alike("render argument").ok()
 }
 
-pub fn context_app_accessor(ix: &Index<'_>, row: &Func<'_>) -> Option<usize> {
+pub fn context_app_accessor(ix: &CodeMap<'_>, row: &Func<'_>) -> Option<usize> {
    const HEAD: usize = 64;
    let first = ix.isa.arg(0)?;
    let app = behind_slot(ix.isa, 3)?.word(0);
@@ -364,7 +364,7 @@ pub fn context_app_accessor(ix: &Index<'_>, row: &Func<'_>) -> Option<usize> {
 }
 
 pub fn argument_spill(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    steps: &[Step],
    at: usize,
    frame: Reg,
@@ -386,11 +386,11 @@ pub fn argument_spill(
    spill
 }
 
-pub fn composer_window(ix: &Index<'_>, current_view: usize) -> Found<usize> {
+pub fn composer_window(ix: &CodeMap<'_>, current_view: usize) -> Found<usize> {
    render_window(ix, composer::composer_buttons(ix)?, current_view)
 }
 
-pub fn render_window(ix: &Index<'_>, render: usize, current_view: usize) -> Found<usize> {
+pub fn render_window(ix: &CodeMap<'_>, render: usize, current_view: usize) -> Found<usize> {
    const HEAD: usize = 160;
    let (first, second) = (ix.isa.takes(0)?, ix.isa.takes(1)?);
    let steps = ix.func(render)?.flat_steps();

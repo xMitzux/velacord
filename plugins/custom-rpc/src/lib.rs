@@ -1,100 +1,90 @@
 use std::cell::Cell as Flag;
 
-use velacord::plugin::{
-   host::{
-      defer,
-      now,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
+use velacord_sdk::{
+   Trouble,
+   app,
    presence::{
+      self,
       Activity,
-      ActivityButton,
-      ActivityKind,
-      PresenceError,
-      clear_activity,
-      keep_first,
-      show_activity,
+      Doing,
+      Link,
    },
-   storage,
-   ui::toast,
+   screen,
+   since,
+   store,
 };
-use velacord_sdk::since;
 
 const SETTLE_MS: u32 = 1500;
 const SHOW: u32 = 1;
 const KEEP_TIME: u32 = 2;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Kind {
-   #[choice(value = "playing", label = "Playing")]
+   #[offer(value = "playing", label = "Playing")]
    Playing,
-   #[choice(value = "listening", label = "Listening to")]
+   #[offer(value = "listening", label = "Listening to")]
    Listening,
-   #[choice(value = "watching", label = "Watching")]
+   #[offer(value = "watching", label = "Watching")]
    Watching,
-   #[choice(value = "competing", label = "Competing in")]
+   #[offer(value = "competing", label = "Competing in")]
    Competing,
 }
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "application",
       title = "Application ID",
-      description = "From discord.com/developers/applications. Its name becomes the activity name",
-      default = ""
+      about = "From discord.com/developers/applications. Its name becomes the activity name",
+      usual = ""
    )]
-   application:  String,
-   #[setting(key = "kind", title = "Activity type", default = Kind::Playing)]
-   kind:         Kind,
-   #[setting(key = "details", title = "First line", default = "")]
-   details:      String,
-   #[setting(key = "state", title = "Second line", default = "")]
-   state:        String,
-   #[setting(
+   application:   String,
+   #[option(key = "kind", title = "Activity type", usual = Kind::Playing)]
+   kind:          Kind,
+   #[option(key = "details", title = "First line", usual = "")]
+   details:       String,
+   #[option(key = "state", title = "Second line", usual = "")]
+   state:         String,
+   #[option(
       key = "largeImage",
       title = "Big picture",
-      description = "An image link or an art asset name of the application",
-      default = ""
+      about = "An image link or an art asset name of the application",
+      usual = ""
    )]
-   large_image:  String,
-   #[setting(key = "largeText", title = "Big picture hover text", default = "")]
-   large_text:   String,
-   #[setting(
+   large_image:   String,
+   #[option(key = "largeText", title = "Big picture hover text", usual = "")]
+   large_text:    String,
+   #[option(
       key = "smallImage",
       title = "Small picture",
-      description = "An image link or an art asset name of the application",
-      default = ""
+      about = "An image link or an art asset name of the application",
+      usual = ""
    )]
-   small_image:  String,
-   #[setting(key = "smallText", title = "Small picture hover text", default = "")]
-   small_text:   String,
-   #[setting(key = "button1Label", title = "First button text", default = "")]
+   small_image:   String,
+   #[option(key = "smallText", title = "Small picture hover text", usual = "")]
+   small_text:    String,
+   #[option(key = "button1Label", title = "First button text", usual = "")]
    button1_label: String,
-   #[setting(key = "button1Url", title = "First button link", default = "")]
-   button1_url:  String,
-   #[setting(key = "button2Label", title = "Second button text", default = "")]
+   #[option(key = "button1Url", title = "First button link", usual = "")]
+   button1_url:   String,
+   #[option(key = "button2Label", title = "Second button text", usual = "")]
    button2_label: String,
-   #[setting(key = "button2Url", title = "Second button link", default = "")]
-   button2_url:  String,
-   #[setting(
+   #[option(key = "button2Url", title = "Second button link", usual = "")]
+   button2_url:   String,
+   #[option(
       key = "elapsed",
       title = "Show time elapsed",
-      description = "Keeps counting after a restart if Discord is back within 15 minutes",
-      default = true
+      about = "Keeps counting after a restart if Discord is back within 15 minutes",
+      usual = true
    )]
-   elapsed:      bool,
-   #[setting(
+   elapsed:       bool,
+   #[option(
       key = "front",
       title = "Show it next to your games",
-      description = "Discord shows only one \"Playing\" at a time. While a game runs, yours says \"Competing in\", so people can see both",
-      default = true
+      about = "Discord shows only one \"Playing\" at a time. While a game runs, yours says \"Competing in\", so people can see both",
+      usual = true
    )]
-   front:        bool,
+   front:         bool,
 }
 
 thread_local! {
@@ -123,61 +113,59 @@ fn activity(options: &Options) -> Activity {
    ]
    .into_iter()
    .filter_map(|(label, url)| {
-      Some(ActivityButton {
+      Some(Link {
          label: text(label)?,
          url:   text(url)?,
       })
    })
    .collect();
    Activity {
-      kind: match options.kind {
-         Kind::Playing => ActivityKind::Playing,
-         Kind::Listening => ActivityKind::Listening,
-         Kind::Watching => ActivityKind::Watching,
-         Kind::Competing => ActivityKind::Competing,
+      doing:   match options.kind {
+         Kind::Playing => Doing::Playing,
+         Kind::Listening => Doing::Listening,
+         Kind::Watching => Doing::Watching,
+         Kind::Competing => Doing::Competing,
       },
       details: text(&options.details),
-      state: text(&options.state),
-      started_at: options.elapsed.then(|| STARTED.get()),
-      ends_at: None,
-      large_image: text(&options.large_image),
-      large_text: text(&options.large_text),
-      small_image: text(&options.small_image),
-      small_text: text(&options.small_text),
-      buttons,
+      state:   text(&options.state),
+      since:   options.elapsed.then(|| STARTED.get()),
+      until:   None,
+      picture: text(&options.large_image).map(|picture| (picture, text(&options.large_text))),
+      badge:   text(&options.small_image).map(|picture| (picture, text(&options.small_text))),
+      links:   buttons,
    }
 }
 
-fn problem(err: PresenceError) -> &'static str {
+fn problem(err: Trouble) -> &'static str {
    match err {
-      PresenceError::BadApplication => "Discord didn't accept that application ID",
-      PresenceError::Refused => "Discord turned this activity down, check the links and pictures",
-      PresenceError::NoRichPresence => "Discord's rich presence isn't running right now",
-      PresenceError::NotOnThisPlatform => "Custom activities only work on desktop",
-      PresenceError::Failed => "Couldn't show your activity",
+      Trouble::Invalid => "Discord didn't accept that application ID",
+      Trouble::NotAllowed => "Discord turned this activity down, check the links and pictures",
+      Trouble::NotReady => "Discord's rich presence isn't running right now",
+      Trouble::OtherSystem => "Custom activities only work on desktop",
+      _ => "Couldn't show your activity",
    }
 }
 
 async fn show(asked: bool) {
    let options = Options::load();
    let Some(application) = application(&options) else {
-      clear_activity().await;
+      presence::clear().await;
       if asked {
-         toast("Add an application ID to show your activity");
+         screen::toast("Add an application ID to show your activity");
       }
       return;
    };
-   keep_first(options.front);
-   match show_activity(application, activity(&options)).await {
+   presence::stay_on_top(options.front);
+   match presence::show(application, activity(&options)).await {
       Ok(()) => {
          if asked {
-            toast("Activity updated");
+            screen::toast("Activity updated");
          }
       },
       Err(err) => {
-         write(Level::Warn, &format!("custom-rpc: {}", err.name()));
+         app::warn(&format!("custom-rpc: {}", err.name()));
          if asked {
-            toast(problem(err));
+            screen::toast(problem(err));
          }
       },
    }
@@ -185,35 +173,39 @@ async fn show(asked: bool) {
 
 async fn keep_time() {
    loop {
-      if let Err(err) = storage::set(since::KEY, &since::note(STARTED.get(), now())) {
-         write(Level::Warn, &format!("custom-rpc: the time was not kept: {}", err.name()));
+      if let Err(err) = store::write(since::KEY, &since::note(STARTED.get(), app::clock())) {
+         app::warn(&format!(
+            "custom-rpc: the time was not kept: {}",
+            err.name()
+         ));
       }
-      sleep(since::BEAT_MS).await;
+      app::sleep(since::BEAT_MS).await;
    }
 }
 
 struct CustomRpc;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [presence],
+   options: Options,
    description: "Shows an activity of your own on your profile, with text, pictures and buttons",
-   warning: "Everyone who can see your activity sees the text, pictures and buttons you enter",
-   min_velacord: "2026.12.24.0030",
+   warning: "Everyone who can see your activity sees the text, pictures and buttons you enter. Saves the start time on this PC, so the time goes on after a restart",
    version: "1.0.3",
    author: "Velacord",
    platform: "desktop",
    enabled: false,
 )]
 impl Plugin for CustomRpc {
-   async fn init() -> Result<(), String> {
-      STARTED.set(since::resume(storage::get(since::KEY).as_deref(), now()));
-      defer(SHOW, 0);
-      defer(KEEP_TIME, 0);
+   async fn start() -> Result<(), String> {
+      STARTED.set(since::resume(
+         store::read(since::KEY).as_deref(),
+         app::clock(),
+      ));
+      app::later(SHOW, 0);
+      app::later(KEEP_TIME, 0);
       Ok(())
    }
 
-   async fn deferred(tag: u32, id: u64) {
+   async fn later(tag: u32, id: u64) {
       if tag == KEEP_TIME {
          keep_time().await;
          return;
@@ -225,19 +217,19 @@ impl Plugin for CustomRpc {
          show(false).await;
          return;
       }
-      sleep(SETTLE_MS).await;
+      app::sleep(SETTLE_MS).await;
       if u64::from(ROUND.get()) == id {
          show(true).await;
       }
    }
 
-   async fn stopping() {
-      storage::delete(since::KEY);
+   async fn stop() {
+      store::forget(since::KEY);
    }
 
-   async fn setting_changed(_key: OptionsKey, _options: Options) {
+   async fn changed(_key: OptionsKey, _options: Options) {
       let round = ROUND.get().wrapping_add(1).max(1);
       ROUND.set(round);
-      defer(SHOW, u64::from(round));
+      app::later(SHOW, u64::from(round));
    }
 }

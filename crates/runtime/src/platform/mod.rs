@@ -14,8 +14,8 @@ use serde_json::Value as Json;
 use crate::{
    account::FrontAccount,
    discord::{
-      Authorization,
-      DiscordError,
+      ApiFault,
+      AppConsent,
    },
    fetch::{
       FetchError,
@@ -82,7 +82,7 @@ pub enum Notice<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct BannerPicture<'a> {
+pub struct BannerImage<'a> {
    pub round: bool,
    pub url:   &'a str,
 }
@@ -114,11 +114,11 @@ pub trait Platform: Sync {
       path: &str,
       headers: Headers,
       body: Vec<u8>,
-   ) -> Result<Response, DiscordError>;
-   fn authorize(&self, request: &Authorization) -> Result<String, DiscordError>;
+   ) -> Result<Response, ApiFault>;
+   fn authorize(&self, request: &AppConsent) -> Result<String, ApiFault>;
 
-   fn command(&self, _: &str, _: &str) -> Result<String, DiscordError> {
-      Err(DiscordError::NoCommands)
+   fn command(&self, _: &str, _: &str) -> Result<String, ApiFault> {
+      Err(ApiFault::NoCommands)
    }
 
    fn staff(&self, image: &'static Image<'static>);
@@ -171,10 +171,9 @@ pub trait Platform: Sync {
       fn logged(target: &str);
       fn route(request: &remote::Request) -> Option<remote::Reply>;
       fn routes() -> &'static str;
-      fn native_query(what: &str) -> Option<String>;
 
-      fn banner(plugin: &str, title: &str, body: Option<&str>, sticky: bool, picture: Option<BannerPicture<'_>>);
-      fn update_button(id: u64, button: &ButtonSpec);
+      fn banner(plugin: &str, title: &str, body: Option<&str>, sticky: bool, picture: Option<BannerImage<'_>>);
+      fn update_button(id: u64, button: &ButtonParts);
       fn unmount(id: u64);
       fn remove_shortcut(id: u64);
       fn show_user_panel(id: u64, panel: Option<&PanelSpec>);
@@ -183,16 +182,16 @@ pub trait Platform: Sync {
       fn close_page(id: u64);
 
       fn command_removed(id: u64);
-      fn completions_removed(id: u64);
+      fn hints_removed(id: u64);
       fn pickers(picker: Picker, on: bool);
       fn action_removed(action: &WasmAction);
       fn emoji_action_removed(action: &WasmEmojiAction);
-      fn gif_action_removed(action: &WasmGifAction);
+      fn gif_row_removed(action: &GifRow);
       fn sticker_action_removed(action: &WasmStickerAction);
-      fn tab_removed(tab: &WasmTab);
-      fn decorator_added(decorator: &WasmDecorator);
-      fn decorator_removed(decorator: &WasmDecorator);
-      fn redecorate(decorator: &WasmDecorator, only: Option<u64>);
+      fn tab_removed(tab: &PluginTab);
+      fn mark_added(decorator: &WasmMark);
+      fn mark_removed(decorator: &WasmMark);
+      fn redecorate(decorator: &WasmMark, only: Option<u64>);
 
       fn list_abilities(list: SideList) -> Abilities;
       fn list_changed(list: SideList);
@@ -201,7 +200,7 @@ pub trait Platform: Sync {
       fn dm_menu_channel() -> Option<u64>;
 
       fn let_go(holding: Holding);
-      fn drop_look(id: u64);
+      fn look_dropped(id: u64);
       fn set_blurred(message: u64, blurred: bool);
       fn messages_changed();
       fn set_picker(active: bool) -> bool;
@@ -209,10 +208,6 @@ pub trait Platform: Sync {
       fn clear_picked_areas();
       fn set_image_zoom(lens: Option<ZoomLens>) -> bool;
       fn image_zoom_lens() -> Option<ZoomLens>;
-      fn request_frames();
-      fn animate_frames(on: bool) -> bool;
-      fn present_again(pace_with_display: bool);
-      fn backdrop_changed();
 
       fn window_focused() -> Option<bool>;
       fn window_minimized() -> Option<bool>;
@@ -237,37 +232,37 @@ pub trait Platform: Sync {
    }
 
    refused_unless_built! {
-      fn mount_button(plugin: &str, slot: MountSlot, id: u64, button: &ButtonSpec) -> Result<(), UiRefusal>;
-      fn set_folder_icon(id: u64, folder: u64, url: &str) -> Result<(), UiRefusal>;
-      fn add_shortcut(id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal>;
-      fn user_panels() -> Result<(), UiRefusal>;
-      fn open_page(id: u64, page: &PageSpec) -> Result<(), UiRefusal>;
-      fn page_control(control: PageControl) -> Result<(), UiRefusal>;
-      fn choose(title: Option<&str>, message: Option<&str>, options: &[ChoiceSpec]) -> Result<Option<u32>, UiRefusal>;
-      fn profile_cards() -> Result<(), UiRefusal>;
-      fn copy(text: &str) -> Result<(), UiRefusal>;
-      fn open_url(url: &str) -> Result<(), UiRefusal>;
+      fn put_button(plugin: &str, slot: ButtonSpot, id: u64, button: &ButtonParts) -> Result<(), Denied>;
+      fn set_folder_icon(id: u64, folder: u64, url: &str) -> Result<(), Denied>;
+      fn add_shortcut(id: u64, shortcut: ShortcutSpec) -> Result<(), Denied>;
+      fn user_panels() -> Result<(), Denied>;
+      fn open_page(id: u64, page: &PageSpec) -> Result<(), Denied>;
+      fn page_control(control: PageControl) -> Result<(), Denied>;
+      fn choose(title: Option<&str>, message: Option<&str>, options: &[RowLook]) -> Result<Option<u32>, Denied>;
+      fn profile_cards() -> Result<(), Denied>;
+      fn copy(text: &str) -> Result<(), Denied>;
+      fn open_url(url: &str) -> Result<(), Denied>;
 
-      fn insert_composer(text: &str) -> Result<(), UiRefusal>;
-      fn composer_keys(on: bool) -> Result<(), UiRefusal>;
-      fn composer_pastes(on: bool) -> Result<(), UiRefusal>;
-      fn command_added(command: &WasmCommand) -> Result<(), CommandRefusal>;
-      fn completions_added(completions: WasmCompletions) -> Result<(), UiRefusal>;
-      fn action_added(action: &WasmAction) -> Result<(), UiRefusal>;
-      fn emoji_action_added(action: &WasmEmojiAction) -> Result<(), UiRefusal>;
-      fn gif_action_added(action: &WasmGifAction) -> Result<(), UiRefusal>;
-      fn sticker_action_added(action: &WasmStickerAction) -> Result<(), UiRefusal>;
-      fn double_taps(on: bool) -> Result<(), UiRefusal>;
-      fn tab_added(tab: &WasmTab) -> Result<(), UiRefusal>;
-      fn show_tab(tab: &WasmTab, user: u64, id: u64, page: &PageSpec) -> Result<(), UiRefusal>;
+      fn insert_composer(text: &str) -> Result<(), Denied>;
+      fn composer_keys(on: bool) -> Result<(), Denied>;
+      fn composer_pastes(on: bool) -> Result<(), Denied>;
+      fn command_added(command: &PluginCommand) -> Result<(), CommandDenied>;
+      fn hints_added(completions: WasmHints) -> Result<(), Denied>;
+      fn action_added(action: &WasmAction) -> Result<(), Denied>;
+      fn emoji_action_added(action: &WasmEmojiAction) -> Result<(), Denied>;
+      fn gif_row_added(action: &GifRow) -> Result<(), Denied>;
+      fn sticker_action_added(action: &WasmStickerAction) -> Result<(), Denied>;
+      fn double_taps(on: bool) -> Result<(), Denied>;
+      fn tab_added(tab: &PluginTab) -> Result<(), Denied>;
+      fn fill_tab(tab: &PluginTab, user: u64, id: u64, page: &PageSpec) -> Result<(), Denied>;
 
-      fn take(plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal>;
-      fn hide(plugin: &str, id: &str) -> Result<Holding, UiRefusal>;
-      fn hide_from_capture(on: bool) -> Result<(), UiRefusal>;
-      fn trim_memory() -> Result<(), UiRefusal>;
-      fn restart_in_background() -> Result<(), UiRefusal>;
-      fn add_global_shortcut(id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal>;
-      fn show_cover(id: u64, look: CoverLook) -> Result<(), UiRefusal>;
+      fn take(plugin: &str, tweak: Tweak) -> Result<Holding, Denied>;
+      fn hide(plugin: &str, id: &str) -> Result<Holding, Denied>;
+      fn hide_from_capture(on: bool) -> Result<(), Denied>;
+      fn trim_memory() -> Result<(), Denied>;
+      fn restart_in_background() -> Result<(), Denied>;
+      fn add_global_shortcut(id: u64, shortcut: ShortcutSpec) -> Result<(), Denied>;
+      fn show_cover(id: u64, look: CoverLook) -> Result<(), Denied>;
 
       fn restart() -> Result<(), LookError>;
       fn set_look(id: u64, look: &Look) -> Result<(), LookError>;
@@ -285,7 +280,7 @@ pub trait Platform: Sync {
 
       fn play_sound(plugin: &str, sound: SoundSource, volume: u8) -> Result<(), AudioRefusal>;
       fn speak(plugin: &str, text: &str, volume: u8, rate: i8) -> Result<(), AudioRefusal>;
-      fn voice_joins(on: bool) -> Result<(), UiRefusal>;
+      fn voice_joins(on: bool) -> Result<(), Denied>;
       fn join_voice(channel: u64) -> Result<(), VoiceRefusal>;
       fn share_screen(source: &str) -> Result<(), ShareRefusal>;
       fn stop_sharing(key: &str) -> Result<(), ShareRefusal>;

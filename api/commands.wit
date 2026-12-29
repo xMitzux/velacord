@@ -1,0 +1,107 @@
+package velacord:api@1.0.0;
+
+interface commands {
+   use base.{icon, id, spot, trouble};
+
+   enum takes { text, whole, number, truth, person, channel, role, anyone, file }
+
+   variant literal {
+      text(string),
+      whole(s64),
+      number(f64),
+   }
+
+   record offered {
+      name: string,
+      value: literal,
+   }
+
+   record field {
+      name: string,
+      about: string,
+      takes: takes,
+      needed: bool,
+      hints: bool,
+      offers: list<offered>,
+      channel-kinds: list<u16>,
+      least: option<f64>,
+      most: option<f64>,
+      shortest: option<u32>,
+      longest: option<u32>,
+   }
+
+   record step {
+      name: string,
+      about: string,
+      fields: list<field>,
+   }
+
+   record chapter {
+      name: string,
+      about: string,
+      steps: list<step>,
+   }
+
+   variant branch {
+      step(step),
+      chapter(chapter),
+   }
+
+   variant form {
+      words,
+      fields(list<field>),
+      branches(list<branch>),
+   }
+
+   record picked-file {
+      name: string,
+      kind: string,
+      bytes: list<u8>,
+   }
+
+   variant given {
+      text(string),
+      whole(s64),
+      number(f64),
+      truth(bool),
+      person(id),
+      channel(id),
+      role(id),
+      anyone(id),
+      file(picked-file),
+   }
+
+   record call {
+      path: list<string>,
+      words: string,
+      given: list<tuple<string, given>>,
+      spot: spot,
+   }
+
+   variant answer {
+      nothing,
+      reply(string),
+      send(string),
+   }
+
+   record hint {
+      label: string,
+      value: string,
+   }
+
+   resource command;
+
+   add: func(tag: u32, name: string, about: string, icon: option<icon>, form: form) -> result<command, trouble>;
+}
+
+interface on-command {
+   use commands.{answer, call};
+
+   run: async func(tag: u32, call: call) -> answer;
+}
+
+interface on-hints {
+   use commands.{call, hint};
+
+   hints: async func(tag: u32, call: call, field: string, typed: string) -> list<hint>;
+}

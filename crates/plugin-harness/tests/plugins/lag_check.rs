@@ -3,7 +3,7 @@ use std::time::{
    UNIX_EPOCH,
 };
 
-use phoenix_runtime::CommandOutcome;
+use phoenix_runtime::CommandEnd;
 use plugin_harness::{
    App,
    Message,
@@ -33,7 +33,7 @@ fn check(app: &App, discord_works: bool, incidents: Value) {
       app.returns(DISCORD, 503);
    }
    app.answers(STATUS, json!({ "incidents": incidents }));
-   assert_eq!(app.command("lag", ""), CommandOutcome::Nothing);
+   assert_eq!(app.command("lag", ""), CommandEnd::Nothing);
    app.page().press("Check now");
 }
 
@@ -89,7 +89,7 @@ fn notices_messages_that_arrive_late() {
 #[test]
 fn asks_nobody_before_the_button_is_pressed() {
    with_plugin(|app| {
-      assert_eq!(app.command("lag", ""), CommandOutcome::Nothing);
+      assert_eq!(app.command("lag", ""), CommandEnd::Nothing);
       says(app, "Press the button");
       assert!(app.requests().is_empty());
    });

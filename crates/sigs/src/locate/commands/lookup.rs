@@ -1,33 +1,35 @@
 use std::collections::HashSet;
 
+use phoenix_hook::image::WORD;
+
 use super::{
-   BuiltinRun,
-   BuiltinTable,
    Callee,
+   CommandRunner,
+   CommandTable,
    at_most,
 };
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       op,
    },
    pick::Pick,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct BuiltinLookup {
+pub struct CommandLookup {
    pub name:      usize,
    pub analytics: usize,
 }
 
-pub fn builtin_lookup(
-   ix: &Index<'_>,
-   table: &BuiltinTable,
-   run: &BuiltinRun,
+pub fn command_lookup(
+   ix: &CodeMap<'_>,
+   table: &CommandTable,
+   run: &CommandRunner,
    submit: Callee,
-) -> Found<BuiltinLookup> {
+) -> Found<CommandLookup> {
    const FEWEST_ENTRIES: usize = 3;
    const LARGEST: usize = 2048;
    const LARGEST_GETTER: usize = 32;
@@ -35,7 +37,7 @@ pub fn builtin_lookup(
    let is_entry = |at: usize| {
       let starts = std::iter::once(table.rows.start).chain(table.copies.iter().copied());
       let mut inside = starts.filter_map(|start| at.checked_sub(start));
-      inside.any(|offset| offset < size && offset.is_multiple_of(table.rows.stride))
+      inside.any(|disp| disp < size && disp.is_multiple_of(table.rows.stride))
    };
    let gets = |callee: usize| {
       let getter = ix.function(callee);
@@ -59,13 +61,13 @@ pub fn builtin_lookup(
       .filter(|func| !composes.contains(&func.start))
       .one("analytics of built-in commands")?;
    at_most(ix, analytics.start, 5, "analytics")?;
-   Ok(BuiltinLookup {
+   Ok(CommandLookup {
       name:      name.start,
       analytics: analytics.start,
    })
 }
 
-pub fn builtin_analytics(ix: &Index<'_>, lookup: &BuiltinLookup) -> Found<Callee> {
+pub fn command_analytics(ix: &CodeMap<'_>, lookup: &CommandLookup) -> Found<Callee> {
    const LARGEST: usize = 0x1000;
    const DEPTH: usize = 3;
    const METHODS: std::ops::Range<usize> = 3..7;
@@ -88,7 +90,7 @@ pub fn builtin_analytics(ix: &Index<'_>, lookup: &BuiltinLookup) -> Found<Callee
       addresses.any(|(_, target)| event.contains(&target))
    };
    let is_event = |at: usize| {
-      let mut methods = METHODS.filter_map(|slot| ix.code_at(at + slot * ix.image.pointer_width));
+      let mut methods = METHODS.filter_map(|slot| ix.code_at(at + slot * WORD));
       event.contains(&at) || methods.any(names_event)
    };
    let reached = ix.reached(tracker, LARGEST, DEPTH);

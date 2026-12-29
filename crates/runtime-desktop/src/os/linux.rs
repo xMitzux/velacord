@@ -2,19 +2,15 @@ use std::fs;
 
 use phoenix_hook::image::Image;
 
-pub use self::frames::{
-   force_redraw,
-   request_frames,
-};
-#[cfg(x86_desktop)] pub use self::frames::frame_again;
+pub use self::frames::force_redraw;
+use crate::located::LazyMap;
 pub use crate::shortcuts::linux::tap_modifiers;
-use crate::located::LazyIndex;
 
 mod display;
 mod frames;
 mod video;
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    video::install(image, ix);
    display::install(image, ix);
    frames::install(image, ix);

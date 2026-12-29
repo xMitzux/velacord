@@ -86,7 +86,10 @@ struct TextRule {
 }
 
 fn patterns(sources: &[&str]) -> Vec<Pattern> {
-   sources.iter().map(|source| Pattern::caseless(source)).collect()
+   sources
+      .iter()
+      .map(|source| Pattern::caseless(source))
+      .collect()
 }
 
 fn rule(
@@ -274,14 +277,19 @@ const KNOWN_SITES: &[&str] = &[
    "tenor.com",
 ];
 
-static URL_IN_TEXT: LazyLock<Pattern> = LazyLock::new(|| Pattern::caseless(r"https?:\/\/[^\s<>()]+"));
+static URL_IN_TEXT: LazyLock<Pattern> =
+   LazyLock::new(|| Pattern::caseless(r"https?:\/\/[^\s<>()]+"));
 
 fn unknown_link_host(content: &str) -> Option<String> {
    for url in URL_IN_TEXT.all(content, 0) {
       let Some(parsed) = Url::parse(url) else {
          continue;
       };
-      let host = parsed.host.strip_prefix("www.").unwrap_or(&parsed.host).to_owned();
+      let host = parsed
+         .host
+         .strip_prefix("www.")
+         .unwrap_or(&parsed.host)
+         .to_owned();
       if !KNOWN_SITES
          .iter()
          .any(|site| host == *site || host.ends_with(&format!(".{site}")))
@@ -293,9 +301,37 @@ fn unknown_link_host(content: &str) -> Option<String> {
 }
 
 const PROGRAM_EXTENSIONS: &[&str] = &[
-   "exe", "scr", "bat", "cmd", "com", "msi", "msix", "msp", "ps1", "psm1", "vbs", "vbe", "jse",
-   "wsf", "wsh", "hta", "lnk", "pif", "reg", "cpl", "jar", "appx", "appxbundle", "apk", "dll",
-   "scf", "url", "inf", "application", "gadget", "msc",
+   "exe",
+   "scr",
+   "bat",
+   "cmd",
+   "com",
+   "msi",
+   "msix",
+   "msp",
+   "ps1",
+   "psm1",
+   "vbs",
+   "vbe",
+   "jse",
+   "wsf",
+   "wsh",
+   "hta",
+   "lnk",
+   "pif",
+   "reg",
+   "cpl",
+   "jar",
+   "appx",
+   "appxbundle",
+   "apk",
+   "dll",
+   "scf",
+   "url",
+   "inf",
+   "application",
+   "gadget",
+   "msc",
 ];
 const SCRIPT_EXTENSIONS: &[&str] = &["js", "py", "pyw", "iso", "img", "vhd", "vhdx"];
 const ARCHIVE_EXTENSIONS: &[&str] = &["zip", "rar", "7z", "tar", "gz", "tgz"];
@@ -332,7 +368,9 @@ pub fn file_risk(filename: &str) -> Option<Finding> {
          return Some(Finding::new(
             "file-disguised",
             Severity::High,
-            format!("\"{filename}\" pretends to be a picture or document but is a program (.{ext})."),
+            format!(
+               "\"{filename}\" pretends to be a picture or document but is a program (.{ext})."
+            ),
          ));
       }
       return Some(Finding::new(
@@ -407,8 +445,8 @@ pub fn analyze(input: &ScanInput<'_>) -> Option<Analysis> {
    let text = format!("{}\n{embed_text}", input.content);
    let mut baited = false;
    for rule in TEXT_RULES.iter() {
-      let matched = rule.needs.as_ref().is_none_or(|needs| needs.test(&text))
-         && any(&rule.patterns, &text);
+      let matched =
+         rule.needs.as_ref().is_none_or(|needs| needs.test(&text)) && any(&rule.patterns, &text);
       if !matched {
          continue;
       }
@@ -417,7 +455,11 @@ pub fn analyze(input: &ScanInput<'_>) -> Option<Analysis> {
    }
 
    if baited && let Some(host) = unknown_link_host(&input.content) {
-      add(Finding::new("link", Severity::Info, format!("Links to {host}.")));
+      add(Finding::new(
+         "link",
+         Severity::Info,
+         format!("Links to {host}."),
+      ));
    }
 
    let mut has_archive = false;
@@ -475,7 +517,11 @@ pub fn analyze(input: &ScanInput<'_>) -> Option<Analysis> {
             break;
          }
       }
-      add(Finding::new("stranger", Severity::Info, "Not on your friends list."));
+      add(Finding::new(
+         "stranger",
+         Severity::Info,
+         "Not on your friends list.",
+      ));
    }
 
    let age_days = (input.now - input.author.created_at).div_euclid(DAY_MS);
@@ -500,15 +546,24 @@ pub fn analyze(input: &ScanInput<'_>) -> Option<Analysis> {
    } else {
       findings
    };
-   let count = |severity| relevant.iter().filter(|finding| finding.severity == severity).count();
-   let (high, medium, info) = (count(Severity::High), count(Severity::Medium), count(Severity::Info));
+   let count = |severity| {
+      relevant
+         .iter()
+         .filter(|finding| finding.severity == severity)
+         .count()
+   };
+   let (high, medium, info) = (
+      count(Severity::High),
+      count(Severity::Medium),
+      count(Severity::Info),
+   );
 
    if high == 0 && !(medium > 0 && (info > 0 || medium >= 2)) {
       return None;
    }
    relevant.sort_by_key(|finding| finding.severity);
    Some(Analysis {
-      level: if high > 0 { Level::High } else { Level::Medium },
+      level:    if high > 0 { Level::High } else { Level::Medium },
       findings: relevant,
    })
 }

@@ -5,17 +5,17 @@ use base64::{
    engine::general_purpose::STANDARD_NO_PAD,
 };
 
-use super::DiscordError;
+use super::ApiFault;
 use crate::shared::held;
 
 const MOST: usize = 16;
 const ONLY_THIS_REQUEST: [&str; 8] = [
-   "accept-encoding",
+   "host",
    "connection",
+   "accept-encoding",
+   "transfer-encoding",
    "content-length",
    "content-type",
-   "host",
-   "transfer-encoding",
    "x-audit-log-reason",
    "x-context-properties",
 ];
@@ -110,13 +110,13 @@ pub fn session_request(
    account: Account<'_>,
    path: &str,
    headers: Headers,
-) -> Result<(String, Headers), DiscordError> {
+) -> Result<(String, Headers), ApiFault> {
    if !path.starts_with('/') {
       let path = path.to_owned();
-      return Err(DiscordError::Path { path });
+      return Err(ApiFault::Path { path });
    }
    let session = held(&SESSIONS).of(account).cloned();
-   let session = session.ok_or(DiscordError::NoSession)?;
+   let session = session.ok_or(ApiFault::NoSession)?;
    let replaced = |name: &str| {
       headers
          .iter()

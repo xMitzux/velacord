@@ -1,6 +1,4 @@
 mod clock;
-mod kit;
-
 use std::{
    cell::RefCell,
    collections::{
@@ -9,55 +7,52 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   entities::{
-      Message,
-      MessageFlags,
-   },
-   host::defer,
-   json::Value,
-   log::{
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Tree,
+   Trouble,
+   app::{
+      self,
       Level,
-      write,
    },
-   navigation::{
-      NavigationError,
-      open_message,
-   },
-   stores::{
-      Cell,
-      find_message,
-      sql,
-   },
-   types::{
-      Icon,
+   build,
+   data::mark,
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
       Place,
    },
-   ui::{
-      Action,
-      Button,
-      ButtonStyle,
+   menus::{
+      self,
       Choice,
-      Component,
-      Decorator,
+      Entry,
+      Menu,
+      Row,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      MessageAction,
-      Mounted,
+   },
+   travel,
+   view::{
+      Button,
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Piece,
-      Rendered,
-      Space,
-      TextStyle,
-      add_message_action,
-      copy,
-      decorate,
-      open_dialog,
-      toast,
+      Part,
+      Touch,
    },
 };
-use velacord_sdk::Decoration;
 
 const ROW: u32 = 1;
 const CLOSE: u32 = 2;
@@ -96,15 +91,15 @@ struct Target {
 }
 
 struct Shown {
-   _mounted: Mounted,
+   _mounted: screen::Shown,
    _nodes:   Vec<Node>,
    target:   Option<Target>,
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
    static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static DECORATOR: RefCell<Option<Marker>> = const { RefCell::new(None) };
    static NOTES: RefCell<Notes> = RefCell::new(Notes::default());
 }
 
@@ -127,18 +122,18 @@ impl Notes {
    }
 }
 
-fn snowflake_of(value: &Value) -> Option<u64> {
-   value.unsigned().or_else(|| value.text()?.parse().ok())
+fn snowflake_of(value: &Tree) -> Option<u64> {
+   value.as_id().or_else(|| value.as_text()?.parse().ok())
 }
 
-fn field_id(value: &Value, key: &str) -> Option<u64> {
-   value.get(key).as_ref().and_then(snowflake_of)
+fn field_id(value: &Tree, key: &str) -> Option<u64> {
+   value.field(key).as_ref().and_then(snowflake_of)
 }
 
-fn word(value: &Value, key: &str) -> Option<String> {
+fn word(value: &Tree, key: &str) -> Option<String> {
    value
-      .get(key)
-      .and_then(|value| value.text())
+      .field(key)
+      .and_then(|value| value.as_text())
       .filter(|text| !text.trim().is_empty())
 }
 
@@ -150,9 +145,9 @@ fn shortened(text: &str) -> String {
    format!("{}…", cut.trim_end())
 }
 
-fn reference_of(json: &Value) -> Option<Reference> {
-   let reference = json.get("message_reference")?;
-   if reference.get("type").and_then(|kind| kind.unsigned()) != Some(FORWARD) {
+fn reference_of(json: &Tree) -> Option<Reference> {
+   let reference = json.at("message_reference")?;
+   if reference.id("type") != Some(FORWARD) {
       return None;
    }
    Some(Reference {
@@ -163,13 +158,13 @@ fn reference_of(json: &Value) -> Option<Reference> {
 }
 
 fn is_forward(message: &Message) -> bool {
-   message.flags().contains(MessageFlags::HAS_SNAPSHOT)
-      || !message.snapshots().is_empty()
-      || reference_of(&message.json()).is_some()
+   message.marked(mark::FORWARD)
+      || !message.list("message_snapshots/*/message").is_empty()
+      || reference_of(message).is_some()
 }
 
-fn extras_of(json: &Value) -> Vec<String> {
-   let count = |key: &str| json.get(key).map(|list| list.items().len()).unwrap_or(0);
+fn extras_of(json: &Tree) -> Vec<String> {
+   let count = |key: &str| json.field(key).map(|list| list.items().len()).unwrap_or(0);
    let mut extras = Vec::new();
    match count("attachments") {
       0 => {},
@@ -186,26 +181,26 @@ fn extras_of(json: &Value) -> Vec<String> {
 }
 
 fn snapshot_of(message: &Message) -> Option<Snapshot> {
-   if let Some(inner) = message.snapshots().into_iter().next() {
-      let json = inner.json();
-      let author = inner
-         .author()
-         .and_then(|author| author.username())
-         .or_else(|| {
-            let author = json.get("author")?;
-            word(&author, "global_name").or_else(|| word(&author, "username"))
-         });
+   if let Some(inner) = message
+      .list("message_snapshots/*/message")
+      .into_iter()
+      .next()
+   {
+      let author = inner.text("author/username").or_else(|| {
+         let author = inner.at("author")?;
+         word(&author, "global_name").or_else(|| word(&author, "username"))
+      });
       return Some(Snapshot {
          text: shortened(&inner.content().unwrap_or_default()),
-         extras: extras_of(&json),
+         extras: extras_of(&inner),
          author,
       });
    }
-   let snapshots = message.json().get("message_snapshots")?;
+   let snapshots = message.at("message_snapshots")?;
    let first = snapshots.items().into_iter().next()?;
-   let inner = first.get("message")?;
+   let inner = first.at("message")?;
    let author = inner
-      .get("author")
+      .at("author")
       .and_then(|author| word(&author, "global_name").or_else(|| word(&author, "username")));
    Some(Snapshot {
       text: shortened(&word(&inner, "content").unwrap_or_default()),
@@ -217,18 +212,18 @@ fn snapshot_of(message: &Message) -> Option<Snapshot> {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
-      Cell::Real(_) | Cell::Null => None,
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
+      Cell::Number(_) | Cell::Nothing => None,
    }
    .filter(|text| !text.is_empty())
 }
 
 async fn first_row(query: &str, args: Vec<String>) -> Vec<Cell> {
-   match sql(query.to_owned(), args).await {
+   match past::ask(query.to_owned(), args).await {
       Ok(found) => found.rows.into_iter().next().unwrap_or_default(),
       Err(err) => {
-         write(Level::Debug, &format!("forward-origin: cache: {err}"));
+         app::log(Level::Debug, &format!("forward-origin: cache: {err}"));
          Vec::new()
       },
    }
@@ -288,7 +283,10 @@ fn where_line(reference: &Reference, place: &Origin) -> String {
 
 fn channel_line(reference: &Reference, place: &Origin) -> Option<String> {
    if reference.guild.or(place.key_guild).is_none() {
-      return place.channel_name.as_ref().map(|name| format!("Chat: {name}"));
+      return place
+         .channel_name
+         .as_ref()
+         .map(|name| format!("Chat: {name}"));
    }
    Some(place.channel_name.as_ref().map_or_else(
       || "Channel: not visible to you".to_owned(),
@@ -302,19 +300,27 @@ fn open_button(enabled: bool) -> Option<Node> {
    } else {
       "Can't open: you are not in that channel"
    };
-   Node::create(OPEN, &Component::Button(Button {
-      label:    label.to_owned(),
-      icon:     None,
-      style:    ButtonStyle::Primary,
-      active:   false,
-      disabled: !enabled,
-   }))
+   Node::new(
+      OPEN,
+      &Part::Button(Button {
+         label:    label.to_owned(),
+         icon:     None,
+         look:     ButtonLook::Main,
+         active:   false,
+         disabled: !enabled,
+      }),
+   )
    .ok()
 }
 
 fn link_of(target: &Target) -> String {
-   let guild = target.guild.map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
-   format!("https://discord.com/channels/{guild}/{}/{}", target.channel, target.message)
+   let guild = target
+      .guild
+      .map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
+   format!(
+      "https://discord.com/channels/{guild}/{}/{}",
+      target.channel, target.message
+   )
 }
 
 fn show(
@@ -323,26 +329,40 @@ fn show(
    place: &Origin,
    snapshot: Option<&Snapshot>,
 ) -> Option<()> {
-   let root = kit::column(0, Space::Md)?;
-   let stats = kit::row(0, Space::Sm)?;
+   let root = build::column(0, Gap::Medium)?;
+   let stats = build::row(0, Gap::Small)?;
    let forwarded_at = clock::snowflake_ms(forward_id);
    if let Some(original) = reference.message {
       let written_at = clock::snowflake_ms(original);
-      kit::add(&stats, kit::stat("Written", &clock::full(written_at), None, None));
+      build::add(
+         &stats,
+         build::stat("Written", &clock::full(written_at), None, None),
+      );
       let gap = forwarded_at.saturating_sub(written_at);
       let later = format!("{} later", clock::span(gap));
-      kit::add(
+      build::add(
          &stats,
-         kit::stat("Forwarded", &clock::full(forwarded_at), Some(later.as_str()), None),
+         build::stat(
+            "Forwarded",
+            &clock::full(forwarded_at),
+            Some(later.as_str()),
+            None,
+         ),
       );
    } else {
-      kit::add(&stats, kit::stat("Forwarded", &clock::full(forwarded_at), None, None));
+      build::add(
+         &stats,
+         build::stat("Forwarded", &clock::full(forwarded_at), None, None),
+      );
    }
-   kit::add(&root, Some(stats));
-   let origin = kit::card(Some("Comes from"), None)?;
-   kit::add(&origin, kit::text(&where_line(reference, place), TextStyle::Body));
+   build::add(&root, Some(stats));
+   let origin = build::card(Some("Comes from"), None)?;
+   build::add(
+      &origin,
+      build::text(&where_line(reference, place), Lettering::Normal),
+   );
    if let Some(line) = channel_line(reference, place) {
-      kit::add(&origin, kit::text(&line, TextStyle::Body));
+      build::add(&origin, build::text(&line, Lettering::Normal));
    }
    let author = snapshot
       .and_then(|snapshot| snapshot.author.clone())
@@ -350,35 +370,43 @@ fn show(
          || "Author: Discord does not share who wrote a forwarded message".to_owned(),
          |name| format!("Author: {name}"),
       );
-   kit::add(&origin, kit::text(&author, TextStyle::Body));
-   kit::add(&root, Some(origin));
+   build::add(&origin, build::text(&author, Lettering::Normal));
+   build::add(&root, Some(origin));
    if let Some(snapshot) = snapshot {
-      let preview = kit::card(Some("Forwarded text"), None)?;
+      let preview = build::card(Some("Forwarded text"), None)?;
       if snapshot.text.is_empty() {
-         kit::add(&preview, kit::text("No text", TextStyle::Muted));
+         build::add(&preview, build::text("No text", Lettering::Quiet));
       } else {
-         kit::add(&preview, kit::text(&snapshot.text, TextStyle::Body));
+         build::add(&preview, build::text(&snapshot.text, Lettering::Normal));
       }
       if !snapshot.extras.is_empty() {
-         kit::add(&preview, kit::text(&snapshot.extras.join(" "), TextStyle::Muted));
+         build::add(
+            &preview,
+            build::text(&snapshot.extras.join(" "), Lettering::Quiet),
+         );
       }
-      kit::add(&root, Some(preview));
+      build::add(&root, Some(preview));
    }
    let target = match (reference.channel, reference.message) {
-      (Some(channel), Some(message)) => Some(Target {
-         guild: reference.guild.or(place.key_guild),
-         channel,
-         message,
-      }),
+      (Some(channel), Some(message)) => {
+         Some(Target {
+            guild: reference.guild.or(place.key_guild),
+            channel,
+            message,
+         })
+      },
       _ => None,
    };
-   let footer = kit::row(0, Space::Sm)?;
-   kit::add(&footer, kit::button(CLOSE, "Close", ButtonStyle::Secondary));
+   let footer = build::row(0, Gap::Small)?;
+   build::add(&footer, build::button(CLOSE, "Close", ButtonLook::Second));
    if target.is_some() {
-      kit::add(&footer, kit::button(COPY_LINK, "Copy link to original", ButtonStyle::Secondary));
+      build::add(
+         &footer,
+         build::button(COPY_LINK, "Copy link to original", ButtonLook::Second),
+      );
    }
-   kit::add(&footer, open_button(place.known && target.is_some()));
-   let mounted = open_dialog(
+   build::add(&footer, open_button(place.known && target.is_some()));
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    "Forwarded from".to_owned(),
          subtitle: None,
@@ -387,7 +415,7 @@ fn show(
       &root,
       Some(&footer),
    )
-   .inspect_err(|err| write(Level::Warn, &format!("forward-origin: dialog: {}", err.name())))
+   .inspect_err(|err| app::warn(&format!("forward-origin: dialog: {}", err.name())))
    .ok()?;
    SHOWN.set(Some(Shown {
       _mounted: mounted,
@@ -402,19 +430,21 @@ fn open_original() {
       let target = shown.as_ref()?.target.as_ref()?;
       Some((target.guild, target.channel, target.message))
    }) else {
-      toast("The original message is not known");
+      screen::toast("The original message is not known");
       return;
    };
-   match open_message(guild, channel, message) {
+   match travel::to_message(guild, channel, message) {
       Ok(()) => {
-         toast("Opening the original message");
+         screen::toast("Opening the original message");
          SHOWN.set(None);
       },
-      Err(NavigationError::TooFast) => toast("One moment, still opening"),
-      Err(NavigationError::NotOnThisPlatform) => toast("Opening messages is not available on this device"),
+      Err(Trouble::TooSoon) => screen::toast("One moment, still opening"),
+      Err(Trouble::OtherSystem) => {
+         screen::toast("Opening messages is not available on this device")
+      },
       Err(err) => {
-         write(Level::Warn, &format!("forward-origin: open: {}", err.name()));
-         toast("The original message could not be opened");
+         app::warn(&format!("forward-origin: open: {}", err.name()));
+         screen::toast("The original message could not be opened");
       },
    }
 }
@@ -429,14 +459,18 @@ fn source_text(reference: &Reference, place: &Origin) -> String {
       };
    }
    match place.channel_kind {
-      Some(1) => place
-         .channel_name
-         .as_ref()
-         .map_or_else(|| "a direct message".to_owned(), |name| format!("a direct message with {name}")),
-      Some(3) => place
-         .channel_name
-         .as_ref()
-         .map_or_else(|| "a group chat".to_owned(), |name| format!("the group chat {name}")),
+      Some(1) => {
+         place.channel_name.as_ref().map_or_else(
+            || "a direct message".to_owned(),
+            |name| format!("a direct message with {name}"),
+         )
+      },
+      Some(3) => {
+         place.channel_name.as_ref().map_or_else(
+            || "a group chat".to_owned(),
+            |name| format!("the group chat {name}"),
+         )
+      },
       _ if place.known => "a private chat".to_owned(),
       _ => "a chat or server you can't see".to_owned(),
    }
@@ -446,10 +480,10 @@ async fn note_for(message: &Message) -> Option<String> {
    if !is_forward(message) {
       return None;
    }
-   let reference = reference_of(&message.json())?;
+   let reference = reference_of(message)?;
    let place = locate(&reference).await;
    let mut text = format!("Forwarded from {}", source_text(&reference, &place));
-   if let (Some(original), Some(forward)) = (reference.message, message.id()) {
+   if let (Some(original), Some(forward)) = (reference.message, message.id("id")) {
       let gap = clock::snowflake_ms(forward).saturating_sub(clock::snowflake_ms(original));
       if gap >= 3_600_000 {
          text.push_str(&format!(" \u{b7} written {} earlier", clock::span(gap)));
@@ -459,7 +493,7 @@ async fn note_for(message: &Message) -> Option<String> {
 }
 
 async fn look_up(id: u64) {
-   let note = match find_message(id).await {
+   let note = match past::message(id).await {
       Some(message) => note_for(&message).await,
       None => None,
    };
@@ -468,7 +502,7 @@ async fn look_up(id: u64) {
    if shown {
       DECORATOR.with_borrow(|decorator| {
          if let Some(decorator) = decorator {
-            decorator.invalidate(Some(id));
+            decorator.refresh(Some(id));
          }
       });
    }
@@ -477,91 +511,90 @@ async fn look_up(id: u64) {
 struct ForwardOrigin;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, navigation],
    description: "Shows under forwarded messages where they came from and how old they are, with the full details and the original a right click away",
    version: "1.1.3",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for ForwardOrigin {
-   async fn init() -> Result<(), String> {
-      let action = add_message_action(ROW, &MessageAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let action = menus::add(ROW, Menu::Message, &Row {
+         face:       Choice {
             label:  "Where was this forwarded from".to_owned(),
-            icon:   Some(Icon::Mana("CircleInformation".to_owned())),
+            icon:   Some(Icon::Named("CircleInformation".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       })
       .map_err(|err| err.name().to_owned())?;
       ACTION.set(Some(action));
-      if let Ok(decorator) = decorate(NOTE, Decoration::MessageContent.name(), 0) {
+      if let Ok(decorator) = marks::add(NOTE, Place::MessageContent, 0) {
          DECORATOR.set(Some(decorator));
       }
       Ok(())
    }
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
+   fn draw(_tag: u32, id: u64) -> Option<Drawing> {
       let text = NOTES.with_borrow_mut(|notes| {
          match notes.found.get(&id) {
             Some(note) => note.clone(),
             None => {
                notes.remember(id, None);
-               defer(NOTE, id);
+               app::later(NOTE, id);
                None
             },
          }
       })?;
-      Some(Rendered {
+      Some(Drawing {
          pieces: vec![Piece {
-            text:  format!("\u{21aa} {text}"),
-            color: Some(MUTED),
-            icons: Vec::new(),
+            text:    format!("\u{21aa} {text}"),
+            color:   Some(MUTED),
+            symbols: Vec::new(),
          }],
-         tint:   None,
+         wash:   None,
       })
    }
 
-   async fn deferred(_tag: u32, id: u64) {
+   async fn later(_tag: u32, id: u64) {
       look_up(id).await;
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       is_forward(message)
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       if !is_forward(message) {
-         toast("This message was not forwarded");
+         screen::toast("This message was not forwarded");
          return;
       }
-      let reference = reference_of(&message.json()).unwrap_or(Reference {
+      let reference = reference_of(message).unwrap_or(Reference {
          guild:   None,
          channel: None,
          message: None,
       });
       let origin = locate(&reference).await;
       let snapshot = snapshot_of(message);
-      let forward_id = message.id().unwrap_or(0);
+      let forward_id = message.id("id").unwrap_or(0);
       SHOWN.set(None);
       if show(forward_id, &reference, &origin, snapshot.as_ref()).is_none() {
-         toast("The forward details could not be opened");
+         screen::toast("The forward details could not be opened");
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (CLOSE, Event::Press) | (_, Event::Dismissed) => SHOWN.set(None),
-         (OPEN, Event::Press) => open_original(),
-         (COPY_LINK, Event::Press) => {
+         (CLOSE, Touch::Pressed) | (_, Touch::Closed) => SHOWN.set(None),
+         (OPEN, Touch::Pressed) => open_original(),
+         (COPY_LINK, Touch::Pressed) => {
             match SHOWN.with_borrow(|shown| shown.as_ref()?.target.as_ref().map(link_of)) {
                Some(link) => {
-                  copy(&link);
-                  toast("Link copied");
+                  screen::copy(&link);
+                  screen::toast("Link copied");
                },
-               None => toast("The original message is not known"),
+               None => screen::toast("The original message is not known"),
             }
          },
          _ => {},

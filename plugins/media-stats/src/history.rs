@@ -1,14 +1,8 @@
-use crate::velacord::plugin::{
-   discord::get,
-   host::sleep,
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
+use velacord_sdk::{
+   Tree,
+   app,
+   data::Kind,
+   rest,
 };
 
 pub enum Failure {
@@ -25,30 +19,30 @@ impl Failure {
    }
 }
 
-pub fn id_of(value: Option<Value>) -> Option<u64> {
+pub fn id_of(value: Option<Tree>) -> Option<u64> {
    let value = value?;
    value
-      .unsigned()
-      .or_else(|| value.text().and_then(|text| text.parse().ok()))
+      .as_id()
+      .or_else(|| value.as_text().and_then(|text| text.parse().ok()))
 }
 
-pub fn text_of(value: &Value, key: &str) -> Option<String> {
-   value.get(key)?.text().filter(|text| !text.is_empty())
+pub fn text_of(value: &Tree, key: &str) -> Option<String> {
+   value.field(key)?.as_text().filter(|text| !text.is_empty())
 }
 
-pub fn author_name(message: &Value) -> String {
+pub fn author_name(message: &Tree) -> String {
    message
-      .get("author")
+      .at("author")
       .and_then(|author| text_of(&author, "global_name").or_else(|| text_of(&author, "username")))
       .unwrap_or_else(|| "Someone".to_owned())
 }
 
-pub fn message_id(message: &Value) -> Option<u64> {
-   id_of(message.get("id"))
+pub fn message_id(message: &Tree) -> Option<u64> {
+   id_of(message.at("id"))
 }
 
-pub async fn recent(plugin: &str, channel: u64, most: usize) -> Result<Vec<Value>, Failure> {
-   let mut found: Vec<Value> = Vec::new();
+pub async fn recent(plugin: &str, channel: u64, most: usize) -> Result<Vec<Tree>, Failure> {
+   let mut found: Vec<Tree> = Vec::new();
    let mut before: Option<u64> = None;
    let mut retries = 0;
    while found.len() < most {
@@ -57,10 +51,10 @@ pub async fn recent(plugin: &str, channel: u64, most: usize) -> Result<Vec<Value
          Some(anchor) => format!("/channels/{channel}/messages?limit={page}&before={anchor}"),
          None => format!("/channels/{channel}/messages?limit={page}"),
       };
-      let response = match get(path).await {
+      let response = match rest::get(path).await {
          Ok(response) => response,
          Err(err) => {
-            write(Level::Warn, &format!("{plugin}: reading messages: {err:?}"));
+            app::warn(&format!("{plugin}: reading messages: {err:?}"));
             if found.is_empty() {
                return Err(Failure::Offline);
             }
@@ -69,7 +63,7 @@ pub async fn recent(plugin: &str, channel: u64, most: usize) -> Result<Vec<Value
       };
       if response.status == 429 && retries < 3 {
          retries += 1;
-         sleep(1500).await;
+         app::sleep(1500).await;
          continue;
       }
       if matches!(response.status, 401 | 403 | 404) {
@@ -79,13 +73,17 @@ pub async fn recent(plugin: &str, channel: u64, most: usize) -> Result<Vec<Value
          break;
       }
       if !(200..300).contains(&response.status) {
-         write(Level::Warn, &format!("{plugin}: messages HTTP {}", response.status));
+         app::warn(&format!("{plugin}: messages HTTP {}", response.status));
          if found.is_empty() {
             return Err(Failure::Offline);
          }
          break;
       }
-      let Some(list) = Value::parse(&response.body).filter(|list| list.kind() == Kind::Array) else {
+      let Some(list) = response
+         .body
+         .tree()
+         .filter(|list| list.sort() == Kind::List)
+      else {
          break;
       };
       let items = list.items();
@@ -95,7 +93,7 @@ pub async fn recent(plugin: &str, channel: u64, most: usize) -> Result<Vec<Value
       if fetched < page || before.is_none() {
          break;
       }
-      sleep(300).await;
+      app::sleep(300).await;
    }
    Ok(found)
 }

@@ -1,9 +1,9 @@
-use crate::velacord::plugin::{
-   json::Value,
-   ui::{
-      Glyph,
-      GlyphArt,
+use velacord_sdk::{
+   Tree,
+   marks::{
+      Art,
       Piece,
+      Symbol,
    },
 };
 
@@ -104,35 +104,34 @@ const DEVICES: [Device; 5] = [
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Online([Option<Status>; DEVICES.len()]);
 
-fn text(json: &Value, key: &str) -> Option<String> {
-   json.get(key)?.text()
+fn text(json: &Tree, key: &str) -> Option<String> {
+   json.field(key)?.as_text()
 }
 
 fn hex(text: &str) -> String {
    text.bytes().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn link(device: &Device, status: Status, pixels: bool) -> String {
-   let kind = if pixels { "png" } else { "svg" };
-   format!("{ART}{}-{}.{kind}", device.key, status.file())
+fn link(device: &Device, status: Status) -> String {
+   format!("{ART}{}-{}.svg", device.key, status.file())
 }
 
 impl Online {
-   pub fn from_presence(presence: &Value) -> Option<Self> {
+   pub fn from_presence(presence: &Tree) -> Option<Self> {
       if text(presence, "status").is_some_and(|status| Status::read(&status).is_none()) {
          return Some(Self::default());
       }
-      let client = presence.get("client_status")?;
+      let client = presence.at("client_status")?;
       Some(Self(std::array::from_fn(|place| {
          Status::read(&text(&client, DEVICES[place].key)?)
       })))
    }
 
-   pub fn from_sessions(sessions: &[Value]) -> Self {
+   pub fn from_sessions(sessions: &[Tree]) -> Self {
       let mut online = Self::default();
       for session in sessions {
          let client = session
-            .get("client_info")
+            .at("client_info")
             .and_then(|info| text(&info, "client"));
          let status = text(session, "status").and_then(|status| Status::read(&status));
          let place = DEVICES
@@ -160,32 +159,34 @@ impl Online {
          .filter_map(|(place, (status, device))| Some((place, device, status?)))
    }
 
-   pub fn pieces(&self, pixels: bool) -> Vec<Piece> {
+   pub fn pieces(&self) -> Vec<Piece> {
       self
          .each()
-         .map(|(_, device, status)| Piece {
-            text:  device.text.to_owned(),
-            color: Some(status.color()),
-            icons: vec![Glyph {
-               art:   GlyphArt::Svg(format!("{HEAD}{}{FOOT}", device.shape)),
-               color: Some(status.color()),
-               uri:   Some(format!(
-                  "{}#velacord-tip={} \u{b7} {}",
-                  link(device, status, pixels),
-                  device.title,
-                  status.title()
-               )),
-            }],
+         .map(|(_, device, status)| {
+            Piece {
+               text:    device.text.to_owned(),
+               color:   Some(status.color()),
+               symbols: vec![Symbol {
+                  art:   Art::Still(format!("{HEAD}{}{FOOT}", device.shape)),
+                  color: Some(status.color()),
+                  link:  Some(format!(
+                     "{}#velacord-tip={} \u{b7} {}",
+                     link(device, status),
+                     device.title,
+                     status.title()
+                  )),
+               }],
+            }
          })
          .collect()
    }
 
-   pub fn badges(&self, pixels: bool) -> Vec<String> {
+   pub fn badges(&self) -> Vec<String> {
       self
          .each()
          .map(|(place, device, status)| {
             let id = FIRST_BADGE + place * 10 + status as usize;
-            let link = link(device, status, pixels);
+            let link = link(device, status);
             format!(
                r#"{{"id":"{id}","description":"{} \u00b7 {}","icon":"phx_u_{}","simple_icon_url":"{link}"}}"#,
                device.title,

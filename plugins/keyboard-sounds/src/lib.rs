@@ -3,29 +3,25 @@ use std::cell::{
    RefCell,
 };
 
-use exports::velacord::plugin::composer_handler::KeyVerdict;
-use velacord::plugin::{
-   audio::{
-      AudioError,
-      Sound,
-      play,
+use velacord_sdk::{
+   Spot,
+   Trouble,
+   Verdict,
+   app,
+   screen,
+   sound::{
+      self,
+      Clip,
    },
-   composer::{
-      KeyHook,
-      Keystroke,
-      hook_keys,
+   tone::{
+      SAMPLE_RATE,
+      wav,
    },
-   host::defer,
-   log::{
-      Level,
-      write,
+   typing::{
+      self,
+      Moment,
+      Stroke,
    },
-   types::Place,
-   ui::toast,
-};
-use velacord_sdk::tone::{
-   SAMPLE_RATE,
-   wav,
 };
 
 const LETTER: u64 = 0;
@@ -34,23 +30,28 @@ const ENTER: u64 = 2;
 const DELETE: u64 = 3;
 const VARIANTS: usize = 4;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Style {
-   #[choice(value = "clicky", label = "Clicky")]
+   #[offer(value = "clicky", label = "Clicky")]
    Clicky,
-   #[choice(value = "thocky", label = "Deep and soft")]
+   #[offer(value = "thocky", label = "Deep and soft")]
    Thocky,
-   #[choice(value = "typewriter", label = "Typewriter")]
+   #[offer(value = "typewriter", label = "Typewriter")]
    Typewriter,
-   #[choice(value = "bubbles", label = "Bubbles")]
+   #[offer(value = "bubbles", label = "Bubbles")]
    Bubbles,
 }
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(key = "style", title = "Sound", default = Style::Clicky)]
+   #[option(key = "style", title = "Sound", usual = Style::Clicky)]
    style:  Style,
-   #[setting(key = "volume", title = "Volume", description = "From 0 to 100", default = 40.0)]
+   #[option(
+      key = "volume",
+      title = "Volume",
+      about = "From 0 to 100",
+      usual = 40.0
+   )]
    volume: f64,
 }
 
@@ -64,7 +65,7 @@ struct Sounds {
 
 thread_local! {
    static SOUNDS: RefCell<Option<Sounds>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<KeyHook>> = const { RefCell::new(None) };
+   static HOOK: RefCell<Option<typing::Watch>> = const { RefCell::new(None) };
    static TURN: Counter<usize> = const { Counter::new(0) };
    static WARNED: Counter<bool> = const { Counter::new(false) };
 }
@@ -81,12 +82,12 @@ impl Noise {
 }
 
 struct Strike {
-   ms:     u32,
-   tone:   f32,
-   body:   f32,
-   noise:  f32,
-   decay:  f32,
-   bend:   f32,
+   ms:    u32,
+   tone:  f32,
+   body:  f32,
+   noise: f32,
+   decay: f32,
+   bend:  f32,
 }
 
 fn strike(shape: &Strike, seed: u32) -> Vec<u8> {
@@ -135,8 +136,17 @@ fn shape_for(style: Style, kind: u64, variant: usize) -> Strike {
 }
 
 fn build(options: &Options) -> Sounds {
-   let make = |kind: u64, variant: usize| strike(&shape_for(options.style, kind, variant), 0x9E37 + variant as u32 * 7919 + kind as u32 * 104_729);
-   let volume = if options.volume.is_finite() { options.volume.clamp(0.0, 100.0).round() as u8 } else { 40 };
+   let make = |kind: u64, variant: usize| {
+      strike(
+         &shape_for(options.style, kind, variant),
+         0x9E37 + variant as u32 * 7919 + kind as u32 * 104_729,
+      )
+   };
+   let volume = if options.volume.is_finite() {
+      options.volume.clamp(0.0, 100.0).round() as u8
+   } else {
+      40
+   };
    Sounds {
       letters: (0..VARIANTS).map(|variant| make(LETTER, variant)).collect(),
       space: make(SPACE, 1),
@@ -146,7 +156,7 @@ fn build(options: &Options) -> Sounds {
    }
 }
 
-fn kind_of(key: &Keystroke) -> Option<u64> {
+fn kind_of(key: &Stroke) -> Option<u64> {
    if key.ctrl || key.alt {
       return None;
    }
@@ -155,7 +165,11 @@ fn kind_of(key: &Keystroke) -> Option<u64> {
       "space" | " " => Some(SPACE),
       "backspace" | "delete" => Some(DELETE),
       _ if key.text.as_deref().is_some_and(|text| !text.is_empty()) => {
-         if key.text.as_deref() == Some(" ") { Some(SPACE) } else { Some(LETTER) }
+         if key.text.as_deref() == Some(" ") {
+            Some(SPACE)
+         } else {
+            Some(LETTER)
+         }
       },
       _ => None,
    }
@@ -185,43 +199,43 @@ struct KeyboardSounds;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [messages, audio],
-   settings: Options,
+   options: Options,
    description: "Plays a soft click for every key you type in the message box, with clicky, deep, typewriter or bubble sounds",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for KeyboardSounds {
-   async fn init() -> Result<(), String> {
-      let hook = hook_keys(0).map_err(|err| format!("no key hook in this build: {}", err.name()))?;
+   async fn start() -> Result<(), String> {
+      let hook = typing::follow(0u32, Moment::Key)
+         .map_err(|err| format!("no key hook in this build: {}", err.name()))?;
       HOOK.set(Some(hook));
       Ok(())
    }
 
-   fn composer_key(_tag: u32, key: Keystroke, _place: Place) -> KeyVerdict {
+   fn before_key(_tag: u32, key: Stroke, _place: Spot) -> Verdict {
       if let Some(kind) = kind_of(&key) {
-         defer(0, kind);
+         app::later(0u32, kind);
       }
-      KeyVerdict::Keep
+      Verdict::Keep
    }
 
-   async fn deferred(_tag: u32, kind: u64) {
+   async fn later(_tag: u32, kind: u64) {
       let Some((bytes, volume)) = sound_for(kind) else {
          return;
       };
-      match play(Sound::Bytes(bytes), volume).await {
-         Ok(()) | Err(AudioError::Busy) => {},
+      match sound::play(Clip::Bytes(bytes), volume).await {
+         Ok(()) | Err(Trouble::Busy) => {},
          Err(err) => {
-            write(Level::Warn, &format!("keyboard-sounds: play: {}", err.name()));
+            app::warn(&format!("keyboard-sounds: play: {}", err.name()));
             if !WARNED.replace(true) {
-               toast("Keyboard sounds can't play on this computer");
+               screen::toast("Keyboard sounds can't play on this computer");
             }
          },
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       SOUNDS.set(Some(build(&options)));
    }
 }

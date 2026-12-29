@@ -74,13 +74,13 @@ fn leave(id: &str, token: &str) -> bool {
    let Ok(body) = serde_json::to_vec(&Bye { id, token }) else {
       return false;
    };
-   let sent = crate::fetch::send_within(
+   let sent = crate::fetch::send_checked(
       crate::fetch::Request {
-         url:              BYE.to_owned(),
-         method:           "POST".to_owned(),
-         headers:          vec![("content-type".to_owned(), "application/json".to_owned())],
-         body:             Some(body),
-         follow_redirects: false,
+         url:       BYE.to_owned(),
+         method:    "POST".to_owned(),
+         headers:   vec![("content-type".to_owned(), "application/json".to_owned())],
+         body:      Some(body),
+         redirects: false,
       },
       |url| url == BYE,
    );

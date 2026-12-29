@@ -6,39 +6,37 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   discord::{
-      RequestError,
-      get,
+use velacord_sdk::{
+   Spot,
+   Trouble,
+   app,
+   options::{
+      self,
+      Control,
+      OptionRow,
    },
-   host::local_offset,
-   settings::{
-      Kind,
-      Spec,
-      define,
+   rest,
+   screen::{
+      self,
+      Shown,
    },
-   storage,
-   types::Place,
-   ui::{
+   store,
+   view::{
       Align,
       Badge,
       Button,
-      ButtonStyle,
+      ButtonLook,
       Card,
-      Component,
+      Gap,
       Input,
-      InputStyle,
-      Mounted,
+      InputLook,
+      Lettering,
       Node,
-      Space,
+      Part,
       Stack,
       Stat,
-      Text,
-      TextStyle,
-      UiError,
-      open_page,
-      toast,
+      Touch,
+      Words,
    },
 };
 
@@ -61,26 +59,26 @@ const MONTHS: [&str; 12] = [
 
 #[derive(velacord_sdk::FromJson)]
 struct ClientInfo {
+   location: Option<String>,
    os:       Option<String>,
    platform: Option<String>,
-   location: Option<String>,
 }
 
 #[derive(velacord_sdk::FromJson)]
 struct Session {
-   id_hash:              String,
+   id_hash:               String,
    approx_last_used_time: Option<String>,
-   client_info:          Option<ClientInfo>,
+   client_info:           Option<ClientInfo>,
 }
 
 #[derive(velacord_sdk::FromJson)]
 struct Sessions {
-   #[json(default)]
+   #[json(usual)]
    user_sessions: Vec<Session>,
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    _root:    Node,
    list:     Node,
    rows:     Vec<Node>,
@@ -89,10 +87,10 @@ struct Page {
 
 #[derive(Default)]
 struct State {
-   page:     Option<Page>,
-   hashes:   Vec<String>,
-   drafts:   HashMap<u32, String>,
-   loading:  bool,
+   page:    Option<Page>,
+   hashes:  Vec<String>,
+   drafts:  HashMap<u32, String>,
+   loading: bool,
 }
 
 thread_local! {
@@ -100,52 +98,54 @@ thread_local! {
 }
 
 fn names() -> BTreeMap<String, String> {
-   storage::get(NAMES_KEY)
-      .and_then(|json| BTreeMap::<String, String>::parse(&json))
-      .unwrap_or_default()
+   store::load::<BTreeMap<String, String>>(NAMES_KEY).unwrap_or_default()
 }
 
 fn seen() -> Vec<String> {
-   storage::get(SEEN_KEY)
-      .and_then(|json| Vec::<String>::parse(&json))
-      .unwrap_or_default()
+   store::load::<Vec<String>>(SEEN_KEY).unwrap_or_default()
 }
 
-fn stack(gap: Space, align: Align) -> Stack {
+fn stack(gap: Gap, align: Align) -> Stack {
    Stack {
       gap,
       align,
-      wrap: false,
+      wraps: false,
    }
 }
 
-fn text(value: String, style: TextStyle) -> Component {
-   Component::Text(Text {
-      value,
-      style,
-      color: None,
+fn text(value: String, style: Lettering) -> Part {
+   Part::Words(Words {
+      text:      value,
+      lettering: style,
+      color:     None,
    })
 }
 
-fn button(label: &str, style: ButtonStyle) -> Component {
-   Component::Button(Button {
-      label: label.to_owned(),
-      icon: None,
-      style,
-      active: false,
+fn button(label: &str, style: ButtonLook) -> Part {
+   Part::Button(Button {
+      label:    label.to_owned(),
+      icon:     None,
+      look:     style,
+      active:   false,
       disabled: false,
    })
 }
 
-fn card(title: Option<&str>, accent: Option<u32>) -> Result<Node, UiError> {
-   Node::create_card(PAGE, &Card {
-      title: title.map(str::to_owned),
-      accent,
-   })
+fn card(title: Option<&str>, accent: Option<u32>) -> Result<Node, Trouble> {
+   Node::new(
+      PAGE,
+      &Part::Card(Card {
+         title: title.map(str::to_owned),
+         edge:  accent,
+      }),
+   )
    .or_else(|_| {
-      let fallback = Node::create(PAGE, &Component::Column(stack(Space::Sm, Align::Stretch)))?;
+      let fallback = Node::new(PAGE, &Part::Column(stack(Gap::Small, Align::Stretch)))?;
       if let Some(title) = title {
-         fallback.insert(&Node::create(PAGE, &text(title.to_owned(), TextStyle::Heading))?, None);
+         fallback.put(
+            &Node::new(PAGE, &text(title.to_owned(), Lettering::Title))?,
+            None,
+         );
       }
       Ok(fallback)
    })
@@ -153,10 +153,10 @@ fn card(title: Option<&str>, accent: Option<u32>) -> Result<Node, UiError> {
 
 fn summary_stat(count: Option<usize>) -> Stat {
    Stat {
-      label:  "Signed-in devices".to_owned(),
-      value:  count.map_or_else(|| "\u{2014}".to_owned(), |count| count.to_string()),
-      hint:   Some(count.map_or_else(|| "Loading devices…".to_owned(), summary_text)),
-      accent: Some(VIOLET),
+      label: "Signed-in devices".to_owned(),
+      value: count.map_or_else(|| "\u{2014}".to_owned(), |count| count.to_string()),
+      hint:  Some(count.map_or_else(|| "Loading devices…".to_owned(), summary_text)),
+      color: Some(VIOLET),
    }
 }
 
@@ -209,10 +209,13 @@ fn exact_time(iso: &str) -> Option<String> {
    let utc = iso_millis(iso)?;
    let offset = u64::try_from(utc)
       .ok()
-      .and_then(local_offset)
+      .and_then(app::utc_offset)
       .map_or(0, |seconds| i64::from(seconds) * 1000);
    let (year, month, day, hour, minute) = civil(utc + offset);
-   Some(format!("{day} {} {year}, {hour:02}:{minute:02}", MONTHS.get(month)?))
+   Some(format!(
+      "{day} {} {year}, {hour:02}:{minute:02}",
+      MONTHS.get(month)?
+   ))
 }
 
 fn device_name(info: Option<&ClientInfo>) -> String {
@@ -226,60 +229,85 @@ fn device_name(info: Option<&ClientInfo>) -> String {
             .collect::<Vec<_>>()
       })
       .unwrap_or_default();
-   if parts.is_empty() { "Unknown device".to_owned() } else { parts.join(" · ") }
+   if parts.is_empty() {
+      "Unknown device".to_owned()
+   } else {
+      parts.join(" · ")
+   }
 }
 
-fn session_row(index: u32, session: &Session, custom: Option<&String>, new: bool) -> Result<Node, UiError> {
+fn session_row(
+   index: u32,
+   session: &Session,
+   custom: Option<&String>,
+   new: bool,
+) -> Result<Node, Trouble> {
    let row = card(None, new.then_some(GREEN))?;
-   let heading = Node::create(PAGE, &Component::Row(stack(Space::Sm, Align::Center)))?;
+   let heading = Node::new(PAGE, &Part::Row(stack(Gap::Small, Align::Middle)))?;
    let detected = device_name(session.client_info.as_ref());
    let title = custom.cloned().unwrap_or_else(|| detected.clone());
-   heading.insert(&Node::create(PAGE, &text(title, TextStyle::Heading))?, None);
+   heading.put(&Node::new(PAGE, &text(title, Lettering::Title))?, None);
    if new {
-      if let Ok(badge) = Node::create_badge(PAGE, &Badge {
-         text:  "NEW".to_owned(),
-         color: Some(GREEN),
-      }) {
-         heading.insert(&badge, None);
+      if let Ok(badge) = Node::new(
+         PAGE,
+         &Part::Badge(Badge {
+            text:  "NEW".to_owned(),
+            color: Some(GREEN),
+         }),
+      ) {
+         heading.put(&badge, None);
       }
    }
-   row.insert(&heading, None);
+   row.put(&heading, None);
    let location = session
       .client_info
       .as_ref()
       .and_then(|info| info.location.clone())
       .filter(|place| !place.is_empty())
       .unwrap_or_else(|| "Unknown location".to_owned());
-   let detail = if custom.is_some() { format!("{detected} · {location}") } else { location };
-   row.insert(&Node::create(PAGE, &text(detail, TextStyle::Muted))?, None);
+   let detail = if custom.is_some() {
+      format!("{detected} · {location}")
+   } else {
+      location
+   };
+   row.put(&Node::new(PAGE, &text(detail, Lettering::Quiet))?, None);
    let used = session
       .approx_last_used_time
       .as_deref()
       .and_then(exact_time)
-      .map_or_else(|| "Last active: unknown".to_owned(), |at| format!("Last active {at}"));
-   row.insert(&Node::create(PAGE, &text(used, TextStyle::Muted))?, None);
-   let controls = Node::create(PAGE, &Component::Row(stack(Space::Sm, Align::Center)))?;
-   controls.insert(
-      &Node::create(INPUT_BASE + index, &Component::Input(Input {
-         initial:     custom.cloned().unwrap_or_default(),
-         placeholder: "Custom name for this device".to_owned(),
-         style:       InputStyle::Plain,
-         multiline:   false,
-      }))?,
+      .map_or_else(
+         || "Last active: unknown".to_owned(),
+         |at| format!("Last active {at}"),
+      );
+   row.put(&Node::new(PAGE, &text(used, Lettering::Quiet))?, None);
+   let controls = Node::new(PAGE, &Part::Row(stack(Gap::Small, Align::Middle)))?;
+   controls.put(
+      &Node::new(
+         INPUT_BASE + index,
+         &Part::Input(Input {
+            text:       custom.cloned().unwrap_or_default(),
+            hint:       "Custom name for this device".to_owned(),
+            look:       InputLook::Normal,
+            many_lines: false,
+         }),
+      )?,
       None,
    );
-   controls.insert(
-      &Node::create(SAVE_BASE + index, &button("Save name", ButtonStyle::Primary))?,
+   controls.put(
+      &Node::new(SAVE_BASE + index, &button("Save name", ButtonLook::Main))?,
       None,
    );
    if custom.is_some() {
-      controls.insert(
-         &Node::create(CLEAR_BASE + index, &button("Remove custom name", ButtonStyle::Secondary))?,
+      controls.put(
+         &Node::new(
+            CLEAR_BASE + index,
+            &button("Remove custom name", ButtonLook::Second),
+         )?,
          None,
       );
    }
-   row.insert(&Node::create(PAGE, &Component::Divider)?, None);
-   row.insert(&controls, None);
+   row.put(&Node::new(PAGE, &Part::Line)?, None);
+   row.put(&controls, None);
    Ok(row)
 }
 
@@ -291,34 +319,40 @@ fn summary_text(count: usize) -> String {
    }
 }
 
-fn build_page() -> Result<Page, UiError> {
-   let root = Node::create(PAGE, &Component::Column(stack(Space::Md, Align::Stretch)))?;
+fn build_page() -> Result<Page, Trouble> {
+   let root = Node::new(PAGE, &Part::Column(stack(Gap::Medium, Align::Stretch)))?;
    let overview = card(Some("Your devices"), Some(VIOLET))?;
-   let header = Node::create(PAGE, &Component::Row(Stack {
-      gap:   Space::Md,
-      align: Align::Center,
-      wrap:  true,
-   }))?;
-   let summary = Node::create_stat(PAGE, &summary_stat(None))
-      .or_else(|_| Node::create(PAGE, &text("Loading devices…".to_owned(), TextStyle::Label)))?;
-   header.insert(&summary, None);
-   header.insert(&Node::create(REFRESH, &button("Refresh", ButtonStyle::Secondary))?, None);
-   overview.insert(&header, None);
-   overview.insert(
-      &Node::create(
+   let header = Node::new(
+      PAGE,
+      &Part::Row(Stack {
+         gap:   Gap::Medium,
+         align: Align::Middle,
+         wraps: true,
+      }),
+   )?;
+   let summary = Node::new(PAGE, &Part::Stat(summary_stat(None)))
+      .or_else(|_| Node::new(PAGE, &text("Loading devices…".to_owned(), Lettering::Label)))?;
+   header.put(&summary, None);
+   header.put(
+      &Node::new(REFRESH, &button("Refresh", ButtonLook::Second))?,
+      None,
+   );
+   overview.put(&header, None);
+   overview.put(
+      &Node::new(
          PAGE,
          &text(
             "Give a device a name you recognise. Names stay on this computer. New sign-in alerts come from the Session Notifier plugin."
                .to_owned(),
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       )?,
       None,
    );
-   root.insert(&overview, None);
-   let list = Node::create(PAGE, &Component::Column(stack(Space::Md, Align::Stretch)))?;
-   root.insert(&list, None);
-   let mounted = open_page("Devices", &root)?;
+   root.put(&overview, None);
+   let list = Node::new(PAGE, &Part::Column(stack(Gap::Medium, Align::Stretch)))?;
+   root.put(&list, None);
+   let mounted = screen::open_page("Devices", &root)?;
    Ok(Page {
       _mounted: mounted,
       _root: root,
@@ -329,15 +363,18 @@ fn build_page() -> Result<Page, UiError> {
 }
 
 async fn fetch_sessions() -> Result<Vec<Session>, &'static str> {
-   let response = get("/auth/sessions".to_owned()).await.map_err(|err| {
-      match err {
-         RequestError::NoSessionYet => "Discord is still starting. Try again in a moment",
-         _ => "Could not load your devices",
-      }
-   })?;
+   let response = rest::get("/auth/sessions".to_owned())
+      .await
+      .map_err(|err| {
+         match err {
+            Trouble::NotReady => "Discord is still starting. Try again in a moment",
+            _ => "Could not load your devices",
+         }
+      })?;
    match response.status {
       200 => {
-         Sessions::parse(&response.body)
+         response
+            .read::<Sessions>()
             .map(|sessions| sessions.user_sessions)
             .ok_or("Could not read your devices")
       },
@@ -356,7 +393,7 @@ async fn reload(announce: bool) {
    let mut sessions = match fetched {
       Ok(sessions) => sessions,
       Err(reason) => {
-         toast(reason);
+         screen::toast(reason);
          return;
       },
    };
@@ -364,31 +401,35 @@ async fn reload(announce: bool) {
    let custom = names();
    let mut known = seen();
    let first_visit = known.is_empty();
-   let built = STATE.with_borrow_mut(|state| -> Result<(), UiError> {
+   let built = STATE.with_borrow_mut(|state| -> Result<(), Trouble> {
       let Some(page) = state.page.as_mut() else {
          return Ok(());
       };
       for row in page.rows.drain(..) {
-         page.list.remove(&row);
+         page.list.take(&row);
       }
       page
          .summary
-         .update_stat(&summary_stat(Some(sessions.len())))
-         .or_else(|_| page.summary.update(&text(summary_text(sessions.len()), TextStyle::Label)))?;
+         .change(&Part::Stat(summary_stat(Some(sessions.len()))))
+         .or_else(|_| {
+            page
+               .summary
+               .change(&text(summary_text(sessions.len()), Lettering::Label))
+         })?;
       state.hashes.clear();
       state.drafts.clear();
       for (index, session) in sessions.iter().enumerate() {
          let index = u32::try_from(index).unwrap_or(u32::MAX - SAVE_BASE);
          let new = !first_visit && !known.contains(&session.id_hash);
          let row = session_row(index, session, custom.get(&session.id_hash), new)?;
-         page.list.insert(&row, None);
+         page.list.put(&row, None);
          page.rows.push(row);
          state.hashes.push(session.id_hash.clone());
       }
       Ok(())
    });
    if built.is_err() {
-      toast("Could not show your devices");
+      screen::toast("Could not show your devices");
       return;
    }
    for session in &sessions {
@@ -396,11 +437,11 @@ async fn reload(announce: bool) {
          known.push(session.id_hash.clone());
       }
    }
-   if storage::set(SEEN_KEY, &known.to_json()).is_err() {
-      toast("Could not remember which devices you have seen");
+   if store::save(SEEN_KEY, &known).is_err() {
+      screen::toast("Could not remember which devices you have seen");
    }
    if announce {
-      toast("Device list refreshed");
+      screen::toast("Device list refreshed");
    }
 }
 
@@ -411,17 +452,20 @@ fn open() {
    }
    match build_page() {
       Ok(page) => STATE.with_borrow_mut(|state| state.page = Some(page)),
-      Err(_) => toast("Could not open the devices page"),
+      Err(_) => screen::toast("Could not open the devices page"),
    }
 }
 
 fn save_name(index: u32, name: Option<String>) {
    let Some(hash) = STATE.with_borrow(|state| state.hashes.get(index as usize).cloned()) else {
-      toast("That device is gone. Refresh the list");
+      screen::toast("That device is gone. Refresh the list");
       return;
    };
    let mut custom = names();
-   let cleared = match name.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty()) {
+   let cleared = match name
+      .map(|name| name.trim().to_owned())
+      .filter(|name| !name.is_empty())
+   {
       Some(name) => {
          custom.insert(hash, name);
          false
@@ -431,52 +475,55 @@ fn save_name(index: u32, name: Option<String>) {
          true
       },
    };
-   if storage::set(NAMES_KEY, &custom.to_json()).is_err() {
-      toast("Could not save the name");
+   if store::save(NAMES_KEY, &custom).is_err() {
+      screen::toast("Could not save the name");
       return;
    }
-   toast(if cleared { "Custom name removed" } else { "Name saved" });
+   screen::toast(if cleared {
+      "Custom name removed"
+   } else {
+      "Name saved"
+   });
 }
 
 struct BetterSessions;
 
 #[velacord_sdk::plugin(
-   grants: [discord_read],
    description: "Shows exact times for your logged-in devices and lets you give each one your own name",
    version: "1.1.2",
    author: "Velacord",
    warning: "Keeps the names you give your devices and which logins you have seen on this PC",
 )]
 impl Plugin for BetterSessions {
-   async fn init() -> Result<(), String> {
-      define(&[Spec {
-         key:         OPEN_KEY.to_owned(),
-         title:       "Open devices page".to_owned(),
-         description: Some("See every device signed in to your account".to_owned()),
-         kind:        Kind::Button(None),
+   async fn start() -> Result<(), String> {
+      options::show(&[OptionRow {
+         key:     OPEN_KEY.to_owned(),
+         title:   "Open devices page".to_owned(),
+         about:   Some("See every device signed in to your account".to_owned()),
+         control: Control::Button(None),
       }]);
       Ok(())
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == OPEN_KEY {
          open();
          reload(false).await;
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE, Event::Dismissed) => STATE.with_borrow_mut(|state| state.page = None),
-         (REFRESH, Event::Press) => reload(true).await,
-         (tag, Event::Input(value)) if (INPUT_BASE..SAVE_BASE).contains(&tag) => {
+         (PAGE, Touch::Closed) => STATE.with_borrow_mut(|state| state.page = None),
+         (REFRESH, Touch::Pressed) => reload(true).await,
+         (tag, Touch::Typed(value)) if (INPUT_BASE..SAVE_BASE).contains(&tag) => {
             STATE.with_borrow_mut(|state| state.drafts.insert(tag - INPUT_BASE, value));
          },
-         (tag, Event::Submit(value)) if (INPUT_BASE..SAVE_BASE).contains(&tag) => {
+         (tag, Touch::Entered(value)) if (INPUT_BASE..SAVE_BASE).contains(&tag) => {
             save_name(tag - INPUT_BASE, Some(value));
             reload(false).await;
          },
-         (tag, Event::Press) if (SAVE_BASE..CLEAR_BASE).contains(&tag) => {
+         (tag, Touch::Pressed) if (SAVE_BASE..CLEAR_BASE).contains(&tag) => {
             let index = tag - SAVE_BASE;
             let draft = STATE.with_borrow(|state| state.drafts.get(&index).cloned());
             match draft {
@@ -484,10 +531,10 @@ impl Plugin for BetterSessions {
                   save_name(index, Some(draft));
                   reload(false).await;
                },
-               None => toast("Type a name first"),
+               None => screen::toast("Type a name first"),
             }
          },
-         (tag, Event::Press) if tag >= CLEAR_BASE => {
+         (tag, Touch::Pressed) if tag >= CLEAR_BASE => {
             save_name(tag - CLEAR_BASE, None);
             reload(false).await;
          },

@@ -103,8 +103,8 @@ fn with_channel(conf: &str, channel: Channel) -> String {
 #[must_use]
 pub fn channel() -> Channel {
    let mut current = held(&CHANNEL);
-   if let Some(channel) = *current {
-      return channel;
+   if let Some(known) = *current {
+      return known;
    }
    let Some(state) = crate::state() else {
       return Channel::default();

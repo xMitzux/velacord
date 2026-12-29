@@ -209,7 +209,7 @@ pub fn exchange(request: &Request) -> Result<Response, Trouble> {
          },
       )
    })?;
-   if !request.follow_redirects {
+   if !request.redirects {
       let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
       let set = asked.option(WINHTTP_OPTION_REDIRECT_POLICY, never);
       done("WinHttpSetOption", set)?;

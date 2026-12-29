@@ -86,7 +86,7 @@ mod tests {
          url,
          headers: vec![("X-Own".to_owned(), "a value".to_owned())],
          body: None,
-         follow_redirects: false,
+         redirects: false,
       }
    }
 

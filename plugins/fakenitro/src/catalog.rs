@@ -1,6 +1,6 @@
-use crate::velacord::plugin::{
-   discord::get,
-   json::Value,
+use velacord_sdk::{
+   Tree,
+   rest,
 };
 
 const EVERYTHING: &str = "/collectibles-categories/v2?include_bundles=true&variants_return_style=2";
@@ -57,15 +57,18 @@ pub struct Entry {
    pub palette: Option<String>,
 }
 
-fn word(value: &Value, key: &str) -> Option<String> {
-   value.get(key)?.text().filter(|text| !text.is_empty())
+fn word(value: &Tree, key: &str) -> Option<String> {
+   value.field(key)?.as_text().filter(|text| !text.is_empty())
 }
 
-fn listed(value: &Value, key: &str) -> Vec<Value> {
-   value.get(key).map(|list| list.items()).unwrap_or_default()
+fn listed(value: &Tree, key: &str) -> Vec<Tree> {
+   value
+      .field(key)
+      .map(|list| list.items())
+      .unwrap_or_default()
 }
 
-fn picture_of(kind: Kind, item: &Value) -> Option<String> {
+fn picture_of(kind: Kind, item: &Tree) -> Option<String> {
    match kind {
       Kind::Decoration => {
          word(item, "asset").map(|asset| {
@@ -81,13 +84,10 @@ fn picture_of(kind: Kind, item: &Value) -> Option<String> {
    }
 }
 
-fn add(entries: &mut Vec<Entry>, name: &str, items: Vec<Value>) {
+fn add(entries: &mut Vec<Entry>, name: &str, items: Vec<Tree>) {
    for item in items {
-      let kind = item
-         .get("type")
-         .and_then(|kind| kind.unsigned())
-         .and_then(Kind::from_number);
-      let sku = item.get("sku_id").and_then(|sku| sku.unsigned());
+      let kind = item.id("type").and_then(Kind::from_number);
+      let sku = item.id("sku_id");
       let (Some(kind), Some(sku)) = (kind, sku) else {
          continue;
       };
@@ -109,18 +109,22 @@ fn add(entries: &mut Vec<Entry>, name: &str, items: Vec<Value>) {
 }
 
 pub async fn load() -> Option<Vec<Entry>> {
-   let response = get(EVERYTHING.to_owned()).await.ok()?;
+   let response = rest::get(EVERYTHING.to_owned()).await.ok()?;
    if !(200..300).contains(&response.status) {
       return None;
    }
-   let everything = Value::parse(&response.body)?;
+   let everything = response.body.tree()?;
    let mut single = Vec::new();
    let mut bundled = Vec::new();
    for category in listed(&everything, "categories") {
       for product in listed(&category, "products") {
          let name = word(&product, "name").unwrap_or_default();
          let items = listed(&product, "items");
-         let into = if items.len() > 1 { &mut bundled } else { &mut single };
+         let into = if items.len() > 1 {
+            &mut bundled
+         } else {
+            &mut single
+         };
          add(into, &name, items);
          for variant in listed(&product, "variants") {
             let name = word(&variant, "name").unwrap_or_else(|| name.clone());

@@ -54,7 +54,10 @@ pub fn fields(bytes: &[u8]) -> Option<Vec<(u64, Field<'_>)>> {
          0 => found.push((number, Field::Number(varint(bytes, &mut at)?))),
          1 => {
             let raw = bytes.get(at..at + 8)?;
-            found.push((number, Field::Fixed(u64::from_le_bytes(raw.try_into().ok()?))));
+            found.push((
+               number,
+               Field::Fixed(u64::from_le_bytes(raw.try_into().ok()?)),
+            ));
             at += 8;
          },
          2 => {
@@ -71,17 +74,27 @@ pub fn fields(bytes: &[u8]) -> Option<Vec<(u64, Field<'_>)>> {
 }
 
 pub fn message(bytes: &[u8], wanted: u64) -> Option<&[u8]> {
-   fields(bytes)?.into_iter().rev().find_map(|(number, field)| match field {
-      Field::Bytes(body) if number == wanted => Some(body),
-      _ => None,
-   })
+   fields(bytes)?
+      .into_iter()
+      .rev()
+      .find_map(|(number, field)| {
+         match field {
+            Field::Bytes(body) if number == wanted => Some(body),
+            _ => None,
+         }
+      })
 }
 
 pub fn number(bytes: &[u8], wanted: u64) -> Option<u64> {
-   fields(bytes)?.into_iter().rev().find_map(|(number, field)| match field {
-      Field::Number(value) if number == wanted => Some(value),
-      _ => None,
-   })
+   fields(bytes)?
+      .into_iter()
+      .rev()
+      .find_map(|(number, field)| {
+         match field {
+            Field::Number(value) if number == wanted => Some(value),
+            _ => None,
+         }
+      })
 }
 
 pub fn wrapped_number(bytes: &[u8], wanted: u64) -> Option<u64> {
@@ -95,7 +108,11 @@ pub fn wrapped_bool(bytes: &[u8], wanted: u64) -> Option<bool> {
 
 pub fn wrapped_text(bytes: &[u8], wanted: u64) -> Option<String> {
    let inner = message(bytes, wanted)?;
-   Some(message(inner, 1).map(|text| String::from_utf8_lossy(text).into_owned()).unwrap_or_default())
+   Some(
+      message(inner, 1)
+         .map(|text| String::from_utf8_lossy(text).into_owned())
+         .unwrap_or_default(),
+   )
 }
 
 pub fn id_list(bytes: &[u8], wanted: u64) -> Vec<u64> {

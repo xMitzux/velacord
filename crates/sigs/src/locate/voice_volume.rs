@@ -10,8 +10,8 @@ use iced_x86::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
    },
 };
@@ -39,16 +39,24 @@ pub struct VoiceVolume {
    pub volumes_of:        usize,
 }
 
-pub fn sites(ix: &Index<'_>) -> Found<VoiceVolume> {
+pub fn sites(ix: &CodeMap<'_>) -> Found<VoiceVolume> {
    let found = ix
       .literal(ITEM)
       .iter()
       .flat_map(|menu| menu.calls_at())
-      .filter(|&(_, callee)| ix.function(callee).is_some_and(|func| has_constant(ix, &func, Mnemonic::Minsd, TOP)))
+      .filter(|&(_, callee)| {
+         ix.function(callee)
+            .is_some_and(|func| has_constant(ix, &func, Mnemonic::Minsd, TOP))
+      })
       .collect::<Vec<_>>();
    let (menu_to_slider, to_slider) = match found[..] {
       [one] => one,
-      _ => return Err(format!("the user volume items call {} volume-to-slider functions", found.len())),
+      _ => {
+         return Err(format!(
+            "the user volume items call {} volume-to-slider functions",
+            found.len()
+         ));
+      },
    };
 
    let mut drawn = Vec::new();
@@ -56,10 +64,18 @@ pub fn sites(ix: &Index<'_>) -> Found<VoiceVolume> {
    for site in ix.call_sites(to_slider) {
       let after = decode(ix, site, site + 0x60);
       let after = after.get(1..).unwrap_or_default();
-      if after.iter().take(24).any(|insn| constant(ix, insn, Mnemonic::Divss) == Some(TOP)) {
+      if after
+         .iter()
+         .take(24)
+         .any(|insn| constant(ix, insn, Mnemonic::Divss) == Some(TOP))
+      {
          drawn.push(site);
       }
-      if after.iter().take(8).any(|insn| constant(ix, insn, Mnemonic::Minss) == Some(TOP)) {
+      if after
+         .iter()
+         .take(8)
+         .any(|insn| constant(ix, insn, Mnemonic::Minss) == Some(TOP))
+      {
          keys.push(site);
       }
    }
@@ -153,10 +169,15 @@ pub fn sites(ix: &Index<'_>) -> Found<VoiceVolume> {
    })
 }
 
-fn top_call(ix: &Index<'_>, builder: &Func<'_>) -> Option<usize> {
+fn top_call(ix: &CodeMap<'_>, builder: &Func<'_>) -> Option<usize> {
    let code = decode(ix, builder.start, builder.end);
-   let top = code.iter().position(|insn| constant(ix, insn, Mnemonic::Movss) == Some(TOP))?;
-   let next = code[top + 1..].iter().take(3).find(|insn| insn.is_call_near() || insn.is_call_near_indirect())?;
+   let top = code
+      .iter()
+      .position(|insn| constant(ix, insn, Mnemonic::Movss) == Some(TOP))?;
+   let next = code[top + 1..]
+      .iter()
+      .take(3)
+      .find(|insn| insn.is_call_near() || insn.is_call_near_indirect())?;
    Some(next.ip() as usize)
 }
 
@@ -167,13 +188,21 @@ struct Picked {
    volume:    usize,
 }
 
-fn picked(ix: &Index<'_>, to_volume: usize, set_volume: usize, known: [usize; 2]) -> Found<Picked> {
+fn picked(
+   ix: &CodeMap<'_>,
+   to_volume: usize,
+   set_volume: usize,
+   known: [usize; 2],
+) -> Found<Picked> {
    let found = ix
       .call_sites(to_volume)
       .into_iter()
       .filter_map(|site| {
          let func = ix.function(site)?;
-         let sets = func.calls_at().into_iter().any(|(at, callee)| at > site && callee == set_volume);
+         let sets = func
+            .calls_at()
+            .into_iter()
+            .any(|(at, callee)| at > site && callee == set_volume);
          (!known.contains(&func.start) && sets).then_some((site, func))
       })
       .collect::<Vec<_>>();
@@ -186,7 +215,11 @@ fn picked(ix: &Index<'_>, to_volume: usize, set_volume: usize, known: [usize; 2]
       .iter()
       .position(|insn| insn.is_call_near() && insn.near_branch_target() == set_volume as u64)
       .ok_or("the volume menu slider sets no stream volume")?;
-   let third = if win64(ix) { Register::R8 } else { Register::RDX };
+   let third = if win64(ix) {
+      Register::R8
+   } else {
+      Register::RDX
+   };
    let user = code[..set]
       .iter()
       .rev()
@@ -222,22 +255,33 @@ fn picked(ix: &Index<'_>, to_volume: usize, set_volume: usize, known: [usize; 2]
       .collect::<Vec<_>>();
    let (keep, kept, volume) = match &keeps[..] {
       [one] => *one,
-      _ => return Err(format!("the volume menu slider keeps {} user volumes", keeps.len())),
+      _ => {
+         return Err(format!(
+            "the volume menu slider keeps {} user volumes",
+            keeps.len()
+         ));
+      },
    };
    let change = change_at(&code, keep, win64(ix)).ok_or("the kept user volume is not passed on")?;
-   let offset = |insn: &Instruction| {
-      let start = if kept.memory_base() == change.0 { change.1 } else { 0 };
-      usize::try_from(insn.memory_displacement64().wrapping_sub(start)).ok().filter(|&at| at < 0x40)
+   let disp = |insn: &Instruction| {
+      let start = if kept.memory_base() == change.0 {
+         change.1
+      } else {
+         0
+      };
+      usize::try_from(insn.memory_displacement64().wrapping_sub(start))
+         .ok()
+         .filter(|&at| at < 0x40)
    };
    Ok(Picked {
       to_volume: *site,
       keep,
-      user: offset(kept).ok_or("the kept user is outside of the change")?,
-      volume: offset(volume).ok_or("the kept volume is outside of the change")?,
+      user: disp(kept).ok_or("the kept user is outside of the change")?,
+      volume: disp(volume).ok_or("the kept volume is outside of the change")?,
    })
 }
 
-fn win64(ix: &Index<'_>) -> bool {
+fn win64(ix: &CodeMap<'_>) -> bool {
    matches!(ix.isa, Isa::X86_64 { win64: true })
 }
 
@@ -268,19 +312,25 @@ fn change_at(code: &[Instruction], keep: usize, win64: bool) -> Option<(Register
       .map(|insn| (insn.memory_base(), insn.memory_displacement64()))
 }
 
-fn reader(ix: &Index<'_>, wrapper: usize) -> Option<usize> {
+fn reader(ix: &CodeMap<'_>, wrapper: usize) -> Option<usize> {
    const MOST: usize = 0x80;
    let func = ix.function(wrapper)?;
    func.calls().into_iter().find_map(|inner| {
       let hop = decode(ix, inner, inner + 0x20);
-      let jump = hop.iter().take(5).find(|insn| insn.mnemonic() == Mnemonic::Jmp)?;
+      let jump = hop
+         .iter()
+         .take(5)
+         .find(|insn| insn.mnemonic() == Mnemonic::Jmp)?;
       let target = if jump.is_ip_rel_memory_operand() {
-         ix.image.read_usize(usize::try_from(jump.ip_rel_memory_address()).ok()?)?
+         ix.image
+            .read_usize(usize::try_from(jump.ip_rel_memory_address()).ok()?)?
       } else {
          usize::try_from(jump.near_branch_target()).ok()?
       };
       let getter = decode(ix, target, target + MOST);
-      let end = getter.iter().position(|insn| insn.mnemonic() == Mnemonic::Ret)?;
+      let end = getter
+         .iter()
+         .position(|insn| insn.mnemonic() == Mnemonic::Ret)?;
       let code = &getter[..end];
       let reads = code.iter().any(|insn| {
          insn.mnemonic() == Mnemonic::Movss
@@ -289,7 +339,9 @@ fn reader(ix: &Index<'_>, wrapper: usize) -> Option<usize> {
             && insn.memory_index() == Register::None
             && (8..=ENTRY_FIELD).contains(&insn.memory_displacement64())
       });
-      let unset = code.iter().any(|insn| constant(ix, insn, Mnemonic::Movss).is_some());
+      let unset = code
+         .iter()
+         .any(|insn| constant(ix, insn, Mnemonic::Movss).is_some());
       (reads && unset).then_some(target)
    })
 }
@@ -301,7 +353,7 @@ fn one(sites: &[usize], what: &str) -> Found<usize> {
    }
 }
 
-fn is_to_volume(ix: &Index<'_>, callee: usize) -> bool {
+fn is_to_volume(ix: &CodeMap<'_>, callee: usize) -> bool {
    const MOST: usize = 0x40;
    let Some(func) = ix.function(callee) else {
       return false;
@@ -317,14 +369,17 @@ fn is_to_volume(ix: &Index<'_>, callee: usize) -> bool {
          .any(|inner| has_constant(ix, &inner, Mnemonic::Movsd, CURVE))
 }
 
-fn has_constant(ix: &Index<'_>, func: &Func<'_>, mnemonic: Mnemonic, value: f64) -> bool {
+fn has_constant(ix: &CodeMap<'_>, func: &Func<'_>, mnemonic: Mnemonic, value: f64) -> bool {
    decode(ix, func.start, func.end)
       .iter()
       .any(|insn| constant(ix, insn, mnemonic) == Some(value))
 }
 
-fn decode(ix: &Index<'_>, start: usize, end: usize) -> Vec<Instruction> {
-   let Some(code) = end.checked_sub(start).and_then(|len| ix.image.read(start, len)) else {
+fn decode(ix: &CodeMap<'_>, start: usize, end: usize) -> Vec<Instruction> {
+   let Some(code) = end
+      .checked_sub(start)
+      .and_then(|len| ix.image.read(start, len))
+   else {
       return Vec::new();
    };
    Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
@@ -332,7 +387,7 @@ fn decode(ix: &Index<'_>, start: usize, end: usize) -> Vec<Instruction> {
       .collect()
 }
 
-fn constant(ix: &Index<'_>, insn: &Instruction, mnemonic: Mnemonic) -> Option<f64> {
+fn constant(ix: &CodeMap<'_>, insn: &Instruction, mnemonic: Mnemonic) -> Option<f64> {
    if insn.mnemonic() != mnemonic || !insn.is_ip_rel_memory_operand() {
       return None;
    }

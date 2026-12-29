@@ -3,7 +3,7 @@ use phoenix_hook::arm64::Insn;
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Isa,
       Native,
       Op,
@@ -28,10 +28,10 @@ pub const LIST: &[u8] = b"rail-list";
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct List {
-   pub render:    usize,
-   pub field:     isize,
-   pub borrow:    isize,
-   pub remeasure: usize,
+   pub measure_anew: usize,
+   pub borrow:       isize,
+   pub field:        isize,
+   pub render:       usize,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -40,11 +40,11 @@ pub struct RailTips {
    pub moved: usize,
 }
 
-fn hooked(ix: &Index<'_>, func: usize) -> Found<usize> {
+fn hooked(ix: &CodeMap<'_>, func: usize) -> Found<usize> {
    entry_hookable(ix, func).map(|()| func)
 }
 
-pub(crate) fn loader(ix: &Index<'_>, key: &[u8]) -> Found<usize> {
+pub(crate) fn loader(ix: &CodeMap<'_>, key: &[u8]) -> Found<usize> {
    let name = String::from_utf8_lossy(key);
    let users = ix.text_uses(key).map(|site| {
       let func = ix.function(site).map(|func| func.start);
@@ -54,7 +54,7 @@ pub(crate) fn loader(ix: &Index<'_>, key: &[u8]) -> Found<usize> {
    users.into_iter().agreed(&format!("{name} loader"))
 }
 
-pub fn tips(ix: &Index<'_>) -> Found<RailTips> {
+pub fn tips(ix: &CodeMap<'_>) -> Found<RailTips> {
    const EDGES: isize = 0x60;
    const REQUEST: u64 = 0x160;
    let layer = ix.source("tooltip_layer.rs");
@@ -64,7 +64,7 @@ pub fn tips(ix: &Index<'_>) -> Found<RailTips> {
       let touched = touched.map(|touch| touch.place).collect::<Vec<_>>();
       let edge = |flag: Place, edge: isize| {
          Place {
-            offset: flag.offset - EDGES + edge * 4,
+            disp: flag.disp - EDGES + edge * 4,
             size: 4,
             ..flag
          }
@@ -90,7 +90,7 @@ pub fn tips(ix: &Index<'_>) -> Found<RailTips> {
    })
 }
 
-pub fn item(ix: &Index<'_>) -> Found<usize> {
+pub fn item(ix: &CodeMap<'_>) -> Found<usize> {
    let (home, folder) = (loader(ix, HOME)?, loader(ix, FOLDER)?);
    let draws_for_home = ix
       .func(folder)?
@@ -113,7 +113,7 @@ pub fn item(ix: &Index<'_>) -> Found<usize> {
    hooked(ix, home)
 }
 
-fn indexes_entries(ix: &Index<'_>, func: usize) -> Found<bool> {
+fn indexes_entries(ix: &CodeMap<'_>, func: usize) -> Found<bool> {
    const HEAD: usize = 64;
    let this = Term::Arg(ix.isa.takes_after_slot(0)?);
    let index = Term::Arg(ix.isa.takes_after_slot(1)?);
@@ -124,7 +124,7 @@ fn indexes_entries(ix: &Index<'_>, func: usize) -> Found<bool> {
       let loads = now.step.op.loads().filter(|(_, place)| place.size == 8);
       words.extend(loads.filter_map(|(_, place)| {
          let past = now.reg(place.base).past(&this)?;
-         Some(past + place.offset)
+         Some(past + place.disp)
       }));
       if let Some((left, right)) = now.compared() {
          let limit = match (left == index, right == index) {
@@ -138,7 +138,7 @@ fn indexes_entries(ix: &Index<'_>, func: usize) -> Found<bool> {
    Ok(lengths.iter().any(|length| words.contains(&(length - 8))))
 }
 
-pub fn drop_zone(ix: &Index<'_>) -> Found<usize> {
+pub fn drop_zone(ix: &CodeMap<'_>) -> Found<usize> {
    let drag = ix.source("rail/dnd.rs");
    let marks_alone = |mark: usize, zone: usize| {
       let users = ix.func(mark).map(|mark| mark.callers().starts());
@@ -157,7 +157,7 @@ pub fn drop_zone(ix: &Index<'_>) -> Found<usize> {
    hooked(ix, zones.into_iter().single("the server list's drop zone")?)
 }
 
-fn keeps_floats(ix: &Index<'_>, zone: usize) -> bool {
+fn keeps_floats(ix: &CodeMap<'_>, zone: usize) -> bool {
    const HEAD: usize = 40;
    const POINT: [Reg; 2] = [0, 1];
    let head = ix
@@ -166,7 +166,7 @@ fn keeps_floats(ix: &Index<'_>, zone: usize) -> bool {
    let stored = head.iter().flat_map(|step| {
       match step.op {
          Op::VecStore { value, size: 4, .. } => vec![value],
-         Op::VecStorePair {
+         Op::StoreWidePair {
             values, size: 4, ..
          } => values.to_vec(),
          _ => Vec::new(),
@@ -176,7 +176,7 @@ fn keeps_floats(ix: &Index<'_>, zone: usize) -> bool {
    POINT.iter().all(|float| stored.contains(float))
 }
 
-pub fn list(ix: &Index<'_>) -> Found<List> {
+pub fn list(ix: &CodeMap<'_>) -> Found<List> {
    let render = ix.func(loader(ix, LIST)?)?;
    render.callers().one("the server list render's caller")?;
    let this = Term::Arg(ix.isa.takes_after_slot(0)?);
@@ -201,7 +201,7 @@ pub fn list(ix: &Index<'_>) -> Found<List> {
       render: hooked(ix, render.start)?,
       field,
       borrow,
-      remeasure: remeasures.single("the server list's remeasure")?,
+      measure_anew: remeasures.single("the server list's remeasure")?,
    })
 }
 
@@ -211,7 +211,7 @@ struct Borrow {
 }
 
 impl Borrow {
-   fn first_in(ix: &Index<'_>, func: usize) -> Option<Self> {
+   fn first_in(ix: &CodeMap<'_>, func: usize) -> Option<Self> {
       const HEAD: usize = 24;
       const MOST_SHARED: u64 = isize::MAX.cast_unsigned() as u64;
       const TAKEN: u64 = u64::MAX;
@@ -242,12 +242,12 @@ impl Borrow {
          }
          if let Some((value, place)) = now.step.op.store()
             && place.size == 8
-            && unborrowed == Some(place.offset)
+            && unborrowed == Some(place.disp)
             && now.reg(place.base) == cell
             && now.value(value).number() == Some(TAKEN)
          {
             found = Some(Self {
-               flag:    place.offset,
+               flag:    place.disp,
                mutable: true,
             });
          }
@@ -256,7 +256,7 @@ impl Borrow {
    }
 }
 
-fn empties_map(ix: &Index<'_>, func: usize) -> bool {
+fn empties_map(ix: &CodeMap<'_>, func: usize) -> bool {
    const EMPTY: Term = Term::Number(0xFF);
    let group = if ix.isa == Isa::Aarch64 { 8 } else { 16 };
    let state = Term::given(ix.isa, 0).word(0);

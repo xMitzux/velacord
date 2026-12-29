@@ -6,34 +6,30 @@ use std::{
    collections::HashSet,
 };
 
-use velacord::plugin::{
-   audio::{
-      AudioError,
-      Voice,
-      speak,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      now,
-   },
-   json::Value,
-   log::{
+use velacord_sdk::{
+   Tree,
+   Trouble,
+   app::{
+      self,
       Level,
-      write,
    },
-   stores::{
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   past::{
+      self,
       Cell,
-      sql,
    },
-   ui::toast,
+   screen,
+   sound::{
+      self,
+      Speaker,
+   },
 };
-use velacord_sdk::Event;
 
 const LONGEST_SPOKEN: usize = 180;
 const MS_PER_CHAR: u64 = 75;
@@ -44,50 +40,50 @@ enum Hook {
    Message,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
 enum Reading {
    #[default]
-   #[choice(value = "short", label = "Only who said the keyword and where")]
+   #[offer(value = "short", label = "Only who said the keyword and where")]
    Short,
-   #[choice(value = "whole", label = "The whole message")]
+   #[offer(value = "whole", label = "The whole message")]
    Whole,
 }
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "keywords",
       title = "Keywords",
-      description = "Separate them with commas, for example: raid, giveaway, your name. Whole words only, upper and lower case do not matter",
-      default = ""
+      about = "Separate them with commas, for example: raid, giveaway, your name. Whole words only, upper and lower case do not matter",
+      usual = ""
    )]
    keywords:  String,
-   #[setting(
+   #[option(
       key = "servers",
       title = "Only in these servers",
-      description = "Leave empty to listen in every server",
-      default = "",
+      about = "Leave empty to listen in every server",
+      usual = "",
       ids = "servers"
    )]
    servers:   String,
-   #[setting(key = "dms", title = "Also in direct messages", default = true)]
+   #[option(key = "dms", title = "Also in direct messages", usual = true)]
    dms:       bool,
-   #[setting(key = "reading", title = "What to read out", default = Reading::Short)]
+   #[option(key = "reading", title = "What to read out", usual = Reading::Short)]
    reading:   Reading,
-   #[setting(key = "skipBots", title = "Skip bots", default = true)]
+   #[option(key = "skipBots", title = "Skip bots", usual = true)]
    skip_bots: bool,
-   #[setting(
+   #[option(
       key = "volume",
       title = "Voice volume",
-      description = "From 0 to 100",
-      default = 80.0
+      about = "From 0 to 100",
+      usual = 80.0
    )]
    volume:    f64,
-   #[setting(
+   #[option(
       key = "speed",
       title = "Speaking speed",
-      description = "From -10 (slow) to 10 (fast)",
-      default = 0.0
+      about = "From -10 (slow) to 10 (fast)",
+      usual = 0.0
    )]
    speed:     f64,
 }
@@ -110,7 +106,7 @@ impl Prepared {
 
 thread_local! {
    static PREPARED: RefCell<Option<Prepared>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static HOOKS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
    static BUSY_UNTIL: Flag<u64> = const { Flag::new(0) };
    static WARNED: Flag<bool> = const { Flag::new(false) };
 }
@@ -119,7 +115,13 @@ fn keywords_in(text: &str) -> Vec<String> {
    let mut seen = HashSet::new();
    text
       .split(',')
-      .map(|word| word.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
+      .map(|word| {
+         word
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+      })
       .filter(|word| !word.is_empty() && seen.insert(word.clone()))
       .collect()
 }
@@ -140,11 +142,13 @@ fn found_keyword(content: &str, keywords: &[String]) -> Option<String> {
    keywords
       .iter()
       .find(|keyword| {
-         lowered.match_indices(keyword.as_str()).any(|(start, matched)| {
-            let before = lowered[..start].chars().next_back();
-            let after = lowered[start + matched.len()..].chars().next();
-            !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char)
-         })
+         lowered
+            .match_indices(keyword.as_str())
+            .any(|(start, matched)| {
+               let before = lowered[..start].chars().next_back();
+               let after = lowered[start + matched.len()..].chars().next();
+               !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char)
+            })
       })
       .cloned()
 }
@@ -153,7 +157,10 @@ fn spoken_word(word: &str) -> String {
    if word.starts_with("http://") || word.starts_with("https://") {
       return "a link".to_owned();
    }
-   if let Some(inner) = word.strip_prefix('<').and_then(|rest| rest.strip_suffix('>')) {
+   if let Some(inner) = word
+      .strip_prefix('<')
+      .and_then(|rest| rest.strip_suffix('>'))
+   {
       if inner.starts_with("@&") {
          return "a role".to_owned();
       }
@@ -170,7 +177,10 @@ fn spoken_word(word: &str) -> String {
          return name.replace('_', " ");
       }
    }
-   word.chars().filter(|c| !matches!(c, '*' | '_' | '~' | '`' | '|')).collect()
+   word
+      .chars()
+      .filter(|c| !matches!(c, '*' | '_' | '~' | '`' | '|'))
+      .collect()
 }
 
 fn spoken_text(content: &str) -> String {
@@ -188,35 +198,40 @@ fn spoken_text(content: &str) -> String {
    format!("{cut}, and more")
 }
 
-fn text_of(value: Option<Value>) -> Option<String> {
-   value?.text().filter(|text| !text.trim().is_empty())
+fn text_of(value: Option<Tree>) -> Option<String> {
+   value?.as_text().filter(|text| !text.trim().is_empty())
 }
 
-fn author_name(json: &Value) -> String {
-   let author = json.get("author");
-   text_of(json.get("member").and_then(|member| member.get("nick")))
-      .or_else(|| text_of(author.as_ref().and_then(|author| author.get("global_name"))))
-      .or_else(|| text_of(author.as_ref().and_then(|author| author.get("username"))))
+fn author_name(json: &Tree) -> String {
+   let author = json.at("author");
+   text_of(json.at("member").and_then(|member| member.at("nick")))
+      .or_else(|| text_of(author.as_ref().and_then(|author| author.at("global_name"))))
+      .or_else(|| text_of(author.as_ref().and_then(|author| author.at("username"))))
       .unwrap_or_else(|| "Someone".to_owned())
 }
 
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
       _ => None,
    }
    .filter(|text| !text.trim().is_empty())
 }
 
 async fn channel_name(channel: u64) -> Option<String> {
-   let rows = sql(
+   let rows = past::ask(
       "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1"
          .to_owned(),
       vec![format!("%:{channel:020}")],
    )
    .await
-   .inspect_err(|err| write(Level::Debug, &format!("keyword-speaker: channel name: {err}")))
+   .inspect_err(|err| {
+      app::log(
+         Level::Debug,
+         &format!("keyword-speaker: channel name: {err}"),
+      )
+   })
    .ok()?;
    cell_text(rows.rows.first()?.first()).map(|name| name.replace(['-', '_'], " "))
 }
@@ -254,50 +269,55 @@ fn should_listen(prepared: &Prepared, guild: Option<u64>, is_bot: bool) -> bool 
 }
 
 async fn say(text: &str, options: &Options) {
-   let at = now();
+   let at = app::clock();
    if at < BUSY_UNTIL.get() {
       return;
    }
    let length = u64::try_from(text.chars().count()).unwrap_or(u64::MAX);
-   BUSY_UNTIL.set(at.saturating_add(length.saturating_mul(MS_PER_CHAR)).saturating_add(PAUSE_MS));
-   let voice = Voice {
-      volume: volume(options),
-      rate:   rate(options),
+   BUSY_UNTIL.set(
+      at.saturating_add(length.saturating_mul(MS_PER_CHAR))
+         .saturating_add(PAUSE_MS),
+   );
+   let voice = Speaker {
+      loud: volume(options),
+      pace: rate(options),
    };
-   match speak(text.to_owned(), voice).await {
-      Ok(()) | Err(AudioError::Busy) => {},
+   match sound::say(text.to_owned(), voice).await {
+      Ok(()) | Err(Trouble::Busy) => {},
       Err(err) => {
-         write(Level::Warn, &format!("keyword-speaker: speak: {}", err.name()));
+         app::warn(&format!("keyword-speaker: speak: {}", err.name()));
          if !WARNED.replace(true) {
-            toast("Keyword Speaker can't speak on this computer");
+            screen::toast("Keyword Speaker can't speak on this computer");
          }
       },
    }
 }
 
-async fn message(payload: &Payload) {
+async fn message(payload: &Heard) {
    let Some(author) = payload.author() else {
       return;
    };
-   if Some(author) == current_user() || now() < BUSY_UNTIL.get() {
+   if Some(author) == app::me() || app::clock() < BUSY_UNTIL.get() {
       return;
    }
-   let Some(content) = payload.content().filter(|content| !content.trim().is_empty()) else {
+   let Some(content) = payload
+      .content()
+      .filter(|content| !content.trim().is_empty())
+   else {
       return;
    };
-   let json = payload.json();
-   let is_bot = json
-      .get("author")
-      .and_then(|author| author.get("bot"))
-      .and_then(|bot| bot.boolean())
-      == Some(true);
+   let json = payload;
+   let is_bot = json.truth("author/bot") == Some(true);
    let guild = payload.guild();
    let Some((keyword, options)) = PREPARED.with_borrow_mut(|cached| {
       let prepared = cached.get_or_insert_with(|| Prepared::from(Options::load()));
       if !should_listen(prepared, guild, is_bot) {
          return None;
       }
-      Some((found_keyword(&content, &prepared.keywords)?, prepared.options.clone()))
+      Some((
+         found_keyword(&content, &prepared.keywords)?,
+         prepared.options.clone(),
+      ))
    }) else {
       return;
    };
@@ -307,9 +327,10 @@ async fn message(payload: &Payload) {
       Reading::Short => {
          let place = match (guild, payload.channel()) {
             (Some(_), Some(channel)) => {
-               channel_name(channel)
-                  .await
-                  .map_or_else(|| "a server channel".to_owned(), |name| format!("channel {name}"))
+               channel_name(channel).await.map_or_else(
+                  || "a server channel".to_owned(),
+                  |name| format!("channel {name}"),
+               )
             },
             _ => "a direct message".to_owned(),
          };
@@ -323,8 +344,7 @@ struct KeywordSpeaker;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway, audio],
-   settings: Options,
+   options: Options,
    description: "Reads messages aloud when they contain one of your keywords",
    version: "1.0.0",
    author: "Velacord",
@@ -332,23 +352,19 @@ struct KeywordSpeaker;
    enabled: false,
 )]
 impl Plugin for KeywordSpeaker {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let hook = subscribe(Hook::Message.into(), Event::MessageCreate.name(), all)
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
+      let hook = events::listen(Hook::Message, Event::MessageCreate, all)
          .map_err(|err| format!("messages are not available: {}", err.name()))?;
       HOOKS.set(vec![hook]);
       Ok(())
    }
 
-   async fn gateway_event(_tag: Hook, payload: &Payload) {
+   async fn heard(_tag: Hook, payload: &Heard) {
       message(payload).await;
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       PREPARED.set(Some(Prepared::from(options)));
    }
 }
@@ -361,9 +377,15 @@ mod tests {
    fn keywords_match_whole_words_only() {
       let keywords = keywords_in("Raid, game  night, ,raid");
       assert_eq!(keywords, vec!["raid".to_owned(), "game night".to_owned()]);
-      assert_eq!(found_keyword("RAID now!", &keywords), Some("raid".to_owned()));
+      assert_eq!(
+         found_keyword("RAID now!", &keywords),
+         Some("raid".to_owned())
+      );
       assert_eq!(found_keyword("we are raiding", &keywords), None);
-      assert_eq!(found_keyword("Game night at 8", &keywords), Some("game night".to_owned()));
+      assert_eq!(
+         found_keyword("Game night at 8", &keywords),
+         Some("game night".to_owned())
+      );
       assert_eq!(found_keyword("endgame nights", &keywords), None);
    }
 

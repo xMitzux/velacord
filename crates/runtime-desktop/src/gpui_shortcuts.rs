@@ -27,7 +27,7 @@ use crate::{
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
    modal,
    redraw,
@@ -50,7 +50,7 @@ static DISPATCH: Original<Dispatch> = Original::new();
 static DROP_EVENT: OnceLock<DropEvent> = OnceLock::new();
 static NEXT: Mutex<Option<Letter>> = Mutex::new(None);
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = located::get("gpui::keystroke_dispatch", || keystroke_dispatch(ix));
    let found = match found {
       Ok(found) => found,

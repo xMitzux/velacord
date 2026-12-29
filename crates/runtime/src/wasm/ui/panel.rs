@@ -1,12 +1,8 @@
 use wasmtime::component::Resource;
 
 use super::{
-   UiError,
    icons::picture,
    mounts,
-   platform,
-   refusal,
-   ui,
 };
 use crate::{
    PanelButtonSpec,
@@ -14,7 +10,15 @@ use crate::{
    ProgressSpec,
    wasm::{
       Guest,
+      bindings::velacord::api::screen::{
+         HostUserPanel,
+         Panel,
+      },
       next_id,
+      trouble::{
+         Trouble,
+         platform,
+      },
    },
 };
 
@@ -69,7 +73,7 @@ fn match_up(
 }
 
 impl Guest {
-   fn panel(&self, panel: ui::Panel, ids: &[Button]) -> PanelSpec {
+   fn panel(&self, panel: Panel, ids: &[Button]) -> PanelSpec {
       let allowed = |url: &str| self.plugin.permissions.image(url);
       let buttons = panel.buttons.into_iter().zip(ids).map(|(button, known)| {
          let icon = button.icon.filter(|icon| picture(icon).is_none_or(allowed));
@@ -82,20 +86,20 @@ impl Guest {
       });
       PanelSpec {
          buttons:  buttons.collect(),
-         image:    panel.image.filter(|url| allowed(url)),
+         image:    panel.picture.filter(|url| allowed(url)),
          title:    panel.title,
          subtitle: panel.subtitle,
-         progress: panel.progress.map(|progress| {
+         progress: panel.bar.map(|bar| {
             ProgressSpec {
-               value: progress.value.clamp(0.0, 1.0),
-               start: progress.start,
-               end:   progress.end,
+               value: bar.done.max(0.0).min(1.0),
+               start: bar.left,
+               end:   bar.right,
             }
          }),
       }
    }
 
-   fn show_panel(&mut self, shown: &Resource<UserPanel>, panel: Option<ui::Panel>) {
+   fn show_panel(&mut self, shown: &Resource<UserPanel>, panel: Option<Panel>) {
       let Ok(user_panel) = self.table.get_mut(shown) else {
          return;
       };
@@ -120,21 +124,21 @@ impl Guest {
 
    pub(super) fn new_panel(
       &mut self,
-      panel: Option<ui::Panel>,
-   ) -> Result<Resource<UserPanel>, UiError> {
-      platform()?.user_panels().map_err(refusal)?;
+      panel: Option<Panel>,
+   ) -> Result<Resource<UserPanel>, Trouble> {
+      platform()?.user_panels()?;
       let empty = UserPanel {
          id:      next_id(),
          buttons: Vec::new(),
       };
-      let shown = self.table.push(empty).map_err(|_| UiError::Failed)?;
+      let shown = self.keep(empty)?;
       self.show_panel(&shown, panel);
       Ok(shown)
    }
 }
 
-impl ui::HostUserPanel for Guest {
-   fn update(&mut self, shown: Resource<UserPanel>, panel: Option<ui::Panel>) {
+impl HostUserPanel for Guest {
+   fn show(&mut self, shown: Resource<UserPanel>, panel: Option<Panel>) {
       self.show_panel(&shown, panel);
    }
 

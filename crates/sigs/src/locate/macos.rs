@@ -3,7 +3,7 @@ use phoenix_hook::arm64::Insn;
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Native,
       Op,
       Step,
@@ -18,20 +18,20 @@ pub const RELAUNCH_SCRIPT: &[u8] =
 const RELAUNCH_HELPER: &[u8] = b"the relaunch helper only waits for the process that starts it";
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub enum Relaunch {
+pub enum RestartWay {
    Script(usize),
    Helper(usize),
 }
 
-pub fn relaunch(ix: &Index<'_>) -> Found<Relaunch> {
+pub fn relaunch(ix: &CodeMap<'_>) -> Found<RestartWay> {
    let only = |text: &[u8]| {
       ix.text(text)
          .into_iter()
          .single("relaunch script or helper")
    };
    only(RELAUNCH_SCRIPT)
-      .map(Relaunch::Script)
-      .or_else(|_| only(RELAUNCH_HELPER).map(Relaunch::Helper))
+      .map(RestartWay::Script)
+      .or_else(|_| only(RELAUNCH_HELPER).map(RestartWay::Helper))
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -40,7 +40,7 @@ pub enum UnderFrame {
    Reads(Vec<CodePatch>),
 }
 
-pub fn pages_under_frame(ix: &Index<'_>) -> Found<UnderFrame> {
+pub fn pages_under_frame(ix: &CodeMap<'_>) -> Found<UnderFrame> {
    let helper = ix
       .literal(b"webview: ordered under the window's frame")
       .one("webview helper that logs the frame order")?;
@@ -64,7 +64,7 @@ pub fn pages_under_frame(ix: &Index<'_>) -> Found<UnderFrame> {
       .map(UnderFrame::Getter)
 }
 
-fn steps_before(ix: &Index<'_>, site: usize) -> Option<Vec<Step>> {
+fn steps_before(ix: &CodeMap<'_>, site: usize) -> Option<Vec<Step>> {
    const REACH: usize = 8;
    let mut steps = ix.function(site)?.steps();
    let call = steps
@@ -74,7 +74,7 @@ fn steps_before(ix: &Index<'_>, site: usize) -> Option<Vec<Step>> {
    Some(steps.split_off(call.saturating_sub(REACH)))
 }
 
-fn asked_getter(ix: &Index<'_>, steps: &[Step]) -> Option<usize> {
+fn asked_getter(ix: &CodeMap<'_>, steps: &[Step]) -> Option<usize> {
    steps
       .windows(2)
       .rev()
@@ -98,7 +98,7 @@ fn tested_flag(steps: &[Step]) -> Option<usize> {
    })
 }
 
-fn reads_as_unset(ix: &Index<'_>, flag: usize) -> Found<Vec<CodePatch>> {
+fn reads_as_unset(ix: &CodeMap<'_>, flag: usize) -> Found<Vec<CodePatch>> {
    const LDRB_MASK: u32 = 0xFFC0_0000;
    const LDRB: u32 = 0x3940_0000;
    const MOV_ZERO: u32 = 0x5280_0000;

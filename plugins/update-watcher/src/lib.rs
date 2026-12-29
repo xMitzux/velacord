@@ -1,71 +1,59 @@
-mod kit;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event as UiEvent;
-use velacord::plugin::{
-   entities::Message,
-   gateway::{
-      Filter,
-      subscribe,
-   },
-   host::{
-      defer,
-      local_offset,
-      now,
-      sleep,
-      velacord_version,
-   },
-   log::{
-      Level,
-      write,
-   },
-   settings::{
-      Kind,
-      Spec,
-      SwitchSpec,
-      Value as SettingValue,
-      define,
-      get,
-   },
-   storage,
-   stores::sql,
-   types::Place,
-   ui::{
-      ButtonStyle,
-      Choice,
-      Component,
-      MenuTarget,
-      MessageAction,
-      Mounted,
-      Node,
-      Rendered,
-      Space,
-      Stack,
-      Align,
-      TextStyle,
-      UiError,
-      add_menu_action,
-      add_message_action,
-      add_profile_section,
-      add_profile_tab,
-      copy,
-      decorate,
-      mount,
-      notify,
-      open_page,
-      toast,
-   },
-};
 use velacord_sdk::{
-   Decoration,
-   Slot,
+   Message,
+   Spot,
+   Trouble,
+   app,
+   build,
+   events::{
+      self,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Place,
+   },
+   menus::{
+      self,
+      Choice,
+      Menu,
+      On,
+      Row,
+   },
+   options::{
+      self,
+      Control,
+      OptionRow,
+      Switch,
+   },
+   past,
+   screen::{
+      self,
+      Note,
+      Shown,
+      Slot,
+   },
+   store,
+   view::{
+      self,
+      Align,
+      ButtonLook,
+      Gap,
+      Lettering,
+      Node,
+      Part,
+      Stack,
+   },
 };
 
 const REPORT_KEY: &str = "report";
 const FIRST_CHECK_MS: u32 = 20_000;
 const DAY_MS: i64 = 86_400_000;
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const MONTHS: [&str; 12] = [
+   "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 const OPEN: &str = "open";
 const CHECK_NOW: &str = "checkNow";
 const FIXED_TOO: &str = "fixedToo";
@@ -85,16 +73,16 @@ const SLOTS: [(Slot, &str); 5] = [
    (Slot::GifPicker, "GIF picker"),
 ];
 
-const DECORATIONS: [(Decoration, &str); 9] = [
-   (Decoration::MessageContent, "Extras under messages"),
-   (Decoration::MessageContentMarkup, "Message formatting"),
-   (Decoration::MessageHeader, "Message headers"),
-   (Decoration::MessageText, "Message text"),
-   (Decoration::MemberName, "Names in the member list"),
-   (Decoration::AuthorName, "Names in chat"),
-   (Decoration::ChannelStart, "Channel list icons"),
-   (Decoration::ChannelEnd, "Channel list badges"),
-   (Decoration::ServerTooltip, "Server tooltips"),
+const DECORATIONS: [(Place, &str); 9] = [
+   (Place::MessageContent, "Extras under messages"),
+   (Place::MessageContentMarkup, "Message formatting"),
+   (Place::MessageHeader, "Message headers"),
+   (Place::MessageText, "Message text"),
+   (Place::MemberName, "Names in the member list"),
+   (Place::AuthorName, "Names in chat"),
+   (Place::ChannelStart, "Channel list icons"),
+   (Place::ChannelEnd, "Channel list badges"),
+   (Place::ServerTooltip, "Server tooltips"),
 ];
 
 const EVENTS: [(&str, &str); 14] = [
@@ -133,7 +121,7 @@ const MISSING: &str = "missing";
 const ELSEWHERE: &str = "not on this device";
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    body:     Node,
    content:  Option<Node>,
 }
@@ -143,15 +131,15 @@ thread_local! {
    static RUNNING: RefCell<bool> = const { RefCell::new(false) };
 }
 
-fn status_of<T>(result: Result<T, UiError>) -> &'static str {
+fn status_of<T>(result: Result<T, Trouble>) -> &'static str {
    match result {
       Ok(held) => {
          drop(held);
          WORKS
       },
-      Err(UiError::NotOnThisPlatform) => ELSEWHERE,
+      Err(Trouble::OtherSystem) => ELSEWHERE,
       Err(err) => {
-         write(Level::Info, &format!("update-watcher: {}", err.name()));
+         app::note(&format!("update-watcher: {}", err.name()));
          MISSING
       },
    }
@@ -165,27 +153,27 @@ fn surface(id: &str, name: &str, status: &str) -> Surface {
    }
 }
 
-fn empty_column() -> Result<Node, UiError> {
-   Node::create(
+fn empty_column() -> Result<Node, Trouble> {
+   Node::new(
       PROBE_TAG,
-      &Component::Column(Stack {
-         gap:   Space::None,
+      &Part::Column(Stack {
+         gap:   Gap::None,
          align: Align::Start,
-         wrap:  false,
+         wraps: false,
       }),
    )
 }
 
-fn hidden_row(label: &str) -> MessageAction {
-   MessageAction {
-      row:         Choice {
+fn hidden_row(label: &str) -> Row {
+   Row {
+      face:       Choice {
          label:  label.to_owned(),
          icon:   None,
          danger: false,
       },
-      priority:    -1000,
-      conditional: true,
-      children:    Vec::new(),
+      order:      -1000,
+      asks_first: true,
+      children:   Vec::new(),
    }
 }
 
@@ -193,7 +181,7 @@ async fn probe() -> Vec<Surface> {
    let mut found = Vec::new();
    for (slot, name) in SLOTS {
       let status = status_of(empty_column().and_then(|node| {
-         let mounted = mount(slot.name(), &node)?;
+         let mounted = screen::place(slot, &node)?;
          Ok((mounted, node))
       }));
       found.push(surface(&format!("slot:{}", slot.name()), name, status));
@@ -202,41 +190,61 @@ async fn probe() -> Vec<Surface> {
       found.push(surface(
          &format!("decoration:{}", decoration.name()),
          name,
-         status_of(decorate(PROBE_TAG, decoration.name(), -1000)),
+         status_of(marks::add(PROBE_TAG, decoration, -1000)),
       ));
    }
-   found.push(surface("menu:message", "Message menu", status_of(add_message_action(PROBE_TAG, &hidden_row("Update check")))));
+   found.push(surface(
+      "menu:message",
+      "Message menu",
+      status_of(menus::add(
+         PROBE_TAG,
+         Menu::Message,
+         &hidden_row("Update check"),
+      )),
+   ));
    for (target, id, name) in [
-      (MenuTarget::User, "menu:user", "User menu"),
-      (MenuTarget::Channel, "menu:channel", "Channel menu"),
-      (MenuTarget::Guild, "menu:server", "Server menu"),
+      (On::Person, "menu:user", "User menu"),
+      (On::Channel, "menu:channel", "Channel menu"),
+      (On::Guild, "menu:server", "Server menu"),
    ] {
-      found.push(surface(id, name, status_of(add_menu_action(PROBE_TAG, target, &hidden_row("Update check")))));
+      found.push(surface(
+         id,
+         name,
+         status_of(menus::add(PROBE_TAG, target, &hidden_row("Update check"))),
+      ));
    }
-   found.push(surface("profile:section", "Profile sections", status_of(add_profile_section(PROBE_TAG, "Update check", -1000))));
-   found.push(surface("profile:tab", "Profile tabs", status_of(add_profile_tab(PROBE_TAG, "Update check", -1000))));
-   let all = Filter {
-      channel: None,
-      guild:   None,
-      author:  None,
-   };
+   found.push(surface(
+      "profile:section",
+      "Profile sections",
+      status_of(marks::add_section(PROBE_TAG, "Update check", -1000)),
+   ));
+   found.push(surface(
+      "profile:tab",
+      "Profile tabs",
+      status_of(screen::add_tab(PROBE_TAG, "Update check", -1000)),
+   ));
+   let all = Only::ALL;
    for (event, name) in EVENTS {
-      let status = match subscribe(PROBE_TAG, event, all) {
+      let status = match events::listen(PROBE_TAG, event, all) {
          Ok(subscription) => {
             drop(subscription);
             WORKS
          },
          Err(err) => {
-            write(Level::Info, &format!("update-watcher: {event}: {err:?}"));
+            app::note(&format!("update-watcher: {event}: {err:?}"));
             MISSING
          },
       };
-      found.push(surface(&format!("event:{event}"), &format!("Live updates: {}", name.to_lowercase()), status));
+      found.push(surface(
+         &format!("event:{event}"),
+         &format!("Live updates: {}", name.to_lowercase()),
+         status,
+      ));
    }
-   let cache = match sql("SELECT 1 FROM meta LIMIT 1".to_owned(), Vec::new()).await {
+   let cache = match past::ask("SELECT 1 FROM meta LIMIT 1".to_owned(), Vec::new()).await {
       Ok(_) => WORKS,
       Err(err) => {
-         write(Level::Info, &format!("update-watcher: cache: {err}"));
+         app::note(&format!("update-watcher: cache: {err}"));
          MISSING
       },
    };
@@ -245,7 +253,7 @@ async fn probe() -> Vec<Surface> {
 }
 
 fn stored() -> Option<Report> {
-   storage::get(REPORT_KEY).and_then(|text| Report::parse(&text))
+   store::load::<Report>(REPORT_KEY)
 }
 
 fn listed(names: &[String]) -> String {
@@ -261,8 +269,8 @@ fn fixed_too() -> bool {
 }
 
 fn switch_on(key: &str) -> bool {
-   match get(key) {
-      SettingValue::Switch(on) => on,
+   match options::read(key) {
+      options::Value::Switch(on) => on,
       _ => true,
    }
 }
@@ -272,12 +280,18 @@ async fn check(announce: bool) {
       return;
    }
    let fresh = Report {
-      version:  velacord_version(),
-      checked:  now(),
+      version:  app::version(),
+      checked:  app::clock(),
       surfaces: probe().await,
    };
    if let Some(before) = stored() {
-      let was = |id: &str| before.surfaces.iter().find(|item| item.id == id).map(|item| item.status.as_str());
+      let was = |id: &str| {
+         before
+            .surfaces
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.status.as_str())
+      };
       let broke = fresh
          .surfaces
          .iter()
@@ -291,26 +305,26 @@ async fn check(announce: bool) {
          .map(|item| item.name.clone())
          .collect::<Vec<_>>();
       if !broke.is_empty() && switch_on(NOTIFY_PROBLEMS) {
-         notify(
-            "A Discord update broke parts of Velacord",
-            Some(&format!(
+         screen::notify(
+            &Note::new("A Discord update broke parts of Velacord", &format!(
                "Not found anymore: {}. Plugins that add things there may not work until Velacord is updated. The full report is in Update Watcher's settings.",
                listed(&broke)
-            )),
-            true,
-         );
+            )).stay());
       }
       if !mended.is_empty() && fixed_too() {
-         notify("Velacord works again", Some(&format!("Found again: {}.", listed(&mended))), false);
+         screen::notify(&Note::new(
+            "Velacord works again",
+            &format!("Found again: {}.", listed(&mended)),
+         ));
       }
       if announce && broke.is_empty() && mended.is_empty() {
-         toast("Nothing changed since the last check");
+         screen::toast("Nothing changed since the last check");
       }
    } else if announce {
-      toast("First check done");
+      screen::toast("First check done");
    }
-   if let Err(err) = storage::set(REPORT_KEY, &fresh.to_json()) {
-      write(Level::Warn, &format!("update-watcher: saving: {err:?}"));
+   if let Err(err) = store::save(REPORT_KEY, &fresh) {
+      app::warn(&format!("update-watcher: saving: {err:?}"));
    }
    RUNNING.set(false);
    refresh_page();
@@ -342,17 +356,25 @@ fn civil_from_days(days: i64) -> (i64, usize, i64) {
 }
 
 fn stamp(at: u64) -> String {
-   let offset = i64::from(local_offset(at).unwrap_or(0)) * 1000;
+   let offset = i64::from(app::utc_offset(at).unwrap_or(0)) * 1000;
    let local = i64::try_from(at).unwrap_or(0) + offset;
    let (year, month, day) = civil_from_days(local.div_euclid(DAY_MS));
    let month_name = MONTHS.get(month).copied().unwrap_or("");
    let ms = local.rem_euclid(DAY_MS);
-   format!("{day} {month_name} {year}, {:02}:{:02}", ms / 3_600_000, ms / 60_000 % 60)
+   format!(
+      "{day} {month_name} {year}, {:02}:{:02}",
+      ms / 3_600_000,
+      ms / 60_000 % 60
+   )
 }
 
 fn report_text(report: &Report) -> String {
    let mut lines = vec![
-      format!("Velacord {}, checked {}", report.version, stamp(report.checked)),
+      format!(
+         "Velacord {}, checked {}",
+         report.version,
+         stamp(report.checked)
+      ),
       String::new(),
    ];
    for item in &report.surfaces {
@@ -363,24 +385,28 @@ fn report_text(report: &Report) -> String {
 
 fn fill(content: &Node, report: Option<&Report>) {
    let Some(report) = report else {
-      kit::add(
+      build::add(
          content,
-         kit::text(
+         build::text(
             &format!(
                "Velacord {} \u{b7} The first check runs about 20 seconds after Discord starts.",
-               velacord_version()
+               app::version()
             ),
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
       add_buttons(content, false);
       return;
    };
-   kit::add(
+   build::add(
       content,
-      kit::text(
-         &format!("Velacord {} \u{b7} checked {}", report.version, stamp(report.checked)),
-         TextStyle::Muted,
+      build::text(
+         &format!(
+            "Velacord {} \u{b7} checked {}",
+            report.version,
+            stamp(report.checked)
+         ),
+         Lettering::Quiet,
       ),
    );
    let missing = report
@@ -389,30 +415,33 @@ fn fill(content: &Node, report: Option<&Report>) {
       .filter(|item| item.status == MISSING)
       .collect::<Vec<_>>();
    if missing.is_empty() {
-      if let Some(card) = kit::card(None, Some(GREEN)) {
-         kit::add(
+      if let Some(card) = build::card(None, Some(GREEN)) {
+         build::add(
             &card,
-            kit::text("No problems found since Discord started.", TextStyle::Body),
+            build::text(
+               "No problems found since Discord started.",
+               Lettering::Normal,
+            ),
          );
-         content.insert(&card, None);
+         content.put(&card, None);
       }
    } else {
-      if let Some(card) = kit::card(Some("Not found anymore"), Some(RED)) {
+      if let Some(card) = build::card(Some("Not found anymore"), Some(RED)) {
          for item in &missing {
-            if let Some(line) = kit::row(0, Space::Sm) {
-               kit::add(&line, kit::text(&item.name, TextStyle::Body));
-               kit::add(&line, kit::badge("Not found", RED));
-               card.insert(&line, None);
+            if let Some(line) = build::row(0, Gap::Small) {
+               build::add(&line, build::text(&item.name, Lettering::Normal));
+               build::add(&line, build::badge("Not found", RED));
+               card.put(&line, None);
             }
          }
-         content.insert(&card, None);
+         content.put(&card, None);
       }
-      kit::add(
+      build::add(
          content,
-         kit::text(
+         build::text(
             "Plugins that add things there may not work until Velacord is updated. Fix: update \
              Velacord, then fully restart Discord. Still broken? Copy the report and share it.",
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
    }
@@ -420,12 +449,18 @@ fn fill(content: &Node, report: Option<&Report>) {
 }
 
 fn add_buttons(content: &Node, has_report: bool) {
-   if let Some(buttons) = kit::row(0, Space::Sm) {
+   if let Some(buttons) = build::row(0, Gap::Small) {
       if has_report {
-         kit::add(&buttons, kit::button(COPY_REPORT, "Copy report", ButtonStyle::Primary));
+         build::add(
+            &buttons,
+            build::button(COPY_REPORT, "Copy report", ButtonLook::Main),
+         );
       }
-      kit::add(&buttons, kit::button(RECHECK, "Check again", ButtonStyle::Secondary));
-      content.insert(&buttons, None);
+      build::add(
+         &buttons,
+         build::button(RECHECK, "Check again", ButtonLook::Second),
+      );
+      content.put(&buttons, None);
    }
 }
 
@@ -435,14 +470,14 @@ fn refresh_page() {
       let Some(page) = page.as_mut() else {
          return;
       };
-      let Some(content) = kit::column(0, Space::Md) else {
+      let Some(content) = build::column(0, Gap::Medium) else {
          return;
       };
       fill(&content, report.as_ref());
       if let Some(old) = page.content.take() {
-         page.body.remove(&old);
+         page.body.take(&old);
       }
-      page.body.insert(&content, None);
+      page.body.put(&content, None);
       page.content = Some(content);
    });
 }
@@ -450,10 +485,10 @@ fn refresh_page() {
 fn open_report() {
    PAGE.set(None);
    let opened = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      let body = kit::scroll()?;
-      root.insert(&body, None);
-      let mounted = open_page("Update report", &root).ok()?;
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      let body = build::scroll()?;
+      root.put(&body, None);
+      let mounted = screen::open_page("Update report", &root).ok()?;
       Some(Page {
          _mounted: mounted,
          body,
@@ -465,44 +500,44 @@ fn open_report() {
          PAGE.set(Some(page));
          refresh_page();
       },
-      None => toast("Couldn't open the update report"),
+      None => screen::toast("Couldn't open the update report"),
    }
 }
 
 fn define_settings() {
-   define(&[
-      Spec {
-         key:         OPEN.to_owned(),
-         title:       "Open update report".to_owned(),
-         description: Some("See which parts of Discord Velacord found at the last check.".to_owned()),
-         kind:        Kind::Button(None),
+   options::show(&[
+      OptionRow {
+         key:     OPEN.to_owned(),
+         title:   "Open update report".to_owned(),
+         about:   Some("See which parts of Discord Velacord found at the last check.".to_owned()),
+         control: Control::Button(None),
       },
-      Spec {
-         key:         CHECK_NOW.to_owned(),
-         title:       "Check now".to_owned(),
-         description: Some("Look for the parts again without restarting Discord.".to_owned()),
-         kind:        Kind::Button(None),
+      OptionRow {
+         key:     CHECK_NOW.to_owned(),
+         title:   "Check now".to_owned(),
+         about:   Some("Look for the parts again without restarting Discord.".to_owned()),
+         control: Control::Button(None),
       },
-      Spec {
-         key:         NOTIFY_PROBLEMS.to_owned(),
-         title:       "Notify problems".to_owned(),
-         description: Some(
+      OptionRow {
+         key:     NOTIFY_PROBLEMS.to_owned(),
+         title:   "Notify problems".to_owned(),
+         about:   Some(
             "Show a notice when a part of Discord that Velacord hooks into breaks, e.g. after a \
              Discord update."
                .to_owned(),
          ),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
+         control: Control::Switch(Switch {
+            on:    true,
+            holds: None,
          }),
       },
-      Spec {
-         key:         FIXED_TOO.to_owned(),
-         title:       "Tell me when things work again".to_owned(),
-         description: Some("Also notify you when a part that was missing is found again.".to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
+      OptionRow {
+         key:     FIXED_TOO.to_owned(),
+         title:   "Tell me when things work again".to_owned(),
+         about:   Some("Also notify you when a part that was missing is found again.".to_owned()),
+         control: Control::Switch(Switch {
+            on:    true,
+            holds: None,
          }),
       },
    ]);
@@ -511,24 +546,23 @@ fn define_settings() {
 struct UpdateWatcher;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Tells you after a Discord update when parts that Velacord plugins hook into went missing, with a report to copy",
    version: "1.1.3",
    author: "Velacord",
 )]
 impl Plugin for UpdateWatcher {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       define_settings();
-      defer(0, 0);
+      app::later(0u32, 0);
       Ok(())
    }
 
-   async fn deferred(_tag: u32, _id: u64) {
-      sleep(FIRST_CHECK_MS).await;
+   async fn later(_tag: u32, _id: u64) {
+      app::sleep(FIRST_CHECK_MS).await;
       check(false).await;
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       match key.as_str() {
          OPEN => open_report(),
          CHECK_NOW => check(true).await,
@@ -536,31 +570,31 @@ impl Plugin for UpdateWatcher {
       }
    }
 
-   async fn setting_changed(_key: String, _value: SettingValue) {}
+   async fn changed(_key: String, _value: options::Value) {}
 
-   fn render(_tag: u32, _id: u64) -> Option<Rendered> {
+   fn draw(_tag: u32, _id: u64) -> Option<Drawing> {
       None
    }
 
-   fn action_visible(_tag: u32, _message: &Message) -> bool {
+   fn message_fits(_tag: u32, _message: &Message) -> bool {
       false
    }
 
-   fn menu_action_visible(_tag: u32, _target: MenuTarget, _id: u64) -> bool {
+   fn row_fits(_tag: u32, _target: On, _id: u64) -> bool {
       false
    }
 
-   async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
+   async fn touched(tag: u32, event: view::Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, UiEvent::Dismissed) => PAGE.set(None),
-         (RECHECK, UiEvent::Press) => check(true).await,
-         (COPY_REPORT, UiEvent::Press) => {
+         (PAGE_ROOT, view::Touch::Closed) => PAGE.set(None),
+         (RECHECK, view::Touch::Pressed) => check(true).await,
+         (COPY_REPORT, view::Touch::Pressed) => {
             match stored() {
                Some(report) => {
-                  copy(&report_text(&report));
-                  toast("Report copied");
+                  screen::copy(&report_text(&report));
+                  screen::toast("Report copied");
                },
-               None => toast("There is no report yet"),
+               None => screen::toast("There is no report yet"),
             }
          },
          _ => {},

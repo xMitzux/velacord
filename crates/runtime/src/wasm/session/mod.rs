@@ -45,8 +45,8 @@ pub(crate) use exec::{
 };
 pub(crate) use pool::{
    Io,
+   aside,
    detach,
-   off_thread,
 };
 use rouse::Rouser;
 use seat::{
@@ -110,7 +110,7 @@ impl Session {
    pub(crate) fn start(&self, live: Live) {
       self
          .tidies_up
-         .store(live.exports.stopping.is_some(), Ordering::Release);
+         .store(live.exports.stop.is_some(), Ordering::Release);
       self.seat.put(live);
    }
 
@@ -158,10 +158,10 @@ impl Session {
    }
 
    #[track_caller]
-   pub(crate) fn blocking<R>(
+   pub(crate) fn blocking<Answer>(
       self: &Arc<Self>,
-      call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
-   ) -> Option<R> {
+      call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<Answer>,
+   ) -> Option<Answer> {
       let hook = Location::caller();
       let host = host::host()?;
       let mut turn = match self.seat.turn_within(HOOK_WAITS) {

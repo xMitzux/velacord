@@ -20,7 +20,6 @@ use std::{
    thread::LocalKey,
 };
 
-use exports::velacord::plugin::rewrite_handler::Verdict;
 use memory::{
    Entry,
    State,
@@ -34,212 +33,198 @@ use saved::{
    Row,
    Saved,
 };
-use velacord::plugin::{
-   discord::{
-      Interceptor,
+use velacord_sdk::{
+   Icon,
+   Id,
+   Message,
+   Tree,
+   Trouble,
+   app,
+   commands::{
+      self,
+      Call,
+   },
+   events::{
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+   },
+   menus::{
+      self,
+      Choice,
+      Menu,
+      On,
+   },
+   rest::{
+      self,
+      Endpoint,
       Method,
-      Request as DiscordRequest,
-      Response,
       Route,
    },
-   discord_write::intercept_responses,
-   entities::{
-      Body,
-      Message,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-   },
-   log::{
-      Level,
-      write,
-   },
-   rewrite::intercept,
-   storage,
-   types::{
-      Icon,
-      Snowflake,
-   },
-   ui::{
-      Action,
-      Choice,
-      Decorator,
-      MessageAction,
-      Piece,
-      Rendered,
-      add_message_action,
-      choose,
-      decorate,
-      toast,
-   },
-};
-use velacord_sdk::{
-   Api,
-   Decoration,
-   Event,
+   screen,
+   store,
+   view::Touch,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, velacord_sdk::Offers)]
 enum Look {
-   #[choice(value = "background", label = "Color the background")]
+   #[offer(value = "background", label = "Color the background")]
    Background,
-   #[choice(value = "text", label = "Color only the text")]
+   #[offer(value = "text", label = "Color only the text")]
    Text,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, velacord_sdk::Offers)]
 enum Spot {
-   #[choice(value = "below", label = "Below the message")]
+   #[offer(value = "below", label = "Below the message")]
    Below,
-   #[choice(value = "above", label = "Above the message")]
+   #[offer(value = "above", label = "Above the message")]
    Above,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "openStyle",
       title = "Style and preview",
-      description = "Change how deleted and edited messages look and see it right away. You can also \
-                     right-click such a message and pick Message Logger Style"
+      about = "Change how deleted and edited messages look and see it right away. You can also right-click such a message and pick Message Logger Style"
    )]
    #[expect(dead_code, reason = "a button holds no value")]
    open_style:           (),
-   #[setting(
+   #[option(
       key = "keepDeleted",
       title = "Keep deleted messages",
-      description = "Deleted messages stay in the chat and are marked as deleted",
-      default = true
+      about = "Deleted messages stay in the chat and are marked as deleted",
+      usual = true
    )]
    keep_deleted:         bool,
-   #[setting(
+   #[option(
       key = "deletedLook",
       title = "Deleted message style",
-      description = "Color the whole message like before, or only its text",
-      default = Look::Background
+      about = "Color the whole message like before, or only its text",
+      usual = Look::Background
    )]
    deleted_look:         Look,
-   #[setting(
+   #[option(
       key = "deletedColor",
       title = "Color of deleted messages",
-      description = "A color code like #f23f43",
-      default = "#f23f43"
+      about = "A color code like #f23f43",
+      usual = "#f23f43"
    )]
    deleted_color:        String,
-   #[setting(
+   #[option(
       key = "deletedTime",
       title = "Show when it was deleted",
-      description = "A line with the time under the deleted message. Without text, like a picture, it always shows if you color only the text",
-      default = true
+      about = "A line with the time under the deleted message. Without text, like a picture, it always shows if you color only the text",
+      usual = true
    )]
    deleted_time:         bool,
-   #[setting(
+   #[option(
       key = "keepEdits",
       title = "Show earlier versions in the chat",
-      description = "Right-click the message and pick Edit History to see each version on its own",
-      default = true
+      about = "Right-click the message and pick Edit History to see each version on its own",
+      usual = true
    )]
    keep_edits:           bool,
-   #[setting(
+   #[option(
       key = "earlierPlace",
       title = "Where earlier versions show",
-      description = "Below the message like before, or above it, so the newest version is at the bottom",
-      default = Spot::Below
+      about = "Below the message like before, or above it, so the newest version is at the bottom",
+      usual = Spot::Below
    )]
    earlier_place:        Spot,
-   #[setting(
+   #[option(
       key = "editedColor",
       title = "Color of earlier versions",
-      description = "A color code like #4e9bf5. Empty keeps them gray",
-      default = ""
+      about = "A color code like #4e9bf5. Empty keeps them gray",
+      usual = ""
    )]
    edited_color:         String,
-   #[setting(
+   #[option(
       key = "keepAttachments",
       title = "Keep removed attachments",
-      description = "When an edit takes a file off a message, you still see it",
-      default = true
+      about = "When an edit takes a file off a message, you still see it",
+      usual = true
    )]
    keep_attachments:     bool,
-   #[setting(
+   #[option(
       key = "ignoreBots",
       title = "Ignore bots",
-      description = "Nothing from bots is kept",
-      default = true
+      about = "Nothing from bots is kept",
+      usual = true
    )]
    ignore_bots:          bool,
-   #[setting(
+   #[option(
       key = "ignoreSelf",
       title = "Ignore my messages",
-      description = "Your own edits and deletions are not kept",
-      default = false
+      about = "Your own edits and deletions are not kept",
+      usual = false
    )]
    ignore_self:          bool,
-   #[setting(
+   #[option(
       key = "ignoreUsers",
       title = "Ignored users",
-      description = "Messages from these people are not kept",
-      default = "",
-      ids = "users"
+      about = "Messages from these people are not kept",
+      usual = "",
+      ids = "people"
    )]
    ignore_users:         String,
-   #[setting(
+   #[option(
       key = "ignoreChannels",
       title = "Ignored channels",
-      description = "Messages in these channels are not kept",
-      default = "",
+      about = "Messages in these channels are not kept",
+      usual = "",
       ids = "channels"
    )]
    ignore_channels:      String,
-   #[setting(
+   #[option(
       key = "ignoreGuilds",
       title = "Ignored servers",
-      description = "Messages in these servers are not kept",
-      default = "",
+      about = "Messages in these servers are not kept",
+      usual = "",
       ids = "servers"
    )]
    ignore_guilds:        String,
-   #[setting(
+   #[option(
       key = "keepAcrossRestarts",
       title = "Keep history across restarts",
-      description = "Deleted messages and earlier versions are saved on this PC. If you turn it off, \
-                     everything saved is deleted",
-      default = false
+      about = "Deleted messages and earlier versions are saved on this PC. If you turn it off, everything saved is deleted",
+      usual = false
    )]
    keep_across_restarts: bool,
-   #[setting(
+   #[option(
       key = "daysToKeep",
       title = "Days to keep saved history",
-      description = "Older entries are not saved anymore. With 0 only newer ones take their place",
-      default = 30.0
+      about = "Older entries are not saved anymore. With 0 only newer ones take their place",
+      usual = 30.0
    )]
    days_to_keep:         f64,
-   #[setting(
+   #[option(
       key = "ghostPings",
       title = "Ghost ping alerts",
-      description = "Notify you when someone deletes a message that mentioned you",
-      default = true
+      about = "Notify you when someone deletes a message that mentioned you",
+      usual = true
    )]
    ghost_pings:          bool,
-   #[setting(
+   #[option(
       key = "openLogs",
       title = "Open message logs",
-      description = "See every deleted message, edit and ghost ping in one place. You can also type \
-                     /messagelogs"
+      about = "See every deleted message, edit and ghost ping in one place. You can also type /messagelogs"
    )]
    #[expect(dead_code, reason = "a button holds no value")]
    open_logs:            (),
-   #[setting(
+   #[option(
       key = "clearSaved",
       title = "Clear saved history",
-      description = "Delete the deleted messages and edits saved on this device."
+      about = "Delete the deleted messages and edits saved on this device."
    )]
    #[expect(dead_code, reason = "a button holds no value")]
    clear_saved:          (),
@@ -299,12 +284,12 @@ const CACHE_WAIT_MS: u64 = 2_000;
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::default();
-   static INTERCEPTORS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
-   static SUBSCRIPTIONS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
-   static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
-   static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
-   static DELETED_TEXT: RefCell<Option<Decorator>> = const { RefCell::new(None) };
-   static MENU: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+   static INTERCEPTORS: RefCell<Vec<rest::Watch>> = const { RefCell::new(Vec::new()) };
+   static SUBSCRIPTIONS: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+   static HISTORY: RefCell<Option<Marker>> = const { RefCell::new(None) };
+   static DELETED: RefCell<Option<Marker>> = const { RefCell::new(None) };
+   static DELETED_TEXT: RefCell<Option<Marker>> = const { RefCell::new(None) };
+   static MENU: RefCell<Vec<menus::Entry>> = const { RefCell::new(Vec::new()) };
    static HOST_MARKUP: Flag<bool> = const { Flag::new(false) };
    static SHOWN_ABOVE: Flag<bool> = const { Flag::new(false) };
 }
@@ -312,10 +297,10 @@ thread_local! {
 const MARKUP: &str = "message-content-markup";
 const PRIORITY: i32 = 1;
 
-fn redraw(decorator: &'static LocalKey<RefCell<Option<Decorator>>>, id: impl Into<Option<u64>>) {
+fn redraw(decorator: &'static LocalKey<RefCell<Option<Marker>>>, id: impl Into<Option<u64>>) {
    decorator.with_borrow(|decorator| {
       if let Some(decorator) = decorator.as_ref() {
-         decorator.invalidate(id.into());
+         decorator.refresh(id.into());
       }
    });
 }
@@ -326,11 +311,13 @@ fn redraw_all() {
    }
 }
 
-fn place_history(wanted: Spot) -> Result<(), velacord::plugin::ui::UiError> {
+fn place_history(wanted: Spot) -> Result<(), Trouble> {
    let above = (wanted == Spot::Above)
       .then(|| {
-         decorate(Hook::History.into(), Decoration::MessageContentAbove.name(), PRIORITY)
-            .inspect_err(|err| write(Level::Info, &format!("nothing can go above a message: {}", err.name())))
+         marks::add(Hook::History, Place::MessageContentAbove, PRIORITY)
+            .inspect_err(|err| {
+               app::note(&format!("nothing can go above a message: {}", err.name()))
+            })
             .ok()
       })
       .flatten();
@@ -338,8 +325,12 @@ fn place_history(wanted: Spot) -> Result<(), velacord::plugin::ui::UiError> {
    let history = match above {
       Some(above) => above,
       None => {
-         let below = if HOST_MARKUP.get() { MARKUP } else { Decoration::MessageContent.name() };
-         decorate(Hook::History.into(), below, PRIORITY)?
+         let below = if HOST_MARKUP.get() {
+            MARKUP
+         } else {
+            Place::MessageContent.name()
+         };
+         marks::add(Hook::History, below, PRIORITY)?
       },
    };
    HISTORY.set(Some(history));
@@ -348,14 +339,17 @@ fn place_history(wanted: Spot) -> Result<(), velacord::plugin::ui::UiError> {
 
 fn move_history(wanted: Spot) {
    if let Err(err) = place_history(wanted) {
-      write(Level::Warn, &format!("could not move the earlier versions: {}", err.name()));
-      toast("Couldn't move the earlier versions");
+      app::warn(&format!(
+         "could not move the earlier versions: {}",
+         err.name()
+      ));
+      screen::toast("Couldn't move the earlier versions");
    }
 }
 
 fn excluded_entry(options: &Options, entry: &Entry, account: Option<u64>) -> bool {
    (options.ignore_self && (account.is_none() || entry.author == account))
-      || excluded(options, entry.author, entry.channel, entry.guild, entry.bot)
+      || excluded(options, entry.bot, entry.author, entry.channel, entry.guild)
 }
 
 fn lists(ids: &str, wanted: Option<u64>) -> bool {
@@ -367,10 +361,10 @@ fn lists(ids: &str, wanted: Option<u64>) -> bool {
 
 fn excluded(
    options: &Options,
+   bot: Option<bool>,
    author: Option<u64>,
    channel: Option<u64>,
    guild: Option<u64>,
-   bot: Option<bool>,
 ) -> bool {
    (options.ignore_bots && bot == Some(true))
       || lists(&options.ignore_users, author)
@@ -380,7 +374,7 @@ fn excluded(
 }
 
 fn read_account() {
-   if let Some(user) = current_user() {
+   if let Some(user) = app::me() {
       show_account(user);
    }
 }
@@ -391,7 +385,7 @@ fn show_account(user: u64) {
    }
    let options = Options::load();
    STATE.with_borrow_mut(|state| state.show(user, &Saved(&options)));
-   defer(Hook::ReadSaved.into(), 0);
+   app::later(Hook::ReadSaved, 0);
    redraw_all();
 }
 
@@ -428,10 +422,10 @@ fn clear_saved() -> bool {
    let Some(account) = account else {
       return true;
    };
-   let cleared = storage::set(&saved::key(account), "[]");
+   let cleared = store::write(&saved::key(account), "[]");
    if let Err(err) = &cleared {
-      write(Level::Warn, &format!("clearing the saved history: {}", err.name()));
-      toast("Couldn't clear the saved history");
+      app::warn(&format!("clearing the saved history: {}", err.name()));
+      screen::toast("Couldn't clear the saved history");
    }
    cleared.is_ok()
 }
@@ -449,7 +443,8 @@ fn logged_channel_ids() -> BTreeSet<u64> {
 
 fn clear_channel_logs(channels: &BTreeSet<u64>) {
    read_saved();
-   let logged_there = |channel: Option<u64>| channel.is_some_and(|channel| channels.contains(&channel));
+   let logged_there =
+      |channel: Option<u64>| channel.is_some_and(|channel| channels.contains(&channel));
    let ids = STATE.with_borrow(|state| {
       state
          .seen
@@ -464,11 +459,11 @@ fn clear_channel_logs(channels: &BTreeSet<u64>) {
    STATE.with_borrow_mut(|state| state.forget_parked(Some(channels)));
    save();
    let current = STATE.with_borrow(|state| state.account).map(saved::key);
-   for key in storage::keys() {
+   for key in store::keys() {
       if !key.starts_with(saved::PREFIX) || current.as_ref() == Some(&key) {
          continue;
       }
-      let Some(mut rows) = storage::get(&key).and_then(|text| Vec::<Row>::parse(&text)) else {
+      let Some(mut rows) = store::load::<Vec<Row>>(&key) else {
          continue;
       };
       let before = rows.len();
@@ -476,74 +471,64 @@ fn clear_channel_logs(channels: &BTreeSet<u64>) {
       if rows.len() == before {
          continue;
       }
-      if let Err(err) = storage::set(&key, &rows.to_json()) {
-         write(Level::Warn, &format!("clearing a channel: {err}"));
+      if let Err(err) = store::save(&key, &rows) {
+         app::warn(&format!("clearing a channel: {err}"));
       }
    }
 }
 
 async fn confirm(title: &str, body: &str) -> bool {
-   let options = vec![
-      Choice {
-         label:  "Clear".to_owned(),
-         icon:   None,
-         danger: true,
-      },
-      Choice {
-         label:  "Cancel".to_owned(),
-         icon:   None,
-         danger: false,
-      },
-   ];
-   choose(Some(title.to_owned()), Some(body.to_owned()), options).await == Some(0)
+   let options = screen::risky_or_cancel("Clear");
+   screen::ask(Some(title.to_owned()), Some(body.to_owned()), options).await == Some(0)
 }
 
 async fn confirm_clear() -> bool {
-   let body = "Forgets every deleted message and edit history Message Logger kept, saved ones included";
+   let body =
+      "Forgets every deleted message and edit history Message Logger kept, saved ones included";
    if !confirm("Clear Message Logs?", body).await {
       return false;
    }
    let cleared = clear_saved();
    if cleared {
-      toast("Message logs cleared");
+      screen::toast("Message logs cleared");
    }
    cleared
 }
 
-fn add_menu_row(tag: Hook, label: &str, icon: &str, danger: bool) -> Option<Action> {
-   add_message_action(tag.into(), &MessageAction {
-      row:         Choice {
+fn add_menu_row(tag: Hook, label: &str, icon: &str, danger: bool) -> Option<menus::Entry> {
+   menus::add(tag, Menu::Message, &menus::Row {
+      face:       Choice {
          label: label.to_owned(),
-         icon: Some(Icon::Mana(icon.to_owned())),
+         icon: Some(Icon::Named(icon.to_owned())),
          danger,
       },
-      priority:    0,
-      conditional: true,
-      children:    Vec::new(),
+      order:      0,
+      asks_first: true,
+      children:   Vec::new(),
    })
-   .inspect_err(|err| write(Level::Warn, &format!("message menu is unavailable ({err:?})")))
+   .inspect_err(|err| app::warn(&format!("message menu is unavailable ({err:?})")))
    .ok()
 }
 
-fn drawn(text: String, color: Option<u32>, tint: Option<u32>) -> Rendered {
-   Rendered {
+fn drawn(text: String, color: Option<u32>, tint: Option<u32>) -> Drawing {
+   Drawing {
       pieces: vec![Piece {
          text,
          color,
-         icons: Vec::new(),
+         symbols: Vec::new(),
       }],
-      tint,
+      wash:   tint,
    }
 }
 
-const fn only_tint(tint: u32) -> Rendered {
-   Rendered {
+const fn only_tint(tint: u32) -> Drawing {
+   Drawing {
       pieces: Vec::new(),
-      tint:   Some(tint),
+      wash:   Some(tint),
    }
 }
 
-fn draw_earlier(id: u64, entry: &Entry, options: &Options) -> Option<Rendered> {
+fn draw_earlier(id: u64, entry: &Entry, options: &Options) -> Option<Drawing> {
    if !options.keep_edits || entry.changes.is_empty() {
       return None;
    }
@@ -557,8 +542,11 @@ fn draw_earlier(id: u64, entry: &Entry, options: &Options) -> Option<Rendered> {
    }
    let text = NAMES.with_borrow(|names| {
       let texts = entry.changes.iter().filter(|change| !change.removed);
-      if texts.into_iter().any(|change| names.misses(entry.guild, &change.text)) {
-         defer(Hook::Names.into(), id);
+      if texts
+         .into_iter()
+         .any(|change| names.misses(entry.guild, &change.text))
+      {
+         app::later(Hook::Names, id);
       }
       let names = InGuild {
          names,
@@ -569,17 +557,21 @@ fn draw_earlier(id: u64, entry: &Entry, options: &Options) -> Option<Rendered> {
    Some(drawn(text, color, None))
 }
 
-fn draw_deleted_text(entry: &Entry, options: &Options) -> Option<Rendered> {
+fn draw_deleted_text(entry: &Entry, options: &Options) -> Option<Drawing> {
    entry.deleted_at?;
    (look::look(options) == Look::Text).then(|| only_tint(look::deleted_color(options)))
 }
 
-fn draw_deleted(entry: &Entry, options: &Options) -> Option<Rendered> {
+fn draw_deleted(entry: &Entry, options: &Options) -> Option<Drawing> {
    let at = entry.deleted_at?;
    let color = look::deleted_color(options);
    let style = look::look(options);
    let tint = (style == Look::Background).then_some(color);
-   if !look::shows_time(options.deleted_time, style, !entry.content.trim().is_empty()) {
+   if !look::shows_time(
+      options.deleted_time,
+      style,
+      !entry.content.trim().is_empty(),
+   ) {
       return tint.map(only_tint);
    }
    let text = if HOST_MARKUP.get() {
@@ -593,64 +585,64 @@ fn draw_deleted(entry: &Entry, options: &Options) -> Option<Rendered> {
 struct MessageLogger;
 
 #[velacord_sdk::plugin(
-   grants: [rewrite, discord_write],
    description: "Keeps deleted messages and every version of edited ones, warns you about ghost pings and lists everything on a logs page",
    version: "0.8.2",
    author: "Velacord",
    warning: "Keeps deleted and edited messages of other people while Discord runs. They are only saved on this PC if you turn on Keep history across restarts",
    enabled: false,
    tags: Hook,
-   settings: Options,
+   options: Options,
 )]
 impl Plugin for MessageLogger {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       if !Options::load().keep_across_restarts {
          saved::erase(None);
       }
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let subscriptions = vec![
-         intercept(Hook::Create.into(), Event::MessageCreate.name(), all)?,
-         intercept(Hook::Update.into(), Event::MessageUpdate.name(), all)?,
-         intercept(Hook::Delete.into(), Event::MessageDelete.name(), all)?,
-         intercept(Hook::Bulk.into(), Event::MessageDeleteBulk.name(), all)?,
-         subscribe(Hook::Ready.into(), Event::Ready.name(), all)?,
-         subscribe(Hook::Channels.into(), Event::ChannelCreate.name(), all)?,
+         velacord_sdk::events::listen_first(Hook::Create, Event::MessageCreate, all)?,
+         velacord_sdk::events::listen_first(Hook::Update, Event::MessageUpdate, all)?,
+         velacord_sdk::events::listen_first(Hook::Delete, Event::MessageDelete, all)?,
+         velacord_sdk::events::listen_first(Hook::Bulk, Event::MessageDeleteBulk, all)?,
+         velacord_sdk::events::listen(Hook::Ready, Event::Ready, all)?,
+         velacord_sdk::events::listen(Hook::Channels, Event::ChannelCreate, all)?,
       ];
       SUBSCRIPTIONS.set(subscriptions);
       let answers = [
-         (Hook::MessagesGet, Method::Get, Api::Messages),
-         (Hook::DeleteConfirm, Method::Delete, Api::Message),
+         (Hook::MessagesGet, Method::Get, Endpoint::Messages),
+         (Hook::DeleteConfirm, Method::Delete, Endpoint::Message),
       ]
-      .map(|(hook, method, api)| {
-         intercept_responses(hook.into(), &Route {
-            method:   Some(method),
-            endpoint: api.into(),
-         })
-      });
+      .map(|(hook, method, api)| rest::hold_answers(hook, &Route::to(api).only(method)));
       INTERCEPTORS.set(answers.into());
-      let deleted = match decorate(Hook::Deleted.into(), MARKUP, PRIORITY) {
+      let deleted = match marks::add(Hook::Deleted, MARKUP, PRIORITY) {
          Ok(deleted) => {
             HOST_MARKUP.set(true);
             deleted
          },
          Err(_) => {
             HOST_MARKUP.set(false);
-            decorate(Hook::Deleted.into(), Decoration::MessageContent.name(), PRIORITY)?
+            marks::add(Hook::Deleted, Place::MessageContent, PRIORITY)?
          },
       };
       DELETED.set(Some(deleted));
       place_history(Options::load().earlier_place)?;
-      let deleted_text = decorate(Hook::DeletedText.into(), Decoration::MessageText.name(), PRIORITY)
-         .inspect_err(|err| write(Level::Info, &format!("no text color for deleted messages: {}", err.name())))
+      let deleted_text = marks::add(Hook::DeletedText, Place::MessageText, PRIORITY)
+         .inspect_err(|err| {
+            app::note(&format!(
+               "no text color for deleted messages: {}",
+               err.name()
+            ))
+         })
          .ok();
       DELETED_TEXT.set(deleted_text);
       let menu = [
          add_menu_row(Hook::EditHistory, "Edit History", "Clock", false),
-         add_menu_row(Hook::StyleMenu, "Message Logger Style", "PaintPalette", false),
+         add_menu_row(
+            Hook::StyleMenu,
+            "Message Logger Style",
+            "PaintPalette",
+            false,
+         ),
          add_menu_row(Hook::RemoveDeleted, "Remove Deleted Message", "Trash", true),
          add_menu_row(Hook::ClearLogs, "Clear Message Logs", "Trash", true),
       ];
@@ -658,22 +650,22 @@ impl Plugin for MessageLogger {
 
       extras::start();
       read_saved();
-      defer(Hook::Dms.into(), 0);
+      app::later(Hook::Dms, 0);
       Ok(())
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       match tag {
          Hook::Ready => {
             read_saved();
-            defer(Hook::Dms.into(), CACHE_WAIT_MS);
+            app::later(Hook::Dms, CACHE_WAIT_MS);
          },
-         Hook::Channels if payload.json().get("guild_id").is_none() => defer(Hook::Dms.into(), CACHE_WAIT_MS),
+         Hook::Channels if payload.at("guild_id").is_none() => app::later(Hook::Dms, CACHE_WAIT_MS),
          _ => {},
       }
    }
 
-   fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
+   fn passes(tag: Hook, payload: &Heard) -> bool {
       let kept = match tag {
          Hook::Create => {
             read_account();
@@ -692,25 +684,27 @@ impl Plugin for MessageLogger {
          Hook::Bulk => events::deleted_many(payload),
          _ => false,
       };
-      if kept { Verdict::Drop } else { Verdict::Keep }
+      if kept { false } else { true }
    }
 
-   async fn discord_rewrite_response(
+   async fn held(
       tag: Hook,
-      request: DiscordRequest,
+      request: rest::Request,
       status: u16,
-      body: &Body,
-   ) -> Option<Response> {
+      body: &Tree,
+   ) -> Option<(u16, String)> {
       if tag == Hook::MessagesGet {
          return page::loaded(&request, status, body);
       }
-      if let (Hook::DeleteConfirm, Some(channel), Some(id)) = (tag, request.channel, request.message) {
+      if let (Hook::DeleteConfirm, Some(channel), Some(id)) =
+         (tag, request.channel, request.message)
+      {
          events::confirm_delete(channel, id, status).await;
       }
       None
    }
 
-   fn render(tag: Hook, id: Snowflake) -> Option<Rendered> {
+   fn draw(tag: Hook, id: Id) -> Option<Drawing> {
       read_account();
       STATE.with_borrow(|state| {
          let entry = state.seen.get(&id).filter(|entry| has_history(entry))?;
@@ -727,7 +721,7 @@ impl Plugin for MessageLogger {
       })
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       match tag {
          Hook::GhostPing => extras::ghost_ping(id).await,
          Hook::Names => names::resolve_names(id).await,
@@ -739,16 +733,16 @@ impl Plugin for MessageLogger {
       }
    }
 
-   async fn account_switched(user: u64) {
+   async fn account(user: u64) {
       show_account(user);
    }
 
-   async fn stopping() {
+   async fn stop() {
       read_saved();
       save();
    }
 
-   async fn setting_changed(key: OptionsKey, _settings: Options) {
+   async fn changed(key: OptionsKey, _settings: Options) {
       match key {
          OptionsKey::KeepAcrossRestarts => {
             if Options::load().keep_across_restarts {
@@ -761,24 +755,24 @@ impl Plugin for MessageLogger {
          },
          OptionsKey::DaysToKeep => save(),
          OptionsKey::EarlierPlace => move_history(Options::load().earlier_place),
-         OptionsKey::IgnoreSelf
+         OptionsKey::KeepEdits
+         | OptionsKey::EditedColor
+         | OptionsKey::DeletedColor
+         | OptionsKey::DeletedLook
+         | OptionsKey::DeletedTime
          | OptionsKey::IgnoreBots
-         | OptionsKey::IgnoreUsers
+         | OptionsKey::IgnoreSelf
          | OptionsKey::IgnoreChannels
          | OptionsKey::IgnoreGuilds
-         | OptionsKey::KeepEdits
-         | OptionsKey::DeletedLook
-         | OptionsKey::DeletedColor
-         | OptionsKey::DeletedTime
-         | OptionsKey::EditedColor => redraw_all(),
+         | OptionsKey::IgnoreUsers => redraw_all(),
          _ => {},
       }
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == "clearSaved" {
          if clear_saved() {
-            toast("Saved history cleared");
+            screen::toast("Saved history cleared");
          }
       } else if key == "openLogs" {
          extras::open_logs().await;
@@ -787,11 +781,7 @@ impl Plugin for MessageLogger {
       }
    }
 
-   async fn ui_event(
-      tag: Hook,
-      event: exports::velacord::plugin::ui_handler::Event,
-      _place: velacord::plugin::types::Place,
-   ) {
+   async fn touched(tag: Hook, event: Touch, _place: velacord_sdk::Spot) {
       match tag {
          Hook::VersionsRoot | Hook::VersionsTab | Hook::VersionsCopy | Hook::VersionsInChat => {
             versions::ui_event(tag, event);
@@ -812,33 +802,20 @@ impl Plugin for MessageLogger {
       }
    }
 
-   async fn command(
-      _tag: Hook,
-      _args: String,
-      _place: velacord::plugin::types::Place,
-   ) -> velacord::plugin::commands::Outcome {
+   async fn run(_tag: Hook, _call: Call) -> commands::Answer {
       extras::open_logs().await;
-      velacord::plugin::commands::Outcome::None
+      commands::Answer::Nothing
    }
 
-   fn menu_children(
-      _tag: Hook,
-      target: velacord::plugin::ui::MenuTarget,
-      id: u64,
-   ) -> Vec<Choice> {
+   fn row_children(_tag: Hook, target: On, id: u64) -> Vec<Choice> {
       extras::menu_children(target, id)
    }
 
-   async fn menu_action(
-      _tag: Hook,
-      child: Option<u32>,
-      target: velacord::plugin::ui::MenuTarget,
-      id: u64,
-   ) {
+   async fn row_chosen(_tag: Hook, child: Option<u32>, target: On, id: u64) {
       extras::menu_action(child, target, id).await;
    }
 
-   fn action_visible(tag: Hook, message: &Message) -> bool {
+   fn message_fits(tag: Hook, message: &Message) -> bool {
       let shown: fn(&Entry) -> bool = match tag {
          Hook::EditHistory => |entry| !entry.changes.is_empty(),
          Hook::RemoveDeleted => |entry| entry.deleted_at.is_some(),
@@ -847,7 +824,7 @@ impl Plugin for MessageLogger {
       };
       read_account();
       let options = Options::load();
-      message.id().is_some_and(|id| {
+      message.id("id").is_some_and(|id| {
          STATE.with_borrow(|state| {
             state
                .seen
@@ -857,16 +834,16 @@ impl Plugin for MessageLogger {
       })
    }
 
-   async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(tag: Hook, _child: Option<u32>, message: &Message) {
       match tag {
          Hook::EditHistory => {
-            if let Some(id) = message.id() {
+            if let Some(id) = message.id("id") {
                versions::open(id).await;
             }
          },
          Hook::StyleMenu => look::open(),
          Hook::RemoveDeleted => {
-            if let Some(id) = message.id() {
+            if let Some(id) = message.id("id") {
                remove(id);
             }
          },
@@ -909,7 +886,9 @@ mod tests {
    #[test]
    fn ignored_people_channels_servers_and_bots_are_left_out() {
       let mut options = options();
-      let skips = |options: &Options, author, channel, guild, bot| excluded(options, author, channel, guild, bot);
+      let skips = |options: &Options, author, channel, guild, bot| {
+         excluded(options, bot, author, channel, guild)
+      };
       assert!(skips(&options, Some(12), None, None, None));
       assert!(skips(&options, None, Some(22), None, None));
       assert!(skips(&options, None, None, Some(33), None));

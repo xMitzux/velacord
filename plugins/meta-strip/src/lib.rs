@@ -1,43 +1,40 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   log::{
-      Level,
-      write,
-   },
+use velacord_sdk::{
+   app,
    tweaks::{
-      Held,
-      hide,
+      self,
+      Kept,
    },
 };
 
 const STRIP: &str = "image-metadata";
 const ANNOUNCE: &str = "image-metadata.toasts";
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "enabled",
       title = "Enabled",
-      description = "Strip metadata from images before they are uploaded.",
-      default = true
+      about = "Strip metadata from images before they are uploaded.",
+      usual = true
    )]
    enabled: bool,
-   #[setting(
+   #[option(
       key = "notify",
       title = "Notify",
-      description = "Show a short toast whenever an image was cleaned.",
-      default = false
+      about = "Show a short toast whenever an image was cleaned.",
+      usual = false
    )]
    notify:  bool,
 }
 
 thread_local! {
-   static STRIPPING: RefCell<Option<Held>> = const { RefCell::new(None) };
-   static ANNOUNCING: RefCell<Option<Held>> = const { RefCell::new(None) };
+   static STRIPPING: RefCell<Option<Kept>> = const { RefCell::new(None) };
+   static ANNOUNCING: RefCell<Option<Kept>> = const { RefCell::new(None) };
 }
 
-fn hold(slot: &'static std::thread::LocalKey<RefCell<Option<Held>>>, id: &str, wanted: bool) {
+fn hold(slot: &'static std::thread::LocalKey<RefCell<Option<Kept>>>, id: &str, wanted: bool) {
    if !wanted {
       slot.set(None);
       return;
@@ -45,9 +42,9 @@ fn hold(slot: &'static std::thread::LocalKey<RefCell<Option<Held>>>, id: &str, w
    if slot.with_borrow(Option::is_some) {
       return;
    }
-   match hide(id) {
+   match tweaks::hide(id) {
       Ok(held) => slot.set(Some(held)),
-      Err(err) => write(Level::Warn, &format!("uploads can't be cleaned here: {}", err.name())),
+      Err(err) => app::warn(&format!("uploads can't be cleaned here: {}", err.name())),
    }
 }
 
@@ -60,19 +57,19 @@ struct MetaStrip;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   settings: Options,
+   options: Options,
    description: "Removes hidden metadata (EXIF, GPS location, camera info, comments) from images before they are uploaded. Discord does not always remove this itself, so your location can travel with a photo. JPEG/PNG/WebP are cleaned losslessly (no quality change); BMP, TIFF and GIF are left as they are. On any error the original file is uploaded untouched, so uploads never break.",
    version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for MetaStrip {
-   async fn init() -> Result<(), String> {
-      write(Level::Info, "MetaStrip started");
+   async fn start() -> Result<(), String> {
+      app::note("MetaStrip started");
       apply(&Options::load());
       Ok(())
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       apply(&options);
    }
 }

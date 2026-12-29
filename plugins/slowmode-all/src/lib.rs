@@ -3,32 +3,23 @@ use std::cell::{
    RefCell,
 };
 
-use velacord::plugin::{
-   discord::{
-      RequestError,
-      get,
-   },
-   discord_write::{
-      Write,
-      WriteMethod,
-      send,
-   },
-   host::sleep,
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   types::Icon,
-   ui::{
-      Action,
+use velacord_sdk::{
+   Icon,
+   Tree,
+   Trouble,
+   app,
+   menus::{
+      self,
       Choice,
-      MenuAction,
-      MenuTarget,
-      add_menu_action,
-      choose,
-      toast,
+      Entry,
+      On,
+      Row,
    },
+   rest::{
+      self,
+      Method,
+   },
+   screen,
 };
 
 const MENU: u32 = 1;
@@ -45,7 +36,7 @@ const CHOICES: [(u64, &str); 5] = [
 ];
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<Entry>> = const { RefCell::new(None) };
    static RUNNING: Flag<bool> = const { Flag::new(false) };
 }
 
@@ -69,43 +60,48 @@ fn channels_word(count: usize) -> String {
 }
 
 fn retry_ms(body: &str) -> u32 {
-   let seconds = Value::parse(body)
-      .and_then(|body| body.get("retry_after"))
-      .and_then(|value| value.number())
+   let seconds = Tree::parse(body)
+      .and_then(|body| body.at("retry_after"))
+      .and_then(|value| value.as_number())
       .unwrap_or(2.0);
-   let seconds = if seconds.is_finite() { seconds.clamp(0.5, 60.0) } else { 2.0 };
+   let seconds = if seconds.is_finite() {
+      seconds.clamp(0.5, 60.0)
+   } else {
+      2.0
+   };
    (seconds * 1000.0).round() as u32 + 250
 }
 
 async fn text_channels(guild: u64) -> Result<Vec<Channel>, &'static str> {
-   let response = get(format!("/guilds/{guild}/channels")).await.map_err(|err| {
-      write(Level::Warn, &format!("slowmode-all: channels: {}", err.name()));
-      match err {
-         RequestError::NoSessionYet => "Discord is still starting. Try again in a moment",
-         _ => "Couldn't load this server's channels. Try again in a moment",
-      }
-   })?;
+   let response = rest::get(format!("/guilds/{guild}/channels"))
+      .await
+      .map_err(|err| {
+         app::warn(&format!("slowmode-all: channels: {}", err.name()));
+         match err {
+            Trouble::NotReady => "Discord is still starting. Try again in a moment",
+            _ => "Couldn't load this server's channels. Try again in a moment",
+         }
+      })?;
    if response.status != 200 {
-      write(Level::Warn, &format!("slowmode-all: channels: HTTP {}", response.status));
+      app::warn(&format!("slowmode-all: channels: HTTP {}", response.status));
       return Err("Couldn't load this server's channels. Try again in a moment");
    }
-   let list = Value::parse(&response.body).ok_or("Couldn't read this server's channels")?;
+   let list = response
+      .body
+      .tree()
+      .ok_or("Couldn't read this server's channels")?;
    Ok(list
       .items()
       .iter()
       .filter(|channel| {
          channel
-            .get("type")
-            .and_then(|kind| kind.integer())
+            .whole("type")
             .is_some_and(|kind| TEXT_LIKE.contains(&kind))
       })
       .filter_map(|channel| {
          Some(Channel {
-            id:      channel.get("id")?.unsigned()?,
-            current: channel
-               .get("rate_limit_per_user")
-               .and_then(|value| value.unsigned())
-               .unwrap_or(0),
+            id:      channel.id("id")?,
+            current: channel.id("rate_limit_per_user").unwrap_or(0),
          })
       })
       .collect())
@@ -113,22 +109,27 @@ async fn text_channels(guild: u64) -> Result<Vec<Channel>, &'static str> {
 
 async fn change(channel: u64, seconds: u64) -> Change {
    for _ in 0..MOST_TRIES {
-      let sent = send(Write {
-         method: WriteMethod::Patch,
-         path:   format!("/channels/{channel}"),
-         body:   Some(format!("{{\"rate_limit_per_user\":{seconds}}}")),
-      })
+      let sent = rest::send(
+         Method::Patch,
+         format!("/channels/{channel}"),
+         Some(format!("{{\"rate_limit_per_user\":{seconds}}}")),
+      )
       .await;
       match sent {
          Ok(response) if (200..300).contains(&response.status) => return Change::Done,
-         Ok(response) if response.status == 429 => sleep(retry_ms(&response.body)).await,
+         Ok(response) if response.status == 429 => {
+            app::sleep(retry_ms(&response.body.text())).await
+         },
          Ok(response) if response.status == 403 => return Change::Refused,
          Ok(response) => {
-            write(Level::Warn, &format!("slowmode-all: channel {channel}: HTTP {}", response.status));
+            app::warn(&format!(
+               "slowmode-all: channel {channel}: HTTP {}",
+               response.status
+            ));
             return Change::Failed;
          },
          Err(err) => {
-            write(Level::Warn, &format!("slowmode-all: channel {channel}: {}", err.name()));
+            app::warn(&format!("slowmode-all: channel {channel}: {}", err.name()));
             return Change::Failed;
          },
       }
@@ -147,22 +148,22 @@ async fn confirm(label: &str, seconds: u64, count: usize) -> bool {
       channels_word(count),
       (count as u64 * u64::from(PACE_MS)).div_ceil(1000).max(1)
    );
-   let picked = choose(
-      Some(title),
-      Some(message),
-      vec![
-         Choice {
-            label:  if seconds == 0 { "Turn off".to_owned() } else { "Set slow mode".to_owned() },
-            icon:   None,
-            danger: false,
+   let picked = screen::ask(Some(title), Some(message), vec![
+      Choice {
+         label:  if seconds == 0 {
+            "Turn off".to_owned()
+         } else {
+            "Set slow mode".to_owned()
          },
-         Choice {
-            label:  "Cancel".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-      ],
-   )
+         icon:   None,
+         danger: false,
+      },
+      Choice {
+         label:  "Cancel".to_owned(),
+         icon:   None,
+         danger: false,
+      },
+   ])
    .await;
    picked == Some(0)
 }
@@ -171,16 +172,16 @@ async fn run(guild: u64, seconds: u64, label: &str) {
    let channels = match text_channels(guild).await {
       Ok(channels) => channels,
       Err(reason) => {
-         toast(reason);
+         screen::toast(reason);
          return;
       },
    };
    if channels.is_empty() {
-      toast("This server has no text channels");
+      screen::toast("This server has no text channels");
       return;
    }
    if !confirm(label, seconds, channels.len()).await {
-      toast("Nothing was changed");
+      screen::toast("Nothing was changed");
       return;
    }
    let pending = channels
@@ -189,12 +190,15 @@ async fn run(guild: u64, seconds: u64, label: &str) {
       .collect::<Vec<_>>();
    let already = channels.len() - pending.len();
    if !pending.is_empty() {
-      toast(&format!("Setting slow mode in {}\u{2026}", channels_word(pending.len())));
+      screen::toast(&format!(
+         "Setting slow mode in {}\u{2026}",
+         channels_word(pending.len())
+      ));
    }
    let (mut done, mut refused, mut failed) = (0usize, 0usize, 0usize);
    for (index, channel) in pending.iter().enumerate() {
       if index > 0 {
-         sleep(PACE_MS).await;
+         app::sleep(PACE_MS).await;
       }
       match change(channel.id, seconds).await {
          Change::Done => done += 1,
@@ -205,9 +209,9 @@ async fn run(guild: u64, seconds: u64, label: &str) {
    let changed = done + already;
    if changed > 0 {
       if seconds == 0 {
-         toast(&format!("Slow mode is off in {}", channels_word(changed)));
+         screen::toast(&format!("Slow mode is off in {}", channels_word(changed)));
       } else {
-         toast(&format!(
+         screen::toast(&format!(
             "Slow mode set to {} in {}",
             label.to_lowercase(),
             channels_word(changed)
@@ -220,30 +224,32 @@ async fn run(guild: u64, seconds: u64, label: &str) {
       } else {
          ""
       };
-      toast(&format!("Couldn't change {}{reason}", channels_word(refused + failed)));
+      screen::toast(&format!(
+         "Couldn't change {}{reason}",
+         channels_word(refused + failed)
+      ));
    }
 }
 
 struct SlowmodeAll;
 
 #[velacord_sdk::plugin(
-   grants: [discord_write],
    description: "Adds a Slow mode everywhere row to the server menu that sets the same slow mode in every text channel at once",
    version: "1.0.0",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for SlowmodeAll {
-   async fn init() -> Result<(), String> {
-      let action = add_menu_action(MENU, MenuTarget::Guild, &MenuAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let action = menus::add(MENU, On::Guild, &Row {
+         face:       Choice {
             label:  "Slow mode everywhere".to_owned(),
-            icon:   Some(Icon::Mana("ChatSlowMode".to_owned())),
+            icon:   Some(Icon::Named("ChatSlowMode".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: false,
-         children:    CHOICES
+         order:      0,
+         asks_first: false,
+         children:   CHOICES
             .iter()
             .map(|(_, label)| {
                Choice {
@@ -259,12 +265,14 @@ impl Plugin for SlowmodeAll {
       Ok(())
    }
 
-   async fn menu_action(_tag: u32, child: Option<u32>, _target: MenuTarget, id: u64) {
-      let Some(&(seconds, label)) = child.and_then(|child| CHOICES.get(usize::try_from(child).ok()?)) else {
+   async fn row_chosen(_tag: u32, child: Option<u32>, _target: On, id: u64) {
+      let Some(&(seconds, label)) =
+         child.and_then(|child| CHOICES.get(usize::try_from(child).ok()?))
+      else {
          return;
       };
       if RUNNING.replace(true) {
-         toast("Slow mode is already being changed. Wait until it's done");
+         screen::toast("Slow mode is already being changed. Wait until it's done");
          return;
       }
       run(id, seconds, label).await;

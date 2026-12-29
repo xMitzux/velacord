@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
    },
@@ -27,7 +27,7 @@ pub struct GoLive {
    pub stop:  usize,
 }
 
-pub fn go_live(ix: &Index<'_>) -> Found<GoLive> {
+pub fn go_live(ix: &CodeMap<'_>) -> Found<GoLive> {
    if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
       return Err("Go Live is only located in Windows x64 builds".to_owned());
    }
@@ -37,14 +37,17 @@ pub fn go_live(ix: &Index<'_>) -> Found<GoLive> {
    })
 }
 
-fn start(ix: &Index<'_>) -> Found<usize> {
+fn start(ix: &CodeMap<'_>) -> Found<usize> {
    let activity = ix
       .literal(ACTIVITY)
       .iter()
       .map(|func| func.start)
       .collect::<BTreeSet<_>>();
    if activity.len() < 2 {
-      return Err(format!("{} functions read activity sources", activity.len()));
+      return Err(format!(
+         "{} functions read activity sources",
+         activity.len()
+      ));
    }
    let picked = ix.literal(PICKED).one("Go Live picker")?;
    let starts = picked
@@ -52,12 +55,15 @@ fn start(ix: &Index<'_>) -> Found<usize> {
       .into_iter()
       .collect::<BTreeSet<_>>()
       .into_iter()
-      .filter(|&at| ix.func(at).is_ok_and(|wrapper| starts_with_source(ix, &wrapper, &activity)))
+      .filter(|&at| {
+         ix.func(at)
+            .is_ok_and(|wrapper| starts_with_source(ix, &wrapper, &activity))
+      })
       .collect::<Vec<_>>();
    crate::one("Go Live start", &starts)
 }
 
-fn starts_with_source(ix: &Index<'_>, wrapper: &Func<'_>, activity: &BTreeSet<usize>) -> bool {
+fn starts_with_source(ix: &CodeMap<'_>, wrapper: &Func<'_>, activity: &BTreeSet<usize>) -> bool {
    if wrapper.size() > MOST_WRAPPER {
       return false;
    }
@@ -88,7 +94,7 @@ fn starts_with_source(ix: &Index<'_>, wrapper: &Func<'_>, activity: &BTreeSet<us
    })
 }
 
-fn end(ix: &Index<'_>, forget: usize) -> Found<usize> {
+fn end(ix: &CodeMap<'_>, forget: usize) -> Found<usize> {
    let ends = ix
       .func(forget)?
       .callers()
@@ -97,7 +103,10 @@ fn end(ix: &Index<'_>, forget: usize) -> Found<usize> {
          let calls = func.calls();
          func.size() <= MOST_END
             && calls.len() <= MOST_END_CALLS
-            && calls.iter().position(|&call| call == forget).is_some_and(|before| before > 0)
+            && calls
+               .iter()
+               .position(|&call| call == forget)
+               .is_some_and(|before| before > 0)
       })
       .map(|func| func.start)
       .collect::<BTreeSet<_>>()
@@ -106,7 +115,7 @@ fn end(ix: &Index<'_>, forget: usize) -> Found<usize> {
    crate::one("Go Live end", &ends)
 }
 
-fn forget(ix: &Index<'_>) -> Found<usize> {
+fn forget(ix: &CodeMap<'_>) -> Found<usize> {
    let left = ix.literal(LEFT).one("Go Live channel leave")?;
    let reconnect = ix.literal(RECONNECT).one("Go Live reconnect end")?;
    let ended = reconnect.calls().into_iter().collect::<BTreeSet<_>>();
@@ -118,7 +127,8 @@ fn forget(ix: &Index<'_>) -> Found<usize> {
       .filter(|at| ended.contains(at))
       .filter(|&at| {
          ix.func(at).is_ok_and(|func| {
-            (LEAST_STOP..=MOST_STOP).contains(&func.size()) && func.callers().len() <= MOST_STOP_CALLERS
+            (LEAST_STOP..=MOST_STOP).contains(&func.size())
+               && func.callers().len() <= MOST_STOP_CALLERS
          })
       })
       .collect::<Vec<_>>();

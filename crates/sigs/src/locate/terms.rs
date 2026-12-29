@@ -12,8 +12,8 @@ use iced_x86::{
 use phoenix_hook::arm64::Insn;
 
 use crate::index::{
+   CodeMap,
    Func,
-   Index,
    Isa,
    Native,
    Op,
@@ -41,16 +41,16 @@ pub(super) enum Term {
 }
 
 impl Term {
-   pub(super) fn field(&self, offset: isize, size: u8) -> Self {
+   pub(super) fn field(&self, disp: isize, size: u8) -> Self {
       match self {
          Self::Unknown => Self::Unknown,
-         Self::Moved(base, by) => base.field(by.wrapping_add(offset), size),
-         _ => Self::Field(Rc::new(self.clone()), offset, size),
+         Self::Moved(base, by) => base.field(by.wrapping_add(disp), size),
+         _ => Self::Field(Rc::new(self.clone()), disp, size),
       }
    }
 
-   pub(super) fn word(&self, offset: isize) -> Self {
-      self.field(offset, 8)
+   pub(super) fn word(&self, disp: isize) -> Self {
+      self.field(disp, 8)
    }
 
    pub(super) fn moved(&self, by: isize) -> Self {
@@ -90,7 +90,7 @@ impl Term {
 
    pub(super) fn field_of(&self, owner: &Self, size: u8) -> Option<isize> {
       match self {
-         Self::Field(base, offset, wide) if **base == *owner && *wide == size => Some(*offset),
+         Self::Field(base, disp, wide) if **base == *owner && *wide == size => Some(*disp),
          _ => None,
       }
    }
@@ -139,17 +139,17 @@ pub(super) struct Guard {
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Change {
-   pub owner:  Term,
-   pub offset: isize,
-   pub size:   u8,
-   pub by:     isize,
+   pub owner: Term,
+   pub disp:  isize,
+   pub size:  u8,
+   pub by:    isize,
 }
 
 impl Change {
-   pub(super) const fn word(owner: Term, offset: isize, by: isize) -> Self {
+   pub(super) const fn word(owner: Term, disp: isize, by: isize) -> Self {
       Self {
          owner,
-         offset,
+         disp,
          size: 8,
          by,
       }
@@ -164,14 +164,14 @@ struct State {
 }
 
 pub(super) struct Moment<'a> {
-   ix:       &'a Index<'a>,
+   ix:       &'a CodeMap<'a>,
    pub at:   usize,
    pub step: &'a Step,
    state:    &'a State,
 }
 
 pub(super) fn evaluate<'a>(
-   ix: &'a Index<'a>,
+   ix: &'a CodeMap<'a>,
    steps: &'a [Step],
    mut visit: impl FnMut(&Moment<'_>),
 ) {
@@ -217,7 +217,7 @@ pub(super) fn evaluate<'a>(
       if calls {
          state.regs[usize::from(ix.isa.ret())] = Term::Returned(at);
       }
-      if let Op::Branch(target) | Op::Jump(target) = step.op
+      if let Op::Fork(target) | Op::Jump(target) = step.op
          && target > step.at
       {
          arriving
@@ -225,16 +225,17 @@ pub(super) fn evaluate<'a>(
             .and_modify(|joined| joined.agree_with(&state))
             .or_insert_with(|| state.clone());
       }
-      reachable = !matches!(step.op, Op::Jump(_) | Op::Ret)
-         && !matches!(
-            step.native,
-            Native::X86(Mnemonic::Jmp) | Native::Arm64(Insn::Br { .. })
-         );
+      let leaves = matches!(step.op, Op::Ret | Op::Jump(_));
+      let leaves_unnamed = matches!(
+         step.native,
+         Native::Arm64(Insn::Br { .. }) | Native::X86(Mnemonic::Jmp)
+      );
+      reachable = !(leaves || leaves_unnamed);
    });
 }
 
 pub(super) fn evaluate_flat<'a>(
-   ix: &'a Index<'a>,
+   ix: &'a CodeMap<'a>,
    func: &Func<'_>,
    visit: impl FnMut(&Moment<'_>),
 ) {
@@ -266,7 +267,7 @@ impl State {
                return None;
             };
             Some((
-               base.wrapping_add(place.offset),
+               base.wrapping_add(place.disp),
                place.size,
                self.value(isa, value),
             ))
@@ -327,11 +328,11 @@ impl Moment<'_> {
          .map(|(&slot, _)| slot)
    }
 
-   pub(super) fn read(&self, from: &Term, offset: isize, size: u8) -> Term {
+   pub(super) fn read(&self, from: &Term, disp: isize, size: u8) -> Term {
       let Term::Stack(base) = from else {
-         return from.field(offset, size);
+         return from.field(disp, size);
       };
-      let at = base.wrapping_add(offset);
+      let at = base.wrapping_add(disp);
       match self.state.stack.get(&at) {
          Some(held) => held.clone(),
          None if at >= 0 => Term::Stack(at).field(0, size),
@@ -344,7 +345,7 @@ impl Moment<'_> {
    }
 
    pub(super) fn guard(&self) -> Option<Guard> {
-      let branch = if let Op::Branch(target) = self.step.op {
+      let branch = if let Op::Fork(target) = self.step.op {
          Some(target)
       } else {
          None
@@ -380,14 +381,14 @@ impl Moment<'_> {
 
    pub(super) fn change(&self) -> Option<Change> {
       if let Some((value, place)) = self.step.op.store() {
-         let Place { offset, size, .. } = place;
+         let Place { disp, size, .. } = place;
          let owner = self.reg(place.base);
          let Term::Moved(field, by) = self.value(value) else {
             return None;
          };
-         return (*field == owner.field(offset, size)).then_some(Change {
+         return (*field == owner.field(disp, size)).then_some(Change {
             owner,
-            offset,
+            disp,
             size,
             by,
          });
@@ -397,10 +398,10 @@ impl Moment<'_> {
          Native::X86(Mnemonic::Dec) => -1,
          _ => return None,
       };
-      let Place { base, offset, size } = self.ix.changed(self.step)?;
+      let Place { base, disp, size } = self.ix.changed(self.step)?;
       Some(Change {
          owner: self.reg(base),
-         offset,
+         disp,
          size,
          by,
       })
@@ -411,7 +412,7 @@ impl Moment<'_> {
          return Some((self.reg(reg), Term::Number(value)));
       }
       if let Some((place, value)) = self.step.op.compares() {
-         let field = self.reg(place.base).field(place.offset, place.size);
+         let field = self.reg(place.base).field(place.disp, place.size);
          return Some((field, Term::Number(value)));
       }
       match self.step.native {
@@ -434,7 +435,7 @@ impl Moment<'_> {
    }
 
    fn changes_flags(&self) -> bool {
-      if matches!(self.step.op, Op::Branch(_) | Op::Jump(_) | Op::Ret) || flow::calls(self.step) {
+      if matches!(self.step.op, Op::Fork(_) | Op::Jump(_) | Op::Ret) || flow::calls(self.step) {
          return true;
       }
       match self.step.native {
@@ -454,19 +455,19 @@ impl Moment<'_> {
          Op::Addr { reg, target } => vec![(reg, Term::Number(target as u64))],
          Op::Imm { reg, value } => vec![(reg, Term::Number(value))],
          Op::Move { dst, src } => vec![(dst, self.reg(src))],
-         Op::Offset { reg, base, offset } => vec![(reg, self.reg(base).moved(offset))],
-         Op::LoadIndexed {
+         Op::Offset { reg, base, disp } => vec![(reg, self.reg(base).moved(disp))],
+         Op::LoadAt {
             reg,
             base,
             index,
             scale,
-            offset,
+            disp,
             size,
          } => {
             let element = self
                .reg(base)
                .plus(&self.reg(index).times(usize::from(scale)));
-            vec![(reg, self.read(&element, offset, size))]
+            vec![(reg, self.read(&element, disp, size))]
          },
          Op::Load { .. } | Op::LoadPair { .. } => {
             let loads = self.step.op.loads();
@@ -474,7 +475,7 @@ impl Moment<'_> {
                .map(|(reg, place)| {
                   (
                      reg,
-                     self.read(&self.reg(place.base), place.offset, place.size),
+                     self.read(&self.reg(place.base), place.disp, place.size),
                   )
                })
                .collect()

@@ -1,36 +1,24 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   discord::get,
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   http::{
-      Method,
-      Request,
-      fetch,
-   },
-   json::Value,
-   log::{
+use velacord_sdk::{
+   Icon,
+   Spot,
+   Tree,
+   app::{
+      self,
       Level,
-      write,
    },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
+   data::Kind,
+   rest,
+   screen::{
+      self,
       Panel,
+      PanelBar,
       PanelButton,
-      PanelProgress,
       UserPanel,
-      add_user_panel,
-      toast,
    },
+   view::Touch,
+   web,
 };
 
 const API: &str = "https://api.spotify.com/v1/me/player";
@@ -106,7 +94,11 @@ struct Track {
 
 impl Track {
    fn position(&self, at: u64) -> u64 {
-      let moved = if self.playing { at.saturating_sub(self.read_at) } else { 0 };
+      let moved = if self.playing {
+         at.saturating_sub(self.read_at)
+      } else {
+         0
+      };
       (self.progress + moved).min(self.duration)
    }
 
@@ -122,13 +114,13 @@ const RESTARTED_MS: u64 = 1500;
 #[derive(Default)]
 struct State {
    held_until: u64,
-   panel: Option<UserPanel>,
-   account: Option<u64>,
-   token: Option<String>,
-   refused: Option<String>,
-   track: Option<Track>,
-   wake:  u64,
-   said:  String,
+   panel:      Option<UserPanel>,
+   account:    Option<u64>,
+   token:      Option<String>,
+   refused:    Option<String>,
+   track:      Option<Track>,
+   wake:       u64,
+   said:       String,
 }
 
 thread_local! {
@@ -158,7 +150,7 @@ fn button(tag: Hook, label: &str, svg: &str, active: bool) -> PanelButton {
    PanelButton {
       tag: tag.into(),
       label: label.to_owned(),
-      icon: Some(Icon::Svg(svg.to_owned())),
+      icon: Some(Icon::Drawn(svg.to_owned())),
       active,
    }
 }
@@ -177,18 +169,22 @@ fn panel_for(track: &Track, at: u64) -> Panel {
       Repeat::One => "Repeat: this song",
    };
    Panel {
-      image:    track.image.clone(),
+      picture:  track.image.clone(),
       title:    track.title.clone(),
       subtitle: track.artists.clone(),
-      progress: Some(PanelProgress {
-         value,
-         start: clock(position),
-         end: clock(track.duration),
+      bar:      Some(PanelBar {
+         done:  value,
+         left:  clock(position),
+         right: clock(track.duration),
       }),
       buttons:  vec![
          button(
             Hook::Shuffle,
-            if track.shuffle { "Shuffle: on" } else { "Shuffle: off" },
+            if track.shuffle {
+               "Shuffle: on"
+            } else {
+               "Shuffle: off"
+            },
             SHUFFLE_ICON,
             track.shuffle,
          ),
@@ -202,7 +198,11 @@ fn panel_for(track: &Track, at: u64) -> Panel {
          button(
             Hook::Repeat,
             repeat_label,
-            if track.repeat == Repeat::One { REPEAT_ONE_ICON } else { REPEAT_ICON },
+            if track.repeat == Repeat::One {
+               REPEAT_ONE_ICON
+            } else {
+               REPEAT_ICON
+            },
             track.repeat != Repeat::Off,
          ),
       ],
@@ -215,8 +215,8 @@ fn draw() {
          return;
       };
       match &state.track {
-         Some(track) => panel.update(Some(&panel_for(track, now()))),
-         None => panel.update(None),
+         Some(track) => panel.show(Some(&panel_for(track, app::clock()))),
+         None => panel.show(None),
       }
    });
 }
@@ -228,21 +228,24 @@ fn note(text: String) {
       new
    });
    if new {
-      write(Level::Info, &text);
+      app::note(&text);
    }
 }
 
-fn text_of(value: Option<Value>) -> Option<String> {
-   value.and_then(|value| value.text())
+fn text_of(value: Option<Tree>) -> Option<String> {
+   value.and_then(|value| value.as_text())
 }
 
-async fn discord_json(path: &str) -> Option<Value> {
-   let response = get(path.to_owned()).await.ok()?;
+async fn discord_json(path: &str) -> Option<Tree> {
+   let response = rest::get(path.to_owned()).await.ok()?;
    if !(200..300).contains(&response.status) {
-      note(format!("Discord answered {} for the Spotify connection", response.status));
+      note(format!(
+         "Discord answered {} for the Spotify connection",
+         response.status
+      ));
       return None;
    }
-   Value::parse(&response.body)
+   response.body.tree()
 }
 
 async fn fresh_token(refused: Option<&str>) -> Option<String> {
@@ -250,14 +253,15 @@ async fn fresh_token(refused: Option<&str>) -> Option<String> {
    let spotify = connections
       .items()
       .into_iter()
-      .find(|connection| text_of(connection.get("type")).as_deref() == Some("spotify"))?;
-   if let Some(token) = text_of(spotify.get("access_token")).filter(|token| !token.is_empty() && Some(token.as_str()) != refused) {
+      .find(|connection| text_of(connection.at("type")).as_deref() == Some("spotify"))?;
+   if let Some(token) = text_of(spotify.at("access_token"))
+      .filter(|token| !token.is_empty() && Some(token.as_str()) != refused)
+   {
       return Some(token);
    }
-   let id = text_of(spotify.get("id"))?;
-   let answer =
-      discord_json(&format!("/users/@me/connections/spotify/{id}/access-token")).await?;
-   text_of(answer.get("access_token"))
+   let id = text_of(spotify.at("id"))?;
+   let answer = discord_json(&format!("/users/@me/connections/spotify/{id}/access-token")).await?;
+   text_of(answer.at("access_token"))
 }
 
 fn refuse(token: String) {
@@ -268,7 +272,7 @@ fn refuse(token: String) {
 }
 
 async fn token() -> Option<String> {
-   let account = current_user();
+   let account = app::me();
    STATE.with_borrow_mut(|state| {
       if state.account != account {
          state.account = account;
@@ -282,67 +286,69 @@ async fn token() -> Option<String> {
    }
    let refused = STATE.with_borrow(|state| state.refused.clone());
    let token = fresh_token(refused.as_deref()).await?;
-   if current_user() != account {
+   if app::me() != account {
       return None;
    }
    STATE.with_borrow_mut(|state| state.token = Some(token.clone()));
    Some(token)
 }
 
-async fn spotify(method: Method, path: &str, token: &str) -> Option<u16> {
-   let response = fetch(Request {
+async fn spotify(method: web::Method, path: &str, token: &str) -> Option<u16> {
+   let response = web::fetch(web::Request {
       method,
       url: format!("{API}{path}"),
       headers: vec![("Authorization".to_owned(), format!("Bearer {token}"))],
-      body: (!matches!(method, Method::Get)).then(Vec::new),
+      body: (!matches!(method, web::Method::Get)).then(Vec::new),
    })
    .await
    .ok()?;
    Some(response.status)
 }
 
-fn track_from(json: &Value, at: u64) -> Option<Track> {
-   let item = json.get("item").filter(|item| item.kind() != velacord::plugin::json::Kind::Null)?;
+fn track_from(json: &Tree, at: u64) -> Option<Track> {
+   let item = json
+      .at("item")
+      .filter(|item| item.sort() != Kind::Nothing)?;
    let artists = item
-      .get("artists")
+      .at("artists")
       .map(|artists| {
          artists
             .items()
             .into_iter()
-            .filter_map(|artist| text_of(artist.get("name")))
+            .filter_map(|artist| text_of(artist.at("name")))
             .collect::<Vec<_>>()
             .join(", ")
       })
-      .or_else(|| text_of(item.get("show").and_then(|show| show.get("name"))))
+      .or_else(|| text_of(item.at("show").and_then(|show| show.at("name"))))
       .unwrap_or_default();
    let images = item
-      .get("album")
-      .and_then(|album| album.get("images"))
-      .or_else(|| item.get("images"))
+      .at("album")
+      .and_then(|album| album.at("images"))
+      .or_else(|| item.at("images"))
       .map(|images| images.items())
       .unwrap_or_default();
    let image = images
       .iter()
       .rev()
-      .find(|image| image.get("width").and_then(|width| width.unsigned()).is_some_and(|width| width >= 64))
+      .find(|image| image.id("width").is_some_and(|width| width >= 64))
       .or_else(|| images.first())
-      .and_then(|image| text_of(image.get("url")));
+      .and_then(|image| text_of(image.at("url")));
    Some(Track {
-      title: text_of(item.get("name")).unwrap_or_else(|| "Unknown song".to_owned()),
+      title: text_of(item.at("name")).unwrap_or_else(|| "Unknown song".to_owned()),
       artists,
       image,
-      duration: item.get("duration_ms").and_then(|ms| ms.unsigned()).unwrap_or(0),
-      progress: json.get("progress_ms").and_then(|ms| ms.unsigned()).unwrap_or(0),
-      playing: json.get("is_playing").and_then(|on| on.boolean()).unwrap_or(false),
-      shuffle: json.get("shuffle_state").and_then(|on| on.boolean()).unwrap_or(false),
-      repeat: Repeat::parse(&text_of(json.get("repeat_state")).unwrap_or_default()),
+      duration: item.id("duration_ms").unwrap_or(0),
+      progress: json.id("progress_ms").unwrap_or(0),
+      playing: json.truth("is_playing").unwrap_or(false),
+      shuffle: json.truth("shuffle_state").unwrap_or(false),
+      repeat: Repeat::parse(&text_of(json.at("repeat_state")).unwrap_or_default()),
       read_at: at,
    })
 }
 
 async fn read_player(token: &str) -> Fetched {
-   let response = fetch(Request {
-      method:  Method::Get,
+   let response = web::fetch(web::Request {
+      method:  web::Method::Get,
       url:     API.to_owned(),
       headers: vec![("Authorization".to_owned(), format!("Bearer {token}"))],
       body:    None,
@@ -358,8 +364,8 @@ async fn read_player(token: &str) -> Fetched {
       401 => Fetched::Expired,
       200 => {
          let body = String::from_utf8_lossy(&response.body);
-         Value::parse(&body)
-            .and_then(|json| track_from(&json, now()))
+         Tree::parse(&body)
+            .and_then(|json| track_from(&json, app::clock()))
             .map_or(Fetched::Nothing, Fetched::Playing)
       },
       _ => Fetched::Failed,
@@ -378,13 +384,13 @@ async fn refresh() -> Read {
          Fetched::Playing(track) => {
             STATE.with_borrow_mut(|state| {
                let mut track = track;
-               if now() < state.held_until
+               if app::clock() < state.held_until
                   && let Some(shown) = &state.track
                   && shown.title == track.title
                {
                   if track.playing != shown.playing {
-                     track.progress = shown.position(now());
-                     track.read_at = now();
+                     track.progress = shown.position(app::clock());
+                     track.read_at = app::clock();
                   }
                   track.playing = shown.playing;
                   track.shuffle = shown.shuffle;
@@ -413,33 +419,40 @@ async fn poll() {
       match refresh().await {
          Read::Done => trouble = 0,
          Read::NoAccount => {
-            sleep(NO_ACCOUNT_MS).await;
+            app::sleep(NO_ACCOUNT_MS).await;
             continue;
          },
          Read::Trouble => {
-            trouble = if trouble == 0 { TROUBLE_MS } else { (trouble * 2).min(TROUBLE_MAX_MS) };
+            trouble = if trouble == 0 {
+               TROUBLE_MS
+            } else {
+               (trouble * 2).min(TROUBLE_MAX_MS)
+            };
             note(format!("trying again in {} seconds", trouble / 1000));
          },
       }
-      let playing = STATE.with_borrow(|state| state.track.as_ref().is_some_and(|track| track.playing));
+      let playing =
+         STATE.with_borrow(|state| state.track.as_ref().is_some_and(|track| track.playing));
       if !playing {
          let woke = STATE.with_borrow(|state| state.wake);
          let mut waited = 0;
-         while waited < IDLE_MS.max(trouble as u32) && STATE.with_borrow(|state| state.wake) == woke {
-            sleep(1000).await;
+         while waited < IDLE_MS.max(trouble as u32) && STATE.with_borrow(|state| state.wake) == woke
+         {
+            app::sleep(1000).await;
             waited += 1000;
          }
          continue;
       }
-      let started = now();
+      let started = app::clock();
       let woke = STATE.with_borrow(|state| state.wake);
-      while now().saturating_sub(started) < REFRESH_MS.max(trouble) && STATE.with_borrow(|state| state.wake) == woke {
-         sleep(1000).await;
+      while app::clock().saturating_sub(started) < REFRESH_MS.max(trouble)
+         && STATE.with_borrow(|state| state.wake) == woke
+      {
+         app::sleep(1000).await;
          let ended = STATE.with_borrow(|state| {
-            state
-               .track
-               .as_ref()
-               .is_some_and(|track| track.duration > 0 && track.position(now()) >= track.duration)
+            state.track.as_ref().is_some_and(|track| {
+               track.duration > 0 && track.position(app::clock()) >= track.duration
+            })
          });
          if ended && trouble == 0 {
             break;
@@ -453,16 +466,30 @@ fn nudge() {
    STATE.with_borrow_mut(|state| state.wake = state.wake.wrapping_add(1));
 }
 
-fn wanted(tag: Hook, track: &Track) -> (Method, String, String) {
+fn wanted(tag: Hook, track: &Track) -> (web::Method, String, String) {
    match tag {
-      Hook::Previous => (Method::Post, "/previous".to_owned(), "Went back to the previous song".to_owned()),
-      Hook::Next => (Method::Post, "/next".to_owned(), "Skipped to the next song".to_owned()),
-      Hook::PlayPause if track.playing => (Method::Put, "/pause".to_owned(), "Paused".to_owned()),
-      Hook::PlayPause => (Method::Put, "/play".to_owned(), "Playing".to_owned()),
+      Hook::Previous => {
+         (
+            web::Method::Post,
+            "/previous".to_owned(),
+            "Went back to the previous song".to_owned(),
+         )
+      },
+      Hook::Next => {
+         (
+            web::Method::Post,
+            "/next".to_owned(),
+            "Skipped to the next song".to_owned(),
+         )
+      },
+      Hook::PlayPause if track.playing => {
+         (web::Method::Put, "/pause".to_owned(), "Paused".to_owned())
+      },
+      Hook::PlayPause => (web::Method::Put, "/play".to_owned(), "Playing".to_owned()),
       Hook::Shuffle => {
          let on = !track.shuffle;
          (
-            Method::Put,
+            web::Method::Put,
             format!("/shuffle?state={on}"),
             if on { "Shuffle on" } else { "Shuffle off" }.to_owned(),
          )
@@ -474,21 +501,25 @@ fn wanted(tag: Hook, track: &Track) -> (Method, String, String) {
             Repeat::All => "Repeating all songs",
             Repeat::One => "Repeating this song",
          };
-         (Method::Put, format!("/repeat?state={}", next.query()), said.to_owned())
+         (
+            web::Method::Put,
+            format!("/repeat?state={}", next.query()),
+            said.to_owned(),
+         )
       },
    }
 }
 
 async fn show_skipped(before: &Track) {
    for wait in SKIP_WAITS_MS {
-      sleep(wait).await;
+      app::sleep(wait).await;
       let Some(token) = STATE.with_borrow(|state| state.token.clone()) else {
          return;
       };
       let Fetched::Playing(track) = read_player(&token).await else {
          continue;
       };
-      let restarted = track.progress + RESTARTED_MS < before.position(now());
+      let restarted = track.progress + RESTARTED_MS < before.position(app::clock());
       if !track.same_song(before) || restarted {
          STATE.with_borrow_mut(|state| {
             state.held_until = 0;
@@ -504,11 +535,11 @@ async fn show_skipped(before: &Track) {
 
 async fn press(tag: Hook) {
    let Some(track) = STATE.with_borrow(|state| state.track.clone()) else {
-      toast("Nothing is playing on Spotify");
+      screen::toast("Nothing is playing on Spotify");
       return;
    };
    let (method, path, _done) = wanted(tag, &track);
-   let at = now();
+   let at = app::clock();
    STATE.with_borrow_mut(|state| {
       let Some(shown) = state.track.as_mut() else {
          return;
@@ -534,7 +565,9 @@ async fn press(tag: Hook) {
             state.track = Some(track.clone());
          });
          draw();
-         toast("Could not reach your Spotify account. Check that it is connected to Discord");
+         screen::toast(
+            "Could not reach your Spotify account. Check that it is connected to Discord",
+         );
          return;
       };
       status = spotify(method, &path, &token).await;
@@ -547,7 +580,7 @@ async fn press(tag: Hook) {
    match status {
       Some(200..=299) if matches!(tag, Hook::Next | Hook::Previous) => show_skipped(&track).await,
       Some(200..=299) => {
-         sleep(HOLD_MS as u32).await;
+         app::sleep(HOLD_MS as u32).await;
          nudge();
          refresh().await;
       },
@@ -564,10 +597,10 @@ async fn press(tag: Hook) {
 
 fn failed(status: Option<u16>) {
    match status {
-      Some(403) => toast("Spotify Premium is needed to control playback"),
-      Some(404) => toast("Open Spotify on one of your devices first"),
-      Some(429) => toast("Spotify is busy. Try again in a moment"),
-      _ => toast("Spotify did not respond. Try again"),
+      Some(403) => screen::toast("Spotify Premium is needed to control playback"),
+      Some(404) => screen::toast("Open Spotify on one of your devices first"),
+      Some(429) => screen::toast("Spotify is busy. Try again in a moment"),
+      _ => screen::toast("Spotify did not respond. Try again"),
    }
 }
 
@@ -576,29 +609,28 @@ struct SpotifyControls;
 #[velacord_sdk::plugin(
    platform: "desktop",
    tags: Hook,
-   grants: [discord_read, http],
    description: "Shows what you are playing on Spotify above your account panel, with buttons to control it",
    warning: "Uses the Spotify account connected to Discord and asks Spotify every few seconds what you are playing. Button presses are sent to Spotify",
    version: "1.0.4",
    author: "Velacord",
 )]
 impl Plugin for SpotifyControls {
-   async fn init() -> Result<(), String> {
-      let panel = add_user_panel(None).map_err(|err| err.name().to_owned())?;
+   async fn start() -> Result<(), String> {
+      let panel = screen::add_panel(None).map_err(|err| err.name().to_owned())?;
       STATE.with_borrow_mut(|state| state.panel = Some(panel));
-      defer(Hook::Poll.into(), 0);
+      app::later(Hook::Poll, 0);
       Ok(())
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       if tag == Hook::Poll {
-         write(Level::Debug, "spotify-controls: watching the player");
+         app::log(Level::Debug, "spotify-controls: watching the player");
          poll().await;
       }
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: Place) {
-      if matches!(event, Event::Press) && tag != Hook::Poll {
+   async fn touched(tag: Hook, event: Touch, _place: Spot) {
+      if matches!(event, Touch::Pressed) && tag != Hook::Poll {
          press(tag).await;
       }
    }

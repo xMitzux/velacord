@@ -41,12 +41,12 @@ use phoenix_sigs::locate::rail_folders::{
 use crate::{
    gpui::{
       self,
-      RawAnyElement,
+      ClosureTable,
       RawDiv,
-      RcFnVtbl,
+      RawElement,
       W_FULL,
       gpui_px,
-      noop_drop,
+      keep_data,
       push_any,
       push_div,
       raw_div,
@@ -182,10 +182,10 @@ impl Slide {
          return self;
       }
       Self {
-         from:   self.share(),
+         from: self.share(),
          to,
          passed: part(FIRST_STEP),
-         seen:   Some(now),
+         seen: Some(now),
       }
    }
 }
@@ -238,7 +238,9 @@ impl Shelf {
 
    fn aim(&mut self, icon: bool, now: Instant, animate: bool) {
       self.body = self.body.toward(self.open, now, animate);
-      self.head = self.head.toward(icon && (self.open || !self.alone), now, animate);
+      self.head = self
+         .head
+         .toward(icon && (self.open || !self.alone), now, animate);
    }
 
    fn faded(&self) -> f32 {
@@ -268,14 +270,22 @@ fn arrange_shelves(
       } else if !open && count > 0 {
          shelf.alone = true;
       }
-      shelf.aim(icon || (count == 0 && shelf.head.share() > 0.0), now, animate);
+      shelf.aim(
+         icon || (count == 0 && shelf.head.share() > 0.0),
+         now,
+         animate,
+      );
    }
    for &(folder, open) in rows {
       if !open || shelves.iter().any(|shelf| shelf.folder == folder) {
          continue;
       }
       changed = true;
-      let mut shelf = if animate && bar_there { Shelf::alone(folder) } else { Shelf::with_bar(folder) };
+      let mut shelf = if animate && bar_there {
+         Shelf::alone(folder)
+      } else {
+         Shelf::with_bar(folder)
+      };
       if !shelf.alone {
          shelf.head = if icon { Slide::OPEN } else { Slide::CLOSED };
       }
@@ -334,7 +344,11 @@ fn follow_left(left: &mut Vec<LeftRow>, rows: &[(u64, bool)], now: Instant, anim
          held.open = open;
          held.closed = (!open).then_some(now);
       }
-      held.extra = if open { Slide::OPEN } else { held.extra.step(now).toward(false, now, animate) };
+      held.extra = if open {
+         Slide::OPEN
+      } else {
+         held.extra.step(now).toward(false, now, animate)
+      };
    }
 }
 
@@ -362,7 +376,12 @@ impl OneFolder {
    }
 
    fn header(&self) -> [usize; SET_WORDS] {
-      [self.marks.as_ptr().expose_provenance(), BUCKETS - 1, 0, BUCKETS - 1]
+      [
+         self.marks.as_ptr().expose_provenance(),
+         BUCKETS - 1,
+         0,
+         BUCKETS - 1,
+      ]
    }
 }
 
@@ -373,7 +392,11 @@ struct HeldOpen {
 }
 
 impl HeldOpen {
-   unsafe fn new(set: *mut u8, folder: u64, is_open: impl Fn(*const u8, *const u64) -> bool) -> Option<Self> {
+   unsafe fn new(
+      set: *mut u8,
+      folder: u64,
+      is_open: impl Fn(*const u8, *const u64) -> bool,
+   ) -> Option<Self> {
       let at = set.cast::<[usize; SET_WORDS]>();
       let mut kept = Self {
          at,
@@ -405,12 +428,14 @@ struct Row {
    open:   bool,
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    native_div::install(image);
    match crate::located::RAIL_FOLDERS.get(ix) {
       Ok(found) => {
          let detour = shown_detour as *const () as usize;
-         if let Some(usual) = unsafe { crate::hook::<ShownFn>(image, found.shown, detour, "folder servers") } {
+         if let Some(usual) =
+            unsafe { crate::hook::<ShownFn>(image, found.shown, detour, "folder servers") }
+         {
             let _ = SHOWN.set(usual);
             let _ = PLACES.set(found);
          }
@@ -420,7 +445,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    match crate::located::RAIL_ROWS.get(ix) {
       Ok(found) => {
          let detour = rows_detour as *const () as usize;
-         if let Some(usual) = unsafe { crate::hook::<RowsFn>(image, found.draw, detour, "server list rows") } {
+         if let Some(usual) =
+            unsafe { crate::hook::<RowsFn>(image, found.draw, detour, "server list rows") }
+         {
             let _ = ROWS.set((usual, found.index));
          }
       },
@@ -436,7 +463,10 @@ pub fn set(rules: Option<FolderRules>) -> bool {
    if PLACES.get().is_none() || server_list::ENTRIES.get().is_none() {
       return false;
    }
-   let before = std::mem::replace(&mut *RULES.lock().unwrap_or_else(PoisonError::into_inner), rules);
+   let before = std::mem::replace(
+      &mut *RULES.lock().unwrap_or_else(PoisonError::into_inner),
+      rules,
+   );
    if before == rules {
       return true;
    }
@@ -451,7 +481,9 @@ pub fn set(rules: Option<FolderRules>) -> bool {
 
 pub fn channel_drawn(channel: u64) {
    let follows_server = || {
-      rules().is_some_and(|rules| rules.close_on_other_server || rules.close_after_pick || rules.open_with_server)
+      rules().is_some_and(|rules| {
+         rules.close_on_other_server || rules.close_after_pick || rules.open_with_server
+      })
    };
    if ASKED.with_borrow(|asked| asked.contains(&channel)) || !follows_server() {
       return;
@@ -469,12 +501,23 @@ unsafe fn read<T: Copy>(base: *const u8, offset: isize) -> T {
    unsafe { base.offset(offset).cast::<T>().read_unaligned() }
 }
 
-unsafe fn list(base: *const u8, start: isize, len: isize, most: usize) -> Option<(*const u8, usize)> {
+unsafe fn list(
+   base: *const u8,
+   start: isize,
+   len: isize,
+   most: usize,
+) -> Option<(*const u8, usize)> {
    let (start, len) = unsafe { (read::<*const u8>(base, start), read::<usize>(base, len)) };
-   (!start.is_null() && start.addr().is_multiple_of(align_of::<usize>()) && len <= most).then_some((start, len))
+   (!start.is_null() && start.addr().is_multiple_of(align_of::<usize>()) && len <= most)
+      .then_some((start, len))
 }
 
-unsafe fn folder_at(at: &RailFolders, guild_id: isize, rail: *const u8, node: *const u8) -> Option<Folder> {
+unsafe fn folder_at(
+   at: &RailFolders,
+   guild_id: isize,
+   rail: *const u8,
+   node: *const u8,
+) -> Option<Folder> {
    unsafe {
       if read::<usize>(node, 0) == SINGLE {
          return None;
@@ -525,7 +568,12 @@ fn decide(
       .filter(|folder| folder.open)
       .map(|folder| folder.id)
       .collect::<Vec<_>>();
-   let mut opened = match open.iter().filter(|id| !before.open.contains(id)).collect::<Vec<_>>().as_slice() {
+   let mut opened = match open
+      .iter()
+      .filter(|id| !before.open.contains(id))
+      .collect::<Vec<_>>()
+      .as_slice()
+   {
       &[&id] => Some(id),
       _ => None,
    };
@@ -570,12 +618,20 @@ fn decide(
       .collect()
 }
 
-fn next(rules: &FolderRules, folders: &[Folder], rail: usize, server: Option<u64>, home: bool) -> Vec<(u64, bool)> {
+fn next(
+   rules: &FolderRules,
+   folders: &[Folder],
+   rail: usize,
+   server: Option<u64>,
+   home: bool,
+) -> Vec<(u64, bool)> {
    let before = SEEN.take().filter(|before| before.rail == rail);
    if before.as_ref().is_none_or(|before| before.server != server) {
       ASKED.with_borrow_mut(Vec::clear);
    }
-   let moves = before.map_or_else(Vec::new, |before| decide(rules, folders, &before, server, home));
+   let moves = before.map_or_else(Vec::new, |before| {
+      decide(rules, folders, &before, server, home)
+   });
    let open = folders
       .iter()
       .filter(|folder| {
@@ -617,12 +673,20 @@ pub unsafe fn follow(rail: *mut u8, cx: *mut c_void) {
    }
    let moves = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
       let folders = folders(at, rail)?;
-      Some(next(&rules, &folders, rail.addr(), selected(at, rail), home))
+      Some(next(
+         &rules,
+         &folders,
+         rail.addr(),
+         selected(at, rail),
+         home,
+      ))
    }));
    match moves {
       Ok(Some(moves)) if !moves.is_empty() => unsafe { apply(at, rail, cx, &moves) },
       Ok(_) => {},
-      Err(_) => log::warn!("folders: reading the server folders failed, nothing was opened or closed"),
+      Err(_) => {
+         log::warn!("folders: reading the server folders failed, nothing was opened or closed")
+      },
    }
    if !rules.second_bar {
       SHELVES.with_borrow_mut(Vec::clear);
@@ -630,7 +694,10 @@ pub unsafe fn follow(rail: *mut u8, cx: *mut c_void) {
    }
    let rows = panic::catch_unwind(AssertUnwindSafe(|| {
       let rows = unsafe { folder_rows(at, rail) };
-      rows.iter().map(|row| (row.folder, row.open)).collect::<Vec<_>>()
+      rows
+         .iter()
+         .map(|row| (row.folder, row.open))
+         .collect::<Vec<_>>()
    }));
    let rows = rows.unwrap_or_default();
    let now = Instant::now();
@@ -640,7 +707,7 @@ pub unsafe fn follow(rail: *mut u8, cx: *mut c_void) {
       arrange_shelves(shelves, &rows, rules.icon, shown, now, rules.animate)
    });
    if changed {
-      server_list::remeasure();
+      server_list::measure_anew();
       crate::arrange::redraw_row();
    }
 }
@@ -739,8 +806,12 @@ pub unsafe fn hides_row(rail: *const u8, index: usize) -> bool {
       if read::<usize>(node, 0) == SINGLE {
          return is_hidden(read(node, at.guilds), entries.guild_id);
       }
-      guilds_of(at, node)
-         .is_some_and(|guilds| !guilds.is_empty() && guilds.iter().all(|&guild| is_hidden(guild, entries.guild_id)))
+      guilds_of(at, node).is_some_and(|guilds| {
+         !guilds.is_empty()
+            && guilds
+               .iter()
+               .all(|&guild| is_hidden(guild, entries.guild_id))
+      })
    }
 }
 
@@ -755,8 +826,16 @@ struct Thinned {
 impl Drop for Thinned {
    fn drop(&mut self) {
       unsafe {
-         self.node.offset(self.at.guilds).cast::<*const u8>().write_unaligned(self.guilds);
-         self.node.offset(self.at.guilds_len).cast::<usize>().write_unaligned(self.count);
+         self
+            .node
+            .offset(self.at.guilds)
+            .cast::<*const u8>()
+            .write_unaligned(self.guilds);
+         self
+            .node
+            .offset(self.at.guilds_len)
+            .cast::<usize>()
+            .write_unaligned(self.count);
       }
    }
 }
@@ -782,8 +861,14 @@ unsafe fn thin(rail: *mut u8, index: usize) -> Option<Thinned> {
          count,
          _kept: kept,
       };
-      node.offset(at.guilds).cast::<*const u8>().write_unaligned(held._kept.as_ptr().cast());
-      node.offset(at.guilds_len).cast::<usize>().write_unaligned(held._kept.len());
+      node
+         .offset(at.guilds)
+         .cast::<*const u8>()
+         .write_unaligned(held._kept.as_ptr().cast());
+      node
+         .offset(at.guilds_len)
+         .cast::<usize>()
+         .write_unaligned(held._kept.len());
       Some(held)
    }
 }
@@ -794,14 +879,25 @@ pub fn without_hidden<T>(rail: *mut u8, index: usize, draw: impl FnOnce() -> T) 
    draw()
 }
 
-unsafe extern "C" fn rows_detour(asked: *mut *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut c_void) -> usize {
+unsafe extern "C" fn rows_detour(
+   asked: *mut *mut u8,
+   rail: *mut u8,
+   window: *mut c_void,
+   cx: *mut c_void,
+) -> usize {
    let (usual, index) = *ROWS.wait();
-   let _ = panic::catch_unwind(AssertUnwindSafe(|| unsafe { skip_hidden(asked, rail, index) }));
+   let _ = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
+      skip_hidden(asked, rail, index)
+   }));
    unsafe { usual(asked, rail, window, cx) }
 }
 
 unsafe fn skip_hidden(asked: *mut *mut u8, rail: *mut u8, at: isize) {
-   if asked.is_null() || rail.is_null() || crate::arrange::own_bar() || !lists::hides(SideList::Servers) {
+   if asked.is_null()
+      || rail.is_null()
+      || crate::arrange::own_bar()
+      || !lists::hides(SideList::Servers)
+   {
       return;
    }
    unsafe {
@@ -826,7 +922,8 @@ unsafe fn folder_row(at: &RailFolders, rail: *const u8, index: usize) -> Option<
       let is_open = std::mem::transmute::<usize, OpenFn>(at.open);
       let open = is_open(rail.offset(at.expanded), &raw const folder);
       let guilds = guilds_of(at, node)?;
-      let drawn = !guilds.is_empty() && guilds.iter().all(|&guild| sound(guild)) && !hides_row(rail, index);
+      let drawn =
+         !guilds.is_empty() && guilds.iter().all(|&guild| sound(guild)) && !hides_row(rail, index);
       drawn.then_some(Row {
          index,
          node,
@@ -848,21 +945,29 @@ unsafe fn folder_rows(at: &RailFolders, rail: *const u8) -> Vec<Row> {
 
 pub fn draw_row<T>(rail: *mut u8, index: usize, draw: impl FnOnce() -> T) -> T {
    without_hidden(rail, index, || {
-      let emptied = panic::catch_unwind(AssertUnwindSafe(|| unsafe { without_servers(rail, index) }));
+      let emptied =
+         panic::catch_unwind(AssertUnwindSafe(|| unsafe { without_servers(rail, index) }));
       let _put_back = emptied.ok().flatten();
       draw()
    })
 }
 
-pub fn hold_low(rail: *mut u8, index: usize, built: *mut RawAnyElement) {
+pub fn hold_low(rail: *mut u8, index: usize, built: *mut RawElement) {
    if rail.is_null() || built.is_null() || in_charge().is_none_or(|rules| rules.keep_icons) {
       return;
    }
    let now = Instant::now();
-   if !LEFT.with_borrow(|left| left.iter().any(|held| low_height(left, held.folder, now).is_some())) {
+   if !LEFT.with_borrow(|left| {
+      left
+         .iter()
+         .any(|held| low_height(left, held.folder, now).is_some())
+   }) {
       return;
    }
-   let Some(row) = PLACES.get().and_then(|at| unsafe { folder_row(at, rail, index) }) else {
+   let Some(row) = PLACES
+      .get()
+      .and_then(|at| unsafe { folder_row(at, rail, index) })
+   else {
       return;
    };
    let Some(tall) = LEFT.with_borrow(|left| low_height(left, row.folder, now)) else {
@@ -910,8 +1015,13 @@ pub unsafe fn add_bar(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut
    if room <= 0.0 || out.is_null() || rail.is_null() {
       return;
    }
-   let built = panic::catch_unwind(AssertUnwindSafe(|| unsafe { second_bar(at, rail, window, cx, room) }));
-   let joined = built.ok().flatten().is_some_and(|bar| unsafe { join(out, bar) });
+   let built = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
+      second_bar(at, rail, window, cx, room)
+   }));
+   let joined = built
+      .ok()
+      .flatten()
+      .is_some_and(|bar| unsafe { join(out, bar) });
    if !joined && !FAILED.swap(true, Ordering::AcqRel) {
       log::warn!("folders: the second server bar could not be drawn and stays off");
       server_list::refilter();
@@ -920,7 +1030,8 @@ pub unsafe fn add_bar(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut
 }
 
 unsafe fn join(out: *mut u8, bar: RawDiv) -> bool {
-   let (Some(size), Some(mut row)) = (gpui::layout().map(|layout| layout.div.bytes), raw_div()) else {
+   let (Some(size), Some(mut row)) = (gpui::layout().map(|layout| layout.div.bytes), raw_div())
+   else {
       return false;
    };
    style_div(&mut row, |s| {
@@ -965,7 +1076,9 @@ unsafe fn second_bar(
          continue;
       };
       moving |= held.moving();
-      shelf = push_div(shelf, unsafe { folder_cell(at, rail, row, held, bar, [window, cx]) }?);
+      shelf = push_div(shelf, unsafe {
+         folder_cell(at, rail, row, held, bar, [window, cx])
+      }?);
    }
    SHELVES.with_borrow_mut(|shelves| shelves.iter_mut().for_each(|shelf| shelf.fresh = false));
    if moving {
@@ -1019,7 +1132,9 @@ unsafe fn folder_cell(
    let mut built = unsafe {
       let set = rail.offset(at.expanded);
       let is_open = std::mem::transmute::<usize, OpenFn>(at.open);
-      let _closed = shelf.fresh.then(|| PutBack::emptied(set.offset(SET_ITEMS).cast::<usize>()));
+      let _closed = shelf
+         .fresh
+         .then(|| PutBack::emptied(set.offset(SET_ITEMS).cast::<usize>()));
       let _open = (!shelf.alone && !row.open)
          .then(|| HeldOpen::new(set, row.folder, |set, folder| is_open(set, folder)))
          .flatten();
@@ -1033,12 +1148,17 @@ unsafe fn folder_cell(
    if head >= 1.0 {
       return Some(whole);
    }
-   style_div(&mut whole, |s| s.length(s.at.margin[0], gpui_px(HEAD_PX * (head - 1.0))));
+   style_div(&mut whole, |s| {
+      s.length(s.at.margin[0], gpui_px(HEAD_PX * (head - 1.0)))
+   });
    let mut cell = cell(0.0, bar)?;
    style_div(&mut cell, |s| {
       s.set(s.at.overflow.x, OVERFLOW_HIDDEN);
       s.set(s.at.overflow.y, OVERFLOW_HIDDEN);
-      s.length(s.at.margin[0], gpui_px(TILE_GAP * (1.0 - head) * shelf.faded()));
+      s.length(
+         s.at.margin[0],
+         gpui_px(TILE_GAP * (1.0 - head) * shelf.faded()),
+      );
    });
    Some(push_div(cell, whole))
 }
@@ -1047,12 +1167,16 @@ fn above_card(head: f32) -> f32 {
    HEAD_PX.mul_add(1.0 - head, -TILE_GAP).max(0.0)
 }
 
-unsafe fn start_card_at(row: *mut RawAnyElement, top: f32) {
+unsafe fn start_card_at(row: *mut RawElement, top: f32) {
    if top <= 0.0 {
       return;
    }
-   let first = |div| unsafe { native_div::first_child(div).and_then(|child| native_div::div_in(child)) };
-   let Some(card) = unsafe { native_div::div_in(row) }.and_then(first).and_then(first) else {
+   let first =
+      |div| unsafe { native_div::first_child(div).and_then(|child| native_div::div_in(child)) };
+   let Some(card) = unsafe { native_div::div_in(row) }
+      .and_then(first)
+      .and_then(first)
+   else {
       return;
    };
    unsafe {
@@ -1073,14 +1197,25 @@ unsafe extern "C" fn shown_detour(window: *mut c_void, cx: *mut c_void, folder: 
    }
    let known = |id: u64| {
       SHELVES
-         .try_with(|shelves| shelves.try_borrow().ok()?.iter().find(|shelf| shelf.folder == id).map(Shelf::faded))
+         .try_with(|shelves| {
+            shelves
+               .try_borrow()
+               .ok()?
+               .iter()
+               .find(|shelf| shelf.folder == id)
+               .map(Shelf::faded)
+         })
          .ok()
          .flatten()
    };
-   if folder.is_null() { usual } else { known(unsafe { folder.read_unaligned() }).unwrap_or(1.0) }
+   if folder.is_null() {
+      usual
+   } else {
+      known(unsafe { folder.read_unaligned() }).unwrap_or(1.0)
+   }
 }
 
-pub fn wrap_home(built: *mut RawAnyElement) {
+pub fn wrap_home(built: *mut RawElement) {
    if !rules().is_some_and(|rules| rules.close_on_home) {
       return;
    }
@@ -1103,20 +1238,20 @@ pub fn listen_home(div: &mut RawDiv) {
    }
 }
 
-static HOME_VTBL: RcFnVtbl = RcFnVtbl {
-   drop_in_place: noop_drop as *const c_void,
+static HOME_VTBL: ClosureTable = ClosureTable {
+   drop_in_place: keep_data as *const c_void,
    size:          0,
    align:         1,
-   call_once:     home_pressed as *const c_void,
-   call_mut:      home_pressed as *const c_void,
+   run_once:      home_pressed as *const c_void,
+   run_again:     home_pressed as *const c_void,
    call:          home_pressed as *const c_void,
    extra:         ptr::null(),
 };
 
-fn pressed(event: *mut u8, phase: u8, hitbox: *const c_void, window: *const c_void) -> bool {
+fn pressed(event: *mut u8, phase: u8, hit_area: *const c_void, window: *const c_void) -> bool {
    panic::catch_unwind(|| {
       phase == modal::PHASE_CAPTURE
-         && modal::hovered(hitbox, window)
+         && modal::hovered(hit_area, window)
          && unsafe { modal::mouse_button(event.cast()) } == Some(MouseButton::Left)
    })
    .unwrap_or(false)
@@ -1126,11 +1261,11 @@ unsafe fn home_pressed(
    _data: *const u8,
    event: *mut u8,
    phase: u8,
-   hitbox: *const c_void,
+   hit_area: *const c_void,
    window: *const c_void,
    _app: *mut u8,
 ) {
-   if pressed(event, phase, hitbox, window) {
+   if pressed(event, phase, hit_area, window) {
       HOME_PRESSED.set(true);
       server_list::invalidate();
    }
@@ -1151,16 +1286,20 @@ mod tests {
    const ALONE: u64 = 90;
 
    fn folders(open: &[u64]) -> Vec<Folder> {
-      [(1, vec![IN_A, ALSO_IN_A]), (2, vec![IN_B]), (3, vec![31, 32])]
-         .into_iter()
-         .map(|(id, servers)| {
-            Folder {
-               id,
-               servers,
-               open: open.contains(&id),
-            }
-         })
-         .collect()
+      [
+         (1, vec![IN_A, ALSO_IN_A]),
+         (2, vec![IN_B]),
+         (3, vec![31, 32]),
+      ]
+      .into_iter()
+      .map(|(id, servers)| {
+         Folder {
+            id,
+            servers,
+            open: open.contains(&id),
+         }
+      })
+      .collect()
    }
 
    fn seen(server: Option<u64>, open: &[u64]) -> Seen {
@@ -1175,7 +1314,16 @@ mod tests {
    fn without_rules_nothing_moves() {
       let rules = FolderRules::default();
       for server in [None, Some(IN_A), Some(IN_B), Some(ALONE)] {
-         assert!(decide(&rules, &folders(&[1, 3]), &seen(Some(ALONE), &[1]), server, true).is_empty());
+         assert!(
+            decide(
+               &rules,
+               &folders(&[1, 3]),
+               &seen(Some(ALONE), &[1]),
+               server,
+               true
+            )
+            .is_empty()
+         );
       }
    }
 
@@ -1187,8 +1335,14 @@ mod tests {
       };
       let open = folders(&[1, 3]);
       let before = seen(Some(IN_A), &[1, 3]);
-      assert_eq!(decide(&rules, &open, &before, Some(ALONE), false), [(1, false), (3, false)]);
-      assert_eq!(decide(&rules, &open, &before, None, false), [(1, false), (3, false)]);
+      assert_eq!(decide(&rules, &open, &before, Some(ALONE), false), [
+         (1, false),
+         (3, false)
+      ]);
+      assert_eq!(decide(&rules, &open, &before, None, false), [
+         (1, false),
+         (3, false)
+      ]);
       assert!(decide(&rules, &open, &before, Some(IN_B), false).is_empty());
       assert!(decide(&rules, &open, &before, Some(IN_A), false).is_empty());
    }
@@ -1200,8 +1354,20 @@ mod tests {
          ..FolderRules::default()
       };
       let before = seen(Some(ALONE), &[1, 2]);
-      assert_eq!(decide(&rules, &folders(&[1, 2]), &before, Some(IN_A), false), [(1, false)]);
-      assert!(decide(&rules, &folders(&[2]), &seen(Some(ALONE), &[2]), Some(IN_A), false).is_empty());
+      assert_eq!(
+         decide(&rules, &folders(&[1, 2]), &before, Some(IN_A), false),
+         [(1, false)]
+      );
+      assert!(
+         decide(
+            &rules,
+            &folders(&[2]),
+            &seen(Some(ALONE), &[2]),
+            Some(IN_A),
+            false
+         )
+         .is_empty()
+      );
    }
 
    #[test]
@@ -1210,14 +1376,32 @@ mod tests {
          open_with_server: true,
          ..FolderRules::default()
       };
-      assert_eq!(decide(&rules, &folders(&[2]), &seen(None, &[2]), Some(IN_A), false), [(1, true)]);
-      assert!(decide(&rules, &folders(&[1]), &seen(None, &[1]), Some(ALSO_IN_A), false).is_empty());
+      assert_eq!(
+         decide(&rules, &folders(&[2]), &seen(None, &[2]), Some(IN_A), false),
+         [(1, true)]
+      );
+      assert!(
+         decide(
+            &rules,
+            &folders(&[1]),
+            &seen(None, &[1]),
+            Some(ALSO_IN_A),
+            false
+         )
+         .is_empty()
+      );
       let both = FolderRules {
          close_after_pick: true,
          ..rules
       };
-      assert_eq!(decide(&both, &folders(&[]), &seen(None, &[]), Some(IN_A), false), [(1, true)]);
-      assert_eq!(decide(&both, &folders(&[1]), &seen(None, &[1]), Some(IN_A), false), [(1, false)]);
+      assert_eq!(
+         decide(&both, &folders(&[]), &seen(None, &[]), Some(IN_A), false),
+         [(1, true)]
+      );
+      assert_eq!(
+         decide(&both, &folders(&[1]), &seen(None, &[1]), Some(IN_A), false),
+         [(1, false)]
+      );
    }
 
    #[test]
@@ -1227,21 +1411,41 @@ mod tests {
          ..FolderRules::default()
       };
       let same = Some(ALONE);
-      assert_eq!(decide(&rules, &folders(&[1, 2, 3]), &seen(same, &[1, 3]), same, false), [
-         (1, false),
-         (3, false)
-      ]);
-      assert!(decide(&rules, &folders(&[1, 3]), &seen(same, &[1, 2, 3]), same, false).is_empty());
+      assert_eq!(
+         decide(
+            &rules,
+            &folders(&[1, 2, 3]),
+            &seen(same, &[1, 3]),
+            same,
+            false
+         ),
+         [(1, false), (3, false)]
+      );
+      assert!(
+         decide(
+            &rules,
+            &folders(&[1, 3]),
+            &seen(same, &[1, 2, 3]),
+            same,
+            false
+         )
+         .is_empty()
+      );
       assert!(decide(&rules, &folders(&[1, 3]), &seen(same, &[]), same, false).is_empty());
       let with_server = FolderRules {
          open_with_server: true,
          ..rules
       };
-      assert_eq!(decide(&with_server, &folders(&[2, 3]), &seen(same, &[2, 3]), Some(IN_A), false), [
-         (1, true),
-         (2, false),
-         (3, false)
-      ]);
+      assert_eq!(
+         decide(
+            &with_server,
+            &folders(&[2, 3]),
+            &seen(same, &[2, 3]),
+            Some(IN_A),
+            false
+         ),
+         [(1, true), (2, false), (3, false)]
+      );
    }
 
    #[test]
@@ -1250,12 +1454,17 @@ mod tests {
          close_on_home: true,
          ..FolderRules::default()
       };
-      assert_eq!(decide(&rules, &folders(&[1, 2]), &seen(None, &[1, 2]), None, true), [(1, false), (2, false)]);
+      assert_eq!(
+         decide(&rules, &folders(&[1, 2]), &seen(None, &[1, 2]), None, true),
+         [(1, false), (2, false)]
+      );
       assert!(decide(&rules, &folders(&[1, 2]), &seen(None, &[1, 2]), None, false).is_empty());
    }
 
    fn run(slide: Slide, from: Instant, ms: std::ops::RangeInclusive<u64>) -> Slide {
-      ms.fold(slide, |slide, ms| slide.step(from + Duration::from_millis(ms)))
+      ms.fold(slide, |slide, ms| {
+         slide.step(from + Duration::from_millis(ms))
+      })
    }
 
    #[test]
@@ -1278,7 +1487,9 @@ mod tests {
    #[test]
    fn a_slow_frame_does_not_skip_the_slide() {
       let start = Instant::now();
-      let after = Slide::CLOSED.toward(true, start, true).step(start + Duration::from_millis(900));
+      let after = Slide::CLOSED
+         .toward(true, start, true)
+         .step(start + Duration::from_millis(900));
       assert!(after.moving() && after.share() < 0.6);
    }
 
@@ -1313,8 +1524,18 @@ mod tests {
          let mut changed = false;
          for _ in 0..frames {
             self.now += Duration::from_millis(8);
-            changed |= arrange_shelves(&mut self.shelves, &rows, self.icon, shown, self.now, self.animate);
-            self.shelves.iter_mut().for_each(|shelf| shelf.fresh = false);
+            changed |= arrange_shelves(
+               &mut self.shelves,
+               &rows,
+               self.icon,
+               shown,
+               self.now,
+               self.animate,
+            );
+            self
+               .shelves
+               .iter_mut()
+               .for_each(|shelf| shelf.fresh = false);
          }
          changed
       }
@@ -1331,7 +1552,14 @@ mod tests {
       assert_eq!(bar.shelves, [Shelf::with_bar(2)]);
       assert!(!bar.draw(&[2], true, 40));
       assert!(bar.draw(&[], true, 1));
-      assert_eq!((bar.ids(), bar.shelves[0].faded(), bar.shelves[0].head.share()), (vec![2], 1.0, 1.0));
+      assert_eq!(
+         (
+            bar.ids(),
+            bar.shelves[0].faded(),
+            bar.shelves[0].head.share()
+         ),
+         (vec![2], 1.0, 1.0)
+      );
       bar.draw(&[], true, 60);
       assert_eq!(bar.ids(), [2]);
       assert!(bar.draw(&[], false, 1));
@@ -1349,7 +1577,10 @@ mod tests {
       let half = bar.shelves[0].faded();
       assert!(half > 0.0 && half < 1.0);
       bar.draw(&[1, 2], true, 40);
-      assert_eq!((bar.shelves[0].faded(), bar.shelves[0].moving()), (1.0, false));
+      assert_eq!(
+         (bar.shelves[0].faded(), bar.shelves[0].moving()),
+         (1.0, false)
+      );
       bar.draw(&[2], true, 10);
       assert_eq!(bar.ids(), [1, 2]);
       assert!(bar.shelves[0].faded() < 1.0 && bar.shelves[1].faded() == 1.0);
@@ -1362,7 +1593,10 @@ mod tests {
       let start = Instant::now();
       let mut left = Vec::new();
       follow_left(&mut left, &[(1, true), (2, false)], start, true);
-      assert_eq!((low_height(&left, 1, start), low_height(&left, 2, start)), (None, None));
+      assert_eq!(
+         (low_height(&left, 1, start), low_height(&left, 2, start)),
+         (None, None)
+      );
       let mut now = start;
       let mut last = f32::MAX;
       for _ in 0..50 {
@@ -1384,7 +1618,11 @@ mod tests {
       bar.draw(&[1], false, 1);
       bar.draw(&[3], true, 8);
       assert_eq!(bar.ids(), [1, 3]);
-      assert!(bar.shelves.iter().all(|shelf| shelf.alone && shelf.moving()));
+      assert!(
+         bar.shelves
+            .iter()
+            .all(|shelf| shelf.alone && shelf.moving())
+      );
       bar.draw(&[3], true, 40);
       assert_eq!(bar.ids(), [3]);
    }
@@ -1419,11 +1657,15 @@ mod tests {
 
    fn finds(set: *const u8, folder: *const u64, mark: u8, start: usize) -> bool {
       let [marks, mask, _, count] = unsafe { set.cast::<[usize; SET_WORDS]>().read() };
-      let (marks, folder) = (ptr::with_exposed_provenance::<u8>(marks), unsafe { folder.read() });
+      let (marks, folder) = (ptr::with_exposed_provenance::<u8>(marks), unsafe {
+         folder.read()
+      });
       if count == 0 {
          return false;
       }
-      let group = (0..GROUP).map(|at| unsafe { marks.add((start & mask) + at).read() }).collect::<Vec<_>>();
+      let group = (0..GROUP)
+         .map(|at| unsafe { marks.add((start & mask) + at).read() })
+         .collect::<Vec<_>>();
       assert!(group.contains(&FREE));
       group.iter().enumerate().any(|(at, &held)| {
          let slot = ((start & mask) + at) & mask;
@@ -1460,9 +1702,20 @@ mod tests {
 
    #[test]
    fn the_folder_icon_follows_its_setting() {
-      assert!([0, 1, 2].iter().all(|&open| !shows_icon(FolderIcon::Never, open)));
-      assert!([0, 1, 2].iter().all(|&open| shows_icon(FolderIcon::Always, open)));
-      assert_eq!([0, 1, 2, 3].map(|open| shows_icon(FolderIcon::SeveralOpen, open)), [false, false, true, true]);
+      assert!(
+         [0, 1, 2]
+            .iter()
+            .all(|&open| !shows_icon(FolderIcon::Never, open))
+      );
+      assert!(
+         [0, 1, 2]
+            .iter()
+            .all(|&open| shows_icon(FolderIcon::Always, open))
+      );
+      assert_eq!(
+         [0, 1, 2, 3].map(|open| shows_icon(FolderIcon::SeveralOpen, open)),
+         [false, false, true, true]
+      );
    }
 
    #[test]
@@ -1493,12 +1746,18 @@ mod tests {
       SEEN.set(None);
       assert!(next(&rules, &folders(&[2]), 7, Some(IN_A), false).is_empty());
       assert!(next(&rules, &folders(&[2]), 7, Some(IN_A), false).is_empty());
-      assert_eq!(next(&rules, &folders(&[2]), 7, Some(ALSO_IN_A), false), [(1, true), (2, false)]);
-      assert_eq!(SEEN.with_borrow(Clone::clone), Some(Seen {
-         rail:   7,
-         server: Some(ALSO_IN_A),
-         open:   vec![1],
-      }));
+      assert_eq!(next(&rules, &folders(&[2]), 7, Some(ALSO_IN_A), false), [
+         (1, true),
+         (2, false)
+      ]);
+      assert_eq!(
+         SEEN.with_borrow(Clone::clone),
+         Some(Seen {
+            rail:   7,
+            server: Some(ALSO_IN_A),
+            open:   vec![1],
+         })
+      );
       assert!(next(&rules, &folders(&[1]), 7, Some(ALSO_IN_A), false).is_empty());
       assert!(next(&rules, &folders(&[1, 2]), 8, Some(ALONE), false).is_empty());
    }

@@ -1,33 +1,32 @@
-mod kit;
 mod names;
 mod proto;
-
 use std::cell::RefCell;
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      Outcome,
-      register,
+      Form,
    },
-   discord::get,
-   json::Value,
-   log::{
-      Level,
-      write,
+   rest,
+   screen::{
+      self,
+      Shown,
    },
-   types::Place,
-   ui::{
-      Mounted,
+   view::{
+      Gap,
+      Lettering,
       Node,
-      Select,
-      SelectEntry,
-      Space,
-      TextStyle,
-      open_page,
-      toast,
+      Offer,
+      Part,
+      Pick,
+      Touch,
    },
+   wording,
 };
 
 const PLUGIN: &str = "server-privacy";
@@ -79,7 +78,7 @@ impl Filter {
 struct State {
    command: Option<Command>,
    servers: Vec<Server>,
-   page:    Option<(Mounted, Node, Node, Node)>,
+   page:    Option<(Shown, Node, Node, Node)>,
    busy:    bool,
 }
 
@@ -88,15 +87,15 @@ thread_local! {
 }
 
 async fn settings_proto() -> Option<Vec<u8>> {
-   let response = get("/users/@me/settings-proto/1".to_owned())
+   let response = rest::get("/users/@me/settings-proto/1".to_owned())
       .await
-      .inspect_err(|err| write(Level::Warn, &format!("{PLUGIN}: settings: {err:?}")))
+      .inspect_err(|err| app::warn(&format!("{PLUGIN}: settings: {err:?}")))
       .ok()?;
    if !(200..300).contains(&response.status) {
-      write(Level::Warn, &format!("{PLUGIN}: settings HTTP {}", response.status));
+      app::warn(&format!("{PLUGIN}: settings HTTP {}", response.status));
       return None;
    }
-   let text = Value::parse(&response.body)?.get("settings")?.text()?;
+   let text = response.body.tree()?.text("settings")?;
    proto::decode_base64(&text)
 }
 
@@ -116,7 +115,9 @@ async fn servers(privacy: &[u8]) -> Vec<Server> {
       .filter_map(|row| {
          let id: u64 = names::cell_text(row.first())?.parse().ok()?;
          let name = names::cell_text(row.get(1)).or_else(|| names::cell_text(row.get(2)))?;
-         let members = names::cell_text(row.get(3)).and_then(|count| count.parse().ok()).unwrap_or(0);
+         let members = names::cell_text(row.get(3))
+            .and_then(|count| count.parse().ok())
+            .unwrap_or(0);
          Some(Server {
             name,
             members,
@@ -126,122 +127,170 @@ async fn servers(privacy: &[u8]) -> Vec<Server> {
          })
       })
       .collect::<Vec<_>>();
-   found.sort_by(|left, right| right.members.cmp(&left.members).then_with(|| left.name.cmp(&right.name)));
+   found.sort_by(|left, right| {
+      right
+         .members
+         .cmp(&left.members)
+         .then_with(|| left.name.cmp(&right.name))
+   });
    found
 }
 
 fn flag(row: &Node, open: bool, on: &str, off: &str) {
-   kit::add(row, kit::badge(if open { on } else { off }, if open { AMBER } else { GREEN }));
+   build::add(
+      row,
+      build::badge(
+         if open { on } else { off },
+         if open { AMBER } else { GREEN },
+      ),
+   );
 }
 
 fn listing(servers: &[Server], filter: Filter) -> Option<Node> {
-   let card = kit::card(None, None)?;
+   let card = build::card(None, None)?;
    let mut shown = 0;
    for server in servers.iter().filter(|server| filter.keeps(server)) {
-      let row = kit::row(0, Space::Sm)?;
-      let words = kit::column(0, Space::Xs)?;
-      kit::add(&words, kit::text(&server.name, TextStyle::Body));
+      let row = build::row(0, Gap::Small)?;
+      let words = build::column(0, Gap::Tiny)?;
+      build::add(&words, build::text(&server.name, Lettering::Normal));
       if server.members > 0 {
-         kit::add(&words, kit::text(&kit::count(server.members as usize, "member", "members"), TextStyle::Muted));
+         build::add(
+            &words,
+            build::text(
+               &wording::count(server.members as usize, "member", "members"),
+               Lettering::Quiet,
+            ),
+         );
       }
-      row.insert(&words, None);
+      row.put(&words, None);
       flag(&row, server.dms, "DMs allowed", "DMs off");
-      flag(&row, server.activity, "Sees your activity", "Activity hidden");
+      flag(
+         &row,
+         server.activity,
+         "Sees your activity",
+         "Activity hidden",
+      );
       flag(&row, server.joining, "Can join your activity", "No joining");
-      card.insert(&row, None);
+      card.put(&row, None);
       shown += 1;
    }
    if shown == 0 {
-      kit::add(&card, kit::text("No servers match this filter", TextStyle::Muted));
+      build::add(
+         &card,
+         build::text("No servers match this filter", Lettering::Quiet),
+      );
    }
    Some(card)
 }
 
 fn build(servers: &[Server]) -> Option<(Node, Node, Node)> {
-   let root = kit::column(PAGE_ROOT, Space::Md)?;
-   let body = kit::scroll()?;
-   let column = kit::column(0, Space::Md)?;
+   let root = build::column(PAGE_ROOT, Gap::Medium)?;
+   let body = build::scroll()?;
+   let column = build::column(0, Gap::Medium)?;
    let dms = servers.iter().filter(|server| server.dms).count();
    let activity = servers.iter().filter(|server| server.activity).count();
-   let reach: u64 = servers.iter().filter(|server| server.dms).map(|server| server.members).sum();
-   let stats = kit::row(0, Space::Sm)?;
-   kit::add(&stats, kit::stat("Servers", &servers.len().to_string(), None, None));
-   kit::add(&stats, kit::stat("Allow DMs from members", &dms.to_string(), None, None));
-   kit::add(&stats, kit::stat("See your activity", &activity.to_string(), None, None));
+   let reach: u64 = servers
+      .iter()
+      .filter(|server| server.dms)
+      .map(|server| server.members)
+      .sum();
+   let stats = build::row(0, Gap::Small)?;
+   build::add(
+      &stats,
+      build::stat("Servers", &servers.len().to_string(), None, None),
+   );
+   build::add(
+      &stats,
+      build::stat("Allow DMs from members", &dms.to_string(), None, None),
+   );
+   build::add(
+      &stats,
+      build::stat("See your activity", &activity.to_string(), None, None),
+   );
    if reach > 0 {
-      kit::add(
+      build::add(
          &stats,
-         kit::stat("People who can DM you", &format!("up to {reach}"), Some("Members of those servers, counted twice if shared"), None),
+         build::stat(
+            "People who can DM you",
+            &format!("up to {reach}"),
+            Some("Members of those servers, counted twice if shared"),
+            None,
+         ),
       );
    }
-   column.insert(&stats, None);
-   kit::add(
+   column.put(&stats, None);
+   build::add(
       &column,
-      kit::text(
+      build::text(
          "Change these in each server's menu under Privacy settings. Yellow means open, green means closed.",
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
-   let filter = Node::create_segmented(FILTER, &Select {
-      entries:  vec![
-         SelectEntry {
-            value: "all".to_owned(),
-            label: "All".to_owned(),
-         },
-         SelectEntry {
-            value: "dms".to_owned(),
-            label: "DMs allowed".to_owned(),
-         },
-         SelectEntry {
-            value: "activity".to_owned(),
-            label: "See your activity".to_owned(),
-         },
-         SelectEntry {
-            value: "large".to_owned(),
-            label: "1,000+ members".to_owned(),
-         },
-      ],
-      selected: Some("all".to_owned()),
-   })
+   let filter = Node::new(
+      FILTER,
+      &Part::Segments(Pick {
+         offers: vec![
+            Offer {
+               value: "all".to_owned(),
+               label: "All".to_owned(),
+            },
+            Offer {
+               value: "dms".to_owned(),
+               label: "DMs allowed".to_owned(),
+            },
+            Offer {
+               value: "activity".to_owned(),
+               label: "See your activity".to_owned(),
+            },
+            Offer {
+               value: "large".to_owned(),
+               label: "1,000+ members".to_owned(),
+            },
+         ],
+         chosen: Some("all".to_owned()),
+      }),
+   )
    .ok();
-   kit::add(&column, filter);
+   build::add(&column, filter);
    let list = listing(servers, Filter::All)?;
-   column.insert(&list, None);
-   body.insert(&column, None);
-   root.insert(&body, None);
+   column.put(&list, None);
+   body.put(&column, None);
+   root.put(&body, None);
    Some((root, column, list))
 }
 
 async fn show() {
    if STATE.with_borrow_mut(|state| std::mem::replace(&mut state.busy, true)) {
-      toast("Still checking, one moment");
+      screen::toast("Still checking, one moment");
       return;
    }
    let settings = settings_proto().await;
    STATE.with_borrow_mut(|state| state.busy = false);
    let Some(settings) = settings else {
-      toast("Discord didn't share your privacy settings right now. Try again in a moment");
+      screen::toast("Discord didn't share your privacy settings right now. Try again in a moment");
       return;
    };
    let privacy = proto::message(&settings, PRIVACY).unwrap_or(&[]);
    let found = servers(privacy).await;
    if found.is_empty() {
-      toast("No servers are loaded yet. Try again in a moment");
+      screen::toast("No servers are loaded yet. Try again in a moment");
       return;
    }
    STATE.with_borrow_mut(|state| state.page = None);
    let Some((root, column, list)) = build(&found) else {
-      toast("The server privacy page could not be opened");
+      screen::toast("The server privacy page could not be opened");
       return;
    };
-   match open_page("Server privacy", &root) {
-      Ok(mounted) => STATE.with_borrow_mut(|state| {
-         state.servers = found;
-         state.page = Some((mounted, root, column, list));
-      }),
+   match screen::open_page("Server privacy", &root) {
+      Ok(mounted) => {
+         STATE.with_borrow_mut(|state| {
+            state.servers = found;
+            state.page = Some((mounted, root, column, list));
+         })
+      },
       Err(err) => {
-         write(Level::Warn, &format!("{PLUGIN}: page: {}", err.name()));
-         toast("The server privacy page could not be opened");
+         app::warn(&format!("{PLUGIN}: page: {}", err.name()));
+         screen::toast("The server privacy page could not be opened");
       },
    }
 }
@@ -255,8 +304,8 @@ fn refilter(value: &str) {
       let Some((_, _, column, old)) = state.page.as_mut() else {
          return;
       };
-      column.remove(old);
-      column.insert(&list, None);
+      column.take(old);
+      column.put(&list, None);
       *old = list;
    });
 }
@@ -264,28 +313,33 @@ fn refilter(value: &str) {
 struct ServerPrivacy;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, discord_read],
    description: "Adds a /serverprivacy command that lists every server with whether its members can message you, see your activity or join it",
    version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for ServerPrivacy {
-   async fn init() -> Result<(), String> {
-      let command = register(COMMAND, "serverprivacy", "See which servers can message you or see your activity", None)
-         .map_err(|err| format!("no /serverprivacy command: {}", err.name()))?;
+   async fn start() -> Result<(), String> {
+      let command = commands::add(
+         COMMAND,
+         "serverprivacy",
+         "See which servers can message you or see your activity",
+         None,
+         &Form::Words,
+      )
+      .map_err(|err| format!("no /serverprivacy command: {}", err.name()))?;
       STATE.with_borrow_mut(|state| state.command = Some(command));
       Ok(())
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       show().await;
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => STATE.with_borrow_mut(|state| state.page = None),
-         (FILTER, Event::Input(value) | Event::Submit(value)) => refilter(&value),
+         (PAGE_ROOT, Touch::Closed) => STATE.with_borrow_mut(|state| state.page = None),
+         (FILTER, Touch::Typed(value) | Touch::Entered(value)) => refilter(&value),
          _ => {},
       }
    }

@@ -12,7 +12,7 @@ use iced_x86::{
 use crate::{
    Found,
    index::{
-      Index,
+      CodeMap,
       Isa,
       Op,
       flow,
@@ -64,7 +64,7 @@ pub struct Blur {
    pub presets:     [Option<Preset>; PRESETS],
 }
 
-pub fn blur(ix: &Index<'_>) -> Found<Blur> {
+pub fn blur(ix: &CodeMap<'_>) -> Found<Blur> {
    let Isa::X86_64 { win64 } = ix.isa else {
       return Err("render effects are only read on x86-64".to_owned());
    };
@@ -86,8 +86,7 @@ pub fn blur(ix: &Index<'_>) -> Found<Blur> {
          Err(err) => missed = Some(err),
       }
    }
-   tables.sort_unstable();
-   tables.dedup();
+   crate::distinct(&mut tables);
    let vtable = match tables[..] {
       [table] => table,
       [] => {
@@ -112,8 +111,7 @@ pub fn blur(ix: &Index<'_>) -> Found<Blur> {
       .filter(|func| func.start != into_any && func.size() <= CONSTRUCTOR_MOST)
       .map(|func| func.start)
       .collect::<Vec<usize>>();
-   starts.sort_unstable();
-   starts.dedup();
+   crate::distinct(&mut starts);
    let mut shapes = Vec::new();
    let mut last_err = None;
    for start in starts {
@@ -145,9 +143,10 @@ pub fn blur(ix: &Index<'_>) -> Found<Blur> {
          last_err.unwrap_or_else(|| "no small callers".to_owned())
       ));
    };
-   if shapes.iter().any(|(_, other)| {
-      (other.0, other.1) != (*shape, *scope) || !same_presets(&other.2, presets)
-   }) {
+   if shapes
+      .iter()
+      .any(|(_, other)| (other.0, other.1) != (*shape, *scope) || !same_presets(&other.2, presets))
+   {
       return Err(format!("Effected constructors disagree: {shapes:x?}"));
    }
    let (constructor, shape, scope) = (*constructor, *shape, *scope);
@@ -162,7 +161,7 @@ pub fn blur(ix: &Index<'_>) -> Found<Blur> {
    })
 }
 
-fn vtable(ix: &Index<'_>, request_layout: usize, name: usize) -> Found<usize> {
+fn vtable(ix: &CodeMap<'_>, request_layout: usize, name: usize) -> Found<usize> {
    if !ix
       .image
       .segments
@@ -217,14 +216,16 @@ fn vtable(ix: &Index<'_>, request_layout: usize, name: usize) -> Found<usize> {
          found.push(table);
       }
    }
-   found.sort_unstable();
-   found.dedup();
+   crate::distinct(&mut found);
    crate::one("Drawable<Effected> vtable", &found)
 }
 
-fn into_any(ix: &Index<'_>, vtable: usize) -> Found<usize> {
+fn into_any(ix: &CodeMap<'_>, vtable: usize) -> Found<usize> {
    let loaders = ix.loaders(vtable..vtable + 1);
-   let starts = loaders.iter().map(|func| func.start).collect::<Vec<usize>>();
+   let starts = loaders
+      .iter()
+      .map(|func| func.start)
+      .collect::<Vec<usize>>();
    let roots = loaders
       .iter()
       .filter(|func| {
@@ -234,10 +235,13 @@ fn into_any(ix: &Index<'_>, vtable: usize) -> Found<usize> {
       })
       .map(|func| func.start)
       .collect::<Vec<usize>>();
-   crate::only(roots, &format!("Effected::into_any_element among {starts:x?}"))
+   crate::only(
+      roots,
+      &format!("Effected::into_any_element among {starts:x?}"),
+   )
 }
 
-fn moved_size(ix: &Index<'_>, into_any: usize) -> Found<usize> {
+fn moved_size(ix: &CodeMap<'_>, into_any: usize) -> Found<usize> {
    let third = ix.isa.arg(2).ok_or("no third argument register")?;
    let steps = ix.func(into_any)?.steps();
    steps
@@ -247,18 +251,14 @@ fn moved_size(ix: &Index<'_>, into_any: usize) -> Found<usize> {
          let Op::Imm { reg, value } = step.op else {
             return None;
          };
-         (reg == third
-            && steps[at + 1..]
-               .iter()
-               .take(3)
-               .any(flow::calls))
-         .then(|| usize::try_from(value).ok())
-         .flatten()
+         (reg == third && steps[at + 1..].iter().take(3).any(flow::calls))
+            .then(|| usize::try_from(value).ok())
+            .flatten()
       })
       .ok_or_else(|| format!("Effected::into_any_element {into_any:#x} copies no sized value"))
 }
 
-fn is_scope_getter(ix: &Index<'_>, target: usize) -> bool {
+fn is_scope_getter(ix: &CodeMap<'_>, target: usize) -> bool {
    let Some(code) = ix.image.read(target, 16) else {
       return false;
    };
@@ -271,7 +271,7 @@ fn is_scope_getter(ix: &Index<'_>, target: usize) -> bool {
    }
 }
 
-fn is_tls_read(ix: &Index<'_>, target: usize) -> bool {
+fn is_tls_read(ix: &CodeMap<'_>, target: usize) -> bool {
    let Some(code) = ix.image.read(target, GETTER_MOST) else {
       return false;
    };
@@ -290,18 +290,7 @@ fn is_tls_read(ix: &Index<'_>, target: usize) -> bool {
 }
 
 fn immediate(insn: &Instruction) -> Option<u64> {
-   matches!(
-      insn.op1_kind(),
-      OpKind::Immediate8
-         | OpKind::Immediate16
-         | OpKind::Immediate32
-         | OpKind::Immediate64
-         | OpKind::Immediate8to16
-         | OpKind::Immediate8to32
-         | OpKind::Immediate8to64
-         | OpKind::Immediate32to64
-   )
-   .then(|| insn.immediate(1))
+   insn.try_immediate(1).ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,7 +306,12 @@ type Slot = (Register, i64);
 fn frame_slot(insn: &Instruction) -> Option<Slot> {
    (insn.memory_index() == Register::None
       && matches!(insn.memory_base(), Register::RBP | Register::RSP))
-   .then(|| (insn.memory_base(), insn.memory_displacement64().cast_signed()))
+   .then(|| {
+      (
+         insn.memory_base(),
+         insn.memory_displacement64().cast_signed(),
+      )
+   })
 }
 
 pub fn constructor(
@@ -581,10 +575,10 @@ fn copied_constants(
 ) -> Vec<Preset> {
    constants
       .iter()
-      .filter(|&(&(slot, offset), _)| slot == base && (from..from + width).contains(&offset))
-      .filter_map(|(&(_, offset), &(size, value))| {
+      .filter(|&(&(slot, disp), _)| slot == base && (from..from + width).contains(&disp))
+      .filter_map(|(&(_, disp), &(size, value))| {
          Some(Preset {
-            at: at + usize::try_from(offset - from).ok()?,
+            at: at + usize::try_from(disp - from).ok()?,
             size,
             value,
          })
@@ -652,7 +646,10 @@ fn validate(layout: EffectedLayout) -> Found<EffectedLayout> {
    for (i, &(off, len)) in spans.iter().enumerate() {
       let end = off + len;
       if end > layout.size {
-         return Err(format!("Effected field +{off:#x} exceeds {:#x}", layout.size));
+         return Err(format!(
+            "Effected field +{off:#x} exceeds {:#x}",
+            layout.size
+         ));
       }
       for &(other, other_len) in &spans[i + 1..] {
          if off < other + other_len && other < end {
@@ -707,29 +704,37 @@ mod tests {
       )
       .unwrap();
       assert_eq!(getter, Scope::Getter(GETTER));
-      let layout = validate(EffectedLayout { size: 0x98, ..layout }).unwrap();
+      let layout = validate(EffectedLayout {
+         size: 0x98,
+         ..layout
+      })
+      .unwrap();
       assert_eq!(presets_of(&layout, &presets).unwrap(), [None; PRESETS]);
-      assert_eq!(
-         layout,
-         EffectedLayout {
-            size:     0x98,
-            scope:    0,
-            mask:     0x10,
-            child:    0x40,
-            opacity:  0x80,
-            blur:     0x84,
-            tint:     0x88,
-            backdrop: 0x90,
-            bleed:    0x94,
-         }
-      );
+      assert_eq!(layout, EffectedLayout {
+         size:     0x98,
+         scope:    0,
+         mask:     0x10,
+         child:    0x40,
+         opacity:  0x80,
+         blur:     0x84,
+         tint:     0x88,
+         backdrop: 0x90,
+         bleed:    0x94,
+      });
    }
 
    #[test]
    fn refuses_a_constructor_it_cannot_read() {
       assert!(constructor(NEW_FROM_EFFECTED, IP, Register::RCX, |_| false, read(ONES)).is_err());
       assert!(
-         constructor(NEW_FROM_EFFECTED, IP, Register::RCX, |t| t == GETTER, read(0)).is_err()
+         constructor(
+            NEW_FROM_EFFECTED,
+            IP,
+            Register::RCX,
+            |t| t == GETTER,
+            read(0)
+         )
+         .is_err()
       );
       assert!(
          validate(EffectedLayout {

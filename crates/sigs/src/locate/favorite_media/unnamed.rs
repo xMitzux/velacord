@@ -26,8 +26,8 @@ use super::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Op,
    },
    pick::Pick,
@@ -37,7 +37,7 @@ const ITEM: usize = 2;
 const STRING: i64 = 24;
 const NONE: u64 = u64::MAX;
 
-pub fn fields(ix: &Index<'_>, abi: Abi) -> Found<Fields> {
+pub fn fields(ix: &CodeMap<'_>, abi: Abi) -> Found<Fields> {
    let gif = gif_layout(ix, abi)?;
    let renders = ix
       .literal(b"media-{}")
@@ -50,8 +50,7 @@ pub fn fields(ix: &Index<'_>, abi: Abi) -> Found<Fields> {
          animations
             .into_iter()
             .filter(|&animation| {
-               usize::try_from(animation)
-                  .is_ok_and(|offset| renderer_abi(ix, func, offset).is_some())
+               usize::try_from(animation).is_ok_and(|disp| renderer_abi(ix, func, disp).is_some())
             })
             .filter_map(|animation| {
                Some((
@@ -72,7 +71,7 @@ pub fn fields(ix: &Index<'_>, abi: Abi) -> Found<Fields> {
    let size = item_stride(ix, abi, build)?;
    let sizes = sizes(ix, abi, &body, build, size).into_iter();
    let width = sizes.agreed("media size field")?;
-   let at = |offset: i64| usize::try_from(offset).map_err(|err| err.to_string());
+   let at = |disp: i64| usize::try_from(disp).map_err(|err| err.to_string());
    Ok(Fields {
       item: MediaItem {
          url:       at(url)?,
@@ -110,12 +109,12 @@ fn animations(flow: &Flow) -> Vec<i64> {
          flow
             .calls
             .iter()
-            .any(|call| call.ints().windows(2).any(|pair| pair == text))
+            .any(|call| call.wholes().windows(2).any(|pair| pair == text))
       })
       .collect()
 }
 
-fn favorites(ix: &Index<'_>, abi: Abi, flow: &Flow, gif: &GifLayout) -> Vec<i64> {
+fn favorites(ix: &CodeMap<'_>, abi: Abi, flow: &Flow, gif: &GifLayout) -> Vec<i64> {
    let strings = [Some(gif.url), Some(gif.src), gif.gif_src]
       .into_iter()
       .flatten()
@@ -147,7 +146,7 @@ fn favorites(ix: &Index<'_>, abi: Abi, flow: &Flow, gif: &GifLayout) -> Vec<i64>
       .collect()
 }
 
-fn cloned_favorites(ix: &Index<'_>, abi: Abi, flow: &Flow, gif: &GifLayout) -> Vec<i64> {
+fn cloned_favorites(ix: &CodeMap<'_>, abi: Abi, flow: &Flow, gif: &GifLayout) -> Vec<i64> {
    const SOURCE: usize = 1;
    let field = |by: usize| {
       match i64::try_from(by).ok()? {
@@ -213,7 +212,7 @@ fn kinds(flow: &Flow) -> Vec<i64> {
       .collect()
 }
 
-fn source_url(ix: &Index<'_>, abi: Abi, render: Func<'_>, animation: i64) -> Found<i64> {
+fn source_url(ix: &CodeMap<'_>, abi: Abi, render: Func<'_>, animation: i64) -> Found<i64> {
    const MOST: usize = 1024;
    let small = |callee: &usize| ix.function(*callee).filter(|func| func.size() <= MOST);
    let near = render.calls().iter().filter_map(small).collect::<Vec<_>>();
@@ -229,7 +228,7 @@ fn source_url(ix: &Index<'_>, abi: Abi, render: Func<'_>, animation: i64) -> Fou
    urls.agreed("media source")
 }
 
-fn fallback_url(ix: &Index<'_>, abi: Abi, func: usize, animation: i64) -> Option<i64> {
+fn fallback_url(ix: &CodeMap<'_>, abi: Abi, func: usize, animation: i64) -> Option<i64> {
    const SOURCE: usize = 1;
    let body = Body::at(ix, abi, func)?;
    let flow = body.flow(ix);
@@ -278,7 +277,7 @@ fn fallback_url(ix: &Index<'_>, abi: Abi, func: usize, animation: i64) -> Option
       .map(u64::cast_signed)
 }
 
-fn sizes(ix: &Index<'_>, abi: Abi, render: &Body, build: Func<'_>, size: usize) -> Vec<i64> {
+fn sizes(ix: &CodeMap<'_>, abi: Abi, render: &Body, build: Func<'_>, size: usize) -> Vec<i64> {
    let Some(item) = render
       .code
       .iter()
@@ -338,7 +337,7 @@ fn sizes(ix: &Index<'_>, abi: Abi, render: &Body, build: Func<'_>, size: usize) 
       .collect()
 }
 
-fn gif_layout(ix: &Index<'_>, abi: Abi) -> Found<GifLayout> {
+fn gif_layout(ix: &CodeMap<'_>, abi: Abi) -> Found<GifLayout> {
    const MOST: usize = 1024;
    let checks = ix
       .literal(b"gif")
@@ -353,14 +352,14 @@ fn gif_layout(ix: &Index<'_>, abi: Abi) -> Found<GifLayout> {
    GifLayout::new([url, src, width, height, video], Some(gif_src))
 }
 
-fn filled(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Option<[usize; 6]> {
+fn filled(ix: &CodeMap<'_>, abi: Abi, func: Func<'_>) -> Option<[usize; 6]> {
    const OUT: usize = 0;
    let body = Body::new(ix, abi, func)?;
    let flow = body.flow(ix);
    let holds = |at: i64, size: usize, value: u64| {
       flow.stores.iter().any(|store| {
          store.base == Some(Val::Arg(OUT))
-            && store.offset == at
+            && store.disp == at
             && store.size == size
             && store.value == value
       })
@@ -369,19 +368,19 @@ fn filled(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Option<[usize; 6]> {
       .stores
       .iter()
       .filter(|store| store.base == Some(Val::Arg(OUT)) && store.size == 8 && store.value == 1)
-      .map(|store| store.offset - 8)
+      .map(|store| store.disp - 8)
       .filter(|&at| holds(at, 8, 0) && holds(at + 16, 8, 0));
    let gif_src = empty.agreed("empty String").ok()?;
    let flags = flow
       .stores
       .iter()
       .filter(|store| store.base == Some(Val::Arg(OUT)) && store.size == 1 && store.value == 0)
-      .map(|store| store.offset);
+      .map(|store| store.disp);
    let video = flags.agreed("video flag").ok()?;
    let base = flow
       .stores
       .iter()
-      .find(|store| store.base == Some(Val::Arg(OUT)) && store.offset == video)
+      .find(|store| store.base == Some(Val::Arg(OUT)) && store.disp == video)
       .map(|store| body.code[store.index].memory_base().number())?;
    let mut words = func
       .steps()
@@ -390,16 +389,15 @@ fn filled(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Option<[usize; 6]> {
          match step.op {
             Op::Store {
                base: on,
-               offset,
+               disp,
                size: 4,
                ..
-            } if usize::from(on) == base => Some(offset as i64),
+            } if usize::from(on) == base => Some(disp as i64),
             _ => None,
          }
       })
       .collect::<Vec<_>>();
-   words.sort_unstable();
-   words.dedup();
+   crate::distinct(&mut words);
    let [width, height] = words[..] else {
       return None;
    };

@@ -12,5 +12,4 @@ pub mod scam_list;
 pub mod token;
 pub mod url;
 
-#[cfg(test)]
-mod tests;
+#[cfg(test)] mod tests;

@@ -3,36 +3,26 @@ use std::{
    collections::HashMap,
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      local_offset,
-      now,
+use velacord_sdk::{
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
    lists::{
-      Mark,
-      Marked,
-      Rules,
-      SideList,
-      abilities,
-      rules_for,
+      self,
+      Label,
+      RuleSet,
+      Which,
    },
-   log::{
-      Level,
-      write,
-   },
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
 };
-use velacord_sdk::Event;
 
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const DAY_MS: i64 = 86_400_000;
@@ -42,14 +32,14 @@ const MONTHS: [&str; 12] = [
    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
 enum Length {
-   #[choice(value = "short", label = "Short")]
+   #[offer(value = "short", label = "Short")]
    Short,
    #[default]
-   #[choice(value = "medium", label = "Medium")]
+   #[offer(value = "medium", label = "Medium")]
    Medium,
-   #[choice(value = "long", label = "Long")]
+   #[offer(value = "long", label = "Long")]
    Long,
 }
 
@@ -63,20 +53,20 @@ impl Length {
    }
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "length",
       title = "Preview length",
-      description = "How much of the last message to show",
-      default = Length::Medium
+      about = "How much of the last message to show",
+      usual = Length::Medium
    )]
    length:    Length,
-   #[setting(
+   #[option(
       key = "showTime",
       title = "Show the time",
-      description = "Add when the last message was sent",
-      default = true
+      about = "Add when the last message was sent",
+      usual = true
    )]
    show_time: bool,
 }
@@ -100,8 +90,8 @@ struct State {
    last:   HashMap<u64, Last>,
    length: usize,
    time:   bool,
-   rules:  Option<Rules>,
-   hooks:  Vec<Subscription>,
+   rules:  Option<RuleSet>,
+   hooks:  Vec<Listener>,
 }
 
 thread_local! {
@@ -111,8 +101,8 @@ thread_local! {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Integer(number) => Some(number.to_string()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
       _ => None,
    }
 }
@@ -124,7 +114,7 @@ fn cell_id(cell: Option<&Cell>) -> Option<u64> {
 async fn direct_messages() -> HashMap<u64, u64> {
    let query = "SELECT substr(k, 22), json_extract(CAST(v AS TEXT), '$.recipient_ids[0]') FROM \
                 channels WHERE k LIKE ? AND json_extract(CAST(v AS TEXT), '$.type') = 1";
-   match sql(query.to_owned(), vec![DM_KEYS.to_owned()]).await {
+   match past::ask(query.to_owned(), vec![DM_KEYS.to_owned()]).await {
       Ok(rows) => {
          rows
             .rows
@@ -133,7 +123,7 @@ async fn direct_messages() -> HashMap<u64, u64> {
             .collect()
       },
       Err(err) => {
-         write(Level::Warn, &format!("reading direct messages: {err}"));
+         app::warn(&format!("reading direct messages: {err}"));
          HashMap::new()
       },
    }
@@ -144,7 +134,7 @@ async fn last_messages(me: Option<u64>) -> HashMap<u64, Last> {
                 '$.content'), json_extract(CAST(m.v AS TEXT), '$.author.id') FROM messages m \
                 JOIN (SELECT MAX(k) AS newest FROM messages GROUP BY substr(k, 1, 20)) last ON \
                 m.k = last.newest";
-   match sql(query.to_owned(), Vec::new()).await {
+   match past::ask(query.to_owned(), Vec::new()).await {
       Ok(rows) => {
          rows
             .rows
@@ -163,7 +153,7 @@ async fn last_messages(me: Option<u64>) -> HashMap<u64, Last> {
             .collect()
       },
       Err(err) => {
-         write(Level::Warn, &format!("reading the last messages: {err}"));
+         app::warn(&format!("reading the last messages: {err}"));
          HashMap::new()
       },
    }
@@ -214,13 +204,13 @@ fn civil(millis: i64) -> (usize, i64, i64, i64) {
 }
 
 fn local(millis: u64) -> i64 {
-   let offset = local_offset(millis).map_or(0, |seconds| i64::from(seconds) * 1000);
+   let offset = app::utc_offset(millis).map_or(0, |seconds| i64::from(seconds) * 1000);
    i64::try_from(millis).unwrap_or(i64::MAX) + offset
 }
 
 fn when(message: u64) -> String {
    let sent = (message >> 22) + DISCORD_EPOCH_MS;
-   let (sent, today) = (local(sent), local(now()));
+   let (sent, today) = (local(sent), local(app::clock()));
    let (month, day, hour, minute) = civil(sent);
    if sent.div_euclid(DAY_MS) == today.div_euclid(DAY_MS) {
       format!("{hour:02}:{minute:02}")
@@ -231,7 +221,11 @@ fn when(message: u64) -> String {
 
 fn label(last: &Last, most: usize, time: bool) -> String {
    let text = shorten(&last.text, most);
-   let text = if last.mine { format!("You: {text}") } else { text };
+   let text = if last.mine {
+      format!("You: {text}")
+   } else {
+      text
+   };
    if time {
       format!("{text} · {}", when(last.message))
    } else {
@@ -249,17 +243,15 @@ fn publish() {
          .iter()
          .filter_map(|(channel, user)| {
             let last = state.last.get(channel)?;
-            Some(Marked {
-               id:   *user,
-               mark: Mark {
-                  text:  label(last, state.length, state.time),
-                  color: Some(MUTED),
-               },
+            Some(Label {
+               about: *user,
+               text:  label(last, state.length, state.time),
+               color: Some(MUTED),
             })
          })
          .collect::<Vec<_>>();
-      if let Err(err) = rules.mark(&marks) {
-         write(Level::Warn, &format!("showing previews: {}", err.name()));
+      if let Err(err) = rules.label(&marks) {
+         app::warn(&format!("showing previews: {}", err.name()));
       }
    });
 }
@@ -272,7 +264,7 @@ fn take_options(options: &Options) {
 }
 
 async fn reload() {
-   let me = current_user();
+   let me = app::me();
    let people = direct_messages().await;
    let mut last = last_messages(me).await;
    last.retain(|channel, _| people.contains_key(channel));
@@ -283,11 +275,11 @@ async fn reload() {
    publish();
 }
 
-async fn arrived(payload: &Payload) {
+async fn arrived(payload: &Heard) {
    if payload.guild().is_some() {
       return;
    }
-   let (Some(channel), Some(message)) = (payload.channel(), payload.id()) else {
+   let (Some(channel), Some(message)) = (payload.channel(), payload.id("id")) else {
       return;
    };
    let known = STATE.with_borrow(|state| state.people.contains_key(&channel));
@@ -298,7 +290,7 @@ async fn arrived(payload: &Payload) {
       }
       STATE.with_borrow_mut(|state| state.people = people);
    }
-   let mine = payload.author().is_some() && payload.author() == current_user();
+   let mine = payload.author().is_some() && payload.author() == app::me();
    let text = payload.content().unwrap_or_default();
    STATE.with_borrow_mut(|state| {
       state.last.insert(channel, Last {
@@ -314,8 +306,7 @@ struct MessagePeek;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Shows the last message and its time next to each person in your DM list",
    version: "1.0.1",
@@ -323,22 +314,21 @@ struct MessagePeek;
    enabled: false,
 )]
 impl Plugin for MessagePeek {
-   async fn init() -> Result<(), String> {
-      if !abilities(SideList::DirectMessages).mark {
-         write(Level::Info, "this Discord build cannot label the DM list");
+   async fn start() -> Result<(), String> {
+      if !lists::powers(Which::Chats).mark {
+         app::note("this Discord build cannot label the DM list");
          return Ok(());
       }
-      let list_rules = rules_for(SideList::DirectMessages).map_err(|err| err.name().to_owned())?;
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let list_rules = lists::rules(Which::Chats).map_err(|err| err.name().to_owned())?;
+      let all = Only::ALL;
       let mut hooks = Vec::new();
-      for (hook, event) in [(Hook::Created, Event::MessageCreate), (Hook::Ready, Event::Ready)] {
-         match subscribe(hook.into(), event.name(), all) {
+      for (hook, event) in [
+         (Hook::Created, Event::MessageCreate),
+         (Hook::Ready, Event::Ready),
+      ] {
+         match events::listen(hook, event, all) {
             Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Warn, &format!("no {} events: {err:?}", event.name())),
+            Err(err) => app::warn(&format!("no {} events: {err:?}", event.name())),
          }
       }
       STATE.with_borrow_mut(|state| {
@@ -350,12 +340,12 @@ impl Plugin for MessagePeek {
       Ok(())
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       take_options(&options);
       publish();
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       match tag {
          Hook::Created => arrived(payload).await,
          Hook::Ready => reload().await,

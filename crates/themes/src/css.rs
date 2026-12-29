@@ -3,10 +3,10 @@ use std::iter;
 use crate::{
    params::{
       self,
-      Param,
+      Knob,
    },
    spec::{
-      ThemeMeta,
+      ThemeAbout,
       ThemeMode,
       ThemeSpec,
    },
@@ -208,7 +208,7 @@ pub fn read(css: &str) -> ThemeSpec {
    theme
 }
 
-impl ThemeMeta {
+impl ThemeAbout {
    fn read_tags(&mut self, comment: &str) {
       for line in comment.lines() {
          let line = line.trim().trim_start_matches('*').trim_start();
@@ -227,7 +227,7 @@ impl ThemeMeta {
             "version" => self.version = self.version.take().or_else(text),
             "source" | "website" => self.source = self.source.take().or_else(text),
             "mode" => self.mode = self.mode.or_else(|| ThemeMode::named(value)),
-            "param" => params::add(&mut self.params, Param::read(value)),
+            "param" => params::add(&mut self.params, Knob::read(value)),
             _ => {},
          }
       }

@@ -13,12 +13,12 @@ const MOST_OF_A_BODY: usize = 4 << 20;
 
 #[derive(Default)]
 pub struct Request {
-   pub method: String,
-   pub path:   String,
-   pub query:  String,
-   pub accept: String,
-   pub body:   Vec<u8>,
    headers:    Vec<(String, String)>,
+   pub body:   Vec<u8>,
+   pub accept: String,
+   pub query:  String,
+   pub path:   String,
+   pub method: String,
 }
 
 impl Request {

@@ -2,8 +2,8 @@ use crate::{
    Found,
    index::{
       Body,
+      CodeMap,
       Func,
-      Index,
       Op,
       Place,
       Step,
@@ -25,7 +25,7 @@ struct Dropped<'ix> {
 }
 
 impl<'ix> Dropped<'ix> {
-   fn new(ix: &'ix Index<'_>, drop: usize, size: usize) -> Found<Self> {
+   fn new(ix: &'ix CodeMap<'_>, drop: usize, size: usize) -> Found<Self> {
       let func = ix.func(drop)?;
       let body = Body::given(ix, func.steps(), &[(ix.isa.takes(0)?, 0)]);
       Ok(Self { func, body, size })
@@ -40,7 +40,7 @@ impl<'ix> Dropped<'ix> {
       let steps = self.body.steps.iter().zip(self.body.from_given());
       steps.enumerate().filter_map(|(at, (step, base))| {
          let read = step.op.reads().filter(|read| read.size == 8)?;
-         let field = self.field(read.offset).filter(|_| base == Some(0))?;
+         let field = self.field(read.disp).filter(|_| base == Some(0))?;
          Some((at, field))
       })
    }
@@ -57,7 +57,7 @@ impl<'ix> Dropped<'ix> {
    }
 }
 
-pub(super) fn refs(ix: &Index<'_>, drop: usize, size: usize) -> Found<Refs> {
+pub(super) fn refs(ix: &CodeMap<'_>, drop: usize, size: usize) -> Found<Refs> {
    let whole = Dropped::new(ix, drop, size)?;
    let steps = &whole.body.steps;
    let counts = steps
@@ -90,7 +90,7 @@ pub(super) struct Compared {
 }
 
 pub(super) fn compared(
-   ix: &Index<'_>,
+   ix: &CodeMap<'_>,
    global: &Func<'_>,
    size: usize,
 ) -> Found<(Compared, Vec<usize>)> {
@@ -109,12 +109,12 @@ pub(super) fn compared(
    Ok((layouts.into_iter().agreed("ManaTheme::eq layout")?, eqs))
 }
 
-fn compares(ix: &Index<'_>, steps: &[Step], size: usize) -> Option<Compared> {
+fn compares(ix: &CodeMap<'_>, steps: &[Step], size: usize) -> Option<Compared> {
    const HEAD: usize = 4;
    let [own, other] = [ix.isa.arg(0)?, ix.isa.arg(1)?];
    let own_byte = |place: Place| {
       let field = place.field().filter(|&field| field < size);
-      field.filter(|_| place == Place::byte(own, place.offset))
+      field.filter(|_| place == Place::byte(own, place.disp))
    };
    let mut head = steps.iter().take(HEAD).filter_map(|step| step.op.load());
    let base_theme = head.find_map(|(_, from)| own_byte(from))?;
@@ -125,18 +125,18 @@ fn compares(ix: &Index<'_>, steps: &[Step], size: usize) -> Option<Compared> {
       let none = u8::try_from(value)
          .ok()
          .filter(|none| (1..16).contains(none))?;
-      let twin = (Place::byte(other, place.offset), value);
+      let twin = (Place::byte(other, place.disp), value);
       let mut near = (at + 1..steps.len()).take(NEAR);
       near
          .any(|at| tested(steps, at) == Some(twin))
          .then_some((tag, none))
    })?;
    Some(Compared {
-      base_theme,
-      arc_theme_colors,
-      arc_colors_data,
       gradient_tag,
       gradient_none,
+      base_theme,
+      arc_colors_data,
+      arc_theme_colors,
    })
 }
 
@@ -155,15 +155,15 @@ fn arcs(steps: &[Step]) -> Option<(usize, usize)> {
    const INLINE: u64 = 2;
    let inner = |mut steps: std::iter::Take<std::slice::Iter<'_, Step>>| {
       steps.find_map(|step| {
-         let Op::Offset { offset, .. } = step.op else {
+         let Op::Offset { disp, .. } = step.op else {
             return None;
          };
-         let inner = usize::try_from(offset).ok()?;
+         let inner = usize::try_from(disp).ok()?;
          ((8..0x200).contains(&inner) && inner.is_multiple_of(8)).then_some(inner)
       })
    };
    steps.windows(2).enumerate().find_map(|(at, pair)| {
-      let (Op::Cmp { value: INLINE, .. }, Op::Branch(target)) = (pair[0].op, pair[1].op) else {
+      let (Op::Cmp { value: INLINE, .. }, Op::Fork(target)) = (pair[0].op, pair[1].op) else {
          return None;
       };
       let behind = &steps[at + 2..];

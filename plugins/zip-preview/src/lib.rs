@@ -7,59 +7,53 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   entities::Message,
-   http::{
-      FetchError,
-      Method,
-      Request,
-      fetch,
-   },
-   host::defer,
-   log::{
-      Level,
-      write,
-   },
-   stores::find_message,
-   types::{
-      Icon,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Trouble,
+   app,
+   marks::{
+      self,
+      Art,
+      Drawing,
+      Marker,
+      Piece,
       Place,
+      Symbol,
    },
-   ui::{
-      Action,
-      Align,
-      Button,
-      ButtonStyle,
-      Card,
+   menus::{
+      self,
       Choice,
-      Component,
+      Menu,
+      Row,
+   },
+   past,
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      Decorator,
-      Glyph,
-      GlyphArt,
-      MessageAction,
-      Mounted,
+   },
+   view::{
+      Align,
+      Button,
+      ButtonLook,
+      Card,
+      Gap,
+      Lettering,
       Node,
-      Piece,
-      Rendered,
+      Part,
       Scroll,
-      Space,
       Stack,
       Stat,
-      Text,
-      TextStyle,
-      UiError,
-      add_message_action,
-      choose,
-      copy,
-      decorate,
-      open_dialog,
-      toast,
+      Touch,
+      Words,
+   },
+   web::{
+      self,
+      WebTrouble,
    },
 };
-use velacord_sdk::Decoration;
 
 const ROOT: u32 = 1;
 const COPY: u32 = 2;
@@ -91,8 +85,8 @@ const VIOLET: u32 = 0x7C5CF6;
 const BLUE: u32 = 0x5B8DEF;
 const GREEN: u32 = 0x57F287;
 const RISKY: [&str; 22] = [
-   "exe", "scr", "bat", "cmd", "com", "pif", "msi", "msix", "js", "jse", "vbs", "vbe", "wsf", "ps1",
-   "lnk", "jar", "hta", "cpl", "dll", "reg", "appx", "iso",
+   "exe", "scr", "bat", "cmd", "com", "pif", "msi", "msix", "js", "jse", "vbs", "vbe", "wsf",
+   "ps1", "lnk", "jar", "hta", "cpl", "dll", "reg", "appx", "iso",
 ];
 
 struct Entry {
@@ -104,12 +98,12 @@ struct Entry {
 }
 
 struct Shown {
-   _mounted: Mounted,
+   _mounted: screen::Shown,
    listing:  String,
 }
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ACTION: RefCell<Option<menus::Entry>> = const { RefCell::new(None) };
    static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
 }
 
@@ -149,24 +143,24 @@ struct Chunk {
    bytes: Vec<u8>,
 }
 
-fn fetch_problem(err: &FetchError) -> String {
+fn fetch_problem(err: &WebTrouble) -> String {
    match err {
-      FetchError::TooLarge => "This file is too big to preview".to_owned(),
-      FetchError::Timeout => "Discord took too long to send the file".to_owned(),
-      FetchError::BadUrl | FetchError::Network(_) => "Couldn't download this file".to_owned(),
+      WebTrouble::TooBig => "This file is too big to preview".to_owned(),
+      WebTrouble::TooSlow => "Discord took too long to send the file".to_owned(),
+      WebTrouble::BadUrl | WebTrouble::Broken(_) => "Couldn't download this file".to_owned(),
    }
 }
 
 async fn get_range(url: &str, range: &str) -> Result<Chunk, String> {
-   let response = fetch(Request {
-      method:  Method::Get,
+   let response = web::fetch(web::Request {
+      method:  web::Method::Get,
       url:     url.to_owned(),
       headers: vec![("Range".to_owned(), format!("bytes={range}"))],
       body:    None,
    })
    .await
    .map_err(|err| {
-      write(Level::Warn, &format!("zip download failed: {err:?}"));
+      app::warn(&format!("zip download failed: {err:?}"));
       fetch_problem(&err)
    })?;
    match response.status {
@@ -199,7 +193,7 @@ async fn get_range(url: &str, range: &str) -> Result<Chunk, String> {
       },
       403 | 404 => Err("This file is no longer available".to_owned()),
       status => {
-         write(Level::Warn, &format!("zip-preview: download answered {status}"));
+         app::warn(&format!("zip-preview: download answered {status}"));
          Err("Couldn't download this file".to_owned())
       },
    }
@@ -390,104 +384,131 @@ fn line(entry: &Entry) -> String {
    format!("{}  ({}{lock})", entry.name, size_text(entry.size))
 }
 
-fn text_node(value: String, style: TextStyle, color: Option<u32>) -> Result<Node, UiError> {
-   Node::create(
+fn text_node(value: String, style: Lettering, color: Option<u32>) -> Result<Node, Trouble> {
+   Node::new(
       ROOT,
-      &Component::Text(Text {
-         value,
-         style,
+      &Part::Words(Words {
+         text: value,
+         lettering: style,
          color,
       }),
    )
 }
 
-fn stack(gap: Space) -> Stack {
+fn stack(gap: Gap) -> Stack {
    Stack {
       gap,
       align: Align::Stretch,
-      wrap: false,
+      wraps: false,
    }
 }
 
-fn button(tag: u32, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
-   Node::create(
+fn button(tag: u32, label: &str, style: ButtonLook) -> Result<Node, Trouble> {
+   Node::new(
       tag,
-      &Component::Button(Button {
-         label: label.to_owned(),
-         icon: None,
-         style,
-         active: false,
+      &Part::Button(Button {
+         label:    label.to_owned(),
+         icon:     None,
+         look:     style,
+         active:   false,
          disabled: false,
       }),
    )
 }
 
-fn card(title: &str, accent: u32) -> Result<Node, UiError> {
-   Node::create_card(ROOT, &Card {
-      title:  Some(title.to_owned()),
-      accent: Some(accent),
-   })
+fn card(title: &str, accent: u32) -> Result<Node, Trouble> {
+   Node::new(
+      ROOT,
+      &Part::Card(Card {
+         title: Some(title.to_owned()),
+         edge:  Some(accent),
+      }),
+   )
    .or_else(|_| {
-      let fallback = Node::create(ROOT, &Component::Column(stack(Space::Sm)))?;
-      fallback.insert(&text_node(title.to_owned(), TextStyle::Heading, None)?, None);
+      let fallback = Node::new(ROOT, &Part::Column(stack(Gap::Small)))?;
+      fallback.put(&text_node(title.to_owned(), Lettering::Title, None)?, None);
       Ok(fallback)
    })
 }
 
-fn stat(parent: &Node, label: &str, value: String, hint: Option<&str>, accent: u32) -> Result<(), UiError> {
-   let tile = Node::create_stat(ROOT, &Stat {
-      label: label.to_owned(),
-      value: value.clone(),
-      hint: hint.map(str::to_owned),
-      accent: Some(accent),
-   })
+fn stat(
+   parent: &Node,
+   label: &str,
+   value: String,
+   hint: Option<&str>,
+   accent: u32,
+) -> Result<(), Trouble> {
+   let tile = Node::new(
+      ROOT,
+      &Part::Stat(Stat {
+         label: label.to_owned(),
+         value: value.clone(),
+         hint:  hint.map(str::to_owned),
+         color: Some(accent),
+      }),
+   )
    .or_else(|_| {
-      let fallback = Node::create(ROOT, &Component::Column(stack(Space::Xs)))?;
-      fallback.insert(&text_node(label.to_owned(), TextStyle::Label, None)?, None);
-      fallback.insert(&text_node(value, TextStyle::Heading, None)?, None);
+      let fallback = Node::new(ROOT, &Part::Column(stack(Gap::Tiny)))?;
+      fallback.put(&text_node(label.to_owned(), Lettering::Label, None)?, None);
+      fallback.put(&text_node(value, Lettering::Title, None)?, None);
       if let Some(hint) = hint {
-         fallback.insert(&text_node(hint.to_owned(), TextStyle::Muted, None)?, None);
+         fallback.put(&text_node(hint.to_owned(), Lettering::Quiet, None)?, None);
       }
-      Ok::<Node, UiError>(fallback)
+      Ok::<Node, Trouble>(fallback)
    })?;
-   parent.insert(&tile, None);
+   parent.put(&tile, None);
    Ok(())
 }
 
-fn entry_row(entry: &Entry) -> Result<Node, UiError> {
-   let row = Node::create(
+fn entry_row(entry: &Entry) -> Result<Node, Trouble> {
+   let row = Node::new(
       ROOT,
-      &Component::Row(Stack {
-         gap:   Space::Sm,
-         align: Align::Center,
-         wrap:  true,
+      &Part::Row(Stack {
+         gap:   Gap::Small,
+         align: Align::Middle,
+         wraps: true,
       }),
    )?;
    let color = (!entry.folder && risky(&entry.name)).then_some(WARNING_RED);
-   let style = if entry.folder { TextStyle::Muted } else { TextStyle::Body };
-   row.insert(&text_node(entry.name.clone(), style, color)?, None);
+   let style = if entry.folder {
+      Lettering::Quiet
+   } else {
+      Lettering::Normal
+   };
+   row.put(&text_node(entry.name.clone(), style, color)?, None);
    if !entry.folder {
-      let lock = if entry.encrypted { " \u{b7} locked" } else { "" };
-      row.insert(
-         &text_node(format!("{}{lock}", size_text(entry.size)), TextStyle::Muted, None)?,
+      let lock = if entry.encrypted {
+         " \u{b7} locked"
+      } else {
+         ""
+      };
+      row.put(
+         &text_node(
+            format!("{}{lock}", size_text(entry.size)),
+            Lettering::Quiet,
+            None,
+         )?,
          None,
       );
    }
    Ok(row)
 }
 
-fn show(file: &str, total: u64, entries: &[Entry]) -> Result<(), UiError> {
-   let files = entries.iter().filter(|entry| !entry.folder).collect::<Vec<_>>();
+fn show(file: &str, total: u64, entries: &[Entry]) -> Result<(), Trouble> {
+   let files = entries
+      .iter()
+      .filter(|entry| !entry.folder)
+      .collect::<Vec<_>>();
    let unpacked = files.iter().map(|entry| entry.size).sum::<u64>();
    let packed = files.iter().map(|entry| entry.packed).sum::<u64>();
-   let root = Node::create(ROOT, &Component::Column(stack(Space::Md)))?;
+   let root = Node::new(ROOT, &Part::Column(stack(Gap::Medium)))?;
    let risky_files = files.iter().filter(|entry| risky(&entry.name)).count();
-   let tiles = Node::create(
+   let tiles = Node::new(
       ROOT,
-      &Component::Row(Stack {
-         gap:   Space::Sm,
+      &Part::Row(Stack {
+         gap:   Gap::Small,
          align: Align::Start,
-         wrap:  true,
+         wraps: true,
       }),
    )?;
    let folders = entries.len() - files.len();
@@ -496,7 +517,13 @@ fn show(file: &str, total: u64, entries: &[Entry]) -> Result<(), UiError> {
       1 => Some("and 1 folder".to_owned()),
       count => Some(format!("and {count} folders")),
    };
-   stat(&tiles, "Files", files.len().to_string(), folder_hint.as_deref(), VIOLET)?;
+   stat(
+      &tiles,
+      "Files",
+      files.len().to_string(),
+      folder_hint.as_deref(),
+      VIOLET,
+   )?;
    stat(&tiles, "Unpacked", size_text(unpacked), None, BLUE)?;
    stat(&tiles, "Download", size_text(total), None, BLUE)?;
    if risky_files > 0 {
@@ -508,87 +535,104 @@ fn show(file: &str, total: u64, entries: &[Entry]) -> Result<(), UiError> {
          WARNING_RED,
       )?;
    } else {
-      stat(&tiles, "Programs", "\u{2014}".to_owned(), Some("no programs or scripts"), GREEN)?;
+      stat(
+         &tiles,
+         "Programs",
+         "\u{2014}".to_owned(),
+         Some("no programs or scripts"),
+         GREEN,
+      )?;
    }
-   root.insert(&tiles, None);
+   root.put(&tiles, None);
    let locked = files.iter().any(|entry| entry.encrypted);
    let bomb = packed > 0 && unpacked / packed.max(1) > 100 && unpacked > 1 << 30;
    if risky_files > 0 || locked || bomb {
-      let accent = if risky_files > 0 || bomb { WARNING_RED } else { BLUE };
+      let accent = if risky_files > 0 || bomb {
+         WARNING_RED
+      } else {
+         BLUE
+      };
       let notes = card("Be careful", accent)?;
       if risky_files > 0 {
          let warning = if risky_files == 1 {
-            "This archive contains a program or script. Only open it if you trust the sender.".to_owned()
+            "This archive contains a program or script. Only open it if you trust the sender."
+               .to_owned()
          } else {
             format!(
                "This archive contains {risky_files} programs or scripts. Only open them if you trust the sender."
             )
          };
-         notes.insert(&text_node(warning, TextStyle::Label, Some(WARNING_RED))?, None);
+         notes.put(
+            &text_node(warning, Lettering::Label, Some(WARNING_RED))?,
+            None,
+         );
       }
       if locked {
-         notes.insert(
+         notes.put(
             &text_node(
                "Some files are password protected.".to_owned(),
-               TextStyle::Muted,
+               Lettering::Quiet,
                None,
             )?,
             None,
          );
       }
       if bomb {
-         notes.insert(
+         notes.put(
             &text_node(
                format!(
                   "Unpacking this would take {}, far more than the download. Be careful.",
                   size_text(unpacked)
                ),
-               TextStyle::Label,
+               Lettering::Label,
                Some(WARNING_RED),
             )?,
             None,
          );
       }
-      root.insert(&notes, None);
+      root.put(&notes, None);
    }
    let contents = card("Contents", VIOLET)?;
-   let scroll = Node::create(
+   let scroll = Node::new(
       ROOT,
-      &Component::Scroll(Scroll {
-         max_height: Some(420),
-         columns:    1,
+      &Part::Scroll(Scroll {
+         tallest: Some(420),
+         columns: 1,
       }),
    )?;
-   let list = Node::create(ROOT, &Component::Column(stack(Space::Xs)))?;
+   let list = Node::new(ROOT, &Part::Column(stack(Gap::Tiny)))?;
    if entries.is_empty() {
-      list.insert(&text_node("This archive is empty.".to_owned(), TextStyle::Muted, None)?, None);
+      list.put(
+         &text_node("This archive is empty.".to_owned(), Lettering::Quiet, None)?,
+         None,
+      );
    }
    for entry in entries.iter().take(MAX_SHOWN) {
-      list.insert(&entry_row(entry)?, None);
+      list.put(&entry_row(entry)?, None);
    }
    if entries.len() > MAX_SHOWN {
-      list.insert(
+      list.put(
          &text_node(
             format!("and {} more", entries.len() - MAX_SHOWN),
-            TextStyle::Muted,
+            Lettering::Quiet,
             None,
          )?,
          None,
       );
    }
-   scroll.insert(&list, None);
-   contents.insert(&scroll, None);
-   root.insert(&contents, None);
-   let footer = Node::create(
+   scroll.put(&list, None);
+   contents.put(&scroll, None);
+   root.put(&contents, None);
+   let footer = Node::new(
       ROOT,
-      &Component::Row(Stack {
-         gap:   Space::Sm,
-         align: Align::Center,
-         wrap:  false,
+      &Part::Row(Stack {
+         gap:   Gap::Small,
+         align: Align::Middle,
+         wraps: false,
       }),
    )?;
-   footer.insert(&button(COPY, "Copy file list", ButtonStyle::Secondary)?, None);
-   footer.insert(&button(CLOSE, "Close", ButtonStyle::Primary)?, None);
+   footer.put(&button(COPY, "Copy file list", ButtonLook::Second)?, None);
+   footer.put(&button(CLOSE, "Close", ButtonLook::Main)?, None);
    let count = match files.len() {
       1 => "1 file".to_owned(),
       count => format!("{count} files"),
@@ -598,7 +642,7 @@ fn show(file: &str, total: u64, entries: &[Entry]) -> Result<(), UiError> {
       size_text(unpacked),
       size_text(total)
    );
-   let mounted = open_dialog(
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    file.to_owned(),
          subtitle: Some(subtitle),
@@ -617,11 +661,11 @@ fn show(file: &str, total: u64, entries: &[Entry]) -> Result<(), UiError> {
 
 fn zips(message: &Message) -> Vec<(String, String)> {
    message
-      .attachments()
+      .list("attachments")
       .iter()
       .filter_map(|attachment| {
-         let name = attachment.filename()?;
-         let url = attachment.url()?;
+         let name = attachment.text("filename")?;
+         let url = attachment.text("url")?;
          is_zip(&name).then_some((name, url))
       })
       .collect()
@@ -632,7 +676,11 @@ fn cache_key(url: &str) -> String {
 }
 
 fn short_name(name: &str) -> &str {
-   name.trim_end_matches('/').rsplit('/').next().unwrap_or(name)
+   name
+      .trim_end_matches('/')
+      .rsplit('/')
+      .next()
+      .unwrap_or(name)
 }
 
 fn disguised(name: &str) -> bool {
@@ -699,27 +747,36 @@ impl Inline {
 
 thread_local! {
    static INLINE: RefCell<Inline> = RefCell::new(Inline::default());
-   static DECORATORS: RefCell<Vec<Decorator>> = const { RefCell::new(Vec::new()) };
+   static DECORATORS: RefCell<Vec<Marker>> = const { RefCell::new(Vec::new()) };
 }
 
 fn glance_of(listing: Listing) -> Glance {
    match listing {
-      Listing::TooMany(count) => Glance {
-         files:      count,
-         plain:      Vec::new(),
-         plain_left: 0,
-         risky:      Vec::new(),
-         risky_left: 0,
-         locked:     false,
-         listed:     false,
+      Listing::TooMany(count) => {
+         Glance {
+            files:      count,
+            plain:      Vec::new(),
+            plain_left: 0,
+            risky:      Vec::new(),
+            risky_left: 0,
+            locked:     false,
+            listed:     false,
+         }
       },
       Listing::Entries(_, entries) => {
-         let files = entries.iter().filter(|entry| !entry.folder).collect::<Vec<_>>();
+         let files = entries
+            .iter()
+            .filter(|entry| !entry.folder)
+            .collect::<Vec<_>>();
          let (risky_files, plain_files): (Vec<_>, Vec<_>) =
             files.iter().partition(|entry| risky(&entry.name));
          let named = |entry: &&&Entry| {
             let name = short_name(&entry.name).to_owned();
-            if disguised(&entry.name) { format!("{name} (fake ending)") } else { name }
+            if disguised(&entry.name) {
+               format!("{name} (fake ending)")
+            } else {
+               name
+            }
          };
          Glance {
             files:      files.len() as u64,
@@ -744,7 +801,10 @@ fn names_with_rest(names: &[String], left: usize) -> String {
 
 fn summary_line(name: &str, glance: &Glance) -> String {
    if !glance.listed {
-      return format!("{name} \u{b7} {} items, too many to list here", glance.files);
+      return format!(
+         "{name} \u{b7} {} items, too many to list here",
+         glance.files
+      );
    }
    let count = match glance.files {
       0 => return format!("{name} \u{b7} empty"),
@@ -767,40 +827,48 @@ fn warning_line(glance: &Glance) -> Option<String> {
       return None;
    }
    let total = glance.risky.len() + glance.risky_left;
-   let what = if total == 1 { "1 program or script" } else { "programs or scripts" };
-   let lead = if total == 1 { what.to_owned() } else { format!("{total} {what}") };
+   let what = if total == 1 {
+      "1 program or script"
+   } else {
+      "programs or scripts"
+   };
+   let lead = if total == 1 {
+      what.to_owned()
+   } else {
+      format!("{total} {what}")
+   };
    Some(format!(
       "{lead} inside: {}. Only open if you trust the sender.",
       names_with_rest(&glance.risky, glance.risky_left)
    ))
 }
 
-fn glyph(svg: &str, color: u32) -> Glyph {
-   Glyph {
-      art:   GlyphArt::Svg(svg.to_owned()),
+fn glyph(svg: &str, color: u32) -> Symbol {
+   Symbol {
+      art:   Art::Still(svg.to_owned()),
       color: Some(color),
-      uri:   None,
+      link:  None,
    }
 }
 
-fn rendered(lines: Vec<String>, icon: &str, color: Option<u32>) -> Option<Rendered> {
+fn rendered(lines: Vec<String>, icon: &str, color: Option<u32>) -> Option<Drawing> {
    if lines.is_empty() {
       return None;
    }
-   Some(Rendered {
+   Some(Drawing {
       pieces: vec![
          Piece {
-            text:  String::new(),
-            color: None,
-            icons: vec![glyph(icon, color.unwrap_or(MUTED))],
+            text:    String::new(),
+            color:   None,
+            symbols: vec![glyph(icon, color.unwrap_or(MUTED))],
          },
          Piece {
             text: format!(" {}", lines.join("\n")),
             color,
-            icons: Vec::new(),
+            symbols: Vec::new(),
          },
       ],
-      tint:   None,
+      wash:   None,
    })
 }
 
@@ -808,7 +876,7 @@ fn redraw(ids: &[u64]) {
    DECORATORS.with_borrow(|decorators| {
       for decorator in decorators {
          for id in ids {
-            decorator.invalidate(Some(*id));
+            decorator.refresh(Some(*id));
          }
       }
    });
@@ -841,7 +909,7 @@ async fn pump() {
 }
 
 async fn look_up(id: u64) {
-   let found = find_message(id)
+   let found = past::message(id)
       .await
       .map(|message| zips(&message))
       .unwrap_or_default();
@@ -871,11 +939,11 @@ async fn look_up(id: u64) {
    pump().await;
 }
 
-fn render_inline(tag: u32, id: u64) -> Option<Rendered> {
+fn render_inline(tag: u32, id: u64) -> Option<Drawing> {
    let lines = INLINE.with_borrow_mut(|state| {
       let Some(listed) = state.messages.get(&id) else {
          if state.asked.insert(id) {
-            defer(SUMMARY, id);
+            app::later(SUMMARY, id);
          }
          return Vec::new();
       };
@@ -903,7 +971,6 @@ fn render_inline(tag: u32, id: u64) -> Option<Rendered> {
 struct ZipPreview;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, http],
    description: "Shows what is inside ZIP files right in the chat, with programs and scripts marked in red, and the full list a right click away",
    warning: "Downloads parts of a ZIP file from Discord by itself when one is shown in a chat, to list what is inside. Nothing is uploaded",
    version: "1.2.2",
@@ -911,48 +978,49 @@ struct ZipPreview;
    enabled: false,
 )]
 impl Plugin for ZipPreview {
-   async fn init() -> Result<(), String> {
-      let action = add_message_action(ROOT, &MessageAction {
-         row:         Choice {
+   async fn start() -> Result<(), String> {
+      let action = menus::add(ROOT, Menu::Message, &Row {
+         face:       Choice {
             label:  "Preview ZIP contents".to_owned(),
-            icon:   Some(Icon::Mana("MagnifyingGlass".to_owned())),
+            icon:   Some(Icon::Named("MagnifyingGlass".to_owned())),
             danger: false,
          },
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       })
       .map_err(|err| err.name())?;
       ACTION.set(Some(action));
-      let content = Decoration::MessageContent.name();
+      let content = Place::MessageContent.name();
       let decorators = [(SUMMARY, 2), (WARNING, 1)]
          .into_iter()
-         .filter_map(|(tag, priority)| decorate(tag, content, priority).ok())
+         .filter_map(|(tag, priority)| marks::add(tag, content, priority).ok())
          .collect();
       DECORATORS.set(decorators);
       Ok(())
    }
 
-   fn render(tag: u32, id: u64) -> Option<Rendered> {
+   fn draw(tag: u32, id: u64) -> Option<Drawing> {
       render_inline(tag, id)
    }
 
-   async fn deferred(_tag: u32, id: u64) {
+   async fn later(_tag: u32, id: u64) {
       look_up(id).await;
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
-      message
-         .attachments()
-         .iter()
-         .any(|attachment| attachment.filename().is_some_and(|name| is_zip(&name)))
+   fn message_fits(_tag: u32, message: &Message) -> bool {
+      message.list("attachments").iter().any(|attachment| {
+         attachment
+            .text("filename")
+            .is_some_and(|name| is_zip(&name))
+      })
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       let found = zips(message);
       let picked = match found.len() {
          0 => {
-            toast("This message has no ZIP file");
+            screen::toast("This message has no ZIP file");
             return;
          },
          1 => 0,
@@ -967,8 +1035,7 @@ impl Plugin for ZipPreview {
                   }
                })
                .collect();
-            let Some(index) =
-               choose(Some("Which ZIP file?".to_owned()), None, options).await
+            let Some(index) = screen::ask(Some("Which ZIP file?".to_owned()), None, options).await
             else {
                return;
             };
@@ -978,29 +1045,29 @@ impl Plugin for ZipPreview {
       let Some((name, url)) = found.get(picked) else {
          return;
       };
-      toast("Reading the ZIP file");
+      screen::toast("Reading the ZIP file");
       match read_listing(url).await {
          Ok((total, entries)) if entries.is_empty() => {
-            toast(&format!("{name} is empty ({})", size_text(total)));
+            screen::toast(&format!("{name} is empty ({})", size_text(total)));
          },
          Ok((total, entries)) => {
             if let Err(err) = show(name, total, &entries) {
-               write(Level::Warn, &format!("zip dialog failed: {err:?}"));
-               toast("Couldn't open the preview");
+               app::warn(&format!("zip dialog failed: {err:?}"));
+               screen::toast("Couldn't open the preview");
             }
          },
-         Err(why) => toast(&why),
+         Err(why) => screen::toast(&why),
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (ROOT, Event::Dismissed) | (CLOSE, Event::Press) => SHOWN.set(None),
-         (COPY, Event::Press) => {
+         (ROOT, Touch::Closed) | (CLOSE, Touch::Pressed) => SHOWN.set(None),
+         (COPY, Touch::Pressed) => {
             SHOWN.with_borrow(|shown| {
                if let Some(shown) = shown {
-                  copy(&shown.listing);
-                  toast("Copied the file list");
+                  screen::copy(&shown.listing);
+                  screen::toast("Copied the file list");
                }
             });
          },

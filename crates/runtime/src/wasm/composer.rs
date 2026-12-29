@@ -1,146 +1,126 @@
-use std::sync::{
-   Mutex,
-   Weak,
+use std::{
+   sync::Arc,
+   time::Instant,
 };
 
 use wasmtime::component::Resource;
 
-use crate::{
-   UiRefusal,
-   wasm::{
-      Guest,
-      bindings::{
-         exports::velacord::plugin::composer_handler::{
-            KeyVerdict,
-            PasteVerdict,
-         },
-         velacord::plugin::composer::{
-            ComposerError,
-            Host,
-            HostKeyHook,
-            HostPasteHook,
-            Keystroke,
-         },
+use super::{
+   Guest,
+   bindings::velacord::api::{
+      base::{
+         Spot,
+         Verdict,
       },
-      lock,
-      next_id,
-      places,
-      session::Session,
+      typing::{
+         Host,
+         HostWatch,
+         Input,
+         Moment,
+         Stroke,
+      },
    },
+   calls::{
+      Entry,
+      Registry,
+      Target,
+   },
+   next_id,
+   places,
+   session::Session,
+   trouble::{
+      Trouble,
+      platform,
+   },
+};
+use crate::{
+   Picker,
+   delays::{
+      self,
+      Step,
+   },
+   permissions::Links,
 };
 
 pub const MOST_PASTE_BYTES: usize = 1 << 20;
 
-#[derive(Clone)]
-struct Hook {
-   id:      u64,
-   session: Weak<Session>,
-   tag:     u32,
+static WATCHES: [Registry<()>; 5] = [const { Registry::new() }; 5];
+
+const fn watches(moment: Moment) -> &'static Registry<()> {
+   &WATCHES[moment as usize]
 }
 
-static KEYS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
-static PASTES: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+fn watching(moment: Moment) -> Vec<Target> {
+   watches(moment).targets(|()| true)
+}
 
-pub struct KeyHook(u64);
+fn pickers(picker: Picker, on: bool) {
+   if let Some(platform) = crate::platform() {
+      platform.pickers(picker, on);
+   }
+}
 
-pub struct PasteHook(u64);
+fn switch(moment: Moment, on: bool) -> Result<(), Trouble> {
+   match moment {
+      Moment::Send => {},
+      Moment::Key => platform()?.composer_keys(on)?,
+      Moment::Paste => platform()?.composer_pastes(on)?,
+      Moment::Emoji => pickers(Picker::Emoji, on),
+      Moment::Sticker => pickers(Picker::Sticker, on),
+   }
+   Ok(())
+}
 
-impl Drop for KeyHook {
+pub struct Watch {
+   id:     u64,
+   moment: Moment,
+}
+
+impl Drop for Watch {
    fn drop(&mut self) {
-      remove(&KEYS, self.0, |platform, on| platform.composer_keys(on));
-   }
-}
-
-impl Drop for PasteHook {
-   fn drop(&mut self) {
-      remove(&PASTES, self.0, |platform, on| platform.composer_pastes(on));
-   }
-}
-
-type Switch = fn(&dyn crate::Platform, bool) -> Result<(), UiRefusal>;
-
-fn remove(hooks: &Mutex<Vec<Hook>>, id: u64, switch: Switch) {
-   let mut hooks = lock(hooks);
-   let before = hooks.len();
-   hooks.retain(|hook| hook.id != id);
-   if before > 0
-      && hooks.is_empty()
-      && let Some(platform) = crate::platform()
-   {
-      let _ = switch(platform, false);
-   }
-}
-
-const fn composer_error(refused: UiRefusal) -> ComposerError {
-   match refused {
-      UiRefusal::NotOnThisPlatform => ComposerError::NotOnThisPlatform,
-      UiRefusal::NotFoundInThisBuild => ComposerError::NotInThisBuild,
-      UiRefusal::Failed => ComposerError::Failed,
-   }
-}
-
-impl Guest {
-   fn add_hook(
-      &self,
-      hooks: &Mutex<Vec<Hook>>,
-      tag: u32,
-      switch: Switch,
-   ) -> Result<u64, ComposerError> {
-      let platform = crate::platform().ok_or(ComposerError::NotOnThisPlatform)?;
-      let mut hooks = lock(hooks);
-      if hooks.is_empty() {
-         switch(platform, true).map_err(composer_error)?;
+      let mut watches = watches(self.moment).entries();
+      watches.retain(|watch| watch.id != self.id);
+      if watches.is_empty()
+         && let Err(err) = switch(self.moment, false)
+      {
+         log::debug!("wasm: {:?} stays watched: {err:?}", self.moment);
       }
-      let id = next_id();
-      hooks.push(Hook {
-         id,
-         session: self.session.clone(),
-         tag,
-      });
-      Ok(id)
    }
 }
 
 impl Host for Guest {
-   fn hook_keys(&mut self, tag: u32) -> Result<Resource<KeyHook>, ComposerError> {
-      let id = self.add_hook(&KEYS, tag, |platform, on| platform.composer_keys(on))?;
-      self
-         .table
-         .push(KeyHook(id))
-         .map_err(|_| ComposerError::Failed)
-   }
-
-   fn hook_paste(&mut self, tag: u32) -> Result<Resource<PasteHook>, ComposerError> {
-      let id = self.add_hook(&PASTES, tag, |platform, on| platform.composer_pastes(on))?;
-      self
-         .table
-         .push(PasteHook(id))
-         .map_err(|_| ComposerError::Failed)
-   }
-
-   fn insert(&mut self, text: String) -> Result<(), ComposerError> {
-      if text.len() > MOST_PASTE_BYTES {
-         return Err(ComposerError::Failed);
+   fn follow(&mut self, tag: u32, moment: Moment) -> Result<Resource<Watch>, Trouble> {
+      let id = next_id();
+      let target = self.target(tag);
+      let mut watches = watches(moment).entries();
+      if watches.is_empty() {
+         switch(moment, true)?;
       }
-      crate::platform()
-         .ok_or(ComposerError::NotOnThisPlatform)?
-         .insert_composer(&text)
-         .map_err(composer_error)
+      watches.push(Entry {
+         id,
+         target,
+         what: (),
+      });
+      drop(watches);
+      self.keep(Watch { id, moment })
    }
 }
 
-impl HostKeyHook for Guest {
-   fn drop(&mut self, hook: Resource<KeyHook>) -> wasmtime::Result<()> {
-      self.table.delete(hook)?;
+impl HostWatch for Guest {
+   fn drop(&mut self, watch: Resource<Watch>) -> wasmtime::Result<()> {
+      self.table.delete(watch)?;
       Ok(())
    }
 }
 
-impl HostPasteHook for Guest {
-   fn drop(&mut self, hook: Resource<PasteHook>) -> wasmtime::Result<()> {
-      self.table.delete(hook)?;
-      Ok(())
-   }
+#[track_caller]
+fn ask(session: &Arc<Session>, tag: u32, input: Input, spot: Spot) -> Option<Verdict> {
+   session.blocking(async |accessor, exports| {
+      match &exports.typing {
+         Some(handler) => handler.call_before(accessor, tag, input, spot).await,
+         None => Ok(Verdict::Keep),
+      }
+   })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,77 +141,153 @@ pub enum Paste {
 
 #[must_use]
 pub fn key(pressed: &Key) -> bool {
-   let hooks = lock(&KEYS).clone();
-   if hooks.is_empty() {
+   let targets = watching(Moment::Key);
+   if targets.is_empty() {
       return true;
    }
-   let place = places::here();
-   for hook in hooks {
-      let Some(session) = hook.session.upgrade() else {
-         continue;
-      };
-      let stroke = Keystroke {
-         key:   pressed.key.clone(),
-         text:  pressed.text.clone(),
-         ctrl:  pressed.ctrl,
-         shift: pressed.shift,
-         alt:   pressed.alt,
-      };
-      let keep = session
-         .blocking(async |accessor, exports| {
-            let Some(handler) = exports.composer.as_ref() else {
-               return Ok(true);
-            };
-            let verdict = handler
-               .call_on_key(accessor, hook.tag, stroke, place)
-               .await?;
-            Ok(verdict == KeyVerdict::Keep)
-         })
-         .unwrap_or(true);
-      if !keep {
-         return false;
-      }
-   }
-   true
+   let spot = places::here();
+   targets
+      .iter()
+      .filter_map(Target::reach)
+      .all(|(session, tag)| {
+         let stroke = Stroke {
+            key:   pressed.key.clone(),
+            text:  pressed.text.clone(),
+            ctrl:  pressed.ctrl,
+            alt:   pressed.alt,
+            shift: pressed.shift,
+         };
+         !matches!(
+            ask(&session, tag, Input::Key(stroke), spot),
+            Some(Verdict::Drop)
+         )
+      })
 }
 
 #[must_use]
 pub fn paste(text: &str) -> Paste {
-   let hooks = lock(&PASTES).clone();
-   if hooks.is_empty() || text.len() > MOST_PASTE_BYTES {
+   if text.len() > MOST_PASTE_BYTES {
       return Paste::Keep;
    }
-   let place = places::here();
-   let mut current = text.to_owned();
-   let mut changed = false;
-   for hook in hooks {
-      let Some(session) = hook.session.upgrade() else {
-         continue;
-      };
-      let offered = current.clone();
-      let verdict = session
-         .blocking(async |accessor, exports| {
-            let Some(handler) = exports.composer.as_ref() else {
-               return Ok(PasteVerdict::Keep);
-            };
-            handler
-               .call_on_paste(accessor, hook.tag, offered, place)
-               .await
-         })
-         .unwrap_or(PasteVerdict::Keep);
-      match verdict {
-         PasteVerdict::Keep => {},
-         PasteVerdict::Drop => return Paste::Drop,
-         PasteVerdict::Replace(text) if text.len() <= MOST_PASTE_BYTES => {
-            changed = true;
-            current = text;
-         },
-         PasteVerdict::Replace(_) => {},
+   let targets = watching(Moment::Paste);
+   if targets.is_empty() {
+      return Paste::Keep;
+   }
+   let spot = places::here();
+   let mut changed = None;
+   for (session, tag) in targets.iter().filter_map(Target::reach) {
+      let offered = changed.as_deref().unwrap_or(text).to_owned();
+      match ask(&session, tag, Input::Paste(offered), spot) {
+         Some(Verdict::Drop) => return Paste::Drop,
+         Some(Verdict::Swap(new)) if new.len() <= MOST_PASTE_BYTES => changed = Some(new),
+         Some(Verdict::Swap(_) | Verdict::Keep) | None => {},
       }
    }
-   if changed {
-      Paste::Replace(current)
-   } else {
-      Paste::Keep
+   changed.map_or(Paste::Keep, Paste::Replace)
+}
+
+#[must_use]
+pub fn emoji(emoji: u64, channel: Option<u64>) -> Option<String> {
+   let targets = watching(Moment::Emoji);
+   if targets.is_empty() {
+      return None;
+   }
+   let spot = places::of(channel);
+   targets
+      .iter()
+      .filter_map(Target::reach)
+      .find_map(|(session, tag)| {
+         match ask(&session, tag, Input::Emoji(emoji), spot) {
+            Some(Verdict::Swap(instead)) => Some(instead),
+            Some(Verdict::Drop | Verdict::Keep) | None => None,
+         }
+      })
+}
+
+#[must_use]
+pub fn sticker(sticker: u64, channel: Option<u64>) -> bool {
+   let targets = watching(Moment::Sticker);
+   if targets.is_empty() {
+      return false;
+   }
+   let spot = places::of(channel);
+   targets
+      .iter()
+      .filter_map(Target::reach)
+      .any(|(session, tag)| {
+         matches!(
+            ask(&session, tag, Input::Sticker(sticker), spot),
+            Some(Verdict::Drop)
+         )
+      })
+}
+
+#[must_use]
+pub fn intercepts_sends() -> bool {
+   watches(Moment::Send).has(|()| true)
+}
+
+#[must_use]
+pub fn on_send(mut text: String, channel: Option<&str>) -> Option<String> {
+   let targets = watching(Moment::Send);
+   if targets.is_empty() {
+      return Some(text);
+   }
+   let spot = places::of(channel.and_then(|channel| channel.parse().ok()));
+   for (session, tag) in targets.iter().filter_map(Target::reach) {
+      let plugin = &session.shared;
+      let started = Instant::now();
+      let verdict = ask(&session, tag, Input::Send(text.clone()), spot);
+      delays::note(Step::Sending, &plugin.name, started.elapsed());
+      let new = match verdict {
+         Some(Verdict::Drop) => return None,
+         Some(Verdict::Swap(new)) => new,
+         Some(Verdict::Keep) | None => continue,
+      };
+      let stranger = plugin
+         .permissions
+         .added(&Links::scan(&text), &Links::scan(&new), |_| false);
+      if let Some(host) = stranger {
+         log::warn!("[{}] dropped a send rewrite adding {host:?}", plugin.name);
+      } else {
+         text = new;
+      }
+   }
+   Some(text)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn every_moment_has_its_own_list() {
+      let moments = [
+         Moment::Send,
+         Moment::Key,
+         Moment::Paste,
+         Moment::Emoji,
+         Moment::Sticker,
+      ];
+      assert_eq!(moments.len(), WATCHES.len());
+      for (at, moment) in moments.into_iter().enumerate() {
+         assert!(std::ptr::eq(watches(moment), &WATCHES[at]));
+      }
+   }
+
+   #[test]
+   fn without_a_plugin_everything_goes_its_usual_way() {
+      let stroke = Key {
+         key:   "a".to_owned(),
+         text:  None,
+         ctrl:  false,
+         shift: false,
+         alt:   false,
+      };
+      assert!(key(&stroke));
+      assert_eq!(paste("text"), Paste::Keep);
+      assert_eq!(emoji(1, None), None);
+      assert!(!sticker(1, None));
+      assert_eq!(on_send("text".to_owned(), None).as_deref(), Some("text"));
    }
 }

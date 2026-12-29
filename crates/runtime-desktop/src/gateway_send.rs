@@ -16,7 +16,7 @@ use phoenix_hook::image::{
    sret_caller,
 };
 use phoenix_runtime::gateway::{
-   SendAction,
+   SendVerdict,
    observe_send,
 };
 use phoenix_sigs::locate::gateway::{
@@ -33,12 +33,12 @@ use crate::{
    discord::{
       HostAllocFn,
       HostDeallocFn,
-      RawVec,
+      VecParts,
       host_allocator,
    },
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -49,7 +49,7 @@ const LONGEST: usize = 16 << 20;
 #[repr(C)]
 struct Outgoing {
    kind: u64,
-   text: RawVec,
+   text: VecParts,
 }
 
 struct Socket {
@@ -61,7 +61,7 @@ struct Socket {
 
 static SOCKET: OnceLock<Socket> = OnceLock::new();
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let found = match located::get("gateway::send", || gateway::send(ix)) {
       Ok(found) => found,
       Err(err) => return log::warn!("gateway send: {err}, plugins do not see what Discord sends"),
@@ -120,7 +120,7 @@ unsafe extern "C" fn send(
 
 impl Outgoing {
    unsafe fn json(&self) -> Option<&str> {
-      let RawVec { cap, ptr, len } = self.text;
+      let VecParts { cap, ptr, len } = self.text;
       if self.kind != WS_MESSAGE_TEXT_TAG || ptr.is_null() || !(1..=LONGEST.min(cap)).contains(&len)
       {
          return None;
@@ -131,19 +131,19 @@ impl Outgoing {
 }
 
 impl Socket {
-   unsafe fn ask(&self, message: &mut Outgoing, verdict: impl FnOnce(&str) -> SendAction) -> bool {
+   unsafe fn ask(&self, message: &mut Outgoing, verdict: impl FnOnce(&str) -> SendVerdict) -> bool {
       let Some(json) = (unsafe { message.json() }) else {
          return true;
       };
       match verdict(json) {
-         SendAction::Pass => true,
-         SendAction::Replace(json) => {
+         SendVerdict::Pass => true,
+         SendVerdict::Replace(json) => {
             unsafe { self.replace(&mut message.text, json.as_bytes()) };
             true
          },
-         SendAction::Drop => {
+         SendVerdict::Drop => {
             unsafe { self.give_back(&message.text) };
-            message.text = RawVec {
+            message.text = VecParts {
                cap: 0,
                ptr: ptr::null_mut(),
                len: 0,
@@ -153,7 +153,7 @@ impl Socket {
       }
    }
 
-   unsafe fn give_back(&self, text: &RawVec) {
+   unsafe fn give_back(&self, text: &VecParts) {
       if let Some(free) = self.free
          && text.cap > 0
          && !text.ptr.is_null()
@@ -162,7 +162,7 @@ impl Socket {
       }
    }
 
-   unsafe fn replace(&self, text: &mut RawVec, json: &[u8]) {
+   unsafe fn replace(&self, text: &mut VecParts, json: &[u8]) {
       if json.len() > text.cap {
          let (Some(alloc), Some(_)) = (self.alloc, self.free) else {
             return log::warn!(
@@ -229,7 +229,7 @@ mod tests {
       unsafe { ptr::copy_nonoverlapping(text.as_ptr(), room, text.len()) };
       Outgoing {
          kind,
-         text: RawVec {
+         text: VecParts {
             cap,
             ptr: room,
             len: text.len(),
@@ -242,7 +242,7 @@ mod tests {
          .expect("text")
    }
 
-   fn never(json: &str) -> SendAction {
+   fn never(json: &str) -> SendVerdict {
       panic!("asked about {json}")
    }
 
@@ -254,22 +254,24 @@ mod tests {
          let before = (same.text.cap, same.text.ptr, same.text.len);
          assert!(socket.ask(&mut same, |json| {
             assert_eq!(json, "{\"op\":1}");
-            SendAction::Pass
+            SendVerdict::Pass
          }));
          assert_eq!((same.text.cap, same.text.ptr, same.text.len), before);
          assert_eq!(read(&same), "{\"op\":1}");
 
          let kept = same.text.ptr;
-         assert!(socket.ask(&mut same, |_| SendAction::Replace("{\"op\":22}".to_owned())));
+         assert!(socket.ask(&mut same, |_| {
+            SendVerdict::Replace("{\"op\":22}".to_owned())
+         }));
          assert_eq!((read(&same), same.text.ptr), ("{\"op\":22}", kept));
 
          assert!(socket.ask(&mut same, |_| {
-            SendAction::Replace("{\"op\":3,\"d\":\"longer\"}".to_owned())
+            SendVerdict::Replace("{\"op\":3,\"d\":\"longer\"}".to_owned())
          }));
          assert_eq!(read(&same), "{\"op\":3,\"d\":\"longer\"}");
          assert_eq!(same.text.cap, same.text.len);
 
-         assert!(!socket.ask(&mut same, |_| SendAction::Drop));
+         assert!(!socket.ask(&mut same, |_| SendVerdict::Drop));
          assert!(same.text.ptr.is_null());
          assert_eq!((same.text.cap, same.text.len), (0, 0));
       }
@@ -283,7 +285,7 @@ mod tests {
       let whole = |kind, cap, len| {
          Outgoing {
             kind,
-            text: RawVec {
+            text: VecParts {
                cap,
                ptr: ptr::null_mut(),
                len,
@@ -314,13 +316,13 @@ mod tests {
       let mut json = b"{\"op\":1}".to_vec();
       let mut message = Outgoing {
          kind: WS_MESSAGE_TEXT_TAG,
-         text: RawVec {
+         text: VecParts {
             cap: json.len(),
             ptr: json.as_mut_ptr(),
             len: json.len(),
          },
       };
-      let longer = |_: &str| SendAction::Replace("{\"op\":1,\"d\":0}".to_owned());
+      let longer = |_: &str| SendVerdict::Replace("{\"op\":1,\"d\":0}".to_owned());
       assert!(unsafe { socket(false).ask(&mut message, longer) });
       assert_eq!(read(&message), "{\"op\":1}");
    }

@@ -6,8 +6,8 @@ use std::collections::{
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       Step,
@@ -28,7 +28,7 @@ pub struct OwnDrawing {
    pub kind: u32,
 }
 
-pub fn own_drawing(ix: &Index<'_>, drawn: usize, child_node: usize) -> Found<OwnDrawing> {
+pub fn own_drawing(ix: &CodeMap<'_>, drawn: usize, child_node: usize) -> Found<OwnDrawing> {
    if ix.isa == Isa::Aarch64 {
       return Err("arm64 not supported yet".to_owned());
    }
@@ -43,32 +43,58 @@ pub fn own_drawing(ix: &Index<'_>, drawn: usize, child_node: usize) -> Found<Own
          let kinds = kinds(&steps);
          if kinds.len() >= FEWEST_KINDS {
             let fits = |held: usize| (size - LAST_WRITE..=size).contains(&held);
-            found.extend(kinds.into_iter().filter(|&(_, held)| held.is_some_and(fits)).map(|(kind, _)| kind));
+            found.extend(
+               kinds
+                  .into_iter()
+                  .filter(|&(_, held)| held.is_some_and(fits))
+                  .map(|(kind, _)| kind),
+            );
          }
-         next.extend(steps.iter().filter_map(|step| match step.op {
-            Op::Call(to) => Some(to),
-            Op::Jump(to) => ix.function(to).map(|func| func.start).filter(|&start| start == to),
-            _ => None,
-         }).filter(|callee| seen.insert(*callee)));
+         next.extend(
+            steps
+               .iter()
+               .filter_map(|step| {
+                  match step.op {
+                     Op::Call(to) => Some(to),
+                     Op::Jump(to) => {
+                        ix.function(to)
+                           .map(|func| func.start)
+                           .filter(|&start| start == to)
+                     },
+                     _ => None,
+                  }
+               })
+               .filter(|callee| seen.insert(*callee)),
+         );
       }
       layer = next;
    }
-   let kind = crate::only(found.into_iter().collect::<Vec<_>>(), "kind of an own drawing")?;
+   let kind = crate::only(
+      found.into_iter().collect::<Vec<_>>(),
+      "kind of an own drawing",
+   )?;
    Ok(OwnDrawing { size, kind })
 }
 
-fn end(offset: isize, size: u8) -> Option<usize> {
-   usize::try_from(offset).ok().map(|offset| offset + usize::from(size))
+fn end(disp: isize, size: u8) -> Option<usize> {
+   usize::try_from(disp)
+      .ok()
+      .map(|disp| disp + usize::from(size))
 }
 
-fn written(ix: &Index<'_>, func: &Func<'_>) -> Found<usize> {
+fn written(ix: &CodeMap<'_>, func: &Func<'_>) -> Found<usize> {
    let out = ix.isa.arg(0).ok_or("no first argument register")?;
    let mut last = None;
    flow::follow(ix.isa, &func.steps(), out, |step, holds| {
-      if let Op::Store { base, offset, size, .. } | Op::VecStore { base, offset, size, .. } = step.op
+      if let Op::Store {
+         base, disp, size, ..
+      }
+      | Op::VecStore {
+         base, disp, size, ..
+      } = step.op
          && holds(base)
       {
-         last = last.max(end(offset, size));
+         last = last.max(end(disp, size));
       }
    });
    last
@@ -82,33 +108,43 @@ fn kinds(steps: &[Step]) -> BTreeMap<u32, Option<usize>> {
       let Op::Store {
          value: Value::Imm(kind),
          base: out,
-         offset: 0,
+         disp: 0,
          size: 4,
       } = step.op
       else {
          continue;
       };
-      let Some(kind) = Some(kind).filter(|&kind| kind < MOST_KINDS).and_then(|kind| u32::try_from(kind).ok()) else {
+      let Some(kind) = Some(kind)
+         .filter(|&kind| kind < MOST_KINDS)
+         .and_then(|kind| u32::try_from(kind).ok())
+      else {
          continue;
       };
       let before = &steps[at.saturating_sub(JUST_BEFORE)..at];
-      let boxed = before.iter().rev().take(2).find_map(|step| match step.op {
-         Op::Store {
-            value: Value::Reg(boxed),
-            base,
-            offset: 8,
-            size: 8,
-         } if base == out => Some(boxed),
-         _ => None,
+      let boxed = before.iter().rev().take(2).find_map(|step| {
+         match step.op {
+            Op::Store {
+               value: Value::Reg(boxed),
+               base,
+               disp: 8,
+               size: 8,
+            } if base == out => Some(boxed),
+            _ => None,
+         }
       });
       let held = boxed.and_then(|boxed| {
          before
             .iter()
-            .filter_map(|step| match step.op {
-               Op::Store { base, offset, size, .. } | Op::VecStore { base, offset, size, .. } if base == boxed => {
-                  end(offset, size)
-               },
-               _ => None,
+            .filter_map(|step| {
+               match step.op {
+                  Op::Store {
+                     base, disp, size, ..
+                  }
+                  | Op::VecStore {
+                     base, disp, size, ..
+                  } if base == boxed => end(disp, size),
+                  _ => None,
+               }
             })
             .max()
       });

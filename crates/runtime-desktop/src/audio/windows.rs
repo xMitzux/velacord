@@ -9,8 +9,12 @@ use phoenix_runtime::AudioRefusal;
 
 #[link(name = "winmm")]
 unsafe extern "system" {
-   fn mciSendStringW(command: *const u16, answer: *mut u16, answer_len: u32, callback: isize)
-   -> u32;
+   fn mciSendStringW(
+      command: *const u16,
+      answer: *mut u16,
+      answer_len: u32,
+      callback: isize,
+   ) -> u32;
 }
 
 #[link(name = "ole32")]
@@ -44,7 +48,10 @@ fn mci(command: &str) -> Result<String, u32> {
    if code != 0 {
       return Err(code);
    }
-   let len = answer.iter().position(|&unit| unit == 0).unwrap_or(answer.len());
+   let len = answer
+      .iter()
+      .position(|&unit| unit == 0)
+      .unwrap_or(answer.len());
    Ok(String::from_utf16_lossy(&answer[..len]))
 }
 
@@ -133,11 +140,14 @@ const GET_VOLUME: usize = 31;
 const WAIT_UNTIL_DONE: usize = 32;
 
 unsafe fn method<F: Copy>(this: Com, index: usize) -> F {
-   unsafe { std::mem::transmute_copy(&*(*this).add(index)) }
+   let entry = unsafe { (*this).add(index) };
+   unsafe { entry.cast::<F>().read() }
 }
 
 unsafe fn release(this: Com) {
-   unsafe { method::<unsafe extern "system" fn(Com) -> u32>(this, 2)(this) };
+   type Release = unsafe extern "system" fn(Com) -> u32;
+   const RELEASE: usize = 2;
+   unsafe { method::<Release>(this, RELEASE)(this) };
 }
 
 pub struct Voice(Com);
@@ -187,7 +197,9 @@ impl Voice {
    }
 
    fn set_volume(&self, volume: u16) -> i32 {
-      unsafe { method::<unsafe extern "system" fn(Com, u16) -> i32>(self.0, SET_VOLUME)(self.0, volume) }
+      unsafe {
+         method::<unsafe extern "system" fn(Com, u16) -> i32>(self.0, SET_VOLUME)(self.0, volume)
+      }
    }
 
    #[cfg(test)]
@@ -203,7 +215,9 @@ impl Voice {
    }
 
    fn set_rate(&self, rate: i32) -> i32 {
-      unsafe { method::<unsafe extern "system" fn(Com, i32) -> i32>(self.0, SET_RATE)(self.0, rate) }
+      unsafe {
+         method::<unsafe extern "system" fn(Com, i32) -> i32>(self.0, SET_RATE)(self.0, rate)
+      }
    }
 
    #[cfg(test)]
@@ -222,9 +236,12 @@ impl Voice {
       let text = text.map(wide);
       let pointer = text.as_ref().map_or(ptr::null(), |text| text.as_ptr());
       unsafe {
-         method::<unsafe extern "system" fn(Com, *const u16, u32, *mut u32) -> i32>(
-            self.0, SPEAK,
-         )(self.0, pointer, flags, ptr::null_mut())
+         method::<unsafe extern "system" fn(Com, *const u16, u32, *mut u32) -> i32>(self.0, SPEAK)(
+            self.0,
+            pointer,
+            flags,
+            ptr::null_mut(),
+         )
       }
    }
 

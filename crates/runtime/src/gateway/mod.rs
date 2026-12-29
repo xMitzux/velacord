@@ -6,12 +6,15 @@ mod queue;
 mod rewrites;
 mod sends;
 
-use std::sync::{
-   OnceLock,
-   atomic::{
-      AtomicBool,
-      AtomicUsize,
-      Ordering,
+use std::{
+   collections::BTreeSet,
+   sync::{
+      OnceLock,
+      atomic::{
+         AtomicBool,
+         AtomicUsize,
+         Ordering,
+      },
    },
 };
 
@@ -19,17 +22,17 @@ pub use calls::{
    dispatch,
    entry_detour_with_fallback,
 };
+pub use leaving::is_leaving;
 use phoenix_hook::image::Image;
 use phoenix_sigs::{
    GATEWAY_HANDLER_FIELD,
    GatewayHandler,
    index::Isa,
    registry::{
-      EventId,
-      GatewayRegistry,
+      EventNumber,
+      EventTable,
    },
 };
-pub use leaving::is_leaving;
 pub use plugins::{
    check_optimistic_delete,
    intercept,
@@ -40,12 +43,12 @@ pub use queue::{
    enqueue_for,
 };
 pub use rewrites::{
-   ObserverAction,
-   observer_action,
+   EventVerdict,
+   event_verdict,
 };
 pub use sends::{
    BLOCKED_SEND_OPS,
-   SendAction,
+   SendVerdict,
    observe_send,
    unregister_send_hook,
 };
@@ -63,7 +66,7 @@ struct Slot {
 }
 
 struct Gateway {
-   registry: GatewayRegistry,
+   registry: EventTable,
    slots:    Vec<Slot>,
    ok:       usize,
 }
@@ -81,7 +84,7 @@ unsafe fn handler_at(address: usize) -> GatewayHandler {
 }
 
 impl Gateway {
-   fn new(registry: GatewayRegistry, ok: usize) -> Self {
+   fn new(registry: EventTable, ok: usize) -> Self {
       let slots = registry.iter().map(|(_, entry)| {
          Slot {
             original: AtomicUsize::new(entry.handler),
@@ -95,29 +98,26 @@ impl Gateway {
       }
    }
 
-   fn name(&self, event: EventId) -> &str {
+   fn name(&self, event: EventNumber) -> &str {
       &self.registry.entry(event).name
    }
 
-   fn original(&self, event: EventId) -> GatewayHandler {
+   fn original(&self, event: EventNumber) -> GatewayHandler {
       let address = self.slots[event.index()].original.load(Ordering::Acquire);
       unsafe { handler_at(address) }
    }
 
-   fn is_heard(&self, event: EventId) -> bool {
+   fn is_heard(&self, event: EventNumber) -> bool {
       self.slots[event.index()].heard.load(Ordering::Acquire)
    }
 
-   fn hear(&self, event: EventId, on: bool) -> bool {
+   fn hear(&self, event: EventNumber, on: bool) -> bool {
       let heard = &self.slots[event.index()].heard;
       heard.swap(on, Ordering::AcqRel) != on
    }
 }
 
-pub fn swap(
-   image: &Image<'static>,
-   registry: GatewayRegistry,
-) -> Result<&'static GatewayRegistry, Error> {
+pub fn swap(image: &Image<'static>, registry: EventTable) -> Result<&'static EventTable, Error> {
    let ok = registry.ok_word(image, Isa::HOST).map_err(Error::OkWord)?;
    let ok = usize::try_from(ok).map_err(|error| Error::OkWord(error.to_string()))?;
    GATEWAY
@@ -146,21 +146,21 @@ pub fn swap(
    }
 }
 
-pub fn event(name: &str) -> Option<EventId> {
+pub fn event(name: &str) -> Option<EventNumber> {
    GATEWAY.get()?.registry.id(name)
 }
 
-pub fn listened(event: EventId) -> bool {
+pub fn listened(event: EventNumber) -> bool {
    GATEWAY.get().is_some_and(|gateway| gateway.is_heard(event))
 }
 
-pub fn install(event: EventId) {
+pub fn install(event: EventNumber) {
    if gateway().hear(event, true) {
       log::info!("hooked {}", gateway().name(event));
    }
 }
 
-pub fn uninstall(event: EventId) {
+pub fn uninstall(event: EventNumber) {
    if gateway().hear(event, false) {
       log::info!("unhooked {}", gateway().name(event));
    }
@@ -175,10 +175,8 @@ pub fn original_handler(name: &str) -> Option<usize> {
 #[must_use]
 pub fn handlers() -> Vec<usize> {
    let entries = GATEWAY.get().map(|gateway| gateway.registry.entries());
-   let mut handlers = Vec::from_iter(entries.into_iter().flatten().map(|entry| entry.handler));
-   handlers.sort_unstable();
-   handlers.dedup();
-   handlers
+   let handlers = entries.into_iter().flatten().map(|entry| entry.handler);
+   Vec::from_iter(handlers.collect::<BTreeSet<_>>())
 }
 
 pub fn call_handler_through(handler: usize, trampoline: usize) {

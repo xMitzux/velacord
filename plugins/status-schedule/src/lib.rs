@@ -3,33 +3,20 @@ use std::cell::{
    RefCell,
 };
 
-use velacord::plugin::{
-   discord::get,
-   discord_write::{
-      Write,
-      WriteMethod,
-      send,
+use velacord_sdk::{
+   app,
+   rest::{
+      self,
+      Method,
    },
-   host::{
-      current_user,
-      defer,
-      local_offset,
-      now,
-      sleep,
+   screen,
+   status::{
+      TRIES,
+      change,
+      retry_after,
+      status_in,
    },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   storage,
-   ui::toast,
-};
-use velacord_sdk::status::{
-   TRIES,
-   change,
-   retry_after,
-   status_in,
+   store,
 };
 
 const SETTINGS_PATH: &str = "/users/@me/settings-proto/1";
@@ -43,58 +30,58 @@ const LOOP: u32 = 1;
 const CHECK_NOW: u32 = 2;
 const SETTLE: u32 = 3;
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Target {
-   #[choice(value = "dnd", label = "Do not disturb")]
+   #[offer(value = "dnd", label = "Do not disturb")]
    Dnd,
-   #[choice(value = "invisible", label = "Invisible")]
+   #[offer(value = "invisible", label = "Invisible")]
    Invisible,
-   #[choice(value = "idle", label = "Idle")]
+   #[offer(value = "idle", label = "Idle")]
    Idle,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "range1",
       title = "Time range 1",
-      description = "From when to when, in 24-hour time, like 23:00-07:00. Leave empty to skip",
-      default = ""
+      about = "From when to when, in 24-hour time, like 23:00-07:00. Leave empty to skip",
+      usual = ""
    )]
    range1:  String,
-   #[setting(
+   #[option(
       key = "status1",
       title = "Status for range 1",
-      description = "The status you get during time range 1",
-      default = Target::Dnd
+      about = "The status you get during time range 1",
+      usual = Target::Dnd
    )]
    status1: Target,
-   #[setting(
+   #[option(
       key = "range2",
       title = "Time range 2",
-      description = "Another time range, like 13:00-14:00. Leave empty to skip",
-      default = ""
+      about = "Another time range, like 13:00-14:00. Leave empty to skip",
+      usual = ""
    )]
    range2:  String,
-   #[setting(
+   #[option(
       key = "status2",
       title = "Status for range 2",
-      description = "The status you get during time range 2",
-      default = Target::Dnd
+      about = "The status you get during time range 2",
+      usual = Target::Dnd
    )]
    status2: Target,
-   #[setting(
+   #[option(
       key = "range3",
       title = "Time range 3",
-      description = "One more time range. Leave empty to skip",
-      default = ""
+      about = "One more time range. Leave empty to skip",
+      usual = ""
    )]
    range3:  String,
-   #[setting(
+   #[option(
       key = "status3",
       title = "Status for range 3",
-      description = "The status you get during time range 3",
-      default = Target::Dnd
+      about = "The status you get during time range 3",
+      usual = Target::Dnd
    )]
    status3: Target,
 }
@@ -164,7 +151,7 @@ fn ranges_from(options: &Options) -> Vec<Range> {
          text: format!("{}-{}", clock(start), clock(end)),
          start,
          end,
-         status: target.as_str(),
+         status: target.name(),
       })
    })
    .collect()
@@ -179,7 +166,7 @@ fn ranges() -> Vec<Range> {
 }
 
 fn local_minute(at: u64) -> i64 {
-   let offset = i64::from(local_offset(at).unwrap_or(0)) * 1000;
+   let offset = i64::from(app::utc_offset(at).unwrap_or(0)) * 1000;
    let local = i64::try_from(at).unwrap_or(0).saturating_add(offset);
    local.div_euclid(MINUTE_MS).rem_euclid(DAY_MINUTES)
 }
@@ -201,29 +188,34 @@ fn ends_at(range: &Range, at: u64) -> u64 {
 }
 
 fn load_record() -> Option<Record> {
-   storage::get(RECORD_KEY).and_then(|text| Record::parse(&text))
+   store::load::<Record>(RECORD_KEY)
 }
 
 fn save_record(record: Option<&Record>) {
    match record {
       Some(record) => {
-         if let Err(err) = storage::set(RECORD_KEY, &record.to_json()) {
-            write(Level::Warn, &format!("status-schedule: saving failed: {}", err.name()));
+         if let Err(err) = store::save(RECORD_KEY, &record) {
+            app::warn(&format!("status-schedule: saving failed: {}", err.name()));
          }
       },
-      None => storage::delete(RECORD_KEY),
+      None => store::forget(RECORD_KEY),
    }
 }
 
 async fn current_settings() -> Option<String> {
-   match get(SETTINGS_PATH.to_owned()).await {
-      Ok(response) if (200..300).contains(&response.status) => Value::parse(&response.body)?.get("settings")?.text(),
+   match rest::get(SETTINGS_PATH.to_owned()).await {
+      Ok(response) if (200..300).contains(&response.status) => {
+         response.body.tree()?.at("settings")?.as_text()
+      },
       Ok(response) => {
-         write(Level::Warn, &format!("status-schedule: reading status HTTP {}", response.status));
+         app::warn(&format!(
+            "status-schedule: reading status HTTP {}",
+            response.status
+         ));
          None
       },
       Err(err) => {
-         write(Level::Warn, &format!("status-schedule: reading status {err:?}"));
+         app::warn(&format!("status-schedule: reading status {err:?}"));
          None
       },
    }
@@ -234,35 +226,35 @@ async fn current_status() -> Option<String> {
 }
 
 async fn set_status(status: &str) -> bool {
-   let account = current_user();
+   let account = app::me();
    for _ in 0..TRIES {
-      let Some(body) = current_settings().await.and_then(|settings| change(&settings, status, None, now())) else {
-         write(Level::Warn, "status-schedule: the current settings could not be read, status left alone");
+      let Some(body) = current_settings()
+         .await
+         .and_then(|settings| change(&settings, status, None, app::clock()))
+      else {
+         app::warn("status-schedule: the current settings could not be read, status left alone");
          return false;
       };
-      if current_user() != account {
+      if app::me() != account {
          return false;
       }
-      let result = send(Write {
-         method: WriteMethod::Patch,
-         path:   SETTINGS_PATH.to_owned(),
-         body:   Some(body),
-      })
-      .await;
+      let result = rest::send(Method::Patch, SETTINGS_PATH.to_owned(), Some(body)).await;
       match result {
          Ok(response) if (200..300).contains(&response.status) => return true,
-         Ok(response) if response.status == 429 => sleep(retry_after(&response.body)).await,
+         Ok(response) if response.status == 429 => {
+            app::sleep(retry_after(&response.body.text())).await
+         },
          Ok(response) => {
-            write(Level::Warn, &format!("status-schedule: HTTP {}", response.status));
+            app::warn(&format!("status-schedule: HTTP {}", response.status));
             return false;
          },
          Err(err) => {
-            write(Level::Warn, &format!("status-schedule: {err:?}"));
+            app::warn(&format!("status-schedule: {err:?}"));
             return false;
          },
       }
    }
-   write(Level::Warn, "status-schedule: Discord kept asking to wait");
+   app::warn("status-schedule: Discord kept asking to wait");
    false
 }
 
@@ -270,11 +262,11 @@ fn restore_failed() -> bool {
    let fails = RESTORE_FAILS.get() + 1;
    RESTORE_FAILS.set(fails);
    if fails == 1 {
-      toast("Couldn't set your status back after the schedule. Trying again");
+      screen::toast("Couldn't set your status back after the schedule. Trying again");
    }
    if fails >= RESTORE_TRIES {
       RESTORE_FAILS.set(0);
-      toast("Couldn't set your status back. Please change it yourself");
+      screen::toast("Couldn't set your status back. Please change it yourself");
       return true;
    }
    false
@@ -293,7 +285,7 @@ async fn finish(record: &Record) -> bool {
    }
    if set_status(&record.previous).await {
       RESTORE_FAILS.set(0);
-      toast(&format!("Status set back to {}", label(&record.previous)));
+      screen::toast(&format!("Status set back to {}", label(&record.previous)));
       true
    } else {
       restore_failed()
@@ -318,9 +310,12 @@ async fn begin(range: &Range, at: u64) {
    if set_status(range.status).await {
       record.previous = current;
       save_record(Some(&record));
-      toast(&format!("Status set to {} until {until}", label(range.status)));
+      screen::toast(&format!(
+         "Status set to {} until {until}",
+         label(range.status)
+      ));
    } else {
-      toast("Couldn't change your status for the schedule");
+      screen::toast("Couldn't change your status for the schedule");
       record.previous = String::new();
       save_record(Some(&record));
    }
@@ -330,7 +325,7 @@ async fn check() {
    if BUSY.replace(true) {
       return;
    }
-   let at = now();
+   let at = app::clock();
    let minute = local_minute(at);
    let active = ranges().into_iter().find(|range| inside(range, minute));
    let record = load_record();
@@ -361,7 +356,7 @@ async fn check() {
 }
 
 async fn settle(edit: u64) {
-   sleep(SETTLE_MS).await;
+   app::sleep(SETTLE_MS).await;
    if EDITS.get() != edit {
       return;
    }
@@ -370,9 +365,9 @@ async fn settle(edit: u64) {
       .into_iter()
       .any(|text| !text.trim().is_empty() && parse_range(text).is_none());
    if wrong {
-      toast("Use a time range like 23:00-07:00");
+      screen::toast("Use a time range like 23:00-07:00");
    } else {
-      toast("Saved. Status schedule updated");
+      screen::toast("Saved. Status schedule updated");
    }
    check().await;
 }
@@ -380,8 +375,7 @@ async fn settle(edit: u64) {
 struct StatusSchedule;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [discord_write],
+   options: Options,
    description: "Sets your status on a schedule, like Do not disturb from 23:00 to 07:00, and sets it back afterwards",
    warning: "Changes your Discord status by itself at the times you set",
    version: "1.0.2",
@@ -389,18 +383,18 @@ struct StatusSchedule;
    enabled: false,
 )]
 impl Plugin for StatusSchedule {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       RANGES.set(Some(ranges_from(&Options::load())));
-      defer(LOOP, 0);
+      app::later(LOOP, 0);
       Ok(())
    }
 
-   async fn deferred(tag: u32, id: u64) {
+   async fn later(tag: u32, id: u64) {
       match tag {
          LOOP => {
             loop {
                check().await;
-               sleep(CHECK_MS).await;
+               app::sleep(CHECK_MS).await;
             }
          },
          CHECK_NOW => check().await,
@@ -409,10 +403,10 @@ impl Plugin for StatusSchedule {
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       RANGES.set(Some(ranges_from(&options)));
       let edit = EDITS.get() + 1;
       EDITS.set(edit);
-      defer(SETTLE, edit);
+      app::later(SETTLE, edit);
    }
 }

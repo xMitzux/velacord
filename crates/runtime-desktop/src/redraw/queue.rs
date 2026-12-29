@@ -50,12 +50,14 @@ pub enum Target {
    },
    Messages,
    Members,
+   #[cfg(x86_desktop)]
    MemberGroups,
    Dms,
    #[cfg(x86_desktop)]
    DmList,
    Channels,
    Panel,
+   #[cfg(x86_desktop)]
    Voice,
    ServerRail,
    #[cfg(all(windows, x86_desktop))]
@@ -80,6 +82,7 @@ impl Target {
       match self {
          Self::Members => Some(128),
          Self::Channels => Some(96),
+         #[cfg(x86_desktop)]
          Self::Voice => Some(64),
          _ => None,
       }
@@ -205,6 +208,7 @@ impl Queue {
       !mem::replace(&mut self.woken, true)
    }
 
+   #[cfg(x86_desktop)]
    pub fn add(&mut self, entities: impl IntoIterator<Item = EntityId>) {
       self.stale.extend(entities);
    }

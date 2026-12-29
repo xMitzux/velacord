@@ -8,7 +8,8 @@ use std::{
 
 use phoenix_hook::image::Image;
 
-type RowFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
+type RowFn =
+   unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
 type NameColorFn = unsafe extern "C" fn(usize, usize, usize) -> usize;
 
 const ROW_USER: usize = 72;
@@ -24,7 +25,7 @@ thread_local! {
    static USER: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    let found = match crate::located::VOICE_NAME.get(ix) {
       Ok(found) => found,
       Err(err) => {
@@ -44,12 +45,21 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    };
    let _ = NAME_COLOR.set(name_color);
    let Some(row) = (unsafe {
-      crate::hook::<RowFn>(image, found.row, row_detour as *const () as usize, "voice name colors: row hook failed")
+      crate::hook::<RowFn>(
+         image,
+         found.row,
+         row_detour as *const () as usize,
+         "voice name colors: row hook failed",
+      )
    }) else {
       return;
    };
    let _ = ROW.set(row);
-   log::info!("voice name colors: hooked @ {:#x}, row @ {:#x}", found.name_color, found.row);
+   log::info!(
+      "voice name colors: hooked @ {:#x}, row @ {:#x}",
+      found.name_color,
+      found.row
+   );
    install_channel(image, found.channel);
    install_name(image, found.name);
    install_shape(image, found.shape, found.line);
@@ -64,7 +74,9 @@ static CHANNEL_SLOTS: OnceLock<[usize; 2]> = OnceLock::new();
 
 fn install_channel(image: &Image<'static>, channel: Option<(usize, [usize; 2])>) {
    let Some((row, slots)) = channel else {
-      log::warn!("voice name colors: channel rows not found, names under voice channels keep their color");
+      log::warn!(
+         "voice name colors: channel rows not found, names under voice channels keep their color"
+      );
       return;
    };
    let _ = CHANNEL_SLOTS.set(slots);
@@ -81,16 +93,29 @@ fn install_channel(image: &Image<'static>, channel: Option<(usize, [usize; 2])>)
    let _ = CHANNEL_ROW.set(original);
    #[cfg(any(x86_desktop, target_os = "macos"))]
    crate::redraw::watch(crate::redraw::Target::Voice);
-   log::info!("voice name colors: channel rows @ {row:#x}, slots {:#x} {:#x}", slots[0], slots[1]);
+   log::info!(
+      "voice name colors: channel rows @ {row:#x}, slots {:#x} {:#x}",
+      slots[0],
+      slots[1]
+   );
 }
 
-unsafe extern "C" fn channel_row_detour(props: usize, theme: usize, scale: f32, a4: usize, a5: usize) -> usize {
+unsafe extern "C" fn channel_row_detour(
+   props: usize,
+   theme: usize,
+   scale: f32,
+   a4: usize,
+   a5: usize,
+) -> usize {
    let row = *CHANNEL_ROW.get().expect("a detour only runs once hooked");
    #[cfg(any(x86_desktop, target_os = "macos"))]
    crate::redraw::capture_listed(crate::redraw::Target::Voice);
    let user = (props != 0)
       .then(|| unsafe {
-         let user = (props as *const u8).add(CHANNEL_USER).cast::<u64>().read_unaligned();
+         let user = (props as *const u8)
+            .add(CHANNEL_USER)
+            .cast::<u64>()
+            .read_unaligned();
          let again = (props as *const u8)
             .add(CHANNEL_USER_AGAIN)
             .cast::<u64>()
@@ -98,12 +123,12 @@ unsafe extern "C" fn channel_row_detour(props: usize, theme: usize, scale: f32, 
          (user == again).then_some(user)
       })
       .flatten();
-   let slots = CHANNEL_SLOTS
-      .get()
-      .and_then(|slots| match slots.map(|slot| unsafe { theme_slot(theme, slot) }) {
+   let slots = CHANNEL_SLOTS.get().and_then(|slots| {
+      match slots.map(|slot| unsafe { theme_slot(theme, slot) }) {
          [Some(first), Some(second)] => Some([first, second]),
          _ => None,
-      });
+      }
+   });
    if let Some(colors) = unsafe { theme_slot(theme, 0) } {
       THEME_COLORS.store(colors as usize, std::sync::atomic::Ordering::Relaxed);
    }
@@ -143,7 +168,9 @@ static NAME_LAYOUT: OnceLock<(usize, usize)> = OnceLock::new();
 
 fn install_name(image: &Image<'static>, name: Option<(usize, usize, usize)>) {
    let Some((name, user, hover)) = name else {
-      log::warn!("voice name colors: name element not found, names under voice channels keep their color");
+      log::warn!(
+         "voice name colors: name element not found, names under voice channels keep their color"
+      );
       return;
    };
    if CHANNEL_ROW.get().is_none() {
@@ -161,7 +188,9 @@ fn install_name(image: &Image<'static>, name: Option<(usize, usize, usize)>) {
       return;
    };
    let _ = NAME.set(original);
-   log::info!("voice name colors: name element @ {name:#x}, user at {user:#x}, hover slot {hover:#x}");
+   log::info!(
+      "voice name colors: name element @ {name:#x}, user at {user:#x}, hover slot {hover:#x}"
+   );
 }
 
 unsafe extern "C" fn name_detour(out: usize, data: usize, a3: usize, cx: usize) -> usize {
@@ -169,7 +198,8 @@ unsafe extern "C" fn name_detour(out: usize, data: usize, a3: usize, cx: usize) 
    #[cfg(any(x86_desktop, target_os = "macos"))]
    crate::redraw::capture_listed(crate::redraw::Target::Voice);
    let colors = THEME_COLORS.load(std::sync::atomic::Ordering::Relaxed);
-   let (Some(&(user, hover)), Some(&[first, second])) = (NAME_LAYOUT.get(), CHANNEL_SLOTS.get()) else {
+   let (Some(&(user, hover)), Some(&[first, second])) = (NAME_LAYOUT.get(), CHANNEL_SLOTS.get())
+   else {
       return unsafe { name(out, data, a3, cx) };
    };
    if data == 0 || colors == 0 {
@@ -211,7 +241,12 @@ fn install_styled(image: &Image<'static>, styled: Option<usize>) {
 unsafe extern "C" fn styled_detour(out: usize, state: usize, a3: usize, a4: usize) -> usize {
    let styled = *STYLED.get().expect("a detour only runs once hooked");
    let user = (state != 0)
-      .then(|| unsafe { (state as *const u8).add(STYLED_USER).cast::<u64>().read_unaligned() })
+      .then(|| unsafe {
+         (state as *const u8)
+            .add(STYLED_USER)
+            .cast::<u64>()
+            .read_unaligned()
+      })
       .filter(|&user| user >= SMALLEST_ID)
       .filter(|&user| {
          crate::mention_colors::voice_style(user).is_some_and(|(_, stops)| !stops.is_empty())
@@ -245,7 +280,12 @@ unsafe extern "C" fn row_detour(
 ) -> usize {
    let row = *ROW.get().expect("a detour only runs once hooked");
    let user = (a5 != 0)
-      .then(|| unsafe { (a5 as *const u8).add(ROW_USER).cast::<u64>().read_unaligned() })
+      .then(|| unsafe {
+         (a5 as *const u8)
+            .add(ROW_USER)
+            .cast::<u64>()
+            .read_unaligned()
+      })
       .filter(|&user| user >= SMALLEST_ID);
    #[cfg(any(x86_desktop, target_os = "macos"))]
    crate::redraw::capture_listed(crate::redraw::Target::Voice);
@@ -350,12 +390,19 @@ fn remember_gradient(color: u32, stops: Vec<u32>) -> u32 {
 }
 
 fn remember_in(known: &mut Vec<Gradient>, tint: u32, colors: Vec<u32>) -> u32 {
-   if let Some(held) = known.iter().find(|held| held.tint == tint && held.colors == colors) {
+   if let Some(held) = known
+      .iter()
+      .find(|held| held.tint == tint && held.colors == colors)
+   {
       return held.alpha;
    }
    let free = (0..MOST_MARKS)
       .map(|step| GRADIENT_ALPHA - step)
-      .find(|alpha| !known.iter().any(|held| held.tint == tint && held.alpha == *alpha));
+      .find(|alpha| {
+         !known
+            .iter()
+            .any(|held| held.tint == tint && held.alpha == *alpha)
+      });
    let alpha = match free {
       Some(alpha) => alpha,
       None => {
@@ -366,7 +413,11 @@ fn remember_in(known: &mut Vec<Gradient>, tint: u32, colors: Vec<u32>) -> u32 {
    if known.len() >= MOST_GRADIENTS {
       known.remove(0);
    }
-   known.push(Gradient { tint, alpha, colors });
+   known.push(Gradient {
+      tint,
+      alpha,
+      colors,
+   });
    alpha
 }
 
@@ -782,7 +833,10 @@ mod tests {
       let white = remember_in(&mut known, 0xFF_0000, vec![0xFF_0000, 0xFF_FFFF]);
       let pink = remember_in(&mut known, 0xFF_0000, vec![0xFF_0000, 0xFF_DBDB]);
       assert_ne!(white, pink);
-      assert_eq!(remember_in(&mut known, 0xFF_0000, vec![0xFF_0000, 0xFF_FFFF]), white);
+      assert_eq!(
+         remember_in(&mut known, 0xFF_0000, vec![0xFF_0000, 0xFF_FFFF]),
+         white
+      );
       assert_eq!(marked(white as f32 / 255.0), Some(white));
       assert_eq!(marked(pink as f32 / 255.0), Some(pink));
    }
@@ -801,7 +855,10 @@ mod tests {
       for stop in 1..MOST_MARKS {
          remember_in(&mut known, 0x12_3456, vec![0x12_3456, stop]);
       }
-      assert_eq!(remember_in(&mut known, 0x12_3456, vec![0x12_3456, 0xAB_CDEF]), first);
+      assert_eq!(
+         remember_in(&mut known, 0x12_3456, vec![0x12_3456, 0xAB_CDEF]),
+         first
+      );
       assert_eq!(known.iter().filter(|held| held.alpha == first).count(), 1);
    }
 }

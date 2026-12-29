@@ -1,5 +1,5 @@
 use crate::{
-   index::Index,
+   index::CodeMap,
    locate::{
       metallib,
       spirv,
@@ -65,7 +65,7 @@ pub(super) const SHADOW: Shape = Shape {
 };
 
 impl Shape {
-   pub(super) fn is_confirmed(&self, ix: &Index<'_>) -> bool {
+   pub(super) fn is_confirmed(&self, ix: &CodeMap<'_>) -> bool {
       let named = self
          .fields
          .iter()
@@ -78,7 +78,7 @@ impl Shape {
          || spirv::reflects(ix.image, self.entry, &offsets)
    }
 
-   fn is_declared(&self, ix: &Index<'_>) -> bool {
+   fn is_declared(&self, ix: &CodeMap<'_>) -> bool {
       const LONGEST: usize = 0x400;
       let fields = self.fields.iter();
       let wgsl = fields
@@ -103,7 +103,7 @@ impl Shape {
    }
 }
 
-fn is_reflected(ix: &Index<'_>, fields: &[(&[u8], u32)]) -> bool {
+fn is_reflected(ix: &CodeMap<'_>, fields: &[(&[u8], u32)]) -> bool {
    const LARGEST: usize = 0x1_0000;
    const WORDS: usize = 3;
    ix.text(b"RDEF").into_iter().any(|tag| {
@@ -124,7 +124,7 @@ fn is_reflected(ix: &Index<'_>, fields: &[(&[u8], u32)]) -> bool {
       words.windows(WORDS * fields.len()).any(|declared| {
          let declared = declared.as_chunks::<WORDS>().0.iter();
          let mut pairs = declared.zip(fields);
-         pairs.all(|(&[name_at, _, at], &(name, offset))| at == offset && names(name_at, name))
+         pairs.all(|(&[name_at, _, at], &(name, disp))| at == disp && names(name_at, name))
       })
    })
 }

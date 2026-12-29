@@ -1,53 +1,43 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::rewrite_handler::Verdict;
-use velacord::plugin::{
-   discord::{
-      Endpoint,
-      Interceptor,
+use velacord_sdk::{
+   Tree,
+   app,
+   data::Kind,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   rest::{
+      self,
       Method,
-      Pattern,
       Request,
-      Response,
       Route,
+      Target,
    },
-   discord_write::intercept_responses,
-   entities::Body,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-   },
-   json::{
-      Kind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   rewrite::intercept,
 };
-use velacord_sdk::Event;
 
 const CONTROL: i64 = 0;
 const NOT_IN_ROLLOUT: i64 = -1;
 const FIRST_TREATMENT: i64 = 1;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "outsideRollout",
       title = "Also experiments you are not part of",
-      description = "Switch on features Discord has not rolled out to your account at all. These break more often",
-      default = false
+      about = "Switch on features Discord has not rolled out to your account at all. These break more often",
+      usual = false
    )]
    outside_rollout: bool,
-   #[setting(
+   #[option(
       key = "leaveAlone",
       title = "Experiments to leave alone",
-      description = "Names of experiments to keep as Discord set them, separated by commas, for example 2026-05_new_chat_bar",
-      default = ""
+      about = "Names of experiments to keep as Discord set them, separated by commas, for example 2026-05_new_chat_bar",
+      usual = ""
    )]
    leave_alone:     String,
 }
@@ -60,8 +50,8 @@ enum Hook {
 
 #[derive(Default)]
 struct Held {
-   _ready:     Option<Subscription>,
-   _responses: Option<Interceptor>,
+   _ready:     Option<Listener>,
+   _responses: Option<rest::Watch>,
 }
 
 thread_local! {
@@ -84,7 +74,10 @@ fn murmur3(text: &str) -> u32 {
       let mut block = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
       block = block.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
       hash ^= block;
-      hash = hash.rotate_left(13).wrapping_mul(5).wrapping_add(0xe654_6b64);
+      hash = hash
+         .rotate_left(13)
+         .wrapping_mul(5)
+         .wrapping_add(0xe654_6b64);
    }
    if !tail.is_empty() {
       let mut block = 0u32;
@@ -108,31 +101,35 @@ fn left_alone(options: &Options) -> Vec<u64> {
       .split([',', '\n', ';'])
       .map(str::trim)
       .filter(|name| !name.is_empty())
-      .map(|name| name.parse::<u64>().unwrap_or_else(|_| u64::from(murmur3(name))))
+      .map(|name| {
+         name
+            .parse::<u64>()
+            .unwrap_or_else(|_| u64::from(murmur3(name)))
+      })
       .collect()
 }
 
-fn switched(entry: &Value, options: &Options, skipped: &[u64]) -> Option<String> {
+fn switched(entry: &Tree, options: &Options, skipped: &[u64]) -> Option<String> {
    let parts = entry.items();
    if parts.len() < 3 {
       return None;
    }
-   let hash = parts[0].unsigned()?;
+   let hash = parts[0].as_id()?;
    if skipped.contains(&hash) {
       return None;
    }
-   let bucket = parts[2].integer()?;
+   let bucket = parts[2].as_whole()?;
    let wanted = bucket == CONTROL || (options.outside_rollout && bucket == NOT_IN_ROLLOUT);
    if !wanted {
       return None;
    }
-   let mut texts = parts.iter().map(Value::to_text).collect::<Vec<_>>();
+   let mut texts = parts.iter().map(|it| it.json(false)).collect::<Vec<_>>();
    texts[2] = FIRST_TREATMENT.to_string();
    Some(format!("[{}]", texts.join(",")))
 }
 
-fn upgrade(holder: &Value, key: &str) {
-   let Some(list) = holder.get(key).filter(|list| list.kind() == Kind::Array) else {
+fn upgrade(holder: &Tree, key: &str) {
+   let Some(list) = holder.field(key).filter(|list| list.sort() == Kind::List) else {
       return;
    };
    let (texts, changed) = with_options(|options| {
@@ -147,7 +144,7 @@ fn upgrade(holder: &Value, key: &str) {
                   changed += 1;
                   text
                },
-               None => entry.to_text(),
+               None => entry.json(false),
             }
          })
          .collect::<Vec<_>>();
@@ -156,18 +153,17 @@ fn upgrade(holder: &Value, key: &str) {
    if changed == 0 {
       return;
    }
-   if holder.set(key, &format!("[{}]", texts.join(","))) {
-      write(Level::Info, &format!("early-access: switched on {changed} experiments"));
+   if holder.change(key, &format!("[{}]", texts.join(","))) {
+      app::note(&format!("early-access: switched on {changed} experiments"));
    } else {
-      write(Level::Warn, "early-access: could not change the experiment list");
+      app::warn("early-access: could not change the experiment list");
    }
 }
 
 struct EarlyAccess;
 
 #[velacord_sdk::plugin(
-   grants: [rewrite, discord_write],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Turns on new Discord features that are still being tested, in this app on this PC",
    version: "1.0.1",
@@ -177,20 +173,13 @@ struct EarlyAccess;
    warning: "Unfinished Discord features can be buggy. If something breaks, turn this off and restart Discord.",
 )]
 impl Plugin for EarlyAccess {
-   async fn init() -> Result<(), String> {
-      let ready = intercept(Hook::Ready.into(), Event::Ready.name(), Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      })
-      .map_err(|err| err.name().to_owned())?;
-      let responses = intercept_responses(Hook::Assignments.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Endpoint::Path(Pattern {
-            prefix: "/experiments".to_owned(),
-            suffix: None,
-         }),
-      });
+   async fn start() -> Result<(), String> {
+      let ready = events::listen_first(Hook::Ready, Event::Ready, Only::ALL)
+         .map_err(|err| err.name().to_owned())?;
+      let responses = rest::hold_answers(
+         Hook::Assignments,
+         &Route::to(Target::Path("/experiments".to_owned())).only(Method::Get),
+      );
       HELD.with_borrow_mut(|held| {
          held._ready = Some(ready);
          held._responses = Some(responses);
@@ -198,23 +187,24 @@ impl Plugin for EarlyAccess {
       Ok(())
    }
 
-   fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
+   fn passes(tag: Hook, payload: &Heard) -> bool {
       if tag == Hook::Ready {
-         upgrade(&payload.json(), "experiments");
+         upgrade(payload, "experiments");
       }
-      Verdict::Keep
+      true
    }
 
-   async fn discord_rewrite_response(tag: Hook, _request: Request, status: u16, body: &Body) -> Option<Response> {
-      if tag == Hook::Assignments && (200..300).contains(&status)
-         && let Some(json) = body.json()
+   async fn held(tag: Hook, _request: Request, status: u16, body: &Tree) -> Option<(u16, String)> {
+      if tag == Hook::Assignments
+         && (200..300).contains(&status)
+         && let Some(json) = body.at("")
       {
          upgrade(&json, "assignments");
       }
       None
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       OPTIONS.set(Some(options));
    }
 }

@@ -1,8 +1,6 @@
 mod clock;
-mod kit;
 mod names;
 mod page;
-
 use std::{
    cell::RefCell,
    collections::{
@@ -11,44 +9,35 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   ui_handler::Event,
-};
-use velacord::plugin::{
-   commands::{
-      Command,
-      register,
-   },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
-   },
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   log::{
+use velacord_sdk::{
+   Spot,
+   Tree,
+   app::{
+      self,
       Level,
-      write,
    },
-   settings::{
-      Kind,
-      Spec,
-      Value as SettingValue,
-      define,
+   build,
+   commands::{
+      self,
+      Call,
+      Command,
+      Form,
    },
-   storage,
-   types::Place,
-   ui::{
-      ButtonStyle,
+   data,
+   options::{
+      self,
+      Control,
+      OptionRow,
+   },
+   past::Cell,
+   screen,
+   store,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      copy,
-      toast,
+      Touch,
    },
 };
 
@@ -69,33 +58,33 @@ const COPY_ID: u32 = 13;
 
 #[derive(Clone, Default, PartialEq, Eq, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Snapshot {
-   #[json(rename = "d", default)]
+   #[json(name = "d", usual)]
    day:      i64,
-   #[json(rename = "s", default)]
+   #[json(name = "s", usual)]
    servers:  u64,
-   #[json(rename = "o", default)]
+   #[json(name = "o", usual)]
    owned:    u64,
-   #[json(rename = "a", default)]
+   #[json(name = "a", usual)]
    admin:    u64,
-   #[json(rename = "f", default)]
+   #[json(name = "f", usual)]
    friends:  u64,
-   #[json(rename = "i", default)]
+   #[json(name = "i", usual)]
    incoming: u64,
-   #[json(rename = "u", default)]
+   #[json(name = "u", usual)]
    outgoing: u64,
-   #[json(rename = "b", default)]
+   #[json(name = "b", usual)]
    blocked:  u64,
-   #[json(rename = "m", default)]
+   #[json(name = "m", usual)]
    dms:      u64,
-   #[json(rename = "g", default)]
+   #[json(name = "g", usual)]
    groups:   u64,
 }
 
 #[derive(Clone, Default, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct History {
-   #[json(default)]
+   #[json(usual)]
    since:     u64,
-   #[json(default)]
+   #[json(usual)]
    snapshots: Vec<Snapshot>,
 }
 
@@ -114,67 +103,68 @@ fn storage_key(me: u64) -> String {
 }
 
 fn load_history(me: u64) -> History {
-   storage::get(&storage_key(me))
-      .and_then(|text| History::parse(&text))
+   store::load::<History>(&storage_key(me))
       .filter(|history| history.since > 0)
       .unwrap_or_else(|| {
          History {
-            since: now(),
+            since: app::clock(),
             ..History::default()
          }
       })
 }
 
 fn save_history(me: u64, history: &History) -> bool {
-   match storage::set(&storage_key(me), &history.to_json()) {
+   match store::save(&storage_key(me), history) {
       Ok(()) => true,
       Err(err) => {
-         write(Level::Warn, &format!("account-stats: saving failed: {}", err.name()));
+         app::warn(&format!("account-stats: saving failed: {}", err.name()));
          false
       },
    }
 }
 
 fn define_settings() {
-   define(&[Spec {
+   options::show(&[OptionRow {
       key:         "open".to_owned(),
       title:       "Open account stats".to_owned(),
-      description: Some(
+      about: Some(
          "See your account's age, servers, friends and requests and how they changed. You can also type /accountstats"
             .to_owned(),
       ),
-      kind:        Kind::Button(None),
+      control:        Control::Button(None),
    }]);
 }
 
-fn number(cell: Option<&velacord::plugin::stores::Cell>) -> u64 {
-   names::cell_text(cell).and_then(|text| text.parse().ok()).unwrap_or(0)
+fn number(cell: Option<&Cell>) -> u64 {
+   names::cell_text(cell)
+      .and_then(|text| text.parse().ok())
+      .unwrap_or(0)
 }
 
 fn role_permissions(roles: &str) -> HashMap<u64, u64> {
-   let Some(list) = Value::parse(roles) else {
+   let Some(list) = Tree::parse(roles) else {
       return HashMap::new();
    };
-   let items = match list.kind() {
-      JsonKind::Array => list.items(),
-      JsonKind::Object => list.entries().into_iter().map(|(_, role)| role).collect(),
+   let items = match list.sort() {
+      data::Kind::List => list.items(),
+      data::Kind::Object => list.entries().into_iter().map(|(_, role)| role).collect(),
       _ => Vec::new(),
    };
    items
       .iter()
-      .filter_map(|role| Some((role.get("id")?.unsigned()?, role.get("permissions")?.unsigned()?)))
+      .filter_map(|role| Some((role.id("id")?, role.id("permissions")?)))
       .collect()
 }
 
 fn id_list(text: &str) -> HashSet<u64> {
-   Value::parse(text)
-      .map(|list| list.items().iter().filter_map(Value::unsigned).collect())
+   Tree::parse(text)
+      .map(|list| list.items().iter().filter_map(Tree::as_id).collect())
       .unwrap_or_default()
 }
 
 async fn measure(me: u64) -> Snapshot {
    let mut snapshot = Snapshot {
-      day: clock::day(now()),
+      day: clock::day(app::clock()),
       ..Snapshot::default()
    };
    let member_roles = names::rows(
@@ -195,7 +185,8 @@ async fn measure(me: u64) -> Snapshot {
    )
    .await;
    for row in &guilds {
-      let Some(guild) = names::cell_text(row.first()).and_then(|key| key.parse::<u64>().ok()) else {
+      let Some(guild) = names::cell_text(row.first()).and_then(|key| key.parse::<u64>().ok())
+      else {
          continue;
       };
       snapshot.servers += 1;
@@ -207,10 +198,13 @@ async fn measure(me: u64) -> Snapshot {
          snapshot.admin += 1;
          continue;
       }
-      let permissions = names::cell_text(row.get(3)).map(|text| role_permissions(&text)).unwrap_or_default();
+      let permissions = names::cell_text(row.get(3))
+         .map(|text| role_permissions(&text))
+         .unwrap_or_default();
       let mine = member_roles.get(&guild);
       let admin = permissions.iter().any(|(role, bits)| {
-         bits & ADMINISTRATOR != 0 && (*role == guild || mine.is_some_and(|mine| mine.contains(role)))
+         bits & ADMINISTRATOR != 0
+            && (*role == guild || mine.is_some_and(|mine| mine.contains(role)))
       });
       if admin {
          snapshot.admin += 1;
@@ -253,13 +247,17 @@ fn looks_loaded(snapshot: &Snapshot) -> bool {
 }
 
 async fn take_snapshot() -> Option<(u64, Snapshot)> {
-   let me = current_user()?;
+   let me = app::me()?;
    let snapshot = measure(me).await;
    if !looks_loaded(&snapshot) {
       return None;
    }
    let mut history = load_history(me);
-   let changed = match history.snapshots.iter_mut().find(|known| known.day == snapshot.day) {
+   let changed = match history
+      .snapshots
+      .iter_mut()
+      .find(|known| known.day == snapshot.day)
+   {
       Some(known) if *known == snapshot => false,
       Some(known) => {
          *known = snapshot.clone();
@@ -287,11 +285,11 @@ fn created_at(id: u64) -> u64 {
 
 fn age_words(created: u64) -> String {
    let (from_year, from_month, from_day) = clock::civil(clock::day(created));
-   let (to_year, to_month, to_day) = clock::civil(clock::day(now()));
+   let (to_year, to_month, to_day) = clock::civil(clock::day(app::clock()));
    let month_gap = i64::try_from(to_month).unwrap_or(0) - i64::try_from(from_month).unwrap_or(0);
    let months = (to_year - from_year) * 12 + month_gap - i64::from(to_day < from_day);
    if months < 1 {
-      let days = clock::day(now()) - clock::day(created);
+      let days = clock::day(app::clock()) - clock::day(created);
       return page::plural(u64::try_from(days).unwrap_or(0), "day", "days");
    }
    let years = u64::try_from(months / 12).unwrap_or(0);
@@ -299,16 +297,32 @@ fn age_words(created: u64) -> String {
    match (years, rest) {
       (0, rest) => page::plural(rest, "month", "months"),
       (years, 0) => page::plural(years, "year", "years"),
-      (years, rest) => format!("{} and {}", page::plural(years, "year", "years"), page::plural(rest, "month", "months")),
+      (years, rest) => {
+         format!(
+            "{} and {}",
+            page::plural(years, "year", "years"),
+            page::plural(rest, "month", "months")
+         )
+      },
    }
 }
 
 fn base_for(history: &History, days_back: i64) -> Option<Snapshot> {
-   let target = clock::day(now()) - days_back;
-   history.snapshots.iter().filter(|known| known.day <= target).max_by_key(|known| known.day).cloned()
+   let target = clock::day(app::clock()) - days_back;
+   history
+      .snapshots
+      .iter()
+      .filter(|known| known.day <= target)
+      .max_by_key(|known| known.day)
+      .cloned()
 }
 
-fn change_words(now_value: u64, base: Option<&Snapshot>, pick: fn(&Snapshot) -> u64, days: u64) -> Option<String> {
+fn change_words(
+   now_value: u64,
+   base: Option<&Snapshot>,
+   pick: fn(&Snapshot) -> u64,
+   days: u64,
+) -> Option<String> {
    let before = pick(base?);
    let gap = i128::from(now_value) - i128::from(before);
    Some(match gap {
@@ -366,7 +380,10 @@ fn lines(current: &Snapshot, history: &History) -> Vec<(String, String)> {
 }
 
 fn history_note(history: &History) -> String {
-   let note = format!("Counting since {}. One snapshot is kept per day.", clock::date(history.since));
+   let note = format!(
+      "Counting since {}. One snapshot is kept per day.",
+      clock::date(history.since)
+   );
    if base_for(history, 7).is_none() {
       format!("{note} Changes show up once there are snapshots from 7 and 30 days ago.")
    } else {
@@ -375,7 +392,11 @@ fn history_note(history: &History) -> String {
 }
 
 fn created_line(me: u64) -> String {
-   format!("{}, {} ago", clock::date(created_at(me)), age_words(created_at(me)))
+   format!(
+      "{}, {} ago",
+      clock::date(created_at(me)),
+      age_words(created_at(me))
+   )
 }
 
 const VIOLET: u32 = 0x7C_5CF6;
@@ -390,31 +411,39 @@ const GROUPS: [(&str, std::ops::Range<usize>, u32); 3] = [
 ];
 
 fn content_node(me: u64, current: &Snapshot, history: &History) -> Option<Node> {
-   let column = kit::column(0, Space::Md)?;
+   let column = build::column(0, Gap::Medium)?;
    if !looks_loaded(current) {
-      kit::add(
+      build::add(
          &column,
-         kit::tinted(
+         build::colored(
             "Discord hasn't loaded your servers and friends yet. Open this page again in a moment.",
-            TextStyle::Muted,
+            Lettering::Quiet,
             RED,
          ),
       );
    }
-   let account = kit::card(Some("Your account"), Some(VIOLET))?;
-   let tiles = kit::row(0, Space::Sm)?;
+   let account = build::card(Some("Your account"), Some(VIOLET))?;
+   let tiles = build::row(0, Gap::Small)?;
    let created = created_at(me);
-   kit::add(
+   build::add(
       &tiles,
-      kit::stat("Account created", &clock::date(created), Some(&format!("{} ago", age_words(created))), Some(VIOLET)),
+      build::stat(
+         "Account created",
+         &clock::date(created),
+         Some(&format!("{} ago", age_words(created))),
+         Some(VIOLET),
+      ),
    );
-   account.insert(&tiles, None);
-   kit::add(&account, kit::text(&history_note(history), TextStyle::Muted));
-   column.insert(&account, None);
+   account.put(&tiles, None);
+   build::add(
+      &account,
+      build::text(&history_note(history), Lettering::Quiet),
+   );
+   column.put(&account, None);
    let figures = figures(current, history);
    for (title, range, accent) in GROUPS {
-      let card = kit::card(Some(title), Some(accent))?;
-      let tiles = kit::row(0, Space::Sm)?;
+      let card = build::card(Some(title), Some(accent))?;
+      let tiles = build::row(0, Gap::Small)?;
       for (label, value, changes) in figures.get(range).unwrap_or_default() {
          let hint = if changes.is_empty() {
             None
@@ -422,16 +451,28 @@ fn content_node(me: u64, current: &Snapshot, history: &History) -> Option<Node> 
             Some(changes.join(" · "))
          };
          let tint = if *label == "Blocked" { RED } else { accent };
-         kit::add(&tiles, kit::stat(label, &value.to_string(), hint.as_deref(), Some(tint)));
+         build::add(
+            &tiles,
+            build::stat(label, &value.to_string(), hint.as_deref(), Some(tint)),
+         );
       }
-      card.insert(&tiles, None);
-      column.insert(&card, None);
+      card.put(&tiles, None);
+      column.put(&card, None);
    }
-   let footer = kit::row(0, Space::Sm)?;
-   kit::add(&footer, kit::button(COPY_TEXT, "Copy as text", ButtonStyle::Secondary));
-   kit::add(&footer, kit::button(COPY_ID, "Copy your user ID", ButtonStyle::Secondary));
-   kit::add(&footer, kit::button(RESET, "Delete snapshot history", ButtonStyle::Danger));
-   column.insert(&footer, None);
+   let footer = build::row(0, Gap::Small)?;
+   build::add(
+      &footer,
+      build::button(COPY_TEXT, "Copy as text", ButtonLook::Second),
+   );
+   build::add(
+      &footer,
+      build::button(COPY_ID, "Copy your user ID", ButtonLook::Second),
+   );
+   build::add(
+      &footer,
+      build::button(RESET, "Delete snapshot history", ButtonLook::Danger),
+   );
+   column.put(&footer, None);
    Some(column)
 }
 
@@ -456,35 +497,39 @@ async fn fill_page() {
 
 async fn open_stats() {
    PAGE.set(None);
-   let Some(me) = current_user() else {
-      toast("Account stats are not ready yet, try again in a moment");
+   let Some(me) = app::me() else {
+      screen::toast("Account stats are not ready yet, try again in a moment");
       return;
    };
    match Page::open("Account stats", PAGE_ROOT) {
       Some(page) => {
-         PAGE.set(Some(Shown {
-            page,
-            me,
-         }));
+         PAGE.set(Some(Shown { page, me }));
          fill_page().await;
       },
-      None => toast("Couldn't open account stats"),
+      None => screen::toast("Couldn't open account stats"),
    }
 }
 
 async fn copy_text() {
-   let Some(me) = current_user() else {
+   let Some(me) = app::me() else {
       return;
    };
    let current = measure(me).await;
    let history = load_history(me);
-   let text = ["Account stats".to_owned(), format!("Account created: {}", created_line(me))]
-      .into_iter()
-      .chain(lines(&current, &history).into_iter().map(|(label, detail)| format!("{label}: {detail}")))
-      .collect::<Vec<_>>()
-      .join("\n");
-   copy(&text);
-   toast("Copied account stats");
+   let text = [
+      "Account stats".to_owned(),
+      format!("Account created: {}", created_line(me)),
+   ]
+   .into_iter()
+   .chain(
+      lines(&current, &history)
+         .into_iter()
+         .map(|(label, detail)| format!("{label}: {detail}")),
+   )
+   .collect::<Vec<_>>()
+   .join("\n");
+   screen::copy(&text);
+   screen::toast("Copied account stats");
 }
 
 async fn reset() {
@@ -495,74 +540,82 @@ async fn reset() {
    )
    .await
    {
-      toast("Nothing was deleted");
+      screen::toast("Nothing was deleted");
       return;
    }
-   let Some(me) = current_user() else {
+   let Some(me) = app::me() else {
       return;
    };
-   storage::delete(&storage_key(me));
+   store::forget(&storage_key(me));
    fill_page().await;
-   toast("Snapshot history deleted");
+   screen::toast("Snapshot history deleted");
 }
 
 struct AccountStats;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Shows your account's age, servers, friends, requests and DMs, and how they changed over the last 7 and 30 days",
    warning: "Saves one snapshot of these numbers per day on this PC",
    version: "1.1.3",
    author: "Velacord",
 )]
 impl Plugin for AccountStats {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       define_settings();
-      let command = register(COMMAND, "accountstats", "Shows your account's age, servers, friends and how they changed", None)
-         .inspect_err(|err| write(Level::Info, &format!("account-stats: no /accountstats: {err:?}")))
-         .ok();
+      let command = commands::add(
+         COMMAND,
+         "accountstats",
+         "Shows your account's age, servers, friends and how they changed",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("account-stats: no /accountstats: {err:?}")))
+      .ok();
       HELD.set(command);
-      defer(HOOK_LOOP, 0);
+      app::later(HOOK_LOOP, 0);
       Ok(())
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag != HOOK_LOOP {
          return;
       }
-      sleep(FIRST_LOOK_MS).await;
+      app::sleep(FIRST_LOOK_MS).await;
       loop {
          if take_snapshot().await.is_none() {
-            write(Level::Debug, "account-stats: no snapshot yet, the cache is not ready");
+            app::log(
+               Level::Debug,
+               "account-stats: no snapshot yet, the cache is not ready",
+            );
          }
-         sleep(LOOK_EVERY_MS).await;
+         app::sleep(LOOK_EVERY_MS).await;
       }
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == "open" {
          open_stats().await;
       }
    }
 
-   async fn setting_changed(_key: String, _value: SettingValue) {}
+   async fn changed(_key: String, _value: options::Value) {}
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open_stats().await;
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (COPY_TEXT, Event::Press) => copy_text().await,
-         (COPY_ID, Event::Press) => {
-            if let Some(me) = current_user() {
-               copy(&me.to_string());
-               toast("Copied your user ID");
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (COPY_TEXT, Touch::Pressed) => copy_text().await,
+         (COPY_ID, Touch::Pressed) => {
+            if let Some(me) = app::me() {
+               screen::copy(&me.to_string());
+               screen::toast("Copied your user ID");
             }
          },
-         (RESET, Event::Press) => reset().await,
+         (RESET, Touch::Pressed) => reset().await,
          _ => {},
       }
    }

@@ -13,7 +13,6 @@ mod pe;
 pub enum Machine {
    Aarch64,
    X86_64,
-   Arm,
 }
 
 #[derive(Debug, flub::Error)]

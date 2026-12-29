@@ -8,9 +8,9 @@ use crate::{
 const WEB: [&str; 3] = ["https://", "http://", "discord://"];
 
 pub struct Pick {
-   pub title:      &'static str,
-   pub label:      &'static str,
-   pub extensions: &'static [&'static str],
+   pub title:    &'static str,
+   pub label:    &'static str,
+   pub suffixes: &'static [&'static str],
 }
 
 impl Pick {
@@ -25,7 +25,7 @@ impl Pick {
    pub const SAVE_DESIGN: Self = Self::new(
       "Save Your Design",
       Self::DESIGN.label,
-      Self::DESIGN.extensions,
+      Self::DESIGN.suffixes,
    );
    pub const THEME: Self = Self::new("Import Velacord Theme (.css, .json)", "Themes", &[
       "css", "json",
@@ -34,18 +34,18 @@ impl Pick {
    const fn new(
       title: &'static str,
       label: &'static str,
-      extensions: &'static [&'static str],
+      suffixes: &'static [&'static str],
    ) -> Self {
       Self {
          title,
          label,
-         extensions,
+         suffixes,
       }
    }
 
    #[cfg(any(windows, target_os = "linux", test))]
    pub(crate) fn patterns(&self, between: &str) -> String {
-      match self.extensions {
+      match self.suffixes {
          [] => "*".to_owned(),
          some => {
             some

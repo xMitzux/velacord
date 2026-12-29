@@ -18,7 +18,7 @@ use log::{
 
 use crate::{
    calendar::Moment,
-   markup::local_offset,
+   markup::offset_here,
    shared::{
       held,
       unix_time,
@@ -90,13 +90,13 @@ fn time_of_day() -> String {
       minute,
       second,
       ..
-   } = Moment::at(now + local_offset(now));
+   } = Moment::at(now + offset_here(now));
    format!("{hour:02}:{minute:02}:{second:02}")
 }
 
-pub struct Tee<L>(pub L);
+pub struct Twofold<L>(pub L);
 
-impl<L: Log> Log for Tee<L> {
+impl<L: Log> Log for Twofold<L> {
    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
       self.0.enabled(metadata)
    }
@@ -154,7 +154,7 @@ mod tests {
 
    #[test]
    fn lines_are_kept_without_secrets() {
-      let tee = Tee(Written(Mutex::default()));
+      let tee = Twofold(Written(Mutex::default()));
       let log = |level, text: &str| {
          let mut record = Record::builder();
          let record = record.level(level).target("t").line(Some(4));

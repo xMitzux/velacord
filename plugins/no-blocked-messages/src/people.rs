@@ -1,18 +1,18 @@
 use std::collections::BTreeSet;
 
-use crate::{
-   FromJson,
-   ToJson,
-   velacord::plugin::json::Value,
+use velacord_sdk::{
+   FromJson as _,
+   ToJson as _,
+   Tree,
 };
 
 const BLOCKED: i64 = 2;
 
 #[derive(Default, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Saved {
-   #[json(default)]
+   #[json(usual)]
    blocked: Vec<String>,
-   #[json(default)]
+   #[json(usual)]
    ignored: Vec<String>,
 }
 
@@ -30,15 +30,15 @@ fn texts(ids: &BTreeSet<u64>) -> Vec<String> {
    ids.iter().map(u64::to_string).collect()
 }
 
-fn person_in(relationship: &Value) -> Option<u64> {
+fn person_in(relationship: &Tree) -> Option<u64> {
    relationship
-      .get("id")
-      .or_else(|| relationship.get("user_id"))?
-      .unsigned()
+      .at("id")
+      .or_else(|| relationship.at("user_id"))?
+      .as_id()
 }
 
-fn marked_ignored(relationship: &Value) -> Option<bool> {
-   relationship.get("user_ignored")?.boolean()
+fn marked_ignored(relationship: &Tree) -> Option<bool> {
+   relationship.truth("user_ignored")
 }
 
 fn put(set: &mut BTreeSet<u64>, user: u64, inside: bool) {
@@ -66,7 +66,7 @@ impl People {
       saved.to_json()
    }
 
-   pub fn from_list(relationships: &Value) -> Self {
+   pub fn from_list(relationships: &Tree) -> Self {
       let mut people = Self::default();
       for relationship in relationships.items() {
          people.changed(&relationship);
@@ -74,11 +74,11 @@ impl People {
       people
    }
 
-   pub fn changed(&mut self, relationship: &Value) {
+   pub fn changed(&mut self, relationship: &Tree) {
       let Some(user) = person_in(relationship) else {
          return;
       };
-      if let Some(kind) = relationship.get("type").and_then(|kind| kind.integer()) {
+      if let Some(kind) = relationship.whole("type") {
          put(&mut self.blocked, user, kind == BLOCKED);
       }
       if let Some(ignored) = marked_ignored(relationship) {
@@ -86,7 +86,7 @@ impl People {
       }
    }
 
-   pub fn removed(&mut self, relationship: &Value) {
+   pub fn removed(&mut self, relationship: &Tree) {
       let Some(user) = person_in(relationship) else {
          return;
       };

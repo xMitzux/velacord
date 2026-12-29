@@ -12,7 +12,7 @@ use super::super::{
    },
    raw::{
       RawDiv,
-      fraction,
+      share_done,
    },
 };
 use crate::{
@@ -23,8 +23,8 @@ use crate::{
    config,
    discord_update::{
       self as discord,
-      ManifestEntry,
-      ManifestState,
+      CatalogBuild,
+      CatalogState,
       State,
    },
    modal,
@@ -32,7 +32,7 @@ use crate::{
 
 pub(super) fn rows(ui: &Ui) -> Vec<RawDiv> {
    let mut rows = Vec::new();
-   if !matches!(channel_gate::gate(), Gate::Staging(_)) {
+   if !matches!(channel_gate::gate(), Gate::Preparing(_)) {
       rows.push(update(ui));
    }
    if config::load().developer_mode {
@@ -81,12 +81,12 @@ fn update(ui: &Ui) -> RawDiv {
 fn builds(ui: &Ui) -> RawDiv {
    const TITLE: &str = "Discord Manifest Builds";
    let state = discord::manifests();
-   if matches!(state, ManifestState::Unchecked) {
+   if matches!(state, CatalogState::Unchecked) {
       discord::refresh_manifests();
    }
    let stack = ui.stack(10.0);
    let refresh = click(discord::refresh_manifests);
-   let ManifestState::Loaded { catalog, selected } = state else {
+   let CatalogState::Loaded { catalog, selected } = state else {
       let about = "Fetching live Discord manifests (canary, development, ptb, stable) and \
                    Velacord's pinned build...";
       let id = "velacord-discord-manifest-loading";
@@ -125,7 +125,7 @@ fn builds(ui: &Ui) -> RawDiv {
 fn pick_build(
    ui: &Ui,
    stack: RawDiv,
-   entries: &[ManifestEntry],
+   entries: &[CatalogBuild],
    selected: usize,
    buttons: RawDiv,
 ) -> RawDiv {
@@ -140,7 +140,7 @@ fn pick_build(
       none:    "Select build",
    };
    let (picker, menu) = ui
-      .native_choice(&choice, fraction(0.55))
+      .native_choice(&choice, share_done(0.55))
       .map_or_else(|| ui.own_choice(&choice), |select| (select, None));
    let row = ui.spread_row(12.0).with(picker).with(buttons);
    stack.with(row).with_all(menu)

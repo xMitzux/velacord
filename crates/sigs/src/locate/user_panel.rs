@@ -1,8 +1,8 @@
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Op,
       Place,
@@ -19,18 +19,18 @@ use crate::{
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct UserPanel {
-   pub render:       usize,
-   pub wrap:         usize,
-   pub wrapper:      usize,
-   pub args:         usize,
    pub anchor:       String,
+   pub args:         usize,
+   pub render:       usize,
+   pub wrapper:      usize,
+   pub wrap:         usize,
    pub account_pair: bool,
 }
 
 const PANELS: &str = "user-panels";
 const WIN64: Isa = Isa::X86_64 { win64: true };
 
-pub fn user_panels(ix: &Index<'_>, div_id: usize) -> Found<UserPanel> {
+pub fn user_panels(ix: &CodeMap<'_>, div_id: usize) -> Found<UserPanel> {
    let (mut fits, mut misses) = (Vec::new(), Vec::new());
    for render in ix.literal(PANELS.as_bytes()).iter() {
       match read(ix, render, div_id) {
@@ -48,7 +48,7 @@ pub fn user_panels(ix: &Index<'_>, div_id: usize) -> Found<UserPanel> {
    })
 }
 
-fn read(ix: &Index<'_>, render: &Func<'_>, div_id: usize) -> Found<UserPanel> {
+fn read(ix: &CodeMap<'_>, render: &Func<'_>, div_id: usize) -> Found<UserPanel> {
    let steps = render.flat_steps();
    render.callers().one("its caller")?;
    let call = Wrap::locate(ix.isa, &steps)?;
@@ -66,7 +66,7 @@ fn read(ix: &Index<'_>, render: &Func<'_>, div_id: usize) -> Found<UserPanel> {
    })
 }
 
-fn anchor(ix: &Index<'_>, render: &Func<'_>, div_id: usize) -> Found<String> {
+fn anchor(ix: &CodeMap<'_>, render: &Func<'_>, div_id: usize) -> Found<String> {
    const LONGEST: u64 = 32;
    let body = render.flat_body();
    let named = body
@@ -87,7 +87,7 @@ fn anchor(ix: &Index<'_>, render: &Func<'_>, div_id: usize) -> Found<String> {
    named.alike("id of the panel stack")
 }
 
-fn args(ix: &Index<'_>, render: &Func<'_>) -> Found<usize> {
+fn args(ix: &CodeMap<'_>, render: &Func<'_>) -> Found<usize> {
    const IN_REGS: usize = 4;
    const MOST: usize = 8;
    const HOMES: isize = 0x20;
@@ -118,8 +118,8 @@ fn args(ix: &Index<'_>, render: &Func<'_>) -> Found<usize> {
       let (Value::Reg(reg), place) = steps[at].op.store()? else {
          return None;
       };
-      let is_arg = place == Place::word(ix.isa.sp(), place.offset) && place.offset >= HOMES;
-      is_arg.then_some((place.offset, at, reg))
+      let is_arg = place == Place::word(ix.isa.sp(), place.disp) && place.disp >= HOMES;
+      is_arg.then_some((place.disp, at, reg))
    });
    let mut passed = passed.collect::<Vec<_>>();
    passed.sort_unstable();
@@ -144,7 +144,7 @@ fn args(ix: &Index<'_>, render: &Func<'_>) -> Found<usize> {
    Err("the last render argument is not read out of the context".to_owned())
 }
 
-fn names_account_pair(ix: &Index<'_>, div_id: usize) -> bool {
+fn names_account_pair(ix: &CodeMap<'_>, div_id: usize) -> bool {
    const PAIR: &[u8] = b"account-input-pair";
    ix.text(PAIR).into_iter().any(|text| {
       let id = (Val::Addr(text), Val::Imm(PAIR.len() as u64));

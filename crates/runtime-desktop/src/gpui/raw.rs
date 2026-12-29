@@ -23,7 +23,7 @@ use crate::{
 };
 
 pub type RawDiv = Scratch<{ layout::DIV_CAP }>;
-pub type RawButton = Scratch<{ layout::SCRATCH_CAP }>;
+pub type RawButton = Scratch<{ layout::SCRATCH_BYTES }>;
 pub type ElementIdBuf = Scratch<0x30>;
 
 #[repr(C, align(16))]
@@ -71,9 +71,9 @@ impl<const N: usize> Scratch<N> {
 }
 
 #[repr(C, align(8))]
-pub struct RawAnyElement(pub(crate) [u8; layout::ANY_ELEMENT]);
+pub struct RawElement(pub(crate) [u8; layout::ANY_ELEMENT]);
 
-impl RawAnyElement {
+impl RawElement {
    pub fn built(build: impl FnOnce(*mut Self) -> *mut Self) -> Self {
       let mut place = Self([0; layout::ANY_ELEMENT]);
       build(&raw mut place);
@@ -82,14 +82,14 @@ impl RawAnyElement {
 }
 
 #[repr(C)]
-pub struct SharedString {
+pub struct TextRef {
    pub tag: u8,
    _short:  [u8; 7],
    pub ptr: *const u8,
    pub len: usize,
 }
 
-impl SharedString {
+impl TextRef {
    pub const STATIC: u8 = 0x18;
    pub const ARC: u8 = 0x19;
    const COUNTS: usize = 16;
@@ -136,7 +136,7 @@ impl SharedString {
    }
 }
 
-pub unsafe fn shared_str(text: *const SharedString) -> Option<String> {
+pub unsafe fn shared_str(text: *const TextRef) -> Option<String> {
    let text = unsafe { text.as_ref() }?;
    unsafe { text.text() }.map(str::to_owned)
 }
@@ -184,27 +184,27 @@ pub fn alloc_rc_box<T>(capture: Box<T>) -> Option<*mut RcInner> {
 }
 
 #[repr(C)]
-pub struct RcFnVtbl {
+pub struct ClosureTable {
    pub drop_in_place: *const c_void,
    pub size:          usize,
    pub align:         usize,
-   pub call_once:     *const c_void,
-   pub call_mut:      *const c_void,
+   pub run_once:      *const c_void,
+   pub run_again:     *const c_void,
    pub call:          *const c_void,
    pub extra:         *const c_void,
 }
 
-unsafe impl Sync for RcFnVtbl {}
-unsafe impl Send for RcFnVtbl {}
+unsafe impl Sync for ClosureTable {}
+unsafe impl Send for ClosureTable {}
 
-impl RcFnVtbl {
+impl ClosureTable {
    const fn new(drop: *const c_void, call: *const c_void, size: usize, align: usize) -> Self {
       Self {
          drop_in_place: drop,
          size,
          align,
-         call_once: call,
-         call_mut: call,
+         run_once: call,
+         run_again: call,
          call,
          extra: ptr::null(),
       }
@@ -219,21 +219,21 @@ impl RcFnVtbl {
    }
 
    pub const fn zst(call: *const c_void) -> Self {
-      Self::new(noop_drop as *const c_void, call, 0, 1)
+      Self::new(keep_data as *const c_void, call, 0, 1)
    }
 }
 
-pub const unsafe extern "C" fn noop_drop(_: *mut u8) {}
+pub const unsafe extern "C" fn keep_data(_: *mut u8) {}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Handler {
    capture: *mut RcInner,
-   table:   *const RcFnVtbl,
+   table:   *const ClosureTable,
 }
 
 impl Handler {
-   pub fn new(kit: &Toolkit, table: *const RcFnVtbl, value: u64) -> Self {
+   pub fn new(kit: &Toolkit, table: *const ClosureTable, value: u64) -> Self {
       Self {
          capture: kit.shared(value),
          table,
@@ -246,7 +246,7 @@ const REMS: u64 = 1;
 const SHARE: u64 = 2;
 const ROOT_PX: f32 = 16.0;
 
-pub const W_FULL: u64 = fraction(1.0);
+pub const W_FULL: u64 = share_done(1.0);
 
 const fn length(number: f32, unit: u64) -> u64 {
    (number.to_bits() as u64) << 32 | unit
@@ -264,7 +264,7 @@ pub const fn zoomed(pixels: f32) -> u64 {
    gpui_rems(pixels / ROOT_PX)
 }
 
-pub const fn fraction(share: f32) -> u64 {
+pub const fn share_done(share: f32) -> u64 {
    length(share, SHARE)
 }
 
@@ -285,24 +285,24 @@ mod tests {
    #[test]
    fn a_text_is_read_in_each_of_its_forms() {
       const HELD: &[u8; 21] = b"0123456789abcdefhello";
-      let counted = SharedString::new(SharedString::ARC, HELD.as_ptr(), 5);
+      let counted = TextRef::new(TextRef::ARC, HELD.as_ptr(), 5);
       assert_eq!(unsafe { counted.text() }, Some("hello"));
-      let fixed = SharedString::from_static("fixed");
+      let fixed = TextRef::from_static("fixed");
       assert_eq!(
          unsafe { shared_str(&raw const fixed) }.as_deref(),
          Some("fixed")
       );
-      let mut short = SharedString::new(3, ptr::null(), 0);
+      let mut short = TextRef::new(3, ptr::null(), 0);
       short._short[..3].copy_from_slice(b"abc");
       assert_eq!(unsafe { short.text() }, Some("abc"));
    }
 
    #[test]
    fn a_text_that_is_none_reads_as_nothing() {
-      let unknown = SharedString::new(0x1A, b"x".as_ptr(), 1);
-      let broken = SharedString::new(SharedString::STATIC, b"\xFF".as_ptr(), 1);
-      let empty = SharedString::new(SharedString::STATIC, ptr::null(), 4);
-      let uncounted = SharedString::new(SharedString::ARC, ptr::null(), 4);
+      let unknown = TextRef::new(0x1A, b"x".as_ptr(), 1);
+      let broken = TextRef::new(TextRef::STATIC, b"\xFF".as_ptr(), 1);
+      let empty = TextRef::new(TextRef::STATIC, ptr::null(), 4);
+      let uncounted = TextRef::new(TextRef::ARC, ptr::null(), 4);
       for text in [unknown, broken, empty, uncounted] {
          assert_eq!(unsafe { shared_str(&raw const text) }, None);
       }

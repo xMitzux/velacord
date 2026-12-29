@@ -12,10 +12,10 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::{
    CodePatch,
-   apply_all,
+   apply_patches,
    channel::{
-      ChannelSidebar,
-      HandleGate,
+      ChannelColumn,
+      ResizeGate,
    },
 };
 
@@ -27,7 +27,7 @@ use crate::{
    },
    located::{
       CHANNEL_SIDEBAR,
-      LazyIndex,
+      LazyMap,
    },
    switches::{
       Flag,
@@ -71,7 +71,7 @@ fn measuring<T>(measure: impl FnOnce() -> T) -> T {
    measured
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    match CHANNEL_SIDEBAR.get(ix) {
       Ok(found) => {
          SERVERS.get_or_init(|| function_at(found.rail));
@@ -81,7 +81,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    }
 }
 
-unsafe fn hook(image: &Image<'static>, found: &ChannelSidebar) -> bool {
+unsafe fn hook(image: &Image<'static>, found: &ChannelColumn) -> bool {
    let at_site = |site: usize| unsafe {
       crate::detour::hook_call::<WidthFn>(
          image,
@@ -93,11 +93,11 @@ unsafe fn hook(image: &Image<'static>, found: &ChannelSidebar) -> bool {
    };
    let handle = || {
       match found.gate {
-         HandleGate::Field(place) => {
+         ResizeGate::Field(place) => {
             HANDLE.get_or_init(|| place);
             true
          },
-         HandleGate::Call { covered: at, site } => unsafe {
+         ResizeGate::Call { covered: at, site } => unsafe {
             if cfg!(arm64_desktop) {
                COVERED.at_entry(image, at, covered, WHAT)
             } else {
@@ -107,7 +107,7 @@ unsafe fn hook(image: &Image<'static>, found: &ChannelSidebar) -> bool {
       }
    };
    let hooked = unsafe {
-      let column = COLUMN.at_entry(image, found.column, column, WHAT) || at_site(found.column_site);
+      let column = COLUMN.at_entry(image, found.column, column, WHAT) || at_site(found.column_at);
       WIDTH.at_entry(image, found.width, width, WHAT)
          && column
          && LAY_OUT.at_entry(image, found.publish, lay_out, WHAT)
@@ -200,7 +200,7 @@ fn follow_handle() -> bool {
    if *gone == wanted {
       return false;
    }
-   match unsafe { apply_all(&state.image, slice::from_ref(place), wanted) } {
+   match unsafe { apply_patches(&state.image, slice::from_ref(place), wanted) } {
       Ok(()) => {
          *gone = wanted;
          true

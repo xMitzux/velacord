@@ -1,10 +1,12 @@
 use std::collections::HashSet;
 
+use phoenix_hook::image::WORD;
+
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
    },
    pick::Pick,
 };
@@ -14,22 +16,22 @@ const LONGEST_KEY: usize = 128;
 const LONGEST_TEXT: usize = 256;
 
 pub mod entry {
-   pub const DESCRIPTION: usize = 2;
+   pub const KIND: usize = 1;
+   pub const ABOUT: usize = 2;
    pub const OPTIONS: usize = 4;
    pub const FLAGS: usize = 6;
-   pub const KIND: usize = 1;
 }
 
 pub mod option {
-   pub const SIZE: usize = 0x58;
    pub const NAME: usize = 0x20;
-   pub const KEY: usize = 0x30;
-   pub const DESCRIPTION: usize = 0x40;
-   pub const REQUIRED: usize = 0x50;
+   pub const LABEL_KEY: usize = 0x30;
+   pub const ABOUT: usize = 0x40;
+   pub const NEEDED: usize = 0x50;
    pub const NAMED: usize = 0x51;
    pub const CHOICES: usize = 0x53;
    pub const TYPE: usize = 0x54;
-   pub const TYPES: std::ops::RangeInclusive<u32> = 1..=11;
+   pub const SIZE: usize = 0x58;
+   pub const KINDS: std::ops::RangeInclusive<u32> = 1..=11;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -53,7 +55,7 @@ pub struct EntryFields {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct BuiltinTable {
+pub struct CommandTable {
    pub rows:   Rows,
    pub field:  EntryFields,
    pub shrug:  usize,
@@ -67,7 +69,7 @@ struct Anchor {
    from_name: isize,
 }
 
-pub fn builtin_table(ix: &Index<'_>) -> Found<BuiltinTable> {
+pub fn command_table(ix: &CodeMap<'_>) -> Found<CommandTable> {
    let shrugs = anchors(ix, b"shrug", b"COMMAND_SHRUG_DESCRIPTION");
    let tableflips = anchors(ix, b"tableflip", b"COMMAND_TABLEFLIP_DESCRIPTION");
    let mut tables = Vec::new();
@@ -95,7 +97,7 @@ pub fn builtin_table(ix: &Index<'_>) -> Found<BuiltinTable> {
             == Some(name)
       });
       if alike {
-         tables.push(BuiltinTable {
+         tables.push(CommandTable {
             rows: Rows {
                start,
                ..first.rows
@@ -118,23 +120,23 @@ pub fn builtin_table(ix: &Index<'_>) -> Found<BuiltinTable> {
    Ok(table)
 }
 
-fn text_at<'a>(ix: &'a Index<'_>, slot: usize, longest: usize) -> Option<&'a [u8]> {
-   let len = ix.image.read_usize(slot + ix.image.pointer_width)?;
+fn text_at<'a>(ix: &'a CodeMap<'_>, slot: usize, longest: usize) -> Option<&'a [u8]> {
+   let len = ix.image.read_usize(slot + WORD)?;
    if !(1..=longest).contains(&len) {
       return None;
    }
    ix.image.read(ix.image.read_usize(slot)?, len)
 }
 
-fn anchors(ix: &Index<'_>, name: &[u8], key: &[u8]) -> Vec<Anchor> {
+fn anchors(ix: &CodeMap<'_>, name: &[u8], key: &[u8]) -> Vec<Anchor> {
    const REACH: isize = 0x40;
    let keys = ix.text(key).into_iter();
    let slots = keys.flat_map(|text| ix.image.pointers_to(text));
    let slots = slots.filter(|&slot| text_at(ix, slot, LONGEST_KEY) == Some(key));
    let anchors = slots.filter_map(|key| {
-      let mut around = (-REACH..=REACH).step_by(ix.image.pointer_width);
-      let from_name = around.find(|&offset| {
-         let name_at = key.checked_add_signed(offset);
+      let mut around = (-REACH..=REACH).step_by(WORD);
+      let from_name = around.find(|&disp| {
+         let name_at = key.checked_add_signed(disp);
          name_at.and_then(|at| text_at(ix, at, LONGEST_NAME)) == Some(name)
       })?;
       Some(Anchor { key, from_name })
@@ -142,7 +144,7 @@ fn anchors(ix: &Index<'_>, name: &[u8], key: &[u8]) -> Vec<Anchor> {
    anchors.settled()
 }
 
-fn read_name(ix: &Index<'_>, key: usize, name: usize) -> Option<String> {
+fn read_name(ix: &CodeMap<'_>, key: usize, name: usize) -> Option<String> {
    let is_key = |byte: &u8| matches!(byte, b'A'..=b'Z' | b'0'..=b'9' | b'_');
    let is_name = |byte: &u8| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-');
    let key = text_at(ix, key, LONGEST_KEY)?;
@@ -151,10 +153,10 @@ fn read_name(ix: &Index<'_>, key: usize, name: usize) -> Option<String> {
    String::from_utf8(name.to_vec()).ok().filter(|_| fits)
 }
 
-fn read_table(ix: &Index<'_>, shrug: Anchor, tableflip: Anchor) -> Found<BuiltinTable> {
+fn read_table(ix: &CodeMap<'_>, shrug: Anchor, tableflip: Anchor) -> Found<CommandTable> {
    const LARGEST: usize = 0x100;
    const FEWEST: usize = 2;
-   let width = ix.image.pointer_width;
+   let width = WORD;
    let from_name = shrug.from_name;
    if from_name != tableflip.from_name {
       return Err("the names of /shrug and /tableflip sit apart from their keys".to_owned());
@@ -192,7 +194,7 @@ fn read_table(ix: &Index<'_>, shrug: Anchor, tableflip: Anchor) -> Found<Builtin
    }
    let shrug_at = names.iter().position(|name| name == "shrug");
    let table = first - key_at;
-   Ok(BuiltinTable {
+   Ok(CommandTable {
       rows: Rows {
          start: table,
          count,
@@ -210,14 +212,14 @@ fn read_table(ix: &Index<'_>, shrug: Anchor, tableflip: Anchor) -> Found<Builtin
    })
 }
 
-fn check_entry(ix: &Index<'_>, key: usize) -> Found<()> {
+fn check_entry(ix: &CodeMap<'_>, key: usize) -> Found<()> {
    const MOST: usize = 25;
-   let width = ix.image.pointer_width;
+   let width = WORD;
    let is_text = |slot: usize| {
       let text = text_at(ix, slot, LONGEST_TEXT);
       text.is_some_and(|text| str::from_utf8(text).is_ok())
    };
-   if !is_text(key + entry::DESCRIPTION * width) {
+   if !is_text(key + entry::ABOUT * width) {
       return Err("no description".to_owned());
    }
    let options = key + entry::OPTIONS * width;
@@ -232,11 +234,11 @@ fn check_entry(ix: &Index<'_>, key: usize) -> Found<()> {
          text.is_some_and(|text| text.iter().all(|byte| is_letter(byte) || *byte == b'_'))
       };
       let kind = ix.image.read_u32(at + option::TYPE);
-      let flags = ix.image.read(at + option::REQUIRED, 2);
+      let flags = ix.image.read(at + option::NEEDED, 2);
       spelled(option::NAME, LONGEST_NAME, u8::is_ascii_lowercase)
-         && spelled(option::KEY, LONGEST_KEY, u8::is_ascii_uppercase)
-         && is_text(at + option::DESCRIPTION)
-         && kind.is_some_and(|kind| option::TYPES.contains(&kind))
+         && spelled(option::LABEL_KEY, LONGEST_KEY, u8::is_ascii_uppercase)
+         && is_text(at + option::ABOUT)
+         && kind.is_some_and(|kind| option::KINDS.contains(&kind))
          && flags.is_some_and(|flags| flags.iter().all(|flag| *flag <= 1))
    };
    let odd = (0..len).find(|at| !is_option(list + at * option::SIZE));
@@ -245,7 +247,7 @@ fn check_entry(ix: &Index<'_>, key: usize) -> Found<()> {
    })
 }
 
-pub(super) fn listing<'ix>(ix: &'ix Index<'_>, table: &BuiltinTable) -> Found<Func<'ix>> {
+pub(super) fn listing<'ix>(ix: &'ix CodeMap<'_>, table: &CommandTable) -> Found<Func<'ix>> {
    let users = ix.funcs(ix.uses(table.rows.start));
    let starts = users.starts();
    let collects = |func: &Func<'_>| {
@@ -257,7 +259,7 @@ pub(super) fn listing<'ix>(ix: &'ix Index<'_>, table: &BuiltinTable) -> Found<Fu
    users.filter(collects).one("getBuiltInCommands")
 }
 
-pub(super) fn convert_of(ix: &Index<'_>, collect: &Func<'_>) -> Option<usize> {
+pub(super) fn convert_of(ix: &CodeMap<'_>, collect: &Func<'_>) -> Option<usize> {
    const SHIM: usize = 0x100;
    let source = ix.source("state-core/src/builtin_commands.rs");
    let in_source = |callee: &usize| source.starts_with(*callee);

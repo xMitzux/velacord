@@ -21,7 +21,7 @@ static FROM_STR: OnceLock<SourceFn> = OnceLock::new();
 static RAIL: OnceLock<RailFn> = OnceLock::new();
 static HEADER: OnceLock<HeaderFn> = OnceLock::new();
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyMap<'_>) {
    let found = match crate::located::get("sticker::server_icons", || sticker::server_icons(ix)) {
       Ok(found) => found,
       Err(err) => {

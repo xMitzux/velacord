@@ -10,47 +10,28 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::rewrite_handler::Verdict;
-use velacord::plugin::{
-   discord::{
-      Interceptor,
+use velacord_sdk::{
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   past::{
+      self,
+      Cell,
+   },
+   rest::{
+      self,
+      Endpoint,
       Method,
       Request,
-      Response,
       Route,
-      get,
    },
-   discord_write::intercept_responses,
-   entities::Body,
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-      sleep,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   rewrite::{
-      enqueue,
-      intercept,
-   },
-   storage,
-   stores::{
-      Cell,
-      sql,
-   },
-};
-use velacord_sdk::{
-   Api,
-   Event,
+   store,
 };
 
 use crate::people::People;
@@ -76,13 +57,13 @@ enum Hook {
    Refresh,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "applyToIgnored",
       title = "Also hide ignored users",
-      description = "Messages from people you set to Ignore disappear too, just like from people you blocked",
-      default = true
+      about = "Messages from people you set to Ignore disappear too, just like from people you blocked",
+      usual = true
    )]
    apply_to_ignored: bool,
 }
@@ -102,21 +83,21 @@ struct State {
    refreshing:   u64,
    failures:     u32,
    notes:        VecDeque<Note>,
-   hooks:        Vec<Subscription>,
-   history:      Option<Interceptor>,
+   hooks:        Vec<Listener>,
+   history:      Option<rest::Watch>,
 }
 
 impl State {
    fn update(&mut self) {
       let mut hidden = self.people.hidden(self.with_ignored);
-      if let Some(me) = current_user() {
+      if let Some(me) = app::me() {
          hidden.remove(&me);
       }
       let somebody_new = hidden.difference(&self.hidden).next().is_some();
       self.hidden = hidden;
       if somebody_new {
          self.cleaning += 1;
-         defer(Hook::Clean.into(), self.cleaning);
+         app::later(Hook::Clean, self.cleaning);
       }
    }
 
@@ -150,7 +131,11 @@ impl State {
       }
       let tries = if self.failures > 7 { 7 } else { self.failures };
       let wait = FIRST_RETRY_MS * (1 << (tries - 1));
-      if wait > LONGEST_RETRY_MS { LONGEST_RETRY_MS } else { wait }
+      if wait > LONGEST_RETRY_MS {
+         LONGEST_RETRY_MS
+      } else {
+         wait
+      }
    }
 }
 
@@ -163,11 +148,11 @@ fn people_are(people: People) {
       if state.people == people {
          return;
       }
-      if let Err(err) = storage::set(SAVED, &people.to_saved()) {
-         write(
-            Level::Warn,
-            &format!("the list of blocked people can't be saved: {}", err.name()),
-         );
+      if let Err(err) = store::write(SAVED, &people.to_saved()) {
+         app::warn(&format!(
+            "the list of blocked people can't be saved: {}",
+            err.name()
+         ));
       }
       state.people = people;
       state.update();
@@ -179,22 +164,22 @@ fn refresh_soon() {
       state.refreshing += 1;
       state.refreshing
    });
-   defer(Hook::Refresh.into(), request);
+   app::later(Hook::Refresh, request);
 }
 
 async fn refresh() {
-   let account = current_user();
-   let answer = match get(LIST.to_owned()).await {
-      Ok(response) if response.status == 200 => Value::parse(&response.body),
+   let account = app::me();
+   let answer = match rest::get(LIST.to_owned()).await {
+      Ok(response) if response.status == 200 => response.body.tree(),
       Ok(response) => {
-         write(
-            Level::Warn,
-            &format!("the block list didn't load, status {}", response.status),
-         );
+         app::warn(&format!(
+            "the block list didn't load, status {}",
+            response.status
+         ));
          None
       },
       Err(err) => {
-         write(Level::Info, &format!("the block list didn't load: {}", err.name()));
+         app::note(&format!("the block list didn't load: {}", err.name()));
          None
       },
    };
@@ -204,7 +189,7 @@ async fn refresh() {
       return;
    };
    STATE.with_borrow_mut(|state| state.failures = 0);
-   if current_user() == account {
+   if app::me() == account {
       people_are(People::from_list(&relationships));
    }
 }
@@ -212,17 +197,17 @@ async fn refresh() {
 fn text_in(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Integer(number) => Some(number.to_string()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Null | Cell::Real(_) => None,
+      Cell::Whole(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Nothing | Cell::Number(_) => None,
    }
 }
 
 async fn rows(query: &str, argument: String) -> Vec<Vec<Cell>> {
-   match sql(query.to_owned(), vec![argument]).await {
+   match past::ask(query.to_owned(), vec![argument]).await {
       Ok(found) => found.rows,
       Err(err) => {
-         write(Level::Warn, &format!("Discord's saved messages can't be read: {err}"));
+         app::warn(&format!("Discord's saved messages can't be read: {err}"));
          Vec::new()
       },
    }
@@ -275,11 +260,8 @@ async fn take_out(channel: u64, messages: &[u64]) {
          .collect::<Vec<_>>()
          .join(",");
       let event = format!(r#"{{"ids":[{ids}],"channel_id":"{channel}"{server}}}"#);
-      if let Err(err) = enqueue(Event::MessageDeleteBulk.name(), &event) {
-         write(
-            Level::Warn,
-            &format!("saved messages can't be removed: {}", err.name()),
-         );
+      if let Err(err) = events::feed(Event::MessageDeleteBulk, &event) {
+         app::warn(&format!("saved messages can't be removed: {}", err.name()));
          return;
       }
    }
@@ -291,9 +273,8 @@ async fn clean(request: u64) {
       take_out(channel, &messages).await;
    }
    for round in 0..CLEANING_ROUNDS {
-      let hidden = STATE.with_borrow(|state| {
-         (state.cleaning == request).then(|| state.hidden.clone())
-      });
+      let hidden =
+         STATE.with_borrow(|state| (state.cleaning == request).then(|| state.hidden.clone()));
       let Some(hidden) = hidden.filter(|hidden| !hidden.is_empty()) else {
          return;
       };
@@ -304,19 +285,17 @@ async fn clean(request: u64) {
       for (channel, messages) in channels {
          take_out(channel, &messages).await;
       }
-      sleep(SETTLE_MS).await;
+      app::sleep(SETTLE_MS).await;
    }
 }
 
-fn signed_in(ready: &Value) {
-   let account = ready
-      .get("user")
-      .and_then(|user| user.get("id")?.unsigned());
-   let front = current_user();
+fn signed_in(ready: &Tree) {
+   let account = ready.id("user/id");
+   let front = app::me();
    if front.is_some() && account != front {
       return;
    }
-   if let Some(relationships) = ready.get("relationships") {
+   if let Some(relationships) = ready.at("relationships") {
       people_are(People::from_list(&relationships));
    }
 }
@@ -324,7 +303,6 @@ fn signed_in(ready: &Value) {
 struct NoBlockedMessages;
 
 #[velacord_sdk::plugin(
-   grants: [rewrite, discord_write],
    description: "Makes messages from people you blocked or ignored disappear completely, without the line that Discord leaves behind",
    warning: "Reads your block list from Discord and saves the IDs of blocked and ignored people on this PC. Deletes their messages from the message cache on this PC. Nothing is sent anywhere",
    version: "1.2.3",
@@ -332,28 +310,24 @@ struct NoBlockedMessages;
    enabled: false,
    restart: true,
    tags: Hook,
-   settings: Options,
+   options: Options,
 )]
 impl Plugin for NoBlockedMessages {
-   async fn init() -> Result<(), String> {
-      let everywhere = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let everywhere = Only::ALL;
       let hooks = vec![
-         intercept(Hook::Message.into(), Event::MessageCreate.name(), everywhere)?,
-         intercept(Hook::Message.into(), Event::MessageUpdate.name(), everywhere)?,
-         subscribe(Hook::Ready.into(), Event::Ready.name(), everywhere)?,
-         subscribe(Hook::Changed.into(), Event::RelationshipAdd.name(), everywhere)?,
-         subscribe(Hook::Changed.into(), Event::RelationshipUpdate.name(), everywhere)?,
-         subscribe(Hook::Removed.into(), Event::RelationshipRemove.name(), everywhere)?,
+         events::listen_first(Hook::Message, Event::MessageCreate, everywhere)?,
+         events::listen_first(Hook::Message, Event::MessageUpdate, everywhere)?,
+         events::listen(Hook::Ready, Event::Ready, everywhere)?,
+         events::listen(Hook::Changed, Event::RelationshipAdd, everywhere)?,
+         events::listen(Hook::Changed, Event::RelationshipUpdate, everywhere)?,
+         events::listen(Hook::Removed, Event::RelationshipRemove, everywhere)?,
       ];
-      let history = intercept_responses(Hook::History.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Api::Messages.into(),
-      });
-      let saved = storage::get(SAVED).and_then(|text| People::from_saved(&text));
+      let history = rest::hold_answers(
+         Hook::History,
+         &Route::to(Endpoint::Messages).only(Method::Get),
+      );
+      let saved = store::read(SAVED).and_then(|text| People::from_saved(&text));
       STATE.with_borrow_mut(|state| {
          state.with_ignored = Options::load().apply_to_ignored;
          state.people = saved.unwrap_or_default();
@@ -365,25 +339,25 @@ impl Plugin for NoBlockedMessages {
       Ok(())
    }
 
-   fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
+   fn passes(_tag: Hook, payload: &Heard) -> bool {
       let Some(author) = payload.author() else {
-         return Verdict::Keep;
+         return true;
       };
       STATE.with_borrow_mut(|state| {
          if state.hidden.contains(&author) {
-            return Verdict::Drop;
+            return false;
          }
-         if payload.event() == Event::MessageCreate.name()
-            && let (Some(channel), Some(message)) = (payload.channel(), payload.id())
+         if payload.is(Event::MessageCreate)
+            && let (Some(channel), Some(message)) = (payload.channel(), payload.id("id"))
          {
             state.note(channel, message, author);
          }
-         Verdict::Keep
+         true
       })
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       if tag == Hook::Ready {
          signed_in(&json);
          return;
@@ -398,16 +372,11 @@ impl Plugin for NoBlockedMessages {
       refresh_soon();
    }
 
-   async fn discord_rewrite_response(
-      _tag: Hook,
-      request: Request,
-      status: u16,
-      body: &Body,
-   ) -> Option<Response> {
+   async fn held(_tag: Hook, request: Request, status: u16, body: &Tree) -> Option<(u16, String)> {
       if status != 200 {
          return None;
       }
-      let messages = body.json()?;
+      let messages = body.at("")?;
       let hidden = STATE.with_borrow_mut(|state| {
          if let Some(channel) = request.channel {
             for (message, author) in history::authors(&messages) {
@@ -420,14 +389,14 @@ impl Plugin for NoBlockedMessages {
          return None;
       }
       let body = history::without(&request, &messages, &hidden).await?;
-      Some(Response { status, body })
+      Some((status, body))
    }
 
-   async fn deferred(tag: Hook, id: u64) {
+   async fn later(tag: Hook, id: u64) {
       match tag {
          Hook::Clean => clean(id).await,
          Hook::Refresh => {
-            sleep(STATE.with_borrow(State::wait)).await;
+            app::sleep(STATE.with_borrow(State::wait)).await;
             if STATE.with_borrow(|state| state.refreshing == id) {
                refresh().await;
             }
@@ -436,11 +405,11 @@ impl Plugin for NoBlockedMessages {
       }
    }
 
-   async fn account_switched(_user: u64) {
+   async fn account(_user: u64) {
       refresh().await;
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       STATE.with_borrow_mut(|state| {
          state.with_ignored = options.apply_to_ignored;
          state.update();

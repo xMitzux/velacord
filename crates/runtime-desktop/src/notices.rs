@@ -27,13 +27,13 @@ pub const DURATION: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Notice {
-   pub source:   String,
-   pub title:    String,
-   pub body:     Option<String>,
-   pub accent:   Option<u32>,
-   pub duration: Option<Duration>,
-   pub picture:  Option<Picture>,
-   pub actions:  Vec<NoticeAction>,
+   pub actions:   Vec<NoticeButton>,
+   pub picture:   Option<Picture>,
+   pub accent:    Option<u32>,
+   pub title:     String,
+   pub body:      Option<String>,
+   pub source:    String,
+   pub stays_for: Option<Duration>,
 }
 
 #[derive(Clone)]
@@ -43,7 +43,7 @@ pub struct Picture {
 }
 
 #[derive(Clone)]
-pub struct NoticeAction {
+pub struct NoticeButton {
    pub label:   String,
    pub primary: bool,
    pub run:     Arc<dyn Fn() + Send + Sync>,
@@ -52,18 +52,18 @@ pub struct NoticeAction {
 impl Notice {
    pub fn plain(source: &str, title: &str, body: Option<&str>) -> Self {
       Self {
-         source:   source.into(),
-         title:    title.into(),
-         body:     body.map(Into::into),
-         accent:   None,
-         duration: Some(DURATION),
-         picture:  None,
-         actions:  Vec::new(),
+         source:    source.into(),
+         title:     title.into(),
+         body:      body.map(Into::into),
+         accent:    None,
+         stays_for: Some(DURATION),
+         picture:   None,
+         actions:   Vec::new(),
       }
    }
 }
 
-impl NoticeAction {
+impl NoticeButton {
    pub fn new(label: &str, primary: bool, run: impl Fn() + Send + Sync + 'static) -> Self {
       let run = Arc::new(run);
       Self {
@@ -84,7 +84,7 @@ struct Held {
 impl Held {
    fn time_left(&self, now: Instant) -> Option<f32> {
       let left = self.until?.saturating_duration_since(now);
-      let whole = self.notice.duration?.as_secs_f32().max(f32::EPSILON);
+      let whole = self.notice.stays_for?.as_secs_f32().max(f32::EPSILON);
       Some((left.as_secs_f32() / whole).min(1.0))
    }
 }
@@ -132,7 +132,7 @@ impl Board {
       let shown = &mut self.held[waiting..];
       let mut has_started = false;
       for held in shown.iter_mut().filter(|held| held.until.is_none()) {
-         held.until = held.notice.duration.and_then(|time| now.checked_add(time));
+         held.until = held.notice.stays_for.and_then(|time| now.checked_add(time));
          has_started |= held.until.is_some();
       }
       (shown.to_vec(), has_started)
@@ -235,7 +235,7 @@ mod tests {
 
    fn timed(seconds: u64) -> Notice {
       Notice {
-         duration: Some(Duration::from_secs(seconds)),
+         stays_for: Some(Duration::from_secs(seconds)),
          ..Notice::plain("test", "title", None)
       }
    }
@@ -269,7 +269,7 @@ mod tests {
    fn a_notice_without_an_end_stays() {
       let mut board = Board::empty();
       let id = board.add(Notice {
-         duration: None,
+         stays_for: None,
          ..timed(1)
       });
       let now = Instant::now();

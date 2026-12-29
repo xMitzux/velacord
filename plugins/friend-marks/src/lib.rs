@@ -3,50 +3,45 @@ use std::{
    collections::BTreeMap,
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
    },
-   json::Value,
    lists::{
-      Mark,
-      Marked,
-      Rules,
-      SideList,
-      abilities,
-      rules_for,
+      self,
+      Label,
+      RuleSet,
+      Which,
    },
-   log::{
-      Level,
-      write,
-   },
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
 };
-use velacord_sdk::Event;
 
 const FRIEND: u64 = 1;
 const INCOMING_REQUEST: u64 = 3;
 const REQUEST_GREY: u32 = 0xFFB5_BAC1;
 const MOST_MARKS: usize = 5_000;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Offers)]
 enum Tint {
    #[default]
-   #[choice(value = "gold", label = "Gold")]
+   #[offer(value = "gold", label = "Gold")]
    Gold,
-   #[choice(value = "pink", label = "Pink")]
+   #[offer(value = "pink", label = "Pink")]
    Pink,
-   #[choice(value = "blue", label = "Blue")]
+   #[offer(value = "blue", label = "Blue")]
    Blue,
-   #[choice(value = "green", label = "Green")]
+   #[offer(value = "green", label = "Green")]
    Green,
-   #[choice(value = "purple", label = "Purple")]
+   #[offer(value = "purple", label = "Purple")]
    Purple,
 }
 
@@ -62,20 +57,20 @@ impl Tint {
    }
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "color",
       title = "Star color",
-      description = "The color of the star next to your friends",
-      default = Tint::Gold
+      about = "The color of the star next to your friends",
+      usual = Tint::Gold
    )]
    color:    Tint,
-   #[setting(
+   #[option(
       key = "requests",
       title = "Also mark friend requests",
-      description = "Show wants to be friends next to people who sent you a friend request",
-      default = false
+      about = "Show wants to be friends next to people who sent you a friend request",
+      usual = false
    )]
    requests: bool,
 }
@@ -93,9 +88,9 @@ struct State {
    kinds:    BTreeMap<u64, u64>,
    color:    u32,
    requests: bool,
-   rules:    Option<Rules>,
+   rules:    Option<RuleSet>,
    shown:    Vec<(u64, String, u32)>,
-   hooks:    Vec<Subscription>,
+   hooks:    Vec<Listener>,
 }
 
 thread_local! {
@@ -105,23 +100,23 @@ thread_local! {
 fn cell_id(cell: Option<&Cell>) -> Option<u64> {
    match cell? {
       Cell::Text(text) => text.trim().parse().ok(),
-      Cell::Integer(number) => u64::try_from(*number).ok(),
-      Cell::Blob(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
+      Cell::Whole(number) => u64::try_from(*number).ok(),
+      Cell::Bytes(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
       _ => None,
    }
 }
 
-fn id_of(value: &Value) -> Option<u64> {
+fn id_of(value: &Tree) -> Option<u64> {
    value
-      .text()
+      .as_text()
       .and_then(|text| text.trim().parse().ok())
-      .or_else(|| value.unsigned())
+      .or_else(|| value.as_id())
 }
 
 async fn relationships() -> BTreeMap<u64, u64> {
    let query = "SELECT k, json_extract(CAST(v AS TEXT), '$.user_id'), \
                 json_extract(CAST(v AS TEXT), '$.type') FROM relationships";
-   match sql(query.to_owned(), Vec::new()).await {
+   match past::ask(query.to_owned(), Vec::new()).await {
       Ok(rows) => {
          rows
             .rows
@@ -133,7 +128,7 @@ async fn relationships() -> BTreeMap<u64, u64> {
             .collect()
       },
       Err(err) => {
-         write(Level::Warn, &format!("reading friends: {err}"));
+         app::warn(&format!("reading friends: {err}"));
          BTreeMap::new()
       },
    }
@@ -164,18 +159,16 @@ fn publish() {
       let marks = wanted
          .iter()
          .map(|(user, text, color)| {
-            Marked {
-               id:   *user,
-               mark: Mark {
-                  text:  text.clone(),
-                  color: Some(*color),
-               },
+            Label {
+               about: *user,
+               text:  text.clone(),
+               color: Some(*color),
             }
          })
          .collect::<Vec<_>>();
-      match rules.mark(&marks) {
+      match rules.label(&marks) {
          Ok(()) => state.shown = wanted,
-         Err(err) => write(Level::Warn, &format!("marking friends: {}", err.name())),
+         Err(err) => app::warn(&format!("marking friends: {}", err.name())),
       }
    });
 }
@@ -186,12 +179,12 @@ async fn reload() {
    publish();
 }
 
-fn relation(payload: &Payload, removed: bool) {
-   let json = payload.json();
-   let Some(user) = json.get("id").as_ref().and_then(id_of) else {
+fn relation(payload: &Heard, removed: bool) {
+   let json = payload;
+   let Some(user) = json.at("id").as_ref().and_then(id_of) else {
       return;
    };
-   let kind = json.get("type").and_then(|kind| kind.unsigned());
+   let kind = json.id("type");
    STATE.with_borrow_mut(|state| {
       match (removed, kind) {
          (true, _) => {
@@ -217,8 +210,7 @@ struct FriendMarks;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    tags: Hook,
    description: "Puts a star next to your friends in server member lists so you spot them quickly",
    version: "1.0.0",
@@ -226,17 +218,13 @@ struct FriendMarks;
    enabled: false,
 )]
 impl Plugin for FriendMarks {
-   async fn init() -> Result<(), String> {
-      if !abilities(SideList::Members).mark {
-         write(Level::Info, "this Discord build cannot label the member list");
+   async fn start() -> Result<(), String> {
+      if !lists::powers(Which::Members).mark {
+         app::note("this Discord build cannot label the member list");
          return Ok(());
       }
-      let list_rules = rules_for(SideList::Members).map_err(|err| err.name().to_owned())?;
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let list_rules = lists::rules(Which::Members).map_err(|err| err.name().to_owned())?;
+      let all = Only::ALL;
       let hooks = [
          (Hook::Ready, Event::Ready),
          (Hook::Added, Event::RelationshipAdd),
@@ -245,8 +233,8 @@ impl Plugin for FriendMarks {
       ]
       .into_iter()
       .filter_map(|(hook, event)| {
-         subscribe(hook.into(), event.name(), all)
-            .inspect_err(|err| write(Level::Warn, &format!("no {} events: {err:?}", event.name())))
+         events::listen(hook, event, all)
+            .inspect_err(|err| app::warn(&format!("no {} events: {err:?}", event.name())))
             .ok()
       })
       .collect();
@@ -260,12 +248,12 @@ impl Plugin for FriendMarks {
       Ok(())
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
+   async fn changed(_key: OptionsKey, options: Options) {
       take_options(&options);
       publish();
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       match tag {
          Hook::Ready => reload().await,
          Hook::Added | Hook::Changed => relation(payload, false),

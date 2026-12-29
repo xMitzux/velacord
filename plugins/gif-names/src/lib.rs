@@ -11,57 +11,46 @@ use browser::{
    Browser,
    Task,
 };
-use exports::velacord::plugin::{
-   commands_handler::Outcome as PlainOutcome,
-   messages_handler::Verdict,
-   ui_handler::Event,
-};
 use library::{
    Library,
    NamedGif,
 };
 use naming::Naming;
-use velacord::plugin::{
-   commands::{
-      Argument,
-      Command,
-      Outcome,
-      Parameter,
-      ParameterKind,
-      Suggestion,
-      Value as Given,
-      declare,
-      register,
-   },
-   entities::Message,
-   log::{
-      Level,
-      write,
-   },
-   messages::{
-      SendHook,
-      hook_send,
-   },
-   types::{
-      Icon,
-      Place,
-   },
-   ui::{
-      Action,
-      Choice,
+use velacord_sdk::{
+   Icon,
+   Message,
+   Spot,
+   Trouble,
+   Verdict,
+   app,
+   chat::{
+      self,
       Completion,
-      Completions,
-      GifAction,
-      MessageAction,
-      PickedGif,
-      UiError,
-      add_completions,
-      add_gif_action,
-      add_message_action,
-      copy,
-      insert_composer,
-      toast,
    },
+   commands::{
+      self,
+      Call,
+      Command,
+      Field,
+      Form,
+      Given,
+      Hint,
+      Takes,
+   },
+   menus::{
+      self,
+      Choice,
+      Entry,
+      Gif,
+      Menu,
+      Row,
+   },
+   screen,
+   typing::{
+      self,
+      Moment,
+   },
+   view::Touch,
 };
 
 const SENDING: u32 = 1;
@@ -73,19 +62,19 @@ const NAME_PARAMETER: &str = "name";
 const MOST_COMPLETIONS: usize = 1024;
 const MOST_SUGGESTIONS: usize = 25;
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "replace",
       title = "Send GIFs by name",
-      description = "A name between colons, like :jolly:, is sent as the GIF you gave that name",
-      default = true
+      about = "A name between colons, like :jolly:, is sent as the GIF you gave that name",
+      usual = true
    )]
    replace: bool,
-   #[setting(
+   #[option(
       key = "library",
       title = "GIF library",
-      description = "Look through the GIFs you named, rename or delete them"
+      about = "Look through the GIFs you named, rename or delete them"
    )]
    #[expect(dead_code, reason = "a button has no value to read")]
    library: (),
@@ -99,10 +88,10 @@ enum Window {
 struct State {
    library:     Library,
    window:      Option<Window>,
-   completions: Option<Completions>,
-   send_hook:   Option<SendHook>,
-   message_row: Option<Action>,
-   picker_row:  Option<GifAction>,
+   completions: Option<chat::Watch>,
+   send_hook:   Option<typing::Watch>,
+   message_row: Option<Entry>,
+   picker_row:  Option<Entry>,
    commands:    Vec<Command>,
 }
 
@@ -120,14 +109,14 @@ thread_local! {
    };
 }
 
-fn note(what: &str, err: UiError) {
-   write(Level::Warn, &format!("gif-names: {what}: {}", err.name()));
+fn note(what: &str, err: Trouble) {
+   app::warn(&format!("gif-names: {what}: {}", err.name()));
 }
 
 fn entry() -> Choice {
    Choice {
       label:  "Name this GIF".to_owned(),
-      icon:   Some(Icon::Mana("Gif".to_owned())),
+      icon:   Some(Icon::Named("Gif".to_owned())),
       danger: false,
    }
 }
@@ -143,20 +132,20 @@ impl State {
          .map(|gif| {
             Completion {
                name:   gif.name.clone(),
-               insert: format!(":{}:", gif.name),
+               writes: format!(":{}:", gif.name),
             }
          })
          .collect::<Vec<_>>();
       if rows.is_empty() || !Options::load().replace {
          return;
       }
-      match add_completions(&rows) {
+      match chat::complete(&rows) {
          Ok(completions) => self.completions = Some(completions),
          Err(err) => {
-            write(
-               Level::Info,
-               &format!("gif-names: names are not offered while typing: {}", err.name()),
-            );
+            app::note(&format!(
+               "gif-names: names are not offered while typing: {}",
+               err.name()
+            ));
          },
       }
    }
@@ -167,7 +156,7 @@ impl State {
          Ok(naming) => self.window = Some(Window::Naming(naming)),
          Err(err) => {
             note("the window for the name did not open", err);
-            toast("Couldn't open the window for the name");
+            screen::toast("Couldn't open the window for the name");
          },
       }
    }
@@ -178,7 +167,7 @@ impl State {
          Ok(browser) => self.window = Some(Window::Library(browser)),
          Err(err) => {
             note("the library did not open", err);
-            toast("Couldn't open your GIF library");
+            screen::toast("Couldn't open your GIF library");
          },
       }
    }
@@ -200,12 +189,12 @@ impl State {
             let library_at = naming.library_at.clone();
             self.window = None;
             self.offer_names();
-            toast(&format!("Saved as :{name}:"));
+            screen::toast(&format!("Saved as :{name}:"));
             if let Some(search) = library_at {
                self.open_library(search);
             }
          },
-         Err(reason) => toast(&reason),
+         Err(reason) => screen::toast(&reason),
       }
    }
 
@@ -234,8 +223,8 @@ impl State {
       match task {
          Task::Insert => self.insert(&gif),
          Task::CopyLink => {
-            copy(&gif.url);
-            toast("Copied link");
+            screen::copy(&gif.url);
+            screen::toast("Copied link");
          },
          Task::Rename => {
             let search = browser.search.clone();
@@ -243,8 +232,8 @@ impl State {
          },
          Task::Delete => {
             match self.library.delete(&gif.name) {
-               Ok(()) => toast(&format!("Deleted :{}:", gif.name)),
-               Err(reason) => toast(reason),
+               Ok(()) => screen::toast(&format!("Deleted :{}:", gif.name)),
+               Err(reason) => screen::toast(reason),
             }
             self.offer_names();
             self.refresh_library();
@@ -253,11 +242,11 @@ impl State {
    }
 
    fn insert(&mut self, gif: &NamedGif) {
-      match insert_composer(&format!("{} ", gif.url)) {
+      match screen::write(&format!("{} ", gif.url)) {
          Ok(()) => self.window = None,
          Err(err) => {
             note("the GIF was not put in the message box", err);
-            toast("Couldn't put the GIF in the message box. Open a chat first");
+            screen::toast("Couldn't put the GIF in the message box. Open a chat first");
          },
       }
    }
@@ -275,40 +264,45 @@ impl State {
 
 fn declare_commands() -> Vec<Command> {
    let mut commands = Vec::new();
-   let send = declare(
+   let send = commands::add(
       SEND_NAMED,
       "namedgif",
       "Send a GIF you gave a name",
-      Some(&Icon::Mana("Gif".to_owned())),
-      &[Parameter {
-         name:        NAME_PARAMETER.to_owned(),
-         description: "The name of the GIF".to_owned(),
-         kind:        ParameterKind::Text,
-         required:    true,
-      }],
+      Some(&Icon::Named("Gif".to_owned())),
+      &Form::Fields(vec![Field {
+         name: NAME_PARAMETER.to_owned(),
+         about: "The name of the GIF".to_owned(),
+         takes: Takes::Text,
+         needed: true,
+         hints: true,
+         ..Field::default()
+      }]),
    );
    match send {
-      Ok(command) => {
-         if let Err(reason) = command.suggest(NAME_PARAMETER) {
-            write(Level::Info, &format!("gif-names: /namedgif has no suggestions: {reason}"));
-         }
-         commands.push(command);
-      },
-      Err(err) => write(Level::Info, &format!("gif-names: no /namedgif here: {err:?}")),
-   }
-   match register(OPEN_LIBRARY, "gifs", "Open your library of named GIFs", Some(&Icon::Mana("Gif".to_owned()))) {
       Ok(command) => commands.push(command),
-      Err(err) => write(Level::Info, &format!("gif-names: no /gifs here: {}", err.name())),
+      Err(err) => app::note(&format!("gif-names: no /namedgif here: {err:?}")),
+   }
+   match commands::add(
+      OPEN_LIBRARY,
+      "gifs",
+      "Open your library of named GIFs",
+      Some(&Icon::Named("Gif".to_owned())),
+      &Form::Words,
+   ) {
+      Ok(command) => commands.push(command),
+      Err(err) => app::note(&format!("gif-names: no /gifs here: {}", err.name())),
    }
    commands
 }
 
-fn name_given(arguments: &[Argument]) -> String {
+fn name_given(arguments: &[(String, Given)]) -> String {
    arguments
       .iter()
       .find_map(|argument| {
-         match &argument.value {
-            Given::Text(typed) if argument.name == NAME_PARAMETER => Some(names::tidy(typed)),
+         match &argument.1 {
+            commands::Given::Text(typed) if argument.0 == NAME_PARAMETER => {
+               Some(names::tidy(typed))
+            },
             _ => None,
          }
       })
@@ -318,8 +312,8 @@ fn name_given(arguments: &[Argument]) -> String {
 struct GifNames;
 
 #[velacord_sdk::plugin(
-   settings: Options,
-   grants: [messages, http],
+   options: Options,
+   web: true,
    description: "Lets you give GIFs a name and send them by writing :name:, with a library to look them up",
    warning: "Naming a GIF or opening the library can load the GIFs straight from the site they are on, like Tenor or Giphy. Saves the names you give with the GIF links on this PC",
    version: "1.1.4",
@@ -327,79 +321,79 @@ struct GifNames;
    enabled: false,
 )]
 impl Plugin for GifNames {
-   async fn init() -> Result<(), String> {
-      let library = Library::load().ok_or("Cannot read the complete GIF library. Saved data was preserved")?;
-      let message_row = add_message_action(MESSAGE_ROW, &MessageAction {
-         row:         entry(),
-         priority:    0,
-         conditional: true,
-         children:    Vec::new(),
+   async fn start() -> Result<(), String> {
+      let library =
+         Library::load().ok_or("Cannot read the complete GIF library. Saved data was preserved")?;
+      let message_row = menus::add(MESSAGE_ROW, Menu::Message, &Row {
+         face:       entry(),
+         order:      0,
+         asks_first: true,
+         children:   Vec::new(),
       });
-      let picker_row = add_gif_action(PICKER_ROW, &entry());
+      let picker_row = menus::add(PICKER_ROW, Menu::Gif, &Row::of(entry()));
       if let Err(err) = &message_row {
          note("no row in the menu of messages", *err);
       }
       if let Err(err) = &picker_row {
-         write(Level::Info, &format!("gif-names: no row in the GIF picker here: {}", err.name()));
+         app::note(&format!(
+            "gif-names: no row in the GIF picker here: {}",
+            err.name()
+         ));
       }
+      let hook = typing::follow(SENDING, Moment::Send)?;
       STATE.with_borrow_mut(|state| {
          state.library = library;
          state.message_row = message_row.ok();
          state.picker_row = picker_row.ok();
-         state.send_hook = Some(hook_send(SENDING));
+         state.send_hook = Some(hook);
          state.commands = declare_commands();
          state.offer_names();
       });
       Ok(())
    }
 
-   fn send(_tag: u32, text: String, _place: Place) -> Verdict {
+   fn before_send(_tag: u32, text: String, _place: Spot) -> Verdict {
       if !Options::load().replace {
          return Verdict::Keep;
       }
       let changed = STATE.with_borrow(|state| {
-         names::with_links(&text, |name| state.library.named(name).map(|gif| gif.url.clone()))
+         names::with_links(&text, |name| {
+            state.library.named(name).map(|gif| gif.url.clone())
+         })
       });
-      changed.map_or(Verdict::Keep, Verdict::Replace)
+      changed.map_or(Verdict::Keep, Verdict::Swap)
    }
 
-   fn action_visible(_tag: u32, message: &Message) -> bool {
+   fn message_fits(_tag: u32, message: &Message) -> bool {
       found::in_message(message).is_some()
    }
 
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+   async fn message_chosen(_tag: u32, _child: Option<u32>, message: &Message) {
       match found::in_message(message) {
          Some(gif) => STATE.with_borrow_mut(|state| state.open_naming(gif, None)),
-         None => toast("There is no GIF in this message"),
+         None => screen::toast("There is no GIF in this message"),
       }
    }
 
-   async fn gif_action(_tag: u32, gif: PickedGif) {
+   async fn gif_chosen(_tag: u32, gif: Gif) {
       STATE.with_borrow_mut(|state| state.open_naming(found::in_picker(gif), None));
    }
 
-   async fn command_with(_tag: u32, arguments: Vec<Argument>, _place: Place) -> Outcome {
-      let name = name_given(&arguments);
+   async fn run(tag: u32, call: Call) -> commands::Answer {
+      if tag == OPEN_LIBRARY {
+         STATE.with_borrow_mut(|state| state.open_library(String::new()));
+         return commands::Answer::Nothing;
+      }
+      let name = name_given(&call.given);
       STATE.with_borrow(|state| {
          state.library.named(&name).map_or_else(
-            || Outcome::Reply(format!("No GIF named :{name}:. /gifs lists yours")),
-            |gif| Outcome::Send(gif.url.clone()),
+            || commands::Answer::Reply(format!("No GIF named :{name}:. /gifs lists yours")),
+            |gif| commands::Answer::Send(gif.url.clone()),
          )
       })
    }
 
-   async fn command(_tag: u32, _typed: String, _place: Place) -> PlainOutcome {
-      STATE.with_borrow_mut(|state| state.open_library(String::new()));
-      PlainOutcome::None
-   }
-
-   async fn suggestions(
-      _tag: u32,
-      _parameter: String,
-      typed: String,
-      _arguments: Vec<Argument>,
-      _place: Place,
-   ) -> Vec<Suggestion> {
+   async fn hints(_tag: u32, _call: Call, _field: String, typed: String) -> Vec<Hint> {
       STATE.with_borrow(|state| {
          state
             .library
@@ -407,7 +401,7 @@ impl Plugin for GifNames {
             .into_iter()
             .take(MOST_SUGGESTIONS)
             .map(|gif| {
-               Suggestion {
+               Hint {
                   label: format!(":{}:", gif.name),
                   value: gif.name,
                }
@@ -416,28 +410,30 @@ impl Plugin for GifNames {
       })
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       STATE.with_borrow_mut(|state| {
          match (tag, event) {
-            (naming::NAME, Event::Input(typed)) => state.type_name(typed),
-            (naming::NAME, Event::Submit(typed)) => {
+            (naming::NAME, Touch::Typed(typed)) => state.type_name(typed),
+            (naming::NAME, Touch::Entered(typed)) => {
                state.type_name(typed);
                state.save_name();
             },
-            (naming::SAVE, Event::Press) => state.save_name(),
-            (browser::SEARCH, Event::Input(search) | Event::Submit(search)) => state.search(search),
-            (_, Event::Press) => state.run(tag),
-            (_, Event::Dismissed) => state.closed(tag),
+            (naming::SAVE, Touch::Pressed) => state.save_name(),
+            (browser::SEARCH, Touch::Typed(search) | Touch::Entered(search)) => {
+               state.search(search)
+            },
+            (_, Touch::Pressed) => state.run(tag),
+            (_, Touch::Closed) => state.closed(tag),
             _ => {},
          }
       });
    }
 
-   async fn setting_changed(_key: OptionsKey, _options: Options) {
+   async fn changed(_key: OptionsKey, _options: Options) {
       STATE.with_borrow_mut(State::offer_names);
    }
 
-   async fn setting_pressed(_key: String) {
+   async fn pressed(_key: String) {
       STATE.with_borrow_mut(|state| state.open_library(String::new()));
    }
 }

@@ -1,8 +1,8 @@
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Op,
       RegSet,
       Step,
@@ -17,7 +17,7 @@ pub(super) struct Colors {
    pub size:    usize,
 }
 
-pub(super) fn colors(ix: &Index<'_>) -> Found<Colors> {
+pub(super) fn colors(ix: &CodeMap<'_>) -> Found<Colors> {
    const TOKENS: [&[u8]; 6] = [
       b"background-base-lowest",
       b"background-brand",
@@ -49,24 +49,24 @@ pub(super) fn colors(ix: &Index<'_>) -> Found<Colors> {
    })
 }
 
-fn last_token(ix: &Index<'_>, steps: &[Step]) -> Option<usize> {
+fn last_token(ix: &CodeMap<'_>, steps: &[Step]) -> Option<usize> {
    const TOKENS: std::ops::Range<usize> = TOKEN..0x10_000;
    const FEWEST: usize = 0x400;
    const GAPS: usize = 0x20;
    let offsets = steps.iter().filter_map(|step| {
       match step.op {
-         Op::Offset { base, offset, .. } if base != ix.isa.sp() => usize::try_from(offset).ok(),
+         Op::Offset { base, disp, .. } if base != ix.isa.sp() => usize::try_from(disp).ok(),
          _ => None,
       }
    });
    let tokens = offsets
-      .filter(|offset| TOKENS.contains(offset) && offset.is_multiple_of(TOKEN))
+      .filter(|disp| TOKENS.contains(disp) && disp.is_multiple_of(TOKEN))
       .settled();
    let last = *tokens.last()?;
    (last >= FEWEST && tokens.len() * TOKEN + GAPS >= last).then_some(last)
 }
 
-fn is_written(ix: &Index<'_>, lookup: &Func<'_>) -> bool {
+fn is_written(ix: &CodeMap<'_>, lookup: &Func<'_>) -> bool {
    const NEAR: usize = 8;
    lookup.callers().iter().any(|caller| {
       let steps = caller.steps();
@@ -78,7 +78,7 @@ fn is_written(ix: &Index<'_>, lookup: &Func<'_>) -> bool {
          behind.any(|step| {
             let into = step.op.store().map(|(_, into)| into);
             let writes =
-               into.is_some_and(|into| color.has(into.base) && (into.offset, into.size) == (0, 4));
+               into.is_some_and(|into| color.has(into.base) && (into.disp, into.size) == (0, 4));
             color.pass(ix.isa, step);
             writes
          })
@@ -89,7 +89,7 @@ fn is_written(ix: &Index<'_>, lookup: &Func<'_>) -> bool {
 impl Colors {
    pub(super) fn table_size(
       &self,
-      ix: &Index<'_>,
+      ix: &CodeMap<'_>,
       drop: usize,
       arc_colors_data: usize,
    ) -> Found<usize> {

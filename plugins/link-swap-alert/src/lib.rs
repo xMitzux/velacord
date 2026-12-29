@@ -10,36 +10,28 @@ use std::{
    },
 };
 
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      now,
-   },
-   json::{
-      Kind as JsonKind,
-      Value,
-   },
-   log::{
-      Level,
-      write,
-   },
-   ui::{
-      Decorator,
-      Piece,
-      Rendered,
-      decorate,
-      notify,
-   },
-};
 use velacord_sdk::{
-   Decoration,
-   Event,
+   Tree,
+   app,
+   data,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   marks::{
+      self,
+      Drawing,
+      Marker,
+      Piece,
+      Place,
+   },
+   screen::{
+      self,
+      Note,
+   },
 };
 
 const DISCORD_EPOCH: u64 = 1_420_070_400_000;
@@ -55,20 +47,20 @@ enum Hook {
    Header,
 }
 
-#[derive(velacord_sdk::Settings)]
+#[derive(velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "notify_dms",
       title = "Notify me in DMs",
-      description = "Send a notification when a link is swapped in a direct message or group chat",
-      default = true
+      about = "Send a notification when a link is swapped in a direct message or group chat",
+      usual = true
    )]
    notify_dms: bool,
-   #[setting(
+   #[option(
       key = "bots",
       title = "Also bots",
-      description = "Watch messages from bots too. They change their messages often, so this is off by default",
-      default = false
+      about = "Watch messages from bots too. They change their messages often, so this is off by default",
+      usual = false
    )]
    bots:       bool,
 }
@@ -79,8 +71,8 @@ struct State {
    order:     VecDeque<u64>,
    marked:    HashSet<u64>,
    marks:     VecDeque<u64>,
-   decorator: Option<Decorator>,
-   hooks:     Vec<Subscription>,
+   decorator: Option<Marker>,
+   hooks:     Vec<Listener>,
 }
 
 thread_local! {
@@ -88,7 +80,10 @@ thread_local! {
 }
 
 fn urls(content: &str) -> BTreeSet<String> {
-   links::links_in(content).into_iter().map(|link| link.url.to_lowercase()).collect()
+   links::links_in(content)
+      .into_iter()
+      .map(|link| link.url.to_lowercase())
+      .collect()
 }
 
 fn remember(id: u64, found: BTreeSet<String>) {
@@ -115,29 +110,34 @@ fn mark(id: u64) {
          }
       }
       if let Some(decorator) = &state.decorator {
-         decorator.invalidate(Some(id));
+         decorator.refresh(Some(id));
       }
    });
 }
 
-fn watched(json: &Value, bots: bool) -> Option<u64> {
-   let author = json.get("author")?;
-   let id = author.get("id")?.unsigned()?;
-   if Some(id) == current_user() {
+fn watched(json: &Tree, bots: bool) -> Option<u64> {
+   let author = json.at("author")?;
+   let id = author.id("id")?;
+   if Some(id) == app::me() {
       return None;
    }
-   if !bots && (author.get("bot").and_then(|bot| bot.boolean()) == Some(true) || json.get("webhook_id").is_some_and(|hook| hook.kind() != JsonKind::Null)) {
+   if !bots
+      && (author.truth("bot") == Some(true)
+         || json
+            .at("webhook_id")
+            .is_some_and(|hook| hook.sort() != data::Kind::Nothing))
+   {
       return None;
    }
-   json.get("id")?.unsigned()
+   json.id("id")
 }
 
-async fn updated(json: &Value) {
+async fn updated(json: &Tree) {
    let options = Options::load();
-   let Some(content) = json.get("content").and_then(|content| content.text()) else {
+   let Some(content) = json.text("content") else {
       return;
    };
-   let Some(id) = json.get("id").and_then(|id| id.unsigned()) else {
+   let Some(id) = json.id("id") else {
       return;
    };
    let fresh = urls(&content);
@@ -154,23 +154,30 @@ async fn updated(json: &Value) {
       return;
    }
    let posted = (id >> 22) + DISCORD_EPOCH;
-   if now().saturating_sub(posted) < GRACE_MS {
+   if app::clock().saturating_sub(posted) < GRACE_MS {
       return;
    }
    mark(id);
-   let private = json.get("guild_id").is_none_or(|guild| guild.kind() == JsonKind::Null);
+   let private = json
+      .at("guild_id")
+      .is_none_or(|guild| guild.sort() == data::Kind::Nothing);
    if private && options.notify_dms {
       let name = json
-         .get("author")
-         .and_then(|author| ["global_name", "username"].into_iter().find_map(|key| author.get(key)?.text()))
+         .at("author")
+         .and_then(|author| {
+            ["global_name", "username"]
+               .into_iter()
+               .find_map(|key| author.field(key)?.as_text())
+         })
          .unwrap_or_else(|| "Someone".to_owned());
       let host = links::host_of(&added[0]);
-      let minutes = now().saturating_sub(posted) / 60_000;
-      notify(
+      let minutes = app::clock().saturating_sub(posted) / 60_000;
+      screen::notify(&Note::new(
          "A link was swapped",
-         Some(&format!("{name} changed a message from {minutes} minutes ago to link to {host}. Look closely before you click")),
-         false,
-      );
+         &format!(
+            "{name} changed a message from {minutes} minutes ago to link to {host}. Look closely before you click"
+         ),
+      ));
    }
 }
 
@@ -178,28 +185,26 @@ struct LinkSwapAlert;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   grants: [gateway],
-   settings: Options,
+   options: Options,
    description: "Marks messages whose link was added or changed by an edit after they were posted, a trick to slip a scam link into a message people already trust",
    version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for LinkSwapAlert {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let all = Only::ALL;
       let hooks = vec![
-         subscribe(Hook::Created.into(), Event::MessageCreate.name(), all)?,
-         subscribe(Hook::Updated.into(), Event::MessageUpdate.name(), all)?,
+         events::listen(Hook::Created, Event::MessageCreate, all)?,
+         events::listen(Hook::Updated, Event::MessageUpdate, all)?,
       ];
-      let decorator = match decorate(Hook::Header.into(), Decoration::MessageHeader.name(), 0) {
+      let decorator = match marks::add(Hook::Header, Place::MessageHeader, 0) {
          Ok(decorator) => Some(decorator),
          Err(err) => {
-            write(Level::Info, &format!("link-swap-alert: no header decoration: {}", err.name()));
+            app::note(&format!(
+               "link-swap-alert: no header decoration: {}",
+               err.name()
+            ));
             None
          },
       };
@@ -210,25 +215,26 @@ impl Plugin for LinkSwapAlert {
       Ok(())
    }
 
-   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
-      STATE.with_borrow(|state| state.marked.contains(&id)).then(|| Rendered {
-         pieces: vec![Piece {
-            text:  "link changed after posting".to_owned(),
-            color: Some(AMBER),
-            icons: Vec::new(),
-         }],
-         tint:   None,
-      })
+   fn draw(_tag: Hook, id: u64) -> Option<Drawing> {
+      STATE
+         .with_borrow(|state| state.marked.contains(&id))
+         .then(|| {
+            Drawing {
+               pieces: vec![Piece {
+                  text:    "link changed after posting".to_owned(),
+                  color:   Some(AMBER),
+                  symbols: Vec::new(),
+               }],
+               wash:   None,
+            }
+         })
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn heard(tag: Hook, payload: &Heard) {
+      let json = payload;
       match tag {
          Hook::Created => {
-            if let (Some(id), Some(content)) = (
-               json.get("id").and_then(|id| id.unsigned()),
-               json.get("content").and_then(|content| content.text()),
-            ) {
+            if let (Some(id), Some(content)) = (json.id("id"), json.text("content")) {
                remember(id, urls(&content));
             }
          },

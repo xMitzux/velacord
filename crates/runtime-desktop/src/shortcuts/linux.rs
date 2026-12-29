@@ -11,6 +11,7 @@ use std::{
    },
    slice,
    sync::{
+      Mutex,
       OnceLock,
       atomic::{
          AtomicPtr,
@@ -22,15 +23,18 @@ use std::{
 };
 
 use phoenix_hook::Inline;
-use phoenix_runtime::TapModifiers;
+use phoenix_runtime::TapKeys;
 use phoenix_ui_desktop::Shortcut;
 
 use super::input::{
+   Focus,
    Window,
    X11,
-   input,
 };
-use crate::detour::function_at;
+use crate::{
+   detour::function_at,
+   switches::locked,
+};
 
 const SHIFT: u32 = 1;
 const CTRL: u32 = 1 << 2;
@@ -38,6 +42,7 @@ const ALT: u32 = 1 << 3;
 
 static DOWN: AtomicU32 = AtomicU32::new(0);
 static SWALLOWED: AtomicU32 = AtomicU32::new(0);
+static FOCUS: Mutex<Focus> = Mutex::new(Focus::new());
 
 type Place = AtomicPtr<c_void>;
 
@@ -74,7 +79,9 @@ impl Library {
    }
 
    fn hook(&self, name: &CStr, detour: *const (), original: &'static Place) {
-      let place = self.address(name).zip(NonNull::new(detour.cast_mut().cast()));
+      let place = self
+         .address(name)
+         .zip(NonNull::new(detour.cast_mut().cast()));
       let name = name.to_string_lossy();
       let Some((target, detour)) = place else {
          log::warn!("shortcuts: {name} not found");
@@ -91,31 +98,27 @@ fn original<F: Copy>(place: &Place) -> F {
    function_at(place.load(Ordering::Acquire).expose_provenance())
 }
 
-pub fn tap_modifiers() -> TapModifiers {
+pub fn tap_modifiers() -> TapKeys {
    let down = DOWN.load(Ordering::Relaxed);
-   TapModifiers {
+   TapKeys {
       ctrl:  down & CTRL != 0,
       shift: down & SHIFT != 0,
    }
 }
 
 pub fn window_focused() -> Option<bool> {
-   input().is_any_focused()
-}
-
-pub fn query_window_input(window: &str) -> Option<String> {
-   input().describe(window)
+   locked(&FOCUS).is_in_discord()
 }
 
 fn letter(key: u32) -> Option<u8> {
-   const ROWS: [(u32, &[u8]); 4] = [
-      (2, b"1234567890"),
-      (16, b"QWERTYUIOP"),
-      (30, b"ASDFGHJKL"),
-      (44, b"ZXCVBNM"),
+   const ROWS: [(&[u8], u32); 4] = [
+      (b"1234567890", 2),
+      (b"QWERTYUIOP", 16),
+      (b"ASDFGHJKL", 30),
+      (b"ZXCVBNM", 44),
    ];
 
-   ROWS.iter().find_map(|&(first, row)| {
+   ROWS.iter().find_map(|&(row, first)| {
       let at = key.checked_sub(first)?;
       row.get(at as usize).copied()
    })
@@ -181,26 +184,17 @@ unsafe fn swallows_event(event: *const u8) -> bool {
    const KEY_RELEASE: u8 = 3;
    const BUTTON_PRESS: u8 = 4;
    const LEAVE: u8 = 8;
-   const EXTENSION: u8 = 35;
    const SIZE: usize = 32;
-   const COUNTER: usize = 4;
 
-   let short = X11(unsafe { slice::from_raw_parts(event, SIZE) });
-   let kind = short.kind();
-   if let (KEY_PRESS | KEY_RELEASE, Some((key, down))) = (kind, short.key()) {
+   let event = X11(unsafe { slice::from_raw_parts(event, SIZE) });
+   let kind = event.kind();
+   if let (KEY_PRESS | KEY_RELEASE, Some((key, down))) = (kind, event.key()) {
       return swallows(key, kind == KEY_PRESS, down);
    }
-   if let (BUTTON_PRESS..=LEAVE, Some((_, down))) = (kind, short.key()) {
+   if let (BUTTON_PRESS..=LEAVE, Some((_, down))) = (kind, event.key()) {
       DOWN.store(down, Ordering::Relaxed);
    }
-   let more = if kind == EXTENSION {
-      let words = unsafe { event.add(4).cast::<u32>().read_unaligned() };
-      COUNTER + words as usize * 4
-   } else {
-      0
-   };
-   let whole = unsafe { slice::from_raw_parts(event, SIZE + more) };
-   input().x11(&X11(whole));
+   locked(&FOCUS).x11(&event);
    false
 }
 
@@ -222,92 +216,46 @@ impl Arguments {
       unsafe { self.0.add(at).cast::<u32>().read() }
    }
 
-   unsafe fn signed(self, at: usize) -> i32 {
-      unsafe { self.number(at) }.cast_signed()
-   }
-
    unsafe fn surface(self, at: usize) -> Option<usize> {
       let surface = unsafe { self.0.add(at).cast::<usize>().read() };
       (surface != 0).then_some(surface)
    }
-
-   #[expect(
-      clippy::cast_precision_loss,
-      reason = "a place inside a window is far below 2^24"
-   )]
-   unsafe fn place(self, at: usize) -> [f32; 2] {
-      const PARTS: f32 = 256.0;
-
-      [at, at + 1].map(|at| unsafe { self.signed(at) } as f32 / PARTS)
-   }
 }
 
-struct Watched {
-   class:    &'static CStr,
-   detour:   Dispatcher,
-   swallows: unsafe fn(*mut c_void, u32, Arguments) -> bool,
-   original: OnceLock<Dispatcher>,
-}
-
-impl Watched {
-   const fn new(
-      class: &'static CStr,
-      detour: Dispatcher,
-      swallows: unsafe fn(*mut c_void, u32, Arguments) -> bool,
-   ) -> Self {
-      Self {
-         class,
-         detour,
-         swallows,
-         original: OnceLock::new(),
-      }
-   }
-}
-
-static WATCHED: [Watched; 4] = [
-   Watched::new(c"wl_keyboard", on_message::<0>, on_keyboard),
-   Watched::new(c"wl_pointer", on_message::<1>, on_pointer),
-   Watched::new(c"wl_surface", on_message::<2>, on_surface),
-   Watched::new(c"wp_fractional_scale_v1", on_message::<3>, on_zoom),
-];
+static KEYBOARD: OnceLock<Dispatcher> = OnceLock::new();
 
 unsafe extern "C" fn on_add_dispatcher(
    proxy: *mut c_void,
    dispatcher: Dispatcher,
-   implementation: *const c_void,
+   callback_table: *const c_void,
    data: *mut c_void,
 ) -> c_int {
    let class = CLASS_OF.get().map(|class_of| unsafe { class_of(proxy) });
    let class = class.filter(|class| !class.is_null());
-   let class = class.map(|class| unsafe { CStr::from_ptr(class) });
-   let watched = WATCHED.iter().find(|watched| Some(watched.class) == class);
-   let ours = watched.filter(|watched| {
-      let known = *watched.original.get_or_init(|| dispatcher);
-      ptr::fn_addr_eq(known, dispatcher)
-   });
-   let dispatcher = ours.map_or(dispatcher, |watched| watched.detour);
+   let is_keyboard = class.is_some_and(|class| unsafe { CStr::from_ptr(class) } == c"wl_keyboard");
+   let is_ours = is_keyboard && ptr::fn_addr_eq(*KEYBOARD.get_or_init(|| dispatcher), dispatcher);
+   let dispatcher = if is_ours { on_message } else { dispatcher };
    let add: AddDispatcher = original(&ADD_DISPATCHER);
-   unsafe { add(proxy, dispatcher, implementation, data) }
+   unsafe { add(proxy, dispatcher, callback_table, data) }
 }
 
-unsafe extern "C" fn on_message<const AT: usize>(
-   implementation: *const c_void,
+unsafe extern "C" fn on_message(
+   callback_table: *const c_void,
    proxy: *mut c_void,
    message: u32,
    signature: *const c_void,
    arguments: Arguments,
 ) -> c_int {
-   let watched = &WATCHED[AT];
-   let swallowed = unsafe { (watched.swallows)(proxy, message, arguments) };
-   match watched.original.get() {
-      Some(original) if !swallowed => unsafe {
-         original(implementation, proxy, message, signature, arguments)
+   let is_swallowed = unsafe { on_keyboard(message, arguments) };
+   match KEYBOARD.get() {
+      Some(original) if !is_swallowed => unsafe {
+         original(callback_table, proxy, message, signature, arguments)
       },
       _ => 0,
    }
 }
 
-unsafe fn on_keyboard(_: *mut c_void, message: u32, arguments: Arguments) -> bool {
+unsafe fn on_keyboard(message: u32, arguments: Arguments) -> bool {
    const ENTER: u32 = 1;
    const LEAVE: u32 = 2;
    const KEY: u32 = 3;
@@ -315,10 +263,10 @@ unsafe fn on_keyboard(_: *mut c_void, message: u32, arguments: Arguments) -> boo
 
    unsafe {
       match message {
-         ENTER => input().focused(arguments.surface(1).map(Window::Wayland)),
+         ENTER => locked(&FOCUS).moved(arguments.surface(1).map(Window::Wayland)),
          LEAVE => {
             DOWN.store(0, Ordering::Relaxed);
-            input().focused(None);
+            locked(&FOCUS).moved(None);
          },
          KEY => {
             let (key, pressed) = (arguments.number(2), arguments.number(3) != 0);
@@ -330,51 +278,6 @@ unsafe fn on_keyboard(_: *mut c_void, message: u32, arguments: Arguments) -> boo
          },
          _ => {},
       }
-   }
-   false
-}
-
-unsafe fn on_pointer(_: *mut c_void, message: u32, arguments: Arguments) -> bool {
-   const ENTER: u32 = 0;
-   const LEAVE: u32 = 1;
-   const MOTION: u32 = 2;
-   const BUTTON: u32 = 3;
-   const LEFT: u32 = 0x110;
-
-   let mut input = input();
-   unsafe {
-      match message {
-         ENTER => {
-            input.left();
-            if let Some(surface) = arguments.surface(1) {
-               input.over(Window::Wayland(surface), arguments.place(2));
-            }
-         },
-         LEAVE => input.left(),
-         MOTION => input.moved(arguments.place(1)),
-         BUTTON if arguments.number(2) == LEFT => input.button(arguments.number(3) == 1),
-         _ => {},
-      }
-   }
-   false
-}
-
-unsafe fn on_surface(surface: *mut c_void, message: u32, arguments: Arguments) -> bool {
-   const PREFERRED_SCALE: u32 = 2;
-
-   if message == PREFERRED_SCALE {
-      let scale = i16::try_from(unsafe { arguments.signed(0) });
-      input().scaled(surface.addr(), scale.unwrap_or(1));
-   }
-   false
-}
-
-unsafe fn on_zoom(_: *mut c_void, message: u32, arguments: Arguments) -> bool {
-   const PREFERRED_SCALE: u32 = 0;
-
-   if message == PREFERRED_SCALE {
-      let zoom = u16::try_from(unsafe { arguments.number(0) });
-      input().zoomed(zoom.unwrap_or(0));
    }
    false
 }

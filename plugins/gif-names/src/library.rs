@@ -1,18 +1,10 @@
 use std::collections::HashSet;
 
-use crate::{
-   ToJson,
-   velacord::plugin::{
-      json::{
-         Kind,
-         Value,
-      },
-      log::{
-         Level,
-         write,
-      },
-      storage,
-   },
+use velacord_sdk::{
+   Tree,
+   app,
+   data::Kind,
+   store,
 };
 
 const KEY: &str = "gifs";
@@ -31,14 +23,14 @@ pub struct Library {
    saved: Option<String>,
 }
 
-fn size_in(value: &Value) -> Option<u32> {
-   if value.kind() == Kind::Null {
+fn size_in(value: &Tree) -> Option<u32> {
+   if value.sort() == Kind::Nothing {
       return Some(0);
    }
-   value.unsigned()?.try_into().ok()
+   value.as_id()?.try_into().ok()
 }
 
-fn gif_in(value: &Value) -> Option<NamedGif> {
+fn gif_in(value: &Tree) -> Option<NamedGif> {
    let mut name = None;
    let mut url = None;
    let mut preview = None;
@@ -46,10 +38,10 @@ fn gif_in(value: &Value) -> Option<NamedGif> {
    let mut height = 0;
    for (key, field) in value.entries() {
       match key.as_str() {
-         "name" => name = Some(field.text()?),
-         "url" => url = Some(field.text()?),
-         "preview" if field.kind() == Kind::Null => {},
-         "preview" => preview = Some(field.text()?),
+         "name" => name = Some(field.as_text()?),
+         "url" => url = Some(field.as_text()?),
+         "preview" if field.sort() == Kind::Nothing => {},
+         "preview" => preview = Some(field.as_text()?),
          "width" => width = size_in(&field)?,
          "height" => height = size_in(&field)?,
          _ => return None,
@@ -65,12 +57,19 @@ fn gif_in(value: &Value) -> Option<NamedGif> {
 }
 
 fn all_in(text: &str) -> Option<Vec<NamedGif>> {
-   let list = Value::parse(text)?;
-   if list.kind() != Kind::Array {
+   let list = Tree::parse(text)?;
+   if list.sort() != Kind::List {
       return None;
    }
-   let mut gifs = list.items().iter().map(gif_in).collect::<Option<Vec<_>>>()?;
-   let names = gifs.iter().map(|gif| gif.name.as_str()).collect::<HashSet<_>>();
+   let mut gifs = list
+      .items()
+      .iter()
+      .map(gif_in)
+      .collect::<Option<Vec<_>>>()?;
+   let names = gifs
+      .iter()
+      .map(|gif| gif.name.as_str())
+      .collect::<HashSet<_>>();
    if names.len() != gifs.len() {
       return None;
    }
@@ -87,7 +86,7 @@ impl Library {
    }
 
    pub fn load() -> Option<Self> {
-      let saved = storage::get(KEY);
+      let saved = store::read(KEY);
       let gifs = match &saved {
          Some(text) => all_in(text)?,
          None => Vec::new(),
@@ -96,18 +95,21 @@ impl Library {
    }
 
    fn save(&mut self, gifs: Vec<NamedGif>) -> Result<(), &'static str> {
-      if storage::get(KEY) != self.saved {
-         write(Level::Warn, "gif-names: the saved library is not the one that was loaded, so it was kept");
+      if store::read(KEY) != self.saved {
+         app::warn("gif-names: the saved library is not the one that was loaded, so it was kept");
          if let Some(current) = Self::load() {
             *self = current;
          }
          return Err("Couldn't save, because another Discord changed the library. Try again");
       }
-      if let Err(err) = storage::set(KEY, &gifs.to_json()) {
-         write(Level::Warn, &format!("gif-names: the library was not saved: {}", err.name()));
+      if let Err(err) = store::save(KEY, &gifs) {
+         app::warn(&format!(
+            "gif-names: the library was not saved: {}",
+            err.name()
+         ));
          return Err("Couldn't save your GIF library");
       }
-      self.saved = storage::get(KEY);
+      self.saved = store::read(KEY);
       self.gifs = gifs;
       Ok(())
    }

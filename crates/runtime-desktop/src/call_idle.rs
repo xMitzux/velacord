@@ -16,21 +16,21 @@ use crate::{
    located::{
       self,
       GUILD_AFK,
-      LazyIndex,
+      LazyMap,
    },
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Timer {
    DmCall,
-   GuildAfk,
+   ServerAfk,
 }
 
 impl FromStr for Timer {
    type Err = ();
 
    fn from_str(name: &str) -> Result<Self, ()> {
-      [("dmCall", Self::DmCall), ("guildAfk", Self::GuildAfk)]
+      [("dmCall", Self::DmCall), ("guildAfk", Self::ServerAfk)]
          .into_iter()
          .find_map(|(known, timer)| (known == name).then_some(timer))
          .ok_or(())
@@ -67,18 +67,18 @@ static ALONE_IN_DM: Countdown = Countdown::new();
 static MOVE_TO_AFK: Countdown = Countdown::new();
 static LEAVE_WHEN_AFK: Countdown = Countdown::new();
 
-pub fn install_dm(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install_dm(image: &Image<'static>, ix: &LazyMap<'_>) {
    match located::get("call_idle::dm_idle", || call_idle::dm_idle(ix)) {
       Ok(poll) => unsafe { ALONE_IN_DM.install(image, poll, alone_in_dm) },
       Err(err) => log::warn!("DM call idle: {err}, the timer stays"),
    }
 }
 
-pub fn install_guild_afk(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install_guild_afk(image: &Image<'static>, ix: &LazyMap<'_>) {
    match GUILD_AFK.get(ix) {
       Ok(found) => unsafe {
-         MOVE_TO_AFK.install(image, found.move_poll, move_to_afk);
-         LEAVE_WHEN_AFK.install(image, found.disconnect_poll, leave_when_afk);
+         MOVE_TO_AFK.install(image, found.move_check, move_to_afk);
+         LEAVE_WHEN_AFK.install(image, found.leave_check, leave_when_afk);
       },
       Err(err) => log::warn!("guild AFK: {err}, the timers stay"),
    }
@@ -88,7 +88,7 @@ pub fn turn_off(off: impl IntoIterator<Item = Timer>) {
    let off = off.into_iter().collect::<Vec<_>>();
    ALONE_IN_DM.stop(off.contains(&Timer::DmCall));
    for countdown in [&MOVE_TO_AFK, &LEAVE_WHEN_AFK] {
-      countdown.stop(off.contains(&Timer::GuildAfk));
+      countdown.stop(off.contains(&Timer::ServerAfk));
    }
 }
 
@@ -175,7 +175,7 @@ mod tests {
    #[test]
    fn timers_have_names() {
       assert!("dmCall".parse() == Ok(Timer::DmCall));
-      assert!("guildAfk".parse() == Ok(Timer::GuildAfk));
+      assert!("guildAfk".parse() == Ok(Timer::ServerAfk));
       assert!("other".parse::<Timer>().is_err());
    }
 }

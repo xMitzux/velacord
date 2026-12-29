@@ -4,8 +4,8 @@ use super::CodePatch;
 use crate::{
    Found,
    index::{
+      CodeMap,
       Func,
-      Index,
       Isa,
       Native,
       Op,
@@ -16,7 +16,7 @@ use crate::{
    pick::Pick,
 };
 
-#[cfg(desktop_locators)] mod x86;
+mod x86;
 
 pub const NO_GATE: [u8; 8] = [0x40, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];
 pub const RETURN_FALSE: [u8; 8] = [0x00, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];
@@ -25,7 +25,7 @@ pub const X86_RETURN_FALSE: [u8; 3] = [0x31, 0xC0, 0xC3];
 const READ: &str = "access gate read";
 const ENFORCED: &str = "client_access::enforced";
 
-pub fn access_gate<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+pub fn access_gate<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
    let texts = [
       b"desktop_access_gate_blocked".as_slice(),
       b"access gate shown blocked",
@@ -42,7 +42,7 @@ pub fn access_gate<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    ix.funcs(reads.map(|read| read.start)).one(READ)
 }
 
-fn read_behind_stub<'ix>(ix: &'ix Index<'ix>, page: &Func<'_>) -> Found<Func<'ix>> {
+fn read_behind_stub<'ix>(ix: &'ix CodeMap<'ix>, page: &Func<'_>) -> Found<Func<'ix>> {
    const LARGEST_STUB: usize = 64;
    let calls = page.calls();
    let reads = calls.array_windows().filter_map(|&[stub, read]| {
@@ -53,7 +53,7 @@ fn read_behind_stub<'ix>(ix: &'ix Index<'ix>, page: &Func<'_>) -> Found<Func<'ix
    reads.single(READ)
 }
 
-fn read_before_compare<'ix>(ix: &'ix Index<'ix>, page: &Func<'_>) -> Found<Func<'ix>> {
+fn read_before_compare<'ix>(ix: &'ix CodeMap<'ix>, page: &Func<'_>) -> Found<Func<'ix>> {
    const BLOCKED: u64 = 2;
    let steps = page.steps();
    let reads = steps.iter().enumerate().filter_map(|(at, step)| {
@@ -92,10 +92,9 @@ fn byte_of(step: &Step) -> Option<(Reg, Reg)> {
    (word & 0xFFFF_FC00 == AND_BYTE).then(|| (reg(0), reg(5)))
 }
 
-pub fn access_enforced<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+pub fn access_enforced<'ix>(ix: &'ix CodeMap<'ix>) -> Found<Func<'ix>> {
    const HEAD: usize = 3;
    const LARGEST: usize = 0x40;
-   #[cfg(desktop_locators)]
    if matches!(ix.isa, Isa::X86_64 { .. }) {
       return x86::enforced(ix);
    }
@@ -110,7 +109,7 @@ pub fn access_enforced<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    }
    let opens = |step: &Step| {
       let loads =
-         matches!(step.op.loads_word(), Some((_, from)) if (from.base, from.offset) == (this, 0));
+         matches!(step.op.loads_word(), Some((_, from)) if (from.base, from.disp) == (this, 0));
       loads || step.op.callee().is_some()
    };
    let heads = ix.heads(HEAD, |head| head.iter().any(opens));
@@ -119,7 +118,7 @@ pub fn access_enforced<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
       .one(ENFORCED)
 }
 
-fn without_stubs(ix: &Index<'_>, steps: Vec<Step>) -> Vec<Step> {
+fn without_stubs(ix: &CodeMap<'_>, steps: Vec<Step>) -> Vec<Step> {
    const LONGEST_STUB: usize = 3;
    let inlined = |step: &Step| {
       let mut stub = ix.outlined(step.op.callee()?, LONGEST_STUB)?;
@@ -150,7 +149,7 @@ fn reads_flag(steps: &[Step], this: Reg) -> bool {
       negate.native,
       Native::Arm64(Insn::Bic { rd, rn, rm, wide: false }) if (rd, rn, rm) == (this, one, flag)
    );
-   (from.base, from.offset) == (this, 0)
+   (from.base, from.disp) == (this, 0)
       && (at.base, at.size) == (this, 1)
       && call.op.callee().is_some()
       && reaches_in
@@ -158,16 +157,15 @@ fn reads_flag(steps: &[Step], this: Reg) -> bool {
       && rest.iter().take(2).any(|step| step.op == Op::Ret)
 }
 
-pub fn access_enforced_patches(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
+pub fn access_enforced_patches(ix: &CodeMap<'_>) -> Found<Vec<CodePatch>> {
    const INSN: usize = 4;
    let func = match access_enforced(ix) {
       Ok(func) => func.start,
       Err(why) => return inlined_enforced(ix).map_err(|err| format!("{why}; {err}")),
    };
    let answer = match ix.isa {
-      #[cfg(desktop_locators)]
       Isa::X86_64 { .. } => &X86_RETURN_FALSE[..],
-      Isa::Aarch64 | Isa::Thumb2 => &RETURN_FALSE,
+      Isa::Aarch64 => &RETURN_FALSE,
    };
    let sites = (func..).step_by(INSN).zip(answer.chunks(INSN));
    sites
@@ -175,7 +173,7 @@ pub fn access_enforced_patches(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
       .collect()
 }
 
-fn inlined_enforced(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
+fn inlined_enforced(ix: &CodeMap<'_>) -> Found<Vec<CodePatch>> {
    const LEAST_GATES: usize = 2;
    let source = ix.source("ops-surfaces/src/client_access.rs");
    let readers = ix.literal(b"-phoenix-app-access").and(&source);
@@ -206,8 +204,7 @@ fn inlined_enforced(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
    Ok(patches)
 }
 
-#[cfg(desktop_locators)]
-fn always_open(ix: &Index<'_>, after: &[Step]) -> Option<(isize, Found<CodePatch>)> {
+fn always_open(ix: &CodeMap<'_>, after: &[Step]) -> Option<(isize, Found<CodePatch>)> {
    use iced_x86::Mnemonic;
    const NEAR: usize = 4;
    const NOP: [u8; 4] = [0x1F, 0x20, 0x03, 0xD5];
@@ -217,7 +214,7 @@ fn always_open(ix: &Index<'_>, after: &[Step]) -> Option<(isize, Found<CodePatch
       else {
          return None;
       };
-      ((place.base, place.size) == (answer, 1)).then_some(place.offset)
+      ((place.base, place.size) == (answer, 1)).then_some(place.disp)
    };
    let mut near = after.iter().take(NEAR);
    let (read, flag) = loop {
@@ -254,9 +251,4 @@ fn always_open(ix: &Index<'_>, after: &[Step]) -> Option<(isize, Found<CodePatch
       _ => return None,
    };
    Some((flag, patch))
-}
-
-#[cfg(not(desktop_locators))]
-const fn always_open(_: &Index<'_>, _: &[Step]) -> Option<(isize, Found<CodePatch>)> {
-   None
 }

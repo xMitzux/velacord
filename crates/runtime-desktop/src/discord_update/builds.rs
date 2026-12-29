@@ -14,7 +14,7 @@ use phoenix_ui_desktop::toast;
 use serde::Deserialize;
 
 use super::{
-   Distro,
+   DiscordRelease,
    State,
    begin,
    canceled,
@@ -40,35 +40,35 @@ const HOST: &str = ".dl2.discordapp.net";
 const PACKAGES: &str = "/distro/phoenix/";
 const MOST_BYTES: u64 = 1 << 30;
 
-static KNOWN: Mutex<ManifestState> = Mutex::new(ManifestState::Unchecked);
+static KNOWN: Mutex<CatalogState> = Mutex::new(CatalogState::Unchecked);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ManifestEntry {
-   pub label:   String,
-   pub channel: String,
-   pub version: String,
-   pub url:     String,
-   sha256:      Option<String>,
+pub struct CatalogBuild {
    size:        Option<u64>,
+   sha256:      Option<String>,
+   pub url:     String,
+   pub version: String,
+   pub channel: String,
+   pub label:   String,
 }
 
 #[derive(Clone)]
-pub struct ManifestCatalog {
-   pub entries: Vec<ManifestEntry>,
+pub struct BuildCatalog {
+   pub entries: Vec<CatalogBuild>,
 }
 
 #[derive(Clone)]
-pub enum ManifestState {
+pub enum CatalogState {
    Unchecked,
    Loading,
    Loaded {
-      catalog:  ManifestCatalog,
+      catalog:  BuildCatalog,
       selected: usize,
    },
 }
 
-impl ManifestState {
-   fn selected(&self) -> Option<&ManifestEntry> {
+impl CatalogState {
+   fn selected(&self) -> Option<&CatalogBuild> {
       match self {
          Self::Loaded { catalog, selected } => catalog.entries.get(*selected),
          Self::Unchecked | Self::Loading => None,
@@ -76,25 +76,25 @@ impl ManifestState {
    }
 }
 
-pub fn manifests() -> ManifestState {
+pub fn manifests() -> CatalogState {
    locked(&KNOWN).clone()
 }
 
-pub fn known_manifests() -> Vec<ManifestEntry> {
+pub fn known_manifests() -> Vec<CatalogBuild> {
    match manifests() {
-      ManifestState::Loaded { catalog, .. } => catalog.entries,
-      ManifestState::Unchecked | ManifestState::Loading => Vec::new(),
+      CatalogState::Loaded { catalog, .. } => catalog.entries,
+      CatalogState::Unchecked | CatalogState::Loading => Vec::new(),
    }
 }
 
 pub fn refresh_manifests() {
    let chosen = {
       let mut known = locked(&KNOWN);
-      if matches!(*known, ManifestState::Loading) {
+      if matches!(*known, CatalogState::Loading) {
          return;
       }
       let chosen = known.selected().map(|entry| entry.url.clone());
-      *known = ManifestState::Loading;
+      *known = CatalogState::Loading;
       chosen
    };
    refresh_settings();
@@ -103,8 +103,8 @@ pub fn refresh_manifests() {
       let place = entries
          .iter()
          .position(|entry| Some(&entry.url) == chosen.as_ref());
-      *locked(&KNOWN) = ManifestState::Loaded {
-         catalog:  ManifestCatalog { entries },
+      *locked(&KNOWN) = CatalogState::Loaded {
+         catalog:  BuildCatalog { entries },
          selected: place.unwrap_or(0),
       };
       refresh_settings();
@@ -112,7 +112,7 @@ pub fn refresh_manifests() {
 }
 
 pub fn select_manifest(index: usize) {
-   if let ManifestState::Loaded { catalog, selected } = &mut *locked(&KNOWN)
+   if let CatalogState::Loaded { catalog, selected } = &mut *locked(&KNOWN)
       && index < catalog.entries.len()
    {
       *selected = index;
@@ -158,7 +158,7 @@ impl Branch {
       format!("https://{name}{HOST}{PACKAGES}{name}/{SYSTEM}/{MACHINE}/{version}/full.distro")
    }
 
-   fn fetch(self) -> Result<Vec<ManifestEntry>, String> {
+   fn fetch(self) -> Result<Vec<CatalogBuild>, String> {
       let list = fetch::get(&format!(
          "https://discord.com/api/updates/distributions/phoenix/manifests/latest?channel={}&\
           platform={SYSTEM}&arch={MACHINE}",
@@ -167,9 +167,9 @@ impl Branch {
       self.read(&list.map_err(|err| err.to_string())?)
    }
 
-   fn entry(self, version: String, note: &str) -> ManifestEntry {
+   fn entry(self, version: String, note: &str) -> CatalogBuild {
       let name = self.name();
-      ManifestEntry {
+      CatalogBuild {
          label: format!("{name} {version}{note}"),
          channel: name.to_owned(),
          url: self.package(&version),
@@ -179,7 +179,7 @@ impl Branch {
       }
    }
 
-   fn read(self, list: &[u8]) -> Result<Vec<ManifestEntry>, String> {
+   fn read(self, list: &[u8]) -> Result<Vec<CatalogBuild>, String> {
       #[derive(Deserialize)]
       struct List {
          full:   Newest,
@@ -204,7 +204,7 @@ impl Branch {
       if !is_discords(&full.url) {
          return Err("manifest listed an unexpected package URL".to_owned());
       }
-      let mut entries = vec![ManifestEntry {
+      let mut entries = vec![CatalogBuild {
          url: full.url,
          sha256: Some(full.package_sha256),
          ..self.entry(newest, " (latest)")
@@ -226,7 +226,7 @@ fn dotted(numbers: &[u32]) -> Option<String> {
    (!numbers.is_empty()).then(|| numbers.join("."))
 }
 
-fn fetch_all() -> Vec<ManifestEntry> {
+fn fetch_all() -> Vec<CatalogBuild> {
    thread::scope(|scope| {
       let lists = Branch::ALL.map(|branch| (branch, scope.spawn(move || branch.fetch())));
       let pinned = scope.spawn(fetch_pinned);
@@ -247,10 +247,10 @@ fn fetch_all() -> Vec<ManifestEntry> {
    })
 }
 
-fn fetch_pinned() -> Result<Option<ManifestEntry>, String> {
+fn fetch_pinned() -> Result<Option<CatalogBuild>, String> {
    let pin = discord_pins::fetch()?.pin;
    Ok(pin.map(|pin| {
-      ManifestEntry {
+      CatalogBuild {
          label:   format!("Pinned {} (Velacord supported)", pin.version),
          channel: "pinned".to_owned(),
          version: pin.version,
@@ -261,10 +261,7 @@ fn fetch_pinned() -> Result<Option<ManifestEntry>, String> {
    }))
 }
 
-pub fn parse_custom_manifest(
-   typed: &str,
-   known: &[ManifestEntry],
-) -> Result<ManifestEntry, String> {
+pub fn parse_custom_manifest(typed: &str, known: &[CatalogBuild]) -> Result<CatalogBuild, String> {
    let typed = typed.trim();
    if typed.is_empty() {
       return Err("Enter '<channel> <version>', e.g. 'canary 2.0.100809'.".to_owned());
@@ -289,7 +286,7 @@ pub fn parse_custom_manifest(
    Ok(same.cloned().unwrap_or(entry))
 }
 
-pub fn install_manifest(entry: ManifestEntry) {
+pub fn install_manifest(entry: CatalogBuild) {
    if !begin(State::Checking) {
       toast("A Discord download is already in progress.");
       return;
@@ -307,33 +304,33 @@ pub fn install_manifest(entry: ManifestEntry) {
    });
 }
 
-fn install(entry: ManifestEntry) -> Result<String, String> {
+fn install(entry: CatalogBuild) -> Result<String, String> {
    if !is_discords(&entry.url) {
       return Err("Discord package URL is outside Discord's distro host".to_owned());
    }
    let size = entry.size.map_or_else(|| size_of(&entry), Ok)?;
-   let distro = Distro {
-      version: entry.version,
-      label: entry.label,
-      url: entry.url,
-      sha256: entry.sha256,
-      size,
-      manual: true,
+   let new_discord = DiscordRelease {
       switch: None,
+      manual: true,
+      size,
+      sha256: entry.sha256,
+      url: entry.url,
+      label: entry.label,
+      version: entry.version,
    };
-   set(State::starting(distro.clone()));
-   package::stage(&distro)?;
-   Ok(distro.label)
+   set(State::starting(new_discord.clone()));
+   package::stage(&new_discord)?;
+   Ok(new_discord.label)
 }
 
-fn size_of(entry: &ManifestEntry) -> Result<u64, String> {
+fn size_of(entry: &CatalogBuild) -> Result<u64, String> {
    let label = &entry.label;
    let answer = fetch::send(&Request {
-      method:           "HEAD".to_owned(),
-      url:              entry.url.clone(),
-      headers:          Vec::new(),
-      body:             None,
-      follow_redirects: true,
+      method:    "HEAD".to_owned(),
+      url:       entry.url.clone(),
+      headers:   Vec::new(),
+      body:      None,
+      redirects: true,
    });
    let answer = answer.map_err(|err| format!("Checking {label}: {err}"))?;
    if !matches!(answer.status, 200..300) {
@@ -360,12 +357,15 @@ const fn is_plausible(size: u64) -> bool {
    0 < size && size <= MOST_BYTES
 }
 
-pub fn fits_here(distro: &Distro) -> Result<(), String> {
-   if !is_discords(&distro.url) || !is_plausible(distro.size) {
+pub fn fits_here(new_discord: &DiscordRelease) -> Result<(), String> {
+   if !is_discords(&new_discord.url) || !is_plausible(new_discord.size) {
       return Err("Discord package URL or size is invalid".to_owned());
    }
-   if !distro.url.contains(&format!("/{SYSTEM}/{MACHINE}/")) {
-      return Err(format!("{} isn't a build for this computer", distro.label));
+   if !new_discord.url.contains(&format!("/{SYSTEM}/{MACHINE}/")) {
+      return Err(format!(
+         "{} isn't a build for this computer",
+         new_discord.label
+      ));
    }
    Ok(())
 }
@@ -386,8 +386,8 @@ fn is_discords(url: &str) -> bool {
 mod tests {
    use super::*;
 
-   fn listed(version: &str) -> Vec<ManifestEntry> {
-      vec![ManifestEntry {
+   fn listed(version: &str) -> Vec<CatalogBuild> {
+      vec![CatalogBuild {
          sha256: Some("hash".to_owned()),
          size: Some(123),
          ..Branch::Canary.entry(version.to_owned(), " (latest)")
@@ -505,7 +505,7 @@ mod tests {
 
    #[test]
    fn a_package_for_another_computer_is_refused() {
-      let here = Distro {
+      let here = DiscordRelease {
          version: "2".to_owned(),
          label:   "a build".to_owned(),
          url:     Branch::Stable.package("2"),

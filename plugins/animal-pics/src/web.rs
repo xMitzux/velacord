@@ -1,14 +1,9 @@
-use crate::velacord::plugin::{
-   http::{
-      FetchError,
-      Method,
-      Request,
-      fetch,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
+use velacord_sdk::{
+   Tree,
+   app,
+   web::{
+      self,
+      WebTrouble,
    },
 };
 
@@ -30,9 +25,9 @@ impl Failure {
    }
 }
 
-pub async fn get_json(url: &str) -> Result<Value, Failure> {
-   let response = fetch(Request {
-      method:  Method::Get,
+pub async fn get_json(url: &str) -> Result<Tree, Failure> {
+   let response = web::fetch(web::Request {
+      method:  web::Method::Get,
       url:     url.to_owned(),
       headers: vec![
          ("Accept".to_owned(), "application/json".to_owned()),
@@ -43,12 +38,12 @@ pub async fn get_json(url: &str) -> Result<Value, Failure> {
    .await
    .map_err(|err| {
       let detail = match &err {
-         FetchError::BadUrl => "bad url".to_owned(),
-         FetchError::Timeout => "timeout".to_owned(),
-         FetchError::TooLarge => "too large".to_owned(),
-         FetchError::Network(reason) => reason.clone(),
+         WebTrouble::BadUrl => "bad url".to_owned(),
+         WebTrouble::TooSlow => "timeout".to_owned(),
+         WebTrouble::TooBig => "too large".to_owned(),
+         WebTrouble::Broken(reason) => reason.clone(),
       };
-      write(Level::Warn, &format!("fetching {url}: {detail}"));
+      app::warn(&format!("fetching {url}: {detail}"));
       Failure::Offline
    })?;
    match response.status {
@@ -56,13 +51,13 @@ pub async fn get_json(url: &str) -> Result<Value, Failure> {
       404 => return Err(Failure::Missing),
       429 | 503 => return Err(Failure::Busy),
       status => {
-         write(Level::Warn, &format!("fetching {url}: status {status}"));
+         app::warn(&format!("fetching {url}: status {status}"));
          return Err(Failure::Broken);
       },
    }
    let text = String::from_utf8_lossy(&response.body);
-   Value::parse(&text).ok_or_else(|| {
-      write(Level::Warn, &format!("fetching {url}: not json"));
+   Tree::parse(&text).ok_or_else(|| {
+      app::warn(&format!("fetching {url}: not json"));
       Failure::Broken
    })
 }

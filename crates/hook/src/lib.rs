@@ -4,25 +4,26 @@ mod functions;
 pub mod image;
 mod inline;
 mod memory;
+pub mod opening;
 mod parallel;
 mod patch;
 pub mod pattern;
 mod process;
 mod search;
 pub mod sorted;
+mod words;
 pub mod x86;
 
 use std::io;
 
 pub use inline::{
    Inline,
-   Observed,
+   HookWatch,
+   together,
 };
 
 #[derive(Debug, flub::Error)]
 pub enum Error {
-   #[error("ShadowHook did not start: {reason}")]
-   Start { reason: String },
    #[error("could not hook {target:#x}: {reason}")]
    Attach { target: usize, reason: String },
    #[error("could not unhook {target:#x}: {reason}")]

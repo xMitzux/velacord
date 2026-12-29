@@ -28,7 +28,7 @@ use crate::{
    detour::Original,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
@@ -38,7 +38,7 @@ type Dispatch =
 static DISPATCH: Original<Dispatch> = Original::new();
 static PLACES: OnceLock<LinuxEventLoop> = OnceLock::new();
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let places = match located::LINUX_EVENT_LOOP.get(ix) {
       Ok(places) => places,
       Err(err) => {
@@ -67,8 +67,7 @@ unsafe extern "C" fn on_dispatch(
          WAKE.get_or_init(|| wake);
       }
    }
-   let dispatched =
-      unsafe { (DISPATCH.function())(out, events, seconds, nanoseconds, state) };
+   let dispatched = unsafe { (DISPATCH.function())(out, events, seconds, nanoseconds, state) };
    if is_ours && WAKE.get().is_some_and(Wake::rang) {
       on_wake();
    }

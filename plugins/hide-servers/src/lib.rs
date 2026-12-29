@@ -3,33 +3,29 @@ use std::{
    collections::BTreeSet,
 };
 
-use velacord::plugin::{
-   json::Value,
+use velacord_sdk::{
+   Icon,
+   Tree,
+   app,
    lists::{
-      Rules,
-      SideList,
-      abilities,
-      rules_for,
+      self,
+      RuleSet,
+      Which,
    },
-   log::{
-      Level,
-      write,
-   },
-   settings::{
-      Kind,
-      Spec,
-      define,
-   },
-   storage,
-   types::Icon,
-   ui::{
-      Action,
+   menus::{
+      self,
       Choice,
-      MenuAction,
-      MenuTarget,
-      add_menu_action,
-      toast,
+      Entry,
+      On,
+      Row,
    },
+   options::{
+      self,
+      Control,
+      OptionRow,
+   },
+   screen,
+   store,
 };
 
 const STORED: &str = "hidden";
@@ -44,8 +40,8 @@ enum Hook {
 #[derive(Default)]
 struct State {
    hidden: BTreeSet<u64>,
-   rules:  Option<Rules>,
-   menus:  Vec<Action>,
+   rules:  Option<RuleSet>,
+   menus:  Vec<Entry>,
 }
 
 thread_local! {
@@ -53,9 +49,8 @@ thread_local! {
 }
 
 fn load() -> BTreeSet<u64> {
-   storage::get(STORED)
-      .and_then(|text| Value::parse(&text))
-      .map(|list| list.items().iter().filter_map(Value::unsigned).collect())
+   store::load::<Tree>(STORED)
+      .map(|list| list.items().iter().filter_map(Tree::as_id).collect())
       .unwrap_or_default()
 }
 
@@ -65,10 +60,10 @@ fn save(hidden: &BTreeSet<u64>) -> bool {
       .map(|id| format!("\"{id}\""))
       .collect::<Vec<_>>()
       .join(",");
-   match storage::set(STORED, &format!("[{list}]")) {
+   match store::write(STORED, &format!("[{list}]")) {
       Ok(()) => true,
       Err(err) => {
-         write(Level::Warn, &format!("saving hidden servers: {}", err.name()));
+         app::warn(&format!("saving hidden servers: {}", err.name()));
          false
       },
    }
@@ -83,7 +78,7 @@ fn apply() -> bool {
       match rules.hide(&ids) {
          Ok(()) => true,
          Err(err) => {
-            write(Level::Warn, &format!("hiding servers: {}", err.name()));
+            app::warn(&format!("hiding servers: {}", err.name()));
             false
          },
       }
@@ -100,39 +95,39 @@ fn change(id: u64, hide: bool) {
       !changed || save(&state.hidden)
    });
    if !saved {
-      toast("Could not save that change, please try again");
+      screen::toast("Could not save that change, please try again");
       return;
    }
    if !apply() {
-      toast("Discord did not let Velacord change the server list");
+      screen::toast("Discord did not let Velacord change the server list");
       return;
    }
-   toast(if hide {
+   screen::toast(if hide {
       "Server hidden. Bring it back in the plugin settings"
    } else {
       "Server is back in your server list"
    });
 }
 
-fn row(label: &str, icon: Option<Icon>) -> MenuAction {
-   MenuAction {
-      row:         Choice {
+fn row(label: &str, icon: Option<Icon>) -> Row {
+   Row {
+      face:       Choice {
          label: label.to_owned(),
          icon,
          danger: false,
       },
-      priority:    0,
-      conditional: true,
-      children:    Vec::new(),
+      order:      0,
+      asks_first: true,
+      children:   Vec::new(),
    }
 }
 
 fn define_settings() {
-   define(&[Spec {
-      key:         SHOW_ALL.to_owned(),
-      title:       "Show all hidden servers".to_owned(),
-      description: Some("Puts every server you hid back into the server list".to_owned()),
-      kind:        Kind::Button(None),
+   options::show(&[OptionRow {
+      key:     SHOW_ALL.to_owned(),
+      title:   "Show all hidden servers".to_owned(),
+      about:   Some("Puts every server you hid back into the server list".to_owned()),
+      control: Control::Button(None),
    }]);
 }
 
@@ -140,7 +135,6 @@ struct HideServers;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [],
    tags: Hook,
    description: "Hide servers from your server list with a right click",
    version: "1.0.1",
@@ -149,21 +143,27 @@ struct HideServers;
    enabled: false,
 )]
 impl Plugin for HideServers {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       define_settings();
-      if !abilities(SideList::Servers).hide {
-         write(Level::Info, "this Discord build cannot hide servers");
+      if !lists::powers(Which::Servers).hide {
+         app::note("this Discord build cannot hide servers");
          return Ok(());
       }
-      let list_rules = rules_for(SideList::Servers).map_err(|err| err.name().to_owned())?;
+      let list_rules = lists::rules(Which::Servers).map_err(|err| err.name().to_owned())?;
       let menus = [
-         (Hook::Hide, row("Hide server", Some(Icon::Mana("EyeSlash".to_owned())))),
-         (Hook::Show, row("Show server again", Some(Icon::Mana("Eye".to_owned())))),
+         (
+            Hook::Hide,
+            row("Hide server", Some(Icon::Named("EyeSlash".to_owned()))),
+         ),
+         (
+            Hook::Show,
+            row("Show server again", Some(Icon::Named("Eye".to_owned()))),
+         ),
       ]
       .into_iter()
       .filter_map(|(hook, action)| {
-         add_menu_action(hook.into(), MenuTarget::Guild, &action)
-            .inspect_err(|err| write(Level::Info, &format!("no server menu row: {}", err.name())))
+         menus::add(hook, On::Guild, &action)
+            .inspect_err(|err| app::note(&format!("no server menu row: {}", err.name())))
             .ok()
       })
       .collect();
@@ -176,8 +176,8 @@ impl Plugin for HideServers {
       Ok(())
    }
 
-   fn menu_action_visible(tag: Hook, target: MenuTarget, id: u64) -> bool {
-      if target != MenuTarget::Guild {
+   fn row_fits(tag: Hook, target: On, id: u64) -> bool {
+      if target != On::Guild {
          return false;
       }
       let hidden = STATE.with_borrow(|state| state.hidden.contains(&id));
@@ -187,19 +187,19 @@ impl Plugin for HideServers {
       }
    }
 
-   async fn menu_action(tag: Hook, _child: Option<u32>, target: MenuTarget, id: u64) {
-      if target == MenuTarget::Guild {
+   async fn row_chosen(tag: Hook, _child: Option<u32>, target: On, id: u64) {
+      if target == On::Guild {
          change(id, tag == Hook::Hide);
       }
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key != SHOW_ALL {
          return;
       }
       let count = STATE.with_borrow(|state| state.hidden.len());
       if count == 0 {
-         toast("No servers are hidden");
+         screen::toast("No servers are hidden");
          return;
       }
       let saved = STATE.with_borrow_mut(|state| {
@@ -207,9 +207,9 @@ impl Plugin for HideServers {
          save(&state.hidden)
       });
       if saved && apply() {
-         toast("All hidden servers are back");
+         screen::toast("All hidden servers are back");
       } else {
-         toast("Could not show the hidden servers, please try again");
+         screen::toast("Could not show the hidden servers, please try again");
       }
    }
 }

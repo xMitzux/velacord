@@ -1,8 +1,6 @@
-use crate::{
-   FromJson,
-   clock,
-   velacord::plugin::json::Value,
-};
+use velacord_sdk::FromJson as _;
+
+use crate::clock;
 
 const BETWEEN: &str = " \u{b7} ";
 const UNKNOWN: &str = "Unknown device";
@@ -16,12 +14,12 @@ struct Client {
 
 #[derive(velacord_sdk::FromJson)]
 pub struct Device {
-   #[json(rename = "id_hash")]
-   pub id:    String,
-   #[json(default)]
+   #[json(name = "id_hash")]
+   pub id:      String,
+   #[json(usual)]
    client_info: Client,
-   #[json(rename = "approx_last_used_time")]
-   last_used: Option<String>,
+   #[json(name = "approx_last_used_time")]
+   last_used:   Option<String>,
 }
 
 #[derive(velacord_sdk::FromJson)]
@@ -43,7 +41,11 @@ impl Device {
    pub fn kind(&self) -> String {
       let client = &self.client_info;
       let kind = joined(&[&client.os, &client.platform]);
-      if kind.is_empty() { UNKNOWN.to_owned() } else { kind }
+      if kind.is_empty() {
+         UNKNOWN.to_owned()
+      } else {
+         kind
+      }
    }
 
    pub fn describe(&self, now: u64) -> String {
@@ -58,6 +60,5 @@ impl Device {
 }
 
 pub fn read(answer: &str) -> Option<Vec<Device>> {
-   let answer = Answer::from_json(Value::parse(answer)?)?;
-   Some(answer.user_sessions)
+   Answer::parse(answer).map(|answer| answer.user_sessions)
 }

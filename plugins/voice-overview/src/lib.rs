@@ -1,10 +1,8 @@
 mod cache;
 mod clock;
-mod kit;
 mod opts;
 mod page;
 mod voice;
-
 use std::{
    cell::{
       Cell as Flag,
@@ -16,39 +14,31 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::{
-   commands_handler::Outcome,
-   ui_handler::Event,
-};
-use velacord::plugin::{
+use velacord_sdk::{
+   Spot,
+   app,
+   build,
    commands::{
+      self,
+      Call,
       Command,
-      register,
+      Form,
    },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      defer,
-      now,
-      sleep,
-   },
-   log::{
-      Level,
-      write,
-   },
-   navigation::open_channel,
-   settings::define,
-   types::Place,
-   ui::{
-      ButtonStyle,
+   options,
+   screen,
+   travel,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      toast,
+      Touch,
    },
 };
 
@@ -87,7 +77,7 @@ struct Room {
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
+   hooks:   Vec<Listener>,
    command: Option<Command>,
    friends: HashSet<u64>,
    shown:   Vec<(u64, Option<u64>)>,
@@ -103,12 +93,14 @@ fn rooms() -> Vec<Room> {
    let friends = STATE.with_borrow(|state| state.friends.clone());
    let mut grouped: HashMap<u64, Room> = HashMap::new();
    for (user, voice) in voice::everyone() {
-      let room = grouped.entry(voice.channel).or_insert_with(|| Room {
-         channel: voice.channel,
-         guild:   voice.guild,
-         people:  Vec::new(),
-         friends: 0,
-         live:    0,
+      let room = grouped.entry(voice.channel).or_insert_with(|| {
+         Room {
+            channel: voice.channel,
+            guild:   voice.guild,
+            people:  Vec::new(),
+            friends: 0,
+            live:    0,
+         }
       });
       if friends.contains(&user) {
          room.friends += 1;
@@ -121,16 +113,25 @@ fn rooms() -> Vec<Room> {
    let filter = FILTER.get();
    let mut list = grouped
       .into_values()
-      .filter(|room| match filter {
-         View::All => true,
-         View::Friends => room.friends > 0,
-         View::Live => room.live > 0,
+      .filter(|room| {
+         match filter {
+            View::All => true,
+            View::Friends => room.friends > 0,
+            View::Live => room.live > 0,
+         }
       })
       .collect::<Vec<_>>();
    for room in &mut list {
-      room.people.sort_by_key(|(user, voice)| (!friends.contains(user), voice.since));
+      room
+         .people
+         .sort_by_key(|(user, voice)| (!friends.contains(user), voice.since));
    }
-   list.sort_by_key(|room| (std::cmp::Reverse(room.friends), std::cmp::Reverse(room.people.len())));
+   list.sort_by_key(|room| {
+      (
+         std::cmp::Reverse(room.friends),
+         std::cmp::Reverse(room.people.len()),
+      )
+   });
    list
 }
 
@@ -150,63 +151,97 @@ fn person_line(name: &str, voice: &voice::Voice, friend: bool) -> String {
    } else if voice.mute {
       parts.push("muted".to_owned());
    }
-   parts.push(clock::span(now().saturating_sub(voice.since)));
+   parts.push(clock::span(app::clock().saturating_sub(voice.since)));
    parts.join(" \u{b7} ")
 }
 
 fn filter_button(tag: u32, label: &str, mine: View) -> Option<Node> {
    let style = if FILTER.get() == mine {
-      ButtonStyle::Primary
+      ButtonLook::Main
    } else {
-      ButtonStyle::Secondary
+      ButtonLook::Second
    };
-   kit::button(tag, label, style)
+   build::button(tag, label, style)
 }
 
 async fn build() -> Option<Node> {
-   let column = kit::column(0, Space::Md)?;
+   let column = build::column(0, Gap::Medium)?;
    let list = rooms();
    let everyone = voice::everyone();
    let friends = STATE.with_borrow(|state| state.friends.clone());
-   let tiles = kit::row(0, Space::Sm)?;
-   let occupied = everyone.iter().map(|(_, voice)| voice.channel).collect::<HashSet<_>>().len();
-   kit::add(&tiles, kit::stat("Voice channels in use", &occupied.to_string(), None, Some(VIOLET)));
-   kit::add(&tiles, kit::stat("People in voice", &everyone.len().to_string(), None, Some(BLUE)));
-   kit::add(
+   let tiles = build::row(0, Gap::Small)?;
+   let occupied = everyone
+      .iter()
+      .map(|(_, voice)| voice.channel)
+      .collect::<HashSet<_>>()
+      .len();
+   build::add(
       &tiles,
-      kit::stat(
+      build::stat(
+         "Voice channels in use",
+         &occupied.to_string(),
+         None,
+         Some(VIOLET),
+      ),
+   );
+   build::add(
+      &tiles,
+      build::stat(
+         "People in voice",
+         &everyone.len().to_string(),
+         None,
+         Some(BLUE),
+      ),
+   );
+   build::add(
+      &tiles,
+      build::stat(
          "Friends in voice",
-         &everyone.iter().filter(|(user, _)| friends.contains(user)).count().to_string(),
+         &everyone
+            .iter()
+            .filter(|(user, _)| friends.contains(user))
+            .count()
+            .to_string(),
          None,
          Some(GREEN),
       ),
    );
-   kit::add(
+   build::add(
       &tiles,
-      kit::stat(
+      build::stat(
          "Live now",
-         &everyone.iter().filter(|(_, voice)| voice.stream).count().to_string(),
+         &everyone
+            .iter()
+            .filter(|(_, voice)| voice.stream)
+            .count()
+            .to_string(),
          None,
          Some(RED),
       ),
    );
-   column.insert(&tiles, None);
-   let filters = kit::row(0, Space::Sm)?;
-   kit::add(&filters, filter_button(SHOW_ALL, "All channels", View::All));
-   kit::add(&filters, filter_button(SHOW_FRIENDS, "With friends", View::Friends));
-   kit::add(&filters, filter_button(SHOW_LIVE, "Someone live", View::Live));
-   kit::add(&filters, kit::button(RELOAD, "Refresh", ButtonStyle::Ghost));
-   column.insert(&filters, None);
+   column.put(&tiles, None);
+   let filters = build::row(0, Gap::Small)?;
+   build::add(&filters, filter_button(SHOW_ALL, "All channels", View::All));
+   build::add(
+      &filters,
+      filter_button(SHOW_FRIENDS, "With friends", View::Friends),
+   );
+   build::add(
+      &filters,
+      filter_button(SHOW_LIVE, "Someone live", View::Live),
+   );
+   build::add(&filters, build::button(RELOAD, "Refresh", ButtonLook::Bare));
+   column.put(&filters, None);
    if list.is_empty() {
-      kit::add(
+      build::add(
          &column,
-         kit::text(
+         build::text(
             match FILTER.get() {
                View::All => "Nobody is in a voice channel you can see right now.",
                View::Friends => "None of your friends is in a voice channel you can see right now.",
                View::Live => "Nobody is live in a voice channel you can see right now.",
             },
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
    }
@@ -220,36 +255,54 @@ async fn build() -> Option<Node> {
       } else {
          VIOLET
       };
-      let card = kit::card(
-         Some(&format!("{title} \u{b7} {}", cache::plural(room.people.len() as u64, "person", "people"))),
+      let card = build::card(
+         Some(&format!(
+            "{title} \u{b7} {}",
+            cache::plural(room.people.len() as u64, "person", "people")
+         )),
          Some(accent),
       )?;
       for (user, voice) in room.people.iter().take(PEOPLE_PER_CHANNEL) {
          let name = cache::user_name(*user).await;
-         kit::add(&card, kit::text(&person_line(&name, voice, friends.contains(user)), TextStyle::Body));
+         build::add(
+            &card,
+            build::text(
+               &person_line(&name, voice, friends.contains(user)),
+               Lettering::Normal,
+            ),
+         );
       }
       let more = room.people.len().saturating_sub(PEOPLE_PER_CHANNEL);
       if more > 0 {
-         kit::add(&card, kit::text(&format!("and {more} more"), TextStyle::Muted));
+         build::add(
+            &card,
+            build::text(&format!("and {more} more"), Lettering::Quiet),
+         );
       }
-      kit::add(&card, kit::button(ROWS + index, "Open", ButtonStyle::Secondary));
-      column.insert(&card, None);
+      build::add(
+         &card,
+         build::button(ROWS + index, "Open", ButtonLook::Second),
+      );
+      column.put(&card, None);
       shown.push((room.channel, room.guild));
    }
    if list.len() > CHANNEL_LIMIT {
-      kit::add(
+      build::add(
          &column,
-         kit::text(
-            &format!("{} more channels are not shown.", list.len() - CHANNEL_LIMIT),
-            TextStyle::Muted,
+         build::text(
+            &format!(
+               "{} more channels are not shown.",
+               list.len() - CHANNEL_LIMIT
+            ),
+            Lettering::Quiet,
          ),
       );
    }
-   kit::add(
+   build::add(
       &column,
-      kit::text(
+      build::text(
          "Only shows voice channels Discord has told this app about since it started. Opening a channel shows it, it does not join the call.",
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
    STATE.with_borrow_mut(|state| state.shown = shown);
@@ -273,7 +326,7 @@ async fn open() {
 
 fn refresh_soon() {
    if page::is_open() && !WAITING.replace(true) {
-      defer(HOOK_REFRESH, 0);
+      app::later(HOOK_REFRESH, 0);
    }
 }
 
@@ -282,42 +335,47 @@ fn open_room(index: u32) {
    let Some((channel, guild)) = picked else {
       return;
    };
-   if let Err(err) = open_channel(guild, channel) {
-      write(Level::Info, &format!("opening a voice channel: {}", err.name()));
-      toast("Couldn't open that channel");
+   if let Err(err) = travel::to_channel(guild, channel) {
+      app::note(&format!("opening a voice channel: {}", err.name()));
+      screen::toast("Couldn't open that channel");
    }
 }
 
 struct VoiceOverview;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, navigation],
    description: "Shows every voice channel in your servers that has people in it right now, with who is inside, who is live and your friends on top, with /voicenow",
    version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for VoiceOverview {
-   async fn init() -> Result<(), String> {
-      define(&[opts::button("open", "Open voice right now", "Shows who is in voice in your servers")]);
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      options::show(&[opts::button(
+         "open",
+         "Open voice right now",
+         "Shows who is in voice in your servers",
+      )]);
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for event in voice::EVENTS {
-         match subscribe(HOOK_VOICE, event, all) {
+         match events::listen(HOOK_VOICE, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Info, &format!("{event} is not followed: {err:?}")),
+            Err(err) => app::note(&format!("{event} is not followed: {err:?}")),
          }
       }
       if hooks.is_empty() {
          return Err("This Discord version doesn't share voice updates with plugins".to_owned());
       }
-      let command = register(COMMAND, "voicenow", "See who is in voice in your servers right now", None)
-         .inspect_err(|err| write(Level::Info, &format!("no /voicenow: {err:?}")))
-         .ok();
+      let command = commands::add(
+         COMMAND,
+         "voicenow",
+         "See who is in voice in your servers right now",
+         None,
+         &Form::Words,
+      )
+      .inspect_err(|err| app::note(&format!("no /voicenow: {err:?}")))
+      .ok();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.command = command;
@@ -325,52 +383,52 @@ impl Plugin for VoiceOverview {
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let changes = voice::handle(&payload.event(), &payload.json());
+   async fn heard(_tag: u32, payload: &Heard) {
+      let changes = voice::handle(&payload.name.clone(), payload);
       if !changes.is_empty() {
          refresh_soon();
       }
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       if tag == HOOK_REFRESH {
-         sleep(REFRESH_MS).await;
+         app::sleep(REFRESH_MS).await;
          WAITING.set(false);
          refresh().await;
       }
    }
 
-   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+   async fn run(_tag: u32, _call: Call) -> commands::Answer {
       open().await;
-      Outcome::None
+      commands::Answer::Nothing
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       if key == "open" {
          open().await;
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => page::close(),
-         (RELOAD, Event::Press) => {
+         (PAGE_ROOT, Touch::Closed) => page::close(),
+         (RELOAD, Touch::Pressed) => {
             refresh().await;
-            toast("Updated");
+            screen::toast("Updated");
          },
-         (SHOW_ALL, Event::Press) => {
+         (SHOW_ALL, Touch::Pressed) => {
             FILTER.set(View::All);
             refresh().await;
          },
-         (SHOW_FRIENDS, Event::Press) => {
+         (SHOW_FRIENDS, Touch::Pressed) => {
             FILTER.set(View::Friends);
             refresh().await;
          },
-         (SHOW_LIVE, Event::Press) => {
+         (SHOW_LIVE, Touch::Pressed) => {
             FILTER.set(View::Live);
             refresh().await;
          },
-         (tag, Event::Press) if tag >= ROWS => open_room(tag - ROWS),
+         (tag, Touch::Pressed) if tag >= ROWS => open_room(tag - ROWS),
          _ => {},
       }
    }

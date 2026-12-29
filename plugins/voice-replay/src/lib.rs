@@ -3,65 +3,52 @@ use std::cell::{
    RefCell,
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
-   },
-   host::{
-      current_user,
-      defer,
-   },
-   json,
-   log::{
-      Level,
-      write,
-   },
-   recording::{
+use velacord_sdk::{
+   Icon,
+   Spot,
+   Tree,
+   Trouble,
+   app,
+   desktop::{
       self,
-      RecordingError,
+      Hotkey,
    },
-   settings,
-   storage,
-   system::{
-      GlobalShortcut,
-      add_global_shortcut,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   types::{
-      Icon,
-      Place,
+   menus::Choice,
+   options::{
+      self,
+      Value,
    },
-   ui::{
-      Align,
-      Button,
-      ButtonStyle,
-      Choice,
-      Component,
+   replay,
+   screen::{
+      self,
       Dialog,
       DialogSize,
-      Mounted,
-      Node,
-      Select,
-      SelectEntry,
-      Shortcut,
-      Space,
-      Stack,
-      Text,
-      TextStyle,
-      Toggle,
-      UiError,
-      choose,
-      mount,
-      open_dialog,
-      toast,
+      Keys,
+      Shown,
+      Slot,
    },
-};
-use velacord_sdk::{
-   Event as GatewayEvent,
-   Slot,
+   store,
+   view::{
+      Align,
+      Button,
+      ButtonLook,
+      Check,
+      Gap,
+      Lettering,
+      Node,
+      Offer,
+      Part,
+      Pick,
+      Stack,
+      Touch,
+      Words,
+   },
 };
 
 const LENGTH: &str = "length";
@@ -87,17 +74,17 @@ enum Hook {
    Ask,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Offers)]
 enum Length {
-   #[choice(value = "15", label = "15 seconds")]
+   #[offer(value = "15", label = "15 seconds")]
    Quarter,
-   #[choice(value = "30", label = "30 seconds")]
+   #[offer(value = "30", label = "30 seconds")]
    Half,
-   #[choice(value = "60", label = "1 minute")]
+   #[offer(value = "60", label = "1 minute")]
    One,
-   #[choice(value = "120", label = "2 minutes")]
+   #[offer(value = "120", label = "2 minutes")]
    Two,
-   #[choice(value = "300", label = "5 minutes")]
+   #[offer(value = "300", label = "5 minutes")]
    Five,
 }
 
@@ -135,27 +122,27 @@ impl Length {
    }
 }
 
-#[derive(Clone, velacord_sdk::Settings)]
+#[derive(Clone, velacord_sdk::Options)]
 struct Options {
-   #[setting(
+   #[option(
       key = "length",
       title = "How much to keep",
-      description = "The button beside Mute changes this too",
-      default = Length::Half
+      about = "The button beside Mute changes this too",
+      usual = Length::Half
    )]
    length:    Length,
-   #[setting(
+   #[option(
       key = "ownVoice",
       title = "My own voice too",
-      description = "Also keeps your microphone while you aren't muted. With push to talk your own voice is always left out",
-      default = true
+      about = "Also keeps your microphone while you aren't muted. With push to talk your own voice is always left out",
+      usual = true
    )]
    own_voice: bool,
-   #[setting(
+   #[option(
       key = "hotkey",
       title = "Hotkey",
-      description = "Saves the last seconds. Works everywhere, also in games. Format like Control+Alt+R or Shift+F9; leave empty to turn it off",
-      default = "Control+Alt+R"
+      about = "Saves the last seconds. Works everywhere, also in games. Format like Control+Alt+R or Shift+F9; leave empty to turn it off",
+      usual = "Control+Alt+R"
    )]
    hotkey:    String,
 }
@@ -165,14 +152,14 @@ struct Window {
    save:     Node,
    files:    Node,
    _parts:   Vec<Node>,
-   _mounted: Mounted,
+   _mounted: Shown,
 }
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
-   hotkey:  Option<GlobalShortcut>,
-   button:  Option<(Mounted, Node)>,
+   hooks:   Vec<Listener>,
+   hotkey:  Option<Hotkey>,
+   button:  Option<(Shown, Node)>,
    window:  Option<Window>,
    in_call: bool,
    muted:   bool,
@@ -185,28 +172,28 @@ thread_local! {
 }
 
 fn agreed() -> bool {
-   storage::get(AGREED).as_deref() == Some(YES)
+   store::read(AGREED).as_deref() == Some(YES)
 }
 
 fn warn(text: &str) {
-   write(Level::Warn, &format!("voice-replay: {text}"));
+   app::warn(&format!("voice-replay: {text}"));
 }
 
-fn button_look(keeping: bool) -> Component {
-   Component::Button(Button {
+fn button_look(keeping: bool) -> Part {
+   Part::Button(Button {
       label:    "Voice Replay".to_owned(),
-      icon:     Some(Icon::Svg(REPLAY.to_owned())),
-      style:    ButtonStyle::Icon,
+      icon:     Some(Icon::Drawn(REPLAY.to_owned())),
+      look:     ButtonLook::Symbol,
       active:   keeping,
       disabled: false,
    })
 }
 
-fn save_look(keeping: bool) -> Component {
-   Component::Button(Button {
+fn save_look(keeping: bool) -> Part {
+   Part::Button(Button {
       label:    "Save now".to_owned(),
       icon:     None,
-      style:    ButtonStyle::Primary,
+      look:     ButtonLook::Main,
       active:   false,
       disabled: !keeping,
    })
@@ -220,25 +207,25 @@ fn status_text(keeping: bool) -> String {
    "Not keeping anything. It starts when you join a voice channel, or when you mute or unmute in one.".to_owned()
 }
 
-fn text(value: String, style: TextStyle) -> Component {
-   Component::Text(Text {
-      value,
-      style,
-      color: None,
+fn text(value: String, style: Lettering) -> Part {
+   Part::Words(Words {
+      text:      value,
+      lettering: style,
+      color:     None,
    })
 }
 
-fn files_text() -> Component {
+fn files_text() -> Part {
    let options = Options::load();
    let hotkey = options.hotkey.trim();
-   let folder = recording::folder();
+   let folder = replay::folder();
    text(
       if hotkey.is_empty() {
          format!("Saved files go to {folder}.")
       } else {
          format!("Saved files go to {folder}. {hotkey} saves too, also in games.")
       },
-      TextStyle::Muted,
+      Lettering::Quiet,
    )
 }
 
@@ -246,12 +233,16 @@ fn redraw() {
    STATE.with_borrow(|state| {
       let mut drawn = Vec::new();
       if let Some((_, button)) = &state.button {
-         drawn.push(button.update(&button_look(state.keeping)));
+         drawn.push(button.change(&button_look(state.keeping)));
       }
       if let Some(window) = &state.window {
-         drawn.push(window.status.update(&text(status_text(state.keeping), TextStyle::Body)));
-         drawn.push(window.save.update(&save_look(state.keeping)));
-         drawn.push(window.files.update(&files_text()));
+         drawn.push(
+            window
+               .status
+               .change(&text(status_text(state.keeping), Lettering::Normal)),
+         );
+         drawn.push(window.save.change(&save_look(state.keeping)));
+         drawn.push(window.files.change(&files_text()));
       }
       for err in drawn.into_iter().filter_map(Result::err) {
          warn(&format!("drawing: {}", err.name()));
@@ -260,83 +251,89 @@ fn redraw() {
 }
 
 fn show_button() {
-   let made = Node::create(Hook::Open.into(), &button_look(false))
-      .and_then(|node| Ok((mount(Slot::AccountActions.name(), &node)?, node)));
+   let made = Node::new(Hook::Open.into(), &button_look(false))
+      .and_then(|node| Ok((screen::place(Slot::AccountActions, &node)?, node)));
    match made {
       Ok(button) => STATE.with_borrow_mut(|state| state.button = Some(button)),
       Err(err) => warn(&format!("no button beside Mute: {}", err.name())),
    }
 }
 
-fn stack(gap: Space, align: Align) -> Stack {
+fn stack(gap: Gap, align: Align) -> Stack {
    Stack {
       gap,
       align,
-      wrap: false,
+      wraps: false,
    }
 }
 
-fn open_window() -> Result<(), UiError> {
+fn open_window() -> Result<(), Trouble> {
    let keeping = STATE.with_borrow(|state| state.keeping);
    let options = Options::load();
-   let part = |component: &Component| Node::create(Hook::Part.into(), component);
-   let root = Node::create(Hook::Window.into(), &Component::Column(stack(Space::Md, Align::Stretch)))?;
-   let status = part(&text(status_text(keeping), TextStyle::Body))?;
-   let heading = part(&text("How much to keep".to_owned(), TextStyle::Label))?;
-   let length = Node::create_segmented(Hook::Length.into(), &Select {
-      entries:  Length::ALL
-         .iter()
-         .map(|length| {
-            SelectEntry {
-               value: length.seconds().to_string(),
-               label: length.short().to_owned(),
-            }
-         })
-         .collect(),
-      selected: Some(options.length.seconds().to_string()),
-   })?;
-   let own = Node::create(
+   let part = |component: &Part| Node::new(Hook::Part.into(), component);
+   let root = Node::new(
+      Hook::Window.into(),
+      &Part::Column(stack(Gap::Medium, Align::Stretch)),
+   )?;
+   let status = part(&text(status_text(keeping), Lettering::Normal))?;
+   let heading = part(&text("How much to keep".to_owned(), Lettering::Label))?;
+   let length = Node::new(
+      Hook::Length.into(),
+      &Part::Segments(Pick {
+         offers: Length::ALL
+            .iter()
+            .map(|length| {
+               Offer {
+                  value: length.seconds().to_string(),
+                  label: length.short().to_owned(),
+               }
+            })
+            .collect(),
+         chosen: Some(options.length.seconds().to_string()),
+      }),
+   )?;
+   let own = Node::new(
       Hook::OwnVoice.into(),
-      &Component::Toggle(Toggle {
+      &Part::Toggle(Check {
          label: "My own voice too".to_owned(),
          on:    options.own_voice,
       }),
    )?;
    let files = part(&files_text())?;
-   let pick = Node::create(
+   let pick = Node::new(
       Hook::Folder.into(),
-      &Component::Button(Button {
+      &Part::Button(Button {
          label:    "Choose folder".to_owned(),
          icon:     None,
-         style:    ButtonStyle::Secondary,
+         look:     ButtonLook::Second,
          active:   false,
          disabled: false,
       }),
    )?;
-   let folder = part(&Component::Row(stack(Space::Sm, Align::Start)))?;
-   folder.insert(&pick, None);
+   let folder = part(&Part::Row(stack(Gap::Small, Align::Start)))?;
+   folder.put(&pick, None);
    let notice = part(&text(
       "Nobody in the call is told. Ask them before you record.".to_owned(),
-      TextStyle::Muted,
+      Lettering::Quiet,
    ))?;
    for node in [&status, &heading, &length, &own, &files, &folder, &notice] {
-      root.insert(node, None);
+      root.put(node, None);
    }
-   let footer = part(&Component::Row(stack(Space::Sm, Align::End)))?;
-   let off = Node::create(
+   let footer = part(&Part::Row(stack(Gap::Small, Align::End)))?;
+   let off = Node::new(
       Hook::Off.into(),
-      &Component::Button(Button {
+      &Part::Button(Button {
          label:    "Turn off".to_owned(),
          icon:     None,
-         style:    ButtonStyle::Secondary,
+         look:     ButtonLook::Second,
          active:   false,
          disabled: false,
       }),
    )?;
-   let save = Node::create(Hook::Save.into(), &save_look(keeping))?;
-   footer.insert(&off, None);
-   footer.insert(&save, None);
-   let mounted = open_dialog(
+   let save = Node::new(Hook::Save.into(), &save_look(keeping))?;
+   footer.put(&off, None);
+   footer.put(&save, None);
+   let mounted = screen::open_dialog(
       &Dialog {
          title:    "Voice Replay".to_owned(),
          subtitle: None,
@@ -350,7 +347,9 @@ fn open_window() -> Result<(), UiError> {
          status,
          save,
          files,
-         _parts: vec![root, heading, length, own, pick, folder, notice, off, footer],
+         _parts: vec![
+            root, heading, length, own, pick, folder, notice, off, footer,
+         ],
          _mounted: mounted,
       });
    });
@@ -365,7 +364,7 @@ async fn ask() -> bool {
          danger: false,
       }
    };
-   let picked = choose(
+   let picked = screen::ask(
       Some("Turn on Voice Replay?".to_owned()),
       Some(
          "It keeps the last seconds of your calls in memory and only makes a file when you save.\n\n\
@@ -378,13 +377,15 @@ async fn ask() -> bool {
    if picked != Some(0) {
       return false;
    }
-   if let Err(err) = storage::set(AGREED, YES) {
+   if let Err(err) = store::write(AGREED, YES) {
       warn(&format!("saving the answer: {}", err.name()));
-      toast("Voice Replay couldn't save your answer");
+      screen::toast("Voice Replay couldn't save your answer");
       return false;
    }
    if !STATE.with_borrow(|state| state.in_call) {
-      toast("Voice Replay is on. If you are already in a call, mute and unmute once so it starts.");
+      screen::toast(
+         "Voice Replay is on. If you are already in a call, mute and unmute once so it starts.",
+      );
    }
    true
 }
@@ -401,18 +402,20 @@ async fn follow_call() {
       }
       if wanted {
          let options = Options::load();
-         if let Err(err) = recording::start(options.length.seconds(), options.own_voice && !muted).await {
+         if let Err(err) =
+            replay::begin(options.length.seconds(), options.own_voice && !muted).await
+         {
             warn(&format!("starting: {}", err.name()));
-            toast(match err {
-               RecordingError::NotOnThisPlatform => "Voice Replay only works on Windows",
-               RecordingError::Busy => "Another plugin is already recording",
+            screen::toast(match err {
+               Trouble::OtherSystem => "Voice Replay only works on Windows",
+               Trouble::Busy => "Another plugin is already recording",
                _ => "Voice Replay couldn't start",
             });
             STATE.with_borrow_mut(|state| state.in_call = false);
             break;
          }
       } else {
-         recording::stop().await;
+         replay::end().await;
       }
       STATE.with_borrow_mut(|state| state.keeping = wanted);
    }
@@ -424,7 +427,7 @@ async fn follow_call() {
 fn follow_microphone() {
    let own_voice = Options::load().own_voice;
    let muted = STATE.with_borrow(|state| state.muted);
-   recording::set_microphone(own_voice && !muted);
+   replay::with_microphone(own_voice && !muted);
 }
 
 async fn start_over() {
@@ -432,51 +435,51 @@ async fn start_over() {
       redraw();
       return;
    }
-   recording::stop().await;
+   replay::end().await;
    STATE.with_borrow_mut(|state| state.keeping = false);
    follow_call().await;
 }
 
 async fn turn_off() {
-   if let Err(err) = storage::set(AGREED, NO) {
+   if let Err(err) = store::write(AGREED, NO) {
       warn(&format!("turning off: {}", err.name()));
-      toast("Voice Replay couldn't turn off. Turn the plugin off instead.");
+      screen::toast("Voice Replay couldn't turn off. Turn the plugin off instead.");
       return;
    }
    STATE.with_borrow_mut(|state| state.window = None);
    follow_call().await;
-   toast("Voice Replay is off. Press its button beside Mute to turn it on again.");
+   screen::toast("Voice Replay is off. Press its button beside Mute to turn it on again.");
 }
 
 async fn save() {
    if !agreed() {
-      toast("Voice Replay is off. Press its button beside Mute to turn it on.");
+      screen::toast("Voice Replay is off. Press its button beside Mute to turn it on.");
       return;
    }
    if !STATE.with_borrow(|state| state.keeping) {
-      toast("Voice Replay: join a voice channel first");
+      screen::toast("Voice Replay: join a voice channel first");
       return;
    }
-   match recording::save().await {
-      Ok(file) => toast(&format!("Saved: {file}")),
-      Err(RecordingError::NothingYet) => toast("Voice Replay: nothing to save yet"),
+   match replay::keep().await {
+      Ok(file) => screen::toast(&format!("Saved: {file}")),
+      Err(Trouble::NotReady) => screen::toast("Voice Replay: nothing to save yet"),
       Err(err) => {
          warn(&format!("saving: {}", err.name()));
-         toast("Voice Replay couldn't save the file");
+         screen::toast("Voice Replay couldn't save the file");
       },
    }
 }
 
 async fn choose_folder() {
-   if let Err(err) = recording::choose_folder().await {
+   if let Err(err) = replay::pick_folder().await {
       warn(&format!("folder: {}", err.name()));
-      toast("Voice Replay couldn't use that folder");
+      screen::toast("Voice Replay couldn't use that folder");
    }
    redraw();
 }
 
-fn parse_hotkey(text: &str) -> Option<Shortcut> {
-   let mut shortcut = Shortcut {
+fn parse_hotkey(text: &str) -> Option<Keys> {
+   let mut shortcut = Keys {
       key:   String::new(),
       ctrl:  false,
       shift: false,
@@ -502,33 +505,33 @@ fn apply_hotkey() {
    if keys.is_empty() {
       return;
    }
-   let taken = parse_hotkey(keys).map(|shortcut| add_global_shortcut(Hook::Hotkey.into(), &shortcut));
+   let taken = parse_hotkey(keys).map(|shortcut| desktop::add_hotkey(Hook::Hotkey, &shortcut));
    match taken {
       Some(Ok(held)) => STATE.with_borrow_mut(|state| state.hotkey = Some(held)),
       Some(Err(err)) => {
          warn(&format!("hotkey: {}", err.name()));
-         toast(&format!("Voice Replay can't use the hotkey {keys}"));
+         screen::toast(&format!("Voice Replay can't use the hotkey {keys}"));
       },
-      None => toast(&format!("Voice Replay can't use the hotkey {keys}")),
+      None => screen::toast(&format!("Voice Replay can't use the hotkey {keys}")),
    }
 }
 
-fn read_voice(state: &json::Value) -> Option<(bool, bool)> {
-   let user = state.get("user_id")?.unsigned();
-   if user.is_none() || user != current_user() {
+fn read_voice(state: &Tree) -> Option<(bool, bool)> {
+   let user = state.at("user_id")?.as_id();
+   if user.is_none() || user != app::me() {
       return None;
    }
-   let in_call = state.get("channel_id").and_then(|id| id.unsigned()).is_some();
+   let in_call = state.id("channel_id").is_some();
    let muted = ["self_mute", "mute", "self_deaf", "deaf", "suppress"]
       .into_iter()
-      .any(|key| state.get(key).and_then(|flag| flag.boolean()) == Some(true));
+      .any(|key| state.field(key).and_then(|flag| flag.as_truth()) == Some(true));
    Some((in_call, muted))
 }
 
-fn put(key: &str, value: &settings::Value) {
-   if !settings::set(key, value) {
+fn put(key: &str, value: &Value) {
+   if !options::change(key, value) {
       warn(&format!("saving {key} failed"));
-      toast("Voice Replay couldn't save this setting");
+      screen::toast("Voice Replay couldn't save this setting");
    }
 }
 
@@ -536,49 +539,46 @@ struct VoiceReplay;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   settings: Options,
+   options: Options,
    platform: "windows-x86_64",
    enabled: false,
-   grants: [gateway, recording],
    description: "Saves the last seconds of your voice call as a sound file, with the button beside Mute or a hotkey that also works in games",
    warning: "Keeps the last 30 seconds of your calls in memory (15 seconds to 5 minutes, you pick): everything Discord plays and your microphone while you aren't muted (never with push to talk). It makes a file only when you save, in your Music folder or a folder you pick. Leaving the call clears the memory. Nothing is sent anywhere. Nobody in the call is told, and in many countries you need their okay first",
    version: "1.0.0",
    author: "Velacord",
-   min_velacord: "2026.12.26",
 )]
 impl Plugin for VoiceReplay {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       let mut hooks = Vec::new();
       for (tag, event) in [
-         (Hook::Voice, GatewayEvent::VoiceStateUpdate),
-         (Hook::Ready, GatewayEvent::Ready),
+         (Hook::Voice, events::Event::VoiceStateUpdate),
+         (Hook::Ready, events::Event::Ready),
       ] {
-         let anywhere = Filter {
-            channel: None,
-            guild:   None,
-            author:  None,
-         };
-         hooks.push(subscribe(tag.into(), event.name(), anywhere).map_err(|err| format!("{}: {err:?}", event.name()))?);
+         let anywhere = Only::ALL;
+         hooks.push(
+            events::listen(tag, event, anywhere)
+               .map_err(|err| format!("{}: {err:?}", event.name()))?,
+         );
       }
       STATE.with_borrow_mut(|state| state.hooks = hooks);
       show_button();
       apply_hotkey();
       if !agreed() {
-         defer(Hook::Ask.into(), 0);
+         app::later(Hook::Ask, 0);
       }
       Ok(())
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn later(tag: Hook, _id: u64) {
       if tag == Hook::Ask && ask().await {
          follow_call().await;
       }
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
+   async fn heard(tag: Hook, payload: &Heard) {
       let next = match tag {
          Hook::Ready => Some((false, false)),
-         Hook::Voice => read_voice(&payload.json()),
+         Hook::Voice => read_voice(payload),
          _ => None,
       };
       let Some((in_call, muted)) = next else {
@@ -592,15 +592,15 @@ impl Plugin for VoiceReplay {
       follow_call().await;
    }
 
-   async fn account_switched(_user: u64) {
+   async fn account(_user: u64) {
       STATE.with_borrow_mut(|state| state.in_call = false);
       follow_call().await;
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: Place) {
+   async fn touched(tag: Hook, event: Touch, _place: Spot) {
       match (tag, event) {
-         (Hook::Hotkey | Hook::Save, Event::Press) => save().await,
-         (Hook::Open, Event::Press) => {
+         (Hook::Hotkey | Hook::Save, Touch::Pressed) => save().await,
+         (Hook::Open, Touch::Pressed) => {
             if !agreed() {
                if ask().await {
                   follow_call().await;
@@ -609,19 +609,19 @@ impl Plugin for VoiceReplay {
             }
             if let Err(err) = open_window() {
                warn(&format!("window: {}", err.name()));
-               toast("Voice Replay couldn't open its window");
+               screen::toast("Voice Replay couldn't open its window");
             }
          },
-         (Hook::Off, Event::Press) => turn_off().await,
-         (Hook::Folder, Event::Press) => choose_folder().await,
-         (Hook::Length, Event::Input(picked)) => put(LENGTH, &settings::Value::Text(picked)),
-         (Hook::OwnVoice, Event::Toggled(on)) => put(OWN_VOICE, &settings::Value::Switch(on)),
-         (Hook::Window, Event::Dismissed) => STATE.with_borrow_mut(|state| state.window = None),
+         (Hook::Off, Touch::Pressed) => turn_off().await,
+         (Hook::Folder, Touch::Pressed) => choose_folder().await,
+         (Hook::Length, Touch::Typed(picked)) => put(LENGTH, &Value::Text(picked)),
+         (Hook::OwnVoice, Touch::Switched(on)) => put(OWN_VOICE, &Value::Switch(on)),
+         (Hook::Window, Touch::Closed) => STATE.with_borrow_mut(|state| state.window = None),
          _ => {},
       }
    }
 
-   async fn setting_changed(key: OptionsKey, _options: Options) {
+   async fn changed(key: OptionsKey, _options: Options) {
       match key {
          OptionsKey::Length => start_over().await,
          OptionsKey::OwnVoice => follow_microphone(),

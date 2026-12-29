@@ -76,11 +76,11 @@ pub use self::{
       request_animation_frame,
    },
    spec::{
-      ModalButton,
+      DialogButton,
+      DialogSection,
       ModalRow,
-      ModalSection,
       OnPress,
-      PageModalSpec,
+      PageDialogSpec,
    },
    stage::{
       close_page,
@@ -113,11 +113,11 @@ use crate::{
    gpui,
    located::{
       self,
-      LazyIndex,
+      LazyMap,
    },
 };
 
-fn find_mouse_block(image: &Image<'static>, ix: &LazyIndex<'_>, room: usize) {
+fn find_mouse_block(image: &Image<'static>, ix: &LazyMap<'_>, room: usize) {
    match located::HITBOX_BEHAVIOR.get(ix) {
       Ok(found) => {
          press::found_blocking(&found, room);
@@ -129,7 +129,7 @@ fn find_mouse_block(image: &Image<'static>, ix: &LazyIndex<'_>, room: usize) {
    }
 }
 
-pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyMap<'_>) {
    let Some(kit) = gpui::toolkit().filter(|kit| kit.holds_elements()) else {
       return log::warn!("desktop modal: GPUI builders unavailable, skipping");
    };

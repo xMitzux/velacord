@@ -19,22 +19,22 @@ pub enum Kind {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Patch {
-   pub name:  &'static str,
    pub kind:  Kind,
    #[serde(skip_serializing_if = "Option::is_none")]
    pub error: Option<String>,
+   pub name:  &'static str,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
-pub struct PatchHealth {
+pub struct HookHealth {
    pub patches: Vec<Patch>,
 }
 
-static HEALTH: Mutex<PatchHealth> = Mutex::new(PatchHealth {
+static HEALTH: Mutex<HookHealth> = Mutex::new(HookHealth {
    patches: Vec::new(),
 });
 
-impl PatchHealth {
+impl HookHealth {
    fn note(&mut self, patch: Patch) {
       let mut known = self.patches.iter_mut();
       match known.find(|known| known.name == patch.name) {
@@ -90,7 +90,7 @@ pub fn feature(name: &'static str, install: impl FnOnce()) {
 }
 
 #[must_use]
-pub fn snapshot() -> PatchHealth {
+pub fn snapshot() -> HookHealth {
    locked(&HEALTH).clone()
 }
 
@@ -149,8 +149,8 @@ pub fn friendly_list(names: &[&str]) -> String {
 mod tests {
    use super::*;
 
-   fn health(patches: &[(&'static str, Kind, Option<&str>)]) -> PatchHealth {
-      let mut health = PatchHealth::default();
+   fn health(patches: &[(&'static str, Kind, Option<&str>)]) -> HookHealth {
+      let mut health = HookHealth::default();
       for &(name, kind, error) in patches {
          let error = error.map(str::to_owned);
          health.note(Patch { name, kind, error });
@@ -190,7 +190,7 @@ mod tests {
       let json = serde_json::to_string(&health.patches).unwrap();
       assert_eq!(
          json,
-         r#"[{"name":"modal","kind":"critical"},{"name":"emoji","kind":"feature","error":"moved"}]"#
+         r#"[{"kind":"critical","name":"modal"},{"kind":"feature","error":"moved","name":"emoji"}]"#
       );
    }
 

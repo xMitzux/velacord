@@ -18,15 +18,15 @@ use super::{
       has_entities,
    },
    spec::{
-      ModalSection,
+      DialogSection,
       OnText,
-      PageModalSpec,
+      PageDialogSpec,
    },
    work::page_work,
 };
 use crate::{
    gpui::{
-      RawAnyElement,
+      RawElement,
       hosted,
    },
    switches::locked,
@@ -128,7 +128,7 @@ pub struct FieldSpec<'a> {
 }
 
 impl FieldSpec<'_> {
-   pub unsafe fn draw(&self, window: *mut c_void, app: *mut c_void) -> Option<RawAnyElement> {
+   pub unsafe fn draw(&self, window: *mut c_void, app: *mut c_void) -> Option<RawElement> {
       let entity = unsafe { entity(app, window, self.id, self.shape) }?;
       if with_field(self.id, |field| field.refill)? {
          unsafe { entity.write(app, window, self.initial) };
@@ -150,7 +150,7 @@ impl FieldSpec<'_> {
    }
 }
 
-pub fn prime_page(spec: &PageModalSpec, app: *mut c_void, window: *mut c_void) {
+pub fn prime_page(spec: &PageDialogSpec, app: *mut c_void, window: *mut c_void) {
    if app.is_null() || window.is_null() {
       return;
    }
@@ -159,7 +159,7 @@ pub fn prime_page(spec: &PageModalSpec, app: *mut c_void, window: *mut c_void) {
       return;
    }
    for section in &spec.sections {
-      if let ModalSection::Field {
+      if let DialogSection::Field {
          id,
          initial,
          multiline,

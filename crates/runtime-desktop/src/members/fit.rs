@@ -84,12 +84,12 @@ mod tests {
 
    fn icon() -> Icon {
       Icon {
-         frames:   ["a.svg"].into(),
-         frame_ms: 100,
-         color:    None,
-         uri:      None,
-         radius:   0,
-         tip:      None,
+         frames:     ["a.svg"].into(),
+         frame_time: 100,
+         color:      None,
+         uri:        None,
+         radius:     0,
+         tip:        None,
       }
    }
 

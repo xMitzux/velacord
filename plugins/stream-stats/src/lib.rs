@@ -1,6 +1,8 @@
+use velacord_sdk::{
+   ToJson as _,
+   build,
+};
 mod clock;
-mod kit;
-
 use std::{
    cell::{
       Cell as Flag,
@@ -12,49 +14,38 @@ use std::{
    },
 };
 
-use exports::velacord::plugin::ui_handler::Event;
-use velacord::plugin::{
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-      subscribe,
+use velacord_sdk::{
+   Spot,
+   Tree,
+   app,
+   events::{
+      self,
+      Heard,
+      Listener,
+      Only,
    },
-   host::{
-      current_user,
-      defer,
-      now,
-      sleep,
+   options::{
+      self,
+      Control,
+      OptionRow,
    },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   settings::{
-      Kind,
-      Spec,
-      define,
-   },
-   storage,
-   stores::{
+   past::{
+      self,
       Cell,
-      sql,
    },
-   types::Place,
-   ui::{
-      ButtonStyle,
-      Choice,
-      Mounted,
+   screen::{
+      self,
+      Shown,
+   },
+   store,
+   view::{
+      ButtonLook,
+      Gap,
+      Lettering,
       Node,
-      Space,
-      TextStyle,
-      choose,
-      open_page,
-      toast,
+      Touch,
    },
 };
-use velacord_sdk::Event as GatewayEvent;
 
 const STREAMS_KEY: &str = "streams";
 const RUNNING_KEY: &str = "running";
@@ -84,23 +75,23 @@ const RED: u32 = 0xED_4245;
 #[derive(Clone, Default, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Viewer {
    user:  u64,
-   #[json(default)]
+   #[json(usual)]
    name:  String,
    ms:    u64,
-   #[json(default)]
+   #[json(usual)]
    since: u64,
 }
 
 #[derive(Clone, Default, velacord_sdk::FromJson, velacord_sdk::ToJson)]
 struct Stream {
    key:       String,
-   #[json(default)]
+   #[json(usual)]
    guild:     u64,
-   #[json(default)]
+   #[json(usual)]
    channel:   u64,
    start:     u64,
    end:       u64,
-   #[json(default)]
+   #[json(usual)]
    last_seen: u64,
    peak:      u64,
    viewers:   Vec<Viewer>,
@@ -131,14 +122,14 @@ impl Stream {
 }
 
 struct Page {
-   _mounted: Mounted,
+   _mounted: Shown,
    body:     Node,
    content:  Option<Node>,
 }
 
 #[derive(Default)]
 struct State {
-   hooks: Vec<Subscription>,
+   hooks: Vec<Listener>,
    names: HashMap<u64, String>,
 }
 
@@ -152,46 +143,43 @@ thread_local! {
 
 fn define_settings() {
    let button = |key: &str, title: &str| {
-      Spec {
-         key:         key.to_owned(),
-         title:       title.to_owned(),
-         description: None,
-         kind:        Kind::Button(None),
+      OptionRow {
+         key:     key.to_owned(),
+         title:   title.to_owned(),
+         about:   None,
+         control: Control::Button(None),
       }
    };
-   define(&[button("open", "Open stream stats"), button("wipe", "Delete all stream stats")]);
+   options::show(&[
+      button("open", "Open stream stats"),
+      button("wipe", "Delete all stream stats"),
+   ]);
 }
 
 fn with_streams<R>(work: impl FnOnce(&mut Vec<Stream>) -> R) -> R {
    STREAMS.with_borrow_mut(|streams| {
-      let list = streams.get_or_insert_with(|| {
-         storage::get(STREAMS_KEY)
-            .and_then(|text| Vec::<Stream>::parse(&text))
-            .unwrap_or_default()
-      });
+      let list =
+         streams.get_or_insert_with(|| store::load::<Vec<Stream>>(STREAMS_KEY).unwrap_or_default());
       work(list)
    })
 }
 
 fn with_running<R>(work: impl FnOnce(&mut Vec<Stream>) -> R) -> R {
    RUNNING.with_borrow_mut(|running| {
-      let list = running.get_or_insert_with(|| {
-         storage::get(RUNNING_KEY)
-            .and_then(|text| Vec::<Stream>::parse(&text))
-            .unwrap_or_default()
-      });
+      let list =
+         running.get_or_insert_with(|| store::load::<Vec<Stream>>(RUNNING_KEY).unwrap_or_default());
       work(list)
    })
 }
 
 fn save_soon() {
    if !SAVING.replace(true) {
-      defer(HOOK_SAVE, 0);
+      app::later(HOOK_SAVE, 0);
    }
 }
 
 async fn save_later() {
-   sleep(SAVE_DELAY_MS).await;
+   app::sleep(SAVE_DELAY_MS).await;
    SAVING.set(false);
    save_now();
 }
@@ -206,9 +194,9 @@ fn save_now() {
    });
    let running = with_running(|running| running.to_json());
    for (key, json) in [(STREAMS_KEY, streams), (RUNNING_KEY, running)] {
-      if let Err(err) = storage::set(key, &json) {
-         write(Level::Warn, &format!("saving {key}: {}", err.name()));
-         toast("Couldn't save stream stats");
+      if let Err(err) = store::write(key, &json) {
+         app::warn(&format!("saving {key}: {}", err.name()));
+         screen::toast("Couldn't save stream stats");
          return;
       }
    }
@@ -218,7 +206,11 @@ fn parts(key: &str) -> Option<(u64, u64, u64)> {
    let pieces = key.split(':').collect::<Vec<_>>();
    match pieces.as_slice() {
       ["guild", guild, channel, user] => {
-         Some((guild.parse().ok()?, channel.parse().ok()?, user.parse().ok()?))
+         Some((
+            guild.parse().ok()?,
+            channel.parse().ok()?,
+            user.parse().ok()?,
+         ))
       },
       ["call", channel, user] => Some((0, channel.parse().ok()?, user.parse().ok()?)),
       _ => None,
@@ -256,8 +248,8 @@ fn finish_all(at: Option<u64>) {
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
    .filter(|text| !text.is_empty())
@@ -279,10 +271,10 @@ async fn learn_names(ids: &BTreeSet<u64>) {
        json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k IN ({marks})"
    );
    let keys = missing.iter().map(|id| format!("{id:020}")).collect();
-   let rows = match sql(query, keys).await {
+   let rows = match past::ask(query, keys).await {
       Ok(rows) => rows,
       Err(err) => {
-         write(Level::Warn, &format!("reading viewer names: {err}"));
+         app::warn(&format!("reading viewer names: {err}"));
          return;
       },
    };
@@ -299,7 +291,7 @@ async fn learn_names(ids: &BTreeSet<u64>) {
 }
 
 fn update(key: &str, watching: &BTreeSet<u64>) {
-   let at = now();
+   let at = app::clock();
    let names = STATE.with_borrow(|state| state.names.clone());
    let stale = with_running(|running| {
       let mut stale = Vec::new();
@@ -368,7 +360,7 @@ fn update(key: &str, watching: &BTreeSet<u64>) {
 }
 
 fn end_stream(key: &str) {
-   let at = now();
+   let at = app::clock();
    let ended = with_running(|running| {
       running
          .iter()
@@ -388,7 +380,7 @@ fn end_stream(key: &str) {
 }
 
 fn tick() {
-   let at = now();
+   let at = app::clock();
    let touched = with_running(|running| {
       for stream in running.iter_mut() {
          if at.saturating_sub(stream.last_seen) <= STALE_MS {
@@ -402,15 +394,15 @@ fn tick() {
    }
 }
 
-fn viewers_in(json: &Value) -> BTreeSet<u64> {
-   let me = current_user();
+fn viewers_in(json: &Tree) -> BTreeSet<u64> {
+   let me = app::me();
    json
-      .get("viewer_ids")
+      .at("viewer_ids")
       .map(|list| {
          list
             .items()
             .into_iter()
-            .filter_map(|id| id.unsigned())
+            .filter_map(|id| id.as_id())
             .filter(|id| Some(*id) != me)
             .collect()
       })
@@ -418,18 +410,22 @@ fn viewers_in(json: &Value) -> BTreeSet<u64> {
 }
 
 fn mine(key: &str) -> bool {
-   let Some(me) = current_user() else {
+   let Some(me) = app::me() else {
       return false;
    };
-   key.rsplit(':').next().and_then(|user| user.parse::<u64>().ok()) == Some(me)
+   key.rsplit(':')
+      .next()
+      .and_then(|user| user.parse::<u64>().ok())
+      == Some(me)
 }
 
 async fn place_name(stream: &Stream) -> String {
    if stream.channel == 0 {
       return "A stream".to_owned();
    }
-   let row = match sql(
-      "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1".to_owned(),
+   let row = match past::ask(
+      "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1"
+         .to_owned(),
       vec![format!("%:{:020}", stream.channel)],
    )
    .await
@@ -453,11 +449,11 @@ fn plural(count: u64, one: &str, many: &str) -> String {
 }
 
 async fn content_node() -> Option<Node> {
-   let at = now();
+   let at = app::clock();
    let mut all = with_streams(|streams| streams.clone());
    let live = with_running(|running| running.clone());
    all.extend(live.iter().cloned());
-   let column = kit::column(0, Space::Md)?;
+   let column = build::column(0, Gap::Medium)?;
    let total_ms = all.iter().map(|stream| stream.length(at)).sum::<u64>();
    let average_peak = if all.is_empty() {
       0
@@ -468,7 +464,9 @@ async fn content_node() -> Option<Node> {
    let mut loyalty: HashMap<u64, (String, u64, u64)> = HashMap::new();
    for stream in &all {
       for viewer in &stream.viewers {
-         let entry = loyalty.entry(viewer.user).or_insert_with(|| (viewer.name.clone(), 0, 0));
+         let entry = loyalty
+            .entry(viewer.user)
+            .or_insert_with(|| (viewer.name.clone(), 0, 0));
          if entry.0.is_empty() {
             entry.0.clone_from(&viewer.name);
          }
@@ -480,28 +478,36 @@ async fn content_node() -> Option<Node> {
       .iter()
       .max_by_key(|(user, (_, ms, count))| (*ms, *count, std::cmp::Reverse(**user)))
       .map(|(user, (name, ms, count))| (*user, name.clone(), *ms, *count));
-   let tiles = kit::row(0, Space::Sm)?;
-   kit::add(
+   let tiles = build::row(0, Gap::Small)?;
+   build::add(
       &tiles,
-      kit::stat(
+      build::stat(
          "Streams",
          &all.len().to_string(),
-         Some(if live.is_empty() { "last 50 are kept" } else { "one is live now" }),
+         Some(if live.is_empty() {
+            "last 50 are kept"
+         } else {
+            "one is live now"
+         }),
          Some(VIOLET),
       ),
    );
-   kit::add(
+   build::add(
       &tiles,
-      kit::stat(
+      build::stat(
          "Time streamed",
-         &if total_ms == 0 { "\u{2014}".to_owned() } else { clock::span(total_ms) },
+         &if total_ms == 0 {
+            "\u{2014}".to_owned()
+         } else {
+            clock::span(total_ms)
+         },
          None,
          Some(BLUE),
       ),
    );
-   kit::add(
+   build::add(
       &tiles,
-      kit::stat(
+      build::stat(
          "Average peak",
          &plural(average_peak, "viewer", "viewers"),
          Some("most people watching at once"),
@@ -517,36 +523,52 @@ async fn content_node() -> Option<Node> {
          } else {
             name.clone()
          };
-         (name, Some(format!("watched {} over {}", clock::span(*ms), plural(*count, "stream", "streams"))))
+         (
+            name,
+            Some(format!(
+               "watched {} over {}",
+               clock::span(*ms),
+               plural(*count, "stream", "streams")
+            )),
+         )
       },
       None => ("\u{2014}".to_owned(), Some("nobody watched yet".to_owned())),
    };
-   kit::add(
+   build::add(
       &tiles,
-      kit::stat("Most loyal viewer", &loyal_name, loyal_hint.as_deref(), Some(GOLD)),
+      build::stat(
+         "Most loyal viewer",
+         &loyal_name,
+         loyal_hint.as_deref(),
+         Some(GOLD),
+      ),
    );
-   column.insert(&tiles, None);
-   kit::add(
+   column.put(&tiles, None);
+   build::add(
       &column,
-      kit::text(
+      build::text(
          "Counts only while your Discord is open. A stream that was already running when the plugin started counts from that moment.",
-         TextStyle::Muted,
+         Lettering::Quiet,
       ),
    );
    if all.is_empty() {
-      kit::add(
+      build::add(
          &column,
-         kit::text(
+         build::text(
             "No streams yet. Share your screen in a voice channel or call and the stats show up here.",
-            TextStyle::Muted,
+            Lettering::Quiet,
          ),
       );
    }
    all.sort_by_key(|stream| std::cmp::Reverse(stream.start));
    for stream in &all {
       let running = stream.end == 0;
-      let title = format!("{} \u{b7} {}", clock::stamp(stream.start), place_name(stream).await);
-      let Some(card) = kit::card(Some(&title), Some(if running { RED } else { VIOLET })) else {
+      let title = format!(
+         "{} \u{b7} {}",
+         clock::stamp(stream.start),
+         place_name(stream).await
+      );
+      let Some(card) = build::card(Some(&title), Some(if running { RED } else { VIOLET })) else {
          continue;
       };
       let summary = format!(
@@ -554,9 +576,13 @@ async fn content_node() -> Option<Node> {
          if running { "Live for" } else { "Lasted" },
          clock::span(stream.length(at)),
          plural(stream.peak, "viewer", "viewers"),
-         plural(stream.viewers.len() as u64, "different viewer", "different viewers"),
+         plural(
+            stream.viewers.len() as u64,
+            "different viewer",
+            "different viewers"
+         ),
       );
-      kit::add(&card, kit::text(&summary, TextStyle::Body));
+      build::add(&card, build::text(&summary, Lettering::Normal));
       let mut viewers = stream
          .viewers
          .iter()
@@ -585,18 +611,21 @@ async fn content_node() -> Option<Node> {
          } else {
             format!("Watched by {shown}")
          };
-         kit::add(&card, kit::text(&line, TextStyle::Muted));
+         build::add(&card, build::text(&line, Lettering::Quiet));
       }
-      column.insert(&card, None);
+      column.put(&card, None);
    }
-   kit::add(&column, kit::divider());
-   kit::add(&column, kit::button(WIPE, "Delete all stream stats", ButtonStyle::Danger));
+   build::add(&column, build::line());
+   build::add(
+      &column,
+      build::button(WIPE, "Delete all stream stats", ButtonLook::Danger),
+   );
    Some(column)
 }
 
 fn refresh_page() {
    if PAGE.with_borrow(Option::is_some) {
-      defer(PAGE_ROOT, 0);
+      app::later(PAGE_ROOT, 0);
    }
 }
 
@@ -609,9 +638,9 @@ async fn redraw() {
          return;
       };
       if let Some(old) = page.content.take() {
-         page.body.remove(&old);
+         page.body.take(&old);
       }
-      page.body.insert(&fresh, None);
+      page.body.put(&fresh, None);
       page.content = Some(fresh);
    });
 }
@@ -619,10 +648,10 @@ async fn redraw() {
 async fn open_stats() {
    PAGE.set(None);
    let opened = (|| {
-      let root = kit::column(PAGE_ROOT, Space::Md)?;
-      let body = kit::scroll()?;
-      root.insert(&body, None);
-      let mounted = open_page("Stream stats", &root).ok()?;
+      let root = build::column(PAGE_ROOT, Gap::Medium)?;
+      let body = build::scroll()?;
+      root.put(&body, None);
+      let mounted = screen::open_page("Stream stats", &root).ok()?;
       Some(Page {
          _mounted: mounted,
          body,
@@ -634,72 +663,58 @@ async fn open_stats() {
          PAGE.set(Some(page));
          redraw().await;
       },
-      None => toast("Couldn't open stream stats"),
+      None => screen::toast("Couldn't open stream stats"),
    }
 }
 
 async fn wipe_all() {
-   let picked = choose(
+   let picked = screen::ask(
       Some("Delete all stream stats?".to_owned()),
       Some("This deletes every saved stream and all viewer times.".to_owned()),
-      vec![
-         Choice {
-            label:  "Delete".to_owned(),
-            icon:   None,
-            danger: true,
-         },
-         Choice {
-            label:  "Cancel".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-      ],
+      screen::risky_or_cancel("Delete"),
    )
    .await;
    if picked != Some(0) {
-      toast("Nothing was deleted");
+      screen::toast("Nothing was deleted");
       return;
    }
    with_streams(Vec::clear);
    save_now();
    redraw().await;
-   toast("All stream stats deleted");
+   screen::toast("All stream stats deleted");
 }
 
 struct StreamStats;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
    description: "Keeps stats for your streams: how long they ran, how many people watched and who watched the longest",
    warning: "Saves who watched your streams and for how long on this PC",
    version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for StreamStats {
-   async fn init() -> Result<(), String> {
+   async fn start() -> Result<(), String> {
       define_settings();
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+      let all = Only::ALL;
       let mut hooks = Vec::new();
       for event in [STREAM_CREATE, STREAM_UPDATE, STREAM_DELETE] {
-         match subscribe(HOOK_STREAM, event, all) {
+         match events::listen(HOOK_STREAM, event, all) {
             Ok(hook) => hooks.push(hook),
-            Err(err) => write(Level::Warn, &format!("{event} is not tracked: {err:?}")),
+            Err(err) => app::warn(&format!("{event} is not tracked: {err:?}")),
          }
       }
       if hooks.is_empty() {
          return Err("This Discord build doesn't share stream events".to_owned());
       }
-      if let Ok(ready) = subscribe(HOOK_READY, GatewayEvent::Ready.name(), all) {
+      if let Ok(ready) = events::listen(HOOK_READY, events::Event::Ready, all) {
          hooks.push(ready);
       }
       STATE.with_borrow_mut(|state| state.hooks = hooks);
-      let at = now();
+      let at = app::clock();
       let stale = with_running(|running| {
-         running.iter().any(|stream| at.saturating_sub(stream.last_seen) > STALE_MS)
+         running
+            .iter()
+            .any(|stream| at.saturating_sub(stream.last_seen) > STALE_MS)
       });
       if stale {
          let (old, fresh): (Vec<_>, Vec<_>) = with_running(std::mem::take)
@@ -712,23 +727,23 @@ impl Plugin for StreamStats {
          }
          save_soon();
       }
-      defer(HOOK_TICK, 0);
+      app::later(HOOK_TICK, 0);
       Ok(())
    }
 
-   async fn gateway_event(tag: u32, payload: &Payload) {
+   async fn heard(tag: u32, payload: &Heard) {
       if tag == HOOK_READY {
          finish_all(None);
          return;
       }
-      let json = payload.json();
-      let Some(key) = json.get("stream_key").and_then(|key| key.text()) else {
+      let json = payload;
+      let Some(key) = json.text("stream_key") else {
          return;
       };
       if !mine(&key) {
          return;
       }
-      if payload.event() == STREAM_DELETE {
+      if payload.name.clone() == STREAM_DELETE {
          end_stream(&key);
          return;
       }
@@ -737,16 +752,16 @@ impl Plugin for StreamStats {
       update(&key, &watching);
    }
 
-   async fn account_switched(_user: u64) {
+   async fn account(_user: u64) {
       finish_all(None);
    }
 
-   async fn deferred(tag: u32, _id: u64) {
+   async fn later(tag: u32, _id: u64) {
       match tag {
          HOOK_SAVE => save_later().await,
          HOOK_TICK => {
             loop {
-               sleep(TICK_MS).await;
+               app::sleep(TICK_MS).await;
                tick();
             }
          },
@@ -755,7 +770,7 @@ impl Plugin for StreamStats {
       }
    }
 
-   async fn setting_pressed(key: String) {
+   async fn pressed(key: String) {
       match key.as_str() {
          "open" => open_stats().await,
          "wipe" => wipe_all().await,
@@ -763,10 +778,10 @@ impl Plugin for StreamStats {
       }
    }
 
-   async fn ui_event(tag: u32, event: Event, _place: Place) {
+   async fn touched(tag: u32, event: Touch, _place: Spot) {
       match (tag, event) {
-         (PAGE_ROOT, Event::Dismissed) => PAGE.set(None),
-         (WIPE, Event::Press) => wipe_all().await,
+         (PAGE_ROOT, Touch::Closed) => PAGE.set(None),
+         (WIPE, Touch::Pressed) => wipe_all().await,
          _ => {},
       }
    }

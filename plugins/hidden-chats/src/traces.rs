@@ -3,39 +3,35 @@ use std::collections::{
    BTreeSet,
 };
 
-use crate::{
-   STATE,
-   velacord::plugin::{
-      json::{
-         Kind,
-         Value as Json,
-      },
-      log::{
-         Level,
-         write,
-      },
-      rewrite::enqueue,
-      stores::{
-         Cell,
-         sql,
-      },
-      system::scrub_logs,
+use velacord_sdk::{
+   Tree,
+   app,
+   data::Kind,
+   desktop,
+   events,
+   past::{
+      self,
+      Cell,
    },
 };
+
+use crate::STATE;
 
 pub const FRIEND: u64 = 1;
 const DM_KEYS: &str = "00000000000000000000:%";
 const DELETE_CHUNK: usize = 100;
 
-pub fn id_of(value: &Json) -> Option<u64> {
-   value.unsigned().or_else(|| value.text().and_then(|text| text.trim().parse().ok()))
+pub fn id_of(value: &Tree) -> Option<u64> {
+   value
+      .as_id()
+      .or_else(|| value.as_text().and_then(|text| text.trim().parse().ok()))
 }
 
 fn cell_text(cell: Option<&Cell>) -> Option<String> {
    match cell? {
       Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Bytes(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Whole(number) => Some(number.to_string()),
       _ => None,
    }
 }
@@ -45,10 +41,10 @@ fn cell_id(cell: Option<&Cell>) -> Option<u64> {
 }
 
 async fn rows(query: &str, args: Vec<String>) -> Vec<Vec<Cell>> {
-   match sql(query.to_owned(), args).await {
+   match past::ask(query.to_owned(), args).await {
       Ok(found) => found.rows,
       Err(err) => {
-         write(Level::Warn, &format!("reading Discord's cache: {err}"));
+         app::warn(&format!("reading Discord's cache: {err}"));
          Vec::new()
       },
    }
@@ -68,7 +64,7 @@ pub async fn private_channels() -> (BTreeMap<u64, Vec<u64>>, BTreeSet<u64>) {
          continue;
       };
       let people = cell_text(row.get(2))
-         .and_then(|list| Json::parse(&list))
+         .and_then(|list| Tree::parse(&list))
          .map(|list| list.items().iter().filter_map(id_of).collect())
          .unwrap_or_default();
       if cell_id(row.get(1)) == Some(3) {
@@ -102,10 +98,9 @@ pub async fn friend_ids() -> BTreeSet<u64> {
 pub async fn server_channels(guilds: &[u64]) -> BTreeMap<u64, u64> {
    let mut channels = BTreeMap::new();
    for guild in guilds {
-      for row in rows(
-         "SELECT substr(k, 22) FROM channels WHERE k LIKE ?",
-         vec![format!("{guild:020}:%")],
-      )
+      for row in rows("SELECT substr(k, 22) FROM channels WHERE k LIKE ?", vec![
+         format!("{guild:020}:%"),
+      ])
       .await
       {
          if let Some(id) = cell_id(row.first()) {
@@ -116,15 +111,18 @@ pub async fn server_channels(guilds: &[u64]) -> BTreeMap<u64, u64> {
    channels
 }
 
-async fn stored_json(query: &str, key: String) -> Option<Json> {
+async fn stored_json(query: &str, key: String) -> Option<Tree> {
    let found = rows(query, vec![key]).await;
-   Json::parse(&cell_text(found.first()?.first())?)
+   Tree::parse(&cell_text(found.first()?.first())?)
 }
 
 async fn user_json(user: u64) -> Option<String> {
-   stored_json("SELECT CAST(v AS TEXT) FROM users WHERE k = ? LIMIT 1", format!("{user:020}"))
-      .await
-      .map(|user| user.to_text())
+   stored_json(
+      "SELECT CAST(v AS TEXT) FROM users WHERE k = ? LIMIT 1",
+      format!("{user:020}"),
+   )
+   .await
+   .map(|user| user.json(false))
 }
 
 async fn channel_json(channel: u64) -> Option<String> {
@@ -134,11 +132,11 @@ async fn channel_json(channel: u64) -> Option<String> {
    )
    .await?;
    let has_users = json
-      .get("recipients")
-      .is_some_and(|users| users.kind() == Kind::Array && !users.items().is_empty());
+      .at("recipients")
+      .is_some_and(|users| users.sort() == Kind::List && !users.items().is_empty());
    if !has_users {
       let people = json
-         .get("recipient_ids")
+         .at("recipient_ids")
          .map(|ids| ids.items().iter().filter_map(id_of).collect::<Vec<_>>())
          .unwrap_or_default();
       let mut users = Vec::new();
@@ -147,9 +145,9 @@ async fn channel_json(channel: u64) -> Option<String> {
             users.push(user);
          }
       }
-      json.set("recipients", &format!("[{}]", users.join(",")));
+      json.change("recipients", &format!("[{}]", users.join(",")));
    }
-   Some(json.to_text())
+   Some(json.json(false))
 }
 
 async fn friend_json(user: u64) -> Option<String> {
@@ -158,22 +156,22 @@ async fn friend_json(user: u64) -> Option<String> {
       format!("{user:020}"),
    )
    .await?;
-   if json.get("user").is_none()
+   if json.at("user").is_none()
       && let Some(person) = user_json(user).await
    {
-      json.set("user", &person);
+      json.change("user", &person);
    }
-   if json.get("id").is_none() {
-      json.set("id", &format!("\"{user}\""));
+   if json.at("id").is_none() {
+      json.change("id", &format!("\"{user}\""));
    }
-   Some(json.to_text())
+   Some(json.json(false))
 }
 
 fn send(event: &str, json: &str) -> bool {
-   match enqueue(event, json) {
+   match events::feed(event, json) {
       Ok(()) => true,
       Err(err) => {
-         write(Level::Warn, &format!("{event}: {err:?}"));
+         app::warn(&format!("{event}: {err:?}"));
          false
       },
    }
@@ -228,7 +226,9 @@ fn protected_channels() -> Vec<(u64, Option<u64>)> {
    STATE.with_borrow(|state| {
       let mut all = BTreeMap::new();
       for (&channel, people) in &state.private {
-         if state.hidden.contains(&channel) || people.iter().any(|person| state.hidden.contains(person)) {
+         if state.hidden.contains(&channel)
+            || people.iter().any(|person| state.hidden.contains(person))
+         {
             all.insert(channel, None);
          }
       }
@@ -261,7 +261,10 @@ pub async fn forget_messages() -> usize {
       dropped += 1;
       let guild = guild.map_or_else(String::new, |guild| format!(",\"guild_id\":\"{guild}\""));
       for chunk in ids.chunks(DELETE_CHUNK) {
-         let json = format!("{{\"ids\":[{}],\"channel_id\":\"{channel}\"{guild}}}", chunk.join(","));
+         let json = format!(
+            "{{\"ids\":[{}],\"channel_id\":\"{channel}\"{guild}}}",
+            chunk.join(",")
+         );
          if !send("MESSAGE_DELETE_BULK", &json) {
             return dropped;
          }
@@ -276,7 +279,9 @@ pub fn trace_ids() -> Vec<String> {
       ids.extend(state.hidden.iter().copied());
       ids.extend(state.server_channels.keys().copied());
       for (&channel, people) in &state.private {
-         if state.hidden.contains(&channel) || people.iter().any(|person| state.hidden.contains(person)) {
+         if state.hidden.contains(&channel)
+            || people.iter().any(|person| state.hidden.contains(person))
+         {
             ids.insert(channel);
          }
       }
@@ -290,6 +295,6 @@ pub fn trace_ids() -> Vec<String> {
 pub async fn scrub() {
    let ids = trace_ids();
    if !ids.is_empty() {
-      scrub_logs(ids).await;
+      desktop::clean_logs(ids).await;
    }
 }

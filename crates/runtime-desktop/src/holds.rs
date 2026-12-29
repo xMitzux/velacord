@@ -4,8 +4,7 @@ use std::{
 };
 
 use crate::{
-   avatar_viewer,
-   call_buttons,
+   call_bar,
    call_idle::{
       self,
       Timer,
@@ -20,6 +19,7 @@ use crate::{
    },
    discord,
    image_metadata,
+   picture_viewer,
    reactions,
    sidebar,
    sound_volume,
@@ -70,7 +70,7 @@ macro_rules! of {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Hold {
    AnnouncedImageMetadata,
-   AvatarViewer,
+   PictureViewer,
    CallIdleOff(Timer),
    CollapsedChannels,
    CoveredAvatars,
@@ -112,7 +112,7 @@ impl Hold {
    const fn place(self) -> &'static str {
       match self {
          Self::AnnouncedImageMetadata | Self::StrippedImageMetadata => "image uploads",
-         Self::AvatarViewer => "avatar viewer",
+         Self::PictureViewer => "avatar viewer",
          Self::CallIdleOff(_) => "call idle timers",
          Self::CollapsedChannels => "channel sidebar",
          Self::CoveredAvatars => "avatars",
@@ -189,17 +189,17 @@ impl Hold {
    fn can_work(self) -> bool {
       match self {
          Self::AnnouncedImageMetadata | Self::StrippedImageMetadata => discord::hooked(),
-         Self::AvatarViewer => avatar_viewer::ready(),
+         Self::PictureViewer => picture_viewer::ready(),
          Self::CoveredAvatars => views::can_cover_avatars(),
          Self::CtrlEnterSend => {
             only!(any(x86_desktop, target_os = "macos") => crate::ctrl_enter::ready())
          },
          Self::FavoriteMedia => only!(x86_desktop => crate::favorite_media::ready()),
          Self::GifPaste => only!(any(x86_desktop, arm64_desktop) => crate::gif_paste::ready()),
-         Self::HiddenCalls => call_buttons::ready(),
+         Self::HiddenCalls => call_bar::ready(),
          Self::HiddenRow(_) => buttons::ids_hooked(),
          Self::NativeTitlebar => only!(target_os = "linux" => crate::titlebar::ready()),
-         Self::NoMessageFade => only!(x86_desktop => crate::message_fade::ready()),
+         Self::NoMessageFade => only!(x86_desktop => crate::fade_times::ready()),
          Self::QuickDeleteButton => {
             only!(all(windows, x86_desktop) => crate::hover_delete::ready())
          },
@@ -267,8 +267,8 @@ impl Holds {
    }
 
    fn apply(&self) {
-      avatar_viewer::unlock(self.has(Hold::AvatarViewer));
-      call_buttons::hide(self.has(Hold::HiddenCalls));
+      picture_viewer::unlock(self.has(Hold::PictureViewer));
+      call_bar::hide(self.has(Hold::HiddenCalls));
       call_idle::turn_off(self.all(of!(CallIdleOff)));
       composer::hide_rows(self.all(of!(HiddenRow)));
       counts::hide(self.all(of!(HiddenCount)));
@@ -293,7 +293,7 @@ impl Holds {
       #[cfg(x86_desktop)]
       {
          crate::favorite_media::enable(self.has(Hold::FavoriteMedia));
-         crate::message_fade::enable(self.has(Hold::NoMessageFade));
+         crate::fade_times::enable(self.has(Hold::NoMessageFade));
          crate::reply_ping::set(crate::reply_ping::Rules {
             on:              self.has(Hold::ReplyPingOff),
             shift_pings:     self.has(Hold::ReplyPingShift),

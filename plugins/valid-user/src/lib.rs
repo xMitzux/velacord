@@ -9,53 +9,33 @@ use std::{
    time::Duration,
 };
 
-use exports::velacord::plugin::rewrite_handler::Verdict;
 use people::{
    People,
    nameless_in,
 };
-use velacord::plugin::{
-   discord::{
-      Interceptor,
+use velacord_sdk::{
+   Message,
+   Tree,
+   app,
+   events::{
+      self,
+      Event,
+      Heard,
+      Listener,
+      Only,
+   },
+   rest::{
+      self,
+      Endpoint,
       Method,
       Request,
-      Response,
       Route,
-      get,
-   },
-   discord_write::intercept_responses,
-   entities::{
-      Body,
-      Message,
-   },
-   gateway::{
-      Filter,
-      Payload,
-      Subscription,
-   },
-   host::{
-      current_user,
-      defer,
-      sleep,
-   },
-   json::Value,
-   log::{
-      Level,
-      write,
-   },
-   rewrite::{
-      enqueue_update,
-      intercept,
    },
    tweaks::{
-      Held,
-      take,
+      self,
+      Kept,
+      Tweak,
    },
-};
-use velacord_sdk::{
-   Api,
-   Event,
-   Tweak,
 };
 
 const MOST_ASKED_PER_MESSAGE: usize = 3;
@@ -87,9 +67,9 @@ struct State {
    queue:         VecDeque<u64>,
    waiting:       VecDeque<Waiting>,
    asking:        bool,
-   subscriptions: Vec<Subscription>,
-   interceptor:   Option<Interceptor>,
-   open_profiles: Option<Held>,
+   subscriptions: Vec<Listener>,
+   interceptor:   Option<rest::Watch>,
+   open_profiles: Option<Kept>,
 }
 
 thread_local! {
@@ -97,14 +77,14 @@ thread_local! {
 }
 
 enum Answer {
-   Found(Value),
+   Found(Tree),
    Unavailable,
    Later(Duration),
    Failed(String),
 }
 
 fn warn(text: &str) {
-   write(Level::Warn, &format!("valid-user: {text}"));
+   app::warn(&format!("valid-user: {text}"));
 }
 
 impl State {
@@ -120,22 +100,22 @@ impl State {
    }
 
    fn ask_for(&mut self, message: &Message, mut missing: Vec<u64>) {
-      let Some(id) = message.id() else {
+      let Some(id) = message.id("id") else {
          return;
       };
       missing.retain(|person| self.queue_up(*person));
       if missing.is_empty() {
          return;
       }
-      match message.detach() {
-         Ok(copy) => {
+      match message.copy() {
+         Some(copy) => {
             self.waiting.push_back(Waiting {
                id,
                message: copy,
                missing,
             });
          },
-         Err(err) => warn(&format!("a message can't be updated later: {}", err.name())),
+         None => warn("a message can't be updated later"),
       }
       if self.waiting.len() > MOST_WAITING {
          self.waiting.pop_front();
@@ -144,11 +124,11 @@ impl State {
 
    fn fill_in(&mut self, message: &Message) {
       self.people.learn_from(message);
-      if let Some(id) = message.id() {
+      if let Some(id) = message.id("id") {
          self.waiting.retain(|waiting| waiting.id != id);
       }
       let mut nameless = nameless_in(message);
-      let me = current_user();
+      let me = app::me();
       nameless.retain(|person| Some(*person) != me);
       if nameless.is_empty() {
          return;
@@ -157,7 +137,9 @@ impl State {
          warn("the names could not be added to a message");
       }
       nameless.retain(|person| !self.people.knows(*person));
-      let is_from_a_bot = message.author().is_none_or(|author| author.bot());
+      let is_from_a_bot = message
+         .at("author")
+         .is_none_or(|author| author.truth("bot").unwrap_or(false));
       if is_from_a_bot || nameless.len() > MOST_ASKED_PER_MESSAGE {
          return;
       }
@@ -178,7 +160,7 @@ impl State {
          }
          if !self.people.add_names(&waiting.message, &[person]) {
             warn("a name could not be added to a message");
-         } else if let Err(err) = enqueue_update(&waiting.message) {
+         } else if let Err(err) = events::feed(Event::MessageUpdate, &waiting.message.json(false)) {
             warn(&format!("a message was not updated: {}", err.name()));
          }
       }
@@ -196,34 +178,39 @@ fn fill_in(messages: &[Message]) {
       must_ask
    });
    if must_ask {
-      defer(Hook::Ask.into(), 0);
+      app::later(Hook::Ask, 0);
    }
 }
 
 fn wait_time(body: &str) -> Duration {
-   let seconds = Value::parse(body)
-      .and_then(|answer| answer.get("retry_after")?.number())
+   let seconds = Tree::parse(body)
+      .and_then(|answer| answer.number("retry_after"))
       .unwrap_or(USUAL_WAIT);
    Duration::from_secs_f64(seconds.clamp(SHORTEST_WAIT, LONGEST_WAIT))
 }
 
 async fn pause(time: Duration) {
-   sleep(u32::try_from(time.as_millis()).unwrap_or(u32::MAX)).await;
+   app::sleep(u32::try_from(time.as_millis()).unwrap_or(u32::MAX)).await;
 }
 
 async fn profile_of(person: u64) -> Answer {
    let path = format!("/users/{person}/profile?with_mutual_guilds=false&with_mutual_friends=false");
-   let response = match get(path).await {
+   let response = match rest::get(path).await {
       Ok(response) => response,
       Err(err) => return Answer::Failed(err.name().to_owned()),
    };
    match response.status {
       200..300 => {
-         Value::parse(&response.body)
-            .and_then(|profile| profile.get("user"))
-            .map_or_else(|| Answer::Failed("the answer has no user".to_owned()), Answer::Found)
+         response
+            .body
+            .tree()
+            .and_then(|profile| profile.at("user"))
+            .map_or_else(
+               || Answer::Failed("the answer has no user".to_owned()),
+               Answer::Found,
+            )
       },
-      TOO_MANY_REQUESTS => Answer::Later(wait_time(&response.body)),
+      TOO_MANY_REQUESTS => Answer::Later(wait_time(&response.body.text())),
       400 | 403 | 404 => Answer::Unavailable,
       status => Answer::Failed(format!("status {status}")),
    }
@@ -264,7 +251,6 @@ async fn ask_discord() {
 struct ValidUser;
 
 #[velacord_sdk::plugin(
-   grants: [rewrite, discord_write],
    description: "Shows the real name of people who are mentioned but would appear as @unknown-user",
    warning: "Asks Discord for the profile of people who are mentioned but not loaded yet, and adds their names to the messages Discord keeps on this PC",
    version: "1.1.3",
@@ -272,26 +258,22 @@ struct ValidUser;
    tags: Hook,
 )]
 impl Plugin for ValidUser {
-   async fn init() -> Result<(), String> {
-      let everywhere = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
+   async fn start() -> Result<(), String> {
+      let everywhere = Only::ALL;
       let subscriptions = vec![
-         intercept(Hook::Arriving.into(), Event::MessageCreate.name(), everywhere)?,
-         intercept(Hook::Arriving.into(), Event::MessageUpdate.name(), everywhere)?,
+         events::listen_first(Hook::Arriving, Event::MessageCreate, everywhere)?,
+         events::listen_first(Hook::Arriving, Event::MessageUpdate, everywhere)?,
       ];
-      let interceptor = intercept_responses(Hook::Loading.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Api::Messages.into(),
-      });
-      let open_profiles = take(Tweak::OpenUnloadedUsers.name())
+      let interceptor = rest::hold_answers(
+         Hook::Loading,
+         &Route::to(Endpoint::Messages).only(Method::Get),
+      );
+      let open_profiles = tweaks::take(Tweak::OpenUnloadedUsers)
          .inspect_err(|err| {
-            write(
-               Level::Info,
-               &format!("valid-user: names of people Discord hasn't loaded can't be clicked: {}", err.name()),
-            );
+            app::note(&format!(
+               "valid-user: names of people Discord hasn't loaded can't be clicked: {}",
+               err.name()
+            ));
          })
          .ok();
       STATE.with_borrow_mut(|state| {
@@ -302,18 +284,18 @@ impl Plugin for ValidUser {
       Ok(())
    }
 
-   async fn deferred(_tag: Hook, _id: u64) {
+   async fn later(_tag: Hook, _id: u64) {
       ask_discord().await;
    }
 
-   fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
+   fn passes(_tag: Hook, payload: &Heard) -> bool {
       if let Some(message) = payload.message() {
-         fill_in(&[message]);
+         fill_in(std::slice::from_ref(message));
       }
-      Verdict::Keep
+      true
    }
 
-   async fn discord_rewrite_response(_tag: Hook, _request: Request, status: u16, body: &Body) -> Option<Response> {
+   async fn held(_tag: Hook, _request: Request, status: u16, body: &Tree) -> Option<(u16, String)> {
       if (200..300).contains(&status) {
          fill_in(&body.messages());
       }

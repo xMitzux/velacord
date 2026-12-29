@@ -49,7 +49,9 @@ const KNOWN_BOTS: &[&str] = &[
    "matrica",
 ];
 
-const BOT_SUFFIXES: &[&str] = &["", "bot", "app", "official", "verify", "security", "support"];
+const BOT_SUFFIXES: &[&str] = &[
+   "", "bot", "app", "official", "verify", "security", "support",
+];
 
 pub struct BotAuthor<'a> {
    pub username:     &'a str,
@@ -121,21 +123,38 @@ const PERMISSIONS: &[(u128, &str)] = &[
 ];
 
 const USER_SCOPES: &[(&str, Severity, &str)] = &[
-   ("guilds.join", Severity::High, "add you to any servers it wants"),
+   (
+      "guilds.join",
+      Severity::High,
+      "add you to any servers it wants",
+   ),
    ("gdm.join", Severity::High, "add you to group chats"),
    ("messages.read", Severity::High, "read your messages"),
    ("rpc", Severity::High, "control your Discord app"),
-   ("rpc.notifications.read", Severity::Medium, "read your notifications"),
+   (
+      "rpc.notifications.read",
+      Severity::Medium,
+      "read your notifications",
+   ),
    ("email", Severity::Info, "see your e-mail address"),
    ("guilds", Severity::Info, "see all servers you're in"),
-   ("guilds.members.read", Severity::Medium, "see your profiles on your servers"),
-   ("connections", Severity::Medium, "see your linked accounts (Steam, Xbox, …)"),
+   (
+      "guilds.members.read",
+      Severity::Medium,
+      "see your profiles on your servers",
+   ),
+   (
+      "connections",
+      Severity::Medium,
+      "see your linked accounts (Steam, Xbox, …)",
+   ),
    ("relationships.read", Severity::Medium, "see your friends"),
 ];
 
 static DISCORD_HOST: LazyLock<Pattern> =
    LazyLock::new(|| Pattern::caseless(r"(?:^|\.)discord(?:app)?\.com$"));
-static AUTHORIZE_PATH: LazyLock<Pattern> = LazyLock::new(|| Pattern::caseless(r"\/oauth2\/authorize"));
+static AUTHORIZE_PATH: LazyLock<Pattern> =
+   LazyLock::new(|| Pattern::caseless(r"\/oauth2\/authorize"));
 
 pub fn authorization_risk(url: &str) -> Option<Finding> {
    let parsed = Url::parse(url)?;
@@ -265,9 +284,15 @@ impl SpamTracker {
    }
 
    pub fn channels_for(&self, author: &str, content: &str, at: i64) -> usize {
-      self.seen.get(&Self::key(author, content)).map_or(0, |list| {
-         list.iter().filter(|(_, when)| at - when < SPAM_WINDOW_MS).count()
-      })
+      self
+         .seen
+         .get(&Self::key(author, content))
+         .map_or(0, |list| {
+            list
+               .iter()
+               .filter(|(_, when)| at - when < SPAM_WINDOW_MS)
+               .count()
+         })
    }
 }
 
