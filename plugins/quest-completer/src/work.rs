@@ -4,7 +4,6 @@ use velacord_sdk::{
    app,
    chance::Dice,
    clock::{
-      DAY,
       HOUR,
       MINUTE,
       SECOND,
@@ -27,6 +26,7 @@ use velacord_sdk::{
 
 use crate::{
    Options,
+   Rest,
    Run,
    STATE,
    quest::{
@@ -39,19 +39,22 @@ use crate::{
 };
 
 const LIST: &str = "/quests/@me";
-const IDLE: &str = "No accepted quests right now. Accept one in Discord and it shows up here.";
+const IDLE: &str = "Nothing to do right now. A quest you accept starts within a few minutes.";
+const NO_LIST: &str = "Discord didn't send your quests. Trying again later.";
 const WAIT_MS: u32 = 30_000;
 const VIDEO_MS: u32 = 7_000;
 const BEAT_MS: u32 = 20_000;
 const LOOK_MS: u32 = 10 * 60_000;
+const IDLE_MS: u32 = 5 * 60_000;
 const STEP_AT_MOST: u64 = 10 * SECOND;
 const REST: u64 = 30 * MINUTE;
+const COUNTING: u64 = 5 * MINUTE;
 const TRIES: u8 = 3;
 const SERVERS: usize = 8;
 
 enum Found {
    Quests(Vec<Quest>),
-   Later(u32),
+   Later(u32, Option<&'static str>),
 }
 
 enum Sent {
@@ -119,16 +122,15 @@ fn slow_down(answer: &Answer) -> u32 {
 async fn quests() -> Found {
    let answer = match rest::get(LIST.to_owned()).await {
       Ok(answer) => answer,
-      Err(Trouble::NotReady) => return Found::Later(WAIT_MS),
+      Err(Trouble::NotReady) => return Found::Later(WAIT_MS, None),
       Err(trouble) => {
          app::warn(&format!("the quest list didn't load: {}", trouble.name()));
-         tell("Discord didn't send your quests. Trying again later.");
-         return Found::Later(LOOK_MS);
+         return Found::Later(LOOK_MS, Some(NO_LIST));
       },
    };
    if answer.status == 429 {
-      tell("Discord wants a break. Trying again later.");
-      return Found::Later(slow_down(&answer));
+      let wait = slow_down(&answer);
+      return Found::Later(wait, Some("Discord wants a break. Trying again later."));
    }
    let list = answer.body.tree().filter(|_| answer.went_well());
    let Some(list) = list.and_then(|answer| answer.at("quests")) else {
@@ -136,10 +138,32 @@ async fn quests() -> Found {
          "the quest list: Discord answered {}",
          answer.status
       ));
-      tell("Discord didn't send your quests. Trying again later.");
-      return Found::Later(LOOK_MS);
+      return Found::Later(LOOK_MS, Some(NO_LIST));
    };
    Found::Quests(list.items().iter().filter_map(Quest::read).collect())
+}
+
+fn keep(mut found: Vec<Quest>) {
+   STATE.with_borrow_mut(|state| {
+      if let Some(busy) = &state.busy {
+         let before = state.quests.iter().find(|quest| quest.id == *busy);
+         let after = found.iter_mut().find(|quest| quest.id == *busy);
+         if let (Some(before), Some(after)) = (before, after) {
+            after.done = after.done.max(before.done);
+         }
+      }
+      state.quests = found;
+      state.seen = app::clock();
+   });
+   window::redraw();
+}
+
+pub async fn look(run: Run) {
+   if let Found::Quests(found) = quests().await
+      && run.goes_on()
+   {
+      keep(found);
+   }
 }
 
 async fn post(run: Run, path: &str, body: &str) -> Sent {
@@ -255,19 +279,22 @@ async fn place() -> Option<u64> {
    Some(place)
 }
 
+fn beat(place: u64, last: bool) -> String {
+   format!(r#"{{"stream_key":"call:{place}:1","terminal":{last}}}"#)
+}
+
 async fn play(run: Run, quest: &Quest) -> Outcome {
    let Some(place) = place().await else {
       app::warn("there's no chat or voice channel to name to Discord");
       return Outcome::Failed;
    };
    let path = format!("/quests/{}/heartbeat", quest.id);
-   let body = |last: bool| format!(r#"{{"stream_key":"call:{place}:1","terminal":{last}}}"#);
    let progress = format!("progress/{}/value", quest.kind);
    for _ in 0..quest.target / 20 + 60 {
       if quest.over(app::clock()) {
          return Outcome::Failed;
       }
-      let Sent::Yes(answer) = post(run, &path, &body(false)).await else {
+      let Sent::Yes(answer) = post(run, &path, &beat(place, false)).await else {
          return Outcome::Failed;
       };
       let done = answer
@@ -278,7 +305,7 @@ async fn play(run: Run, quest: &Quest) -> Outcome {
       }
       if is_completed(answer.as_ref()) || done.is_some_and(|done| done >= quest.target) {
          app::sleep(vary(SECOND as u32, 1_200, 4_600)).await;
-         return match post(run, &path, &body(true)).await {
+         return match post(run, &path, &beat(place, true)).await {
             Sent::Yes(_) => Outcome::Done,
             Sent::No => Outcome::Failed,
          };
@@ -317,20 +344,30 @@ async fn play_shown(run: Run, quest: &Quest) -> Outcome {
    outcome
 }
 
+async fn leave(run: Run, quest: &Quest) {
+   let (place, is_busy) =
+      STATE.with_borrow(|state| (state.place, state.busy.as_ref() == Some(&quest.id)));
+   let counts = matches!(quest.task, Task::Activity | Task::Game);
+   let Some(place) = place.filter(|_| counts && !is_busy) else {
+      return;
+   };
+   if app::me() != Some(run.me) {
+      return;
+   }
+   let path = format!("/quests/{}/heartbeat", quest.id);
+   match rest::send(Method::Post, path.clone(), Some(beat(place, true))).await {
+      Ok(answer) if answer.went_well() => {},
+      Ok(answer) => app::warn(&format!("{path}: Discord's answer was {}", answer.status)),
+      Err(trouble) => app::warn(&format!("{path}: {}", trouble.name())),
+   }
+}
+
 pub fn wanted(task: Task, options: &Options) -> bool {
    match task {
       Task::Video => options.video,
       Task::Activity => options.activity,
       Task::Game => options.desktop,
-      Task::Stream | Task::Unknown => false,
-   }
-}
-
-fn mix(quests: &mut [Quest]) {
-   let mut dice = Dice::default();
-   for at in (1..quests.len()).rev() {
-      let other = dice.below(at as u64 + 1);
-      quests.swap(at, usize::try_from(other).unwrap_or(at));
+      Task::Stream | Task::Console | Task::Unknown => false,
    }
 }
 
@@ -338,8 +375,8 @@ fn to_do() -> Vec<Quest> {
    let options = Options::load();
    let now = app::clock();
    let mut quests = STATE.with_borrow_mut(|state| {
-      state.resting.retain(|(_, until)| *until > now);
-      let rests = |quest: &Quest| state.resting.iter().any(|(id, _)| *id == quest.id);
+      state.resting.retain(|rest| rest.until > now);
+      let rests = |quest: &Quest| state.resting.iter().any(|rest| rest.id == quest.id);
       let open = state
          .quests
          .iter()
@@ -347,17 +384,7 @@ fn to_do() -> Vec<Quest> {
          .filter(|quest| wanted(quest.task, &options) && !rests(quest));
       open.cloned().collect::<Vec<_>>()
    });
-   quests.sort_by_key(|quest| {
-      if quest.ends == 0 {
-         u64::MAX
-      } else {
-         quest.ends
-      }
-   });
-   if options.pauses {
-      let soon = quests.partition_point(|quest| quest.ends > 0 && quest.ends <= now + DAY);
-      mix(&mut quests[soon..]);
-   }
+   quests.sort_by_key(|quest| quest.turn(now));
    quests
 }
 
@@ -366,29 +393,32 @@ async fn complete(run: Run, quest: &Quest) {
       "working on {} ({}, {} of {} s)",
       quest.name, quest.kind, quest.done, quest.target
    ));
+   STATE.with_borrow_mut(|state| state.busy = Some(quest.id.clone()));
    tell(&format!("Working on: {}", quest.name));
-   STATE.with_borrow_mut(|state| state.is_busy = true);
    let outcome = match quest.task {
       Task::Video => watch(run, quest).await,
       Task::Activity => play(run, quest).await,
       Task::Game => play_shown(run, quest).await,
-      Task::Stream | Task::Unknown => Outcome::Failed,
+      Task::Stream | Task::Console | Task::Unknown => Outcome::Failed,
    };
    if outcome == Outcome::Stopped || !run.goes_on() {
+      leave(run, quest).await;
       return;
    }
-   STATE.with_borrow_mut(|state| state.is_busy = false);
-   let until = app::clock() + REST;
-   STATE.with_borrow_mut(|state| {
-      state.resting.push((quest.id.clone(), until));
-      let shown = state.quests.iter_mut().find(|shown| shown.id == quest.id);
-      if let Some(shown) = shown {
-         shown.completed = outcome == Outcome::Done;
-      }
-   });
+   STATE.with_borrow_mut(|state| state.busy = None);
    if outcome == Outcome::Failed {
+      rest_after(quest, REST, true);
       tell(&format!(
          "{} didn't work. Trying again in 30 minutes.",
+         quest.name
+      ));
+      return;
+   }
+   rest_after(quest, COUNTING, false);
+   if !is_counted(run, quest).await {
+      app::warn(&format!("{} isn't counted by Discord yet", quest.name));
+      tell(&format!(
+         "Discord hasn't counted {} yet. Looking again in 5 minutes.",
          quest.name
       ));
       return;
@@ -404,12 +434,42 @@ async fn complete(run: Run, quest: &Quest) {
    }
 }
 
+fn rest_after(quest: &Quest, pause: u64, failed: bool) {
+   let rest = Rest {
+      id: quest.id.clone(),
+      until: app::clock() + pause,
+      failed,
+   };
+   STATE.with_borrow_mut(|state| state.resting.push(rest));
+}
+
+async fn is_counted(run: Run, quest: &Quest) -> bool {
+   if let Found::Quests(found) = quests().await {
+      let same = found.iter().find(|other| other.id == quest.id);
+      let counted = same.is_none_or(|quest| quest.completed);
+      if run.goes_on() {
+         keep(found);
+      }
+      return counted;
+   }
+   STATE.with_borrow_mut(|state| {
+      let shown = state.quests.iter_mut().find(|shown| shown.id == quest.id);
+      if let Some(shown) = shown {
+         shown.completed = true;
+      }
+   });
+   true
+}
+
 pub async fn go(run: Run) {
    app::sleep(vary(0, 4_000, 16_000)).await;
    while run.goes_on() {
       let found = match quests().await {
          Found::Quests(found) => found,
-         Found::Later(wait) => {
+         Found::Later(wait, why) => {
+            if let Some(why) = why {
+               tell(why);
+            }
             app::sleep(wait).await;
             continue;
          },
@@ -417,23 +477,14 @@ pub async fn go(run: Run) {
       if !run.goes_on() {
          return;
       }
-      STATE.with_borrow_mut(|state| {
-         state.quests = found;
-         state.seen = app::clock();
-      });
-      let quests = to_do();
-      if quests.is_empty() {
+      keep(found);
+      let Some(quest) = to_do().into_iter().next() else {
          tell(IDLE);
-         app::sleep(vary(LOOK_MS, 720_000, 1_800_000)).await;
+         app::sleep(vary(IDLE_MS, 240_000, 420_000)).await;
          continue;
-      }
-      for quest in quests {
-         complete(run, &quest).await;
-         app::sleep(vary(SECOND as u32, 40_000, 150_000)).await;
-         if !run.goes_on() {
-            return;
-         }
-      }
+      };
+      complete(run, &quest).await;
+      app::sleep(vary(SECOND as u32, 40_000, 150_000)).await;
    }
 }
 
@@ -489,7 +540,7 @@ mod tests {
          assert!(wanted(task, &options(true)));
          assert!(!wanted(task, &options(false)));
       }
-      for task in [Task::Stream, Task::Unknown] {
+      for task in [Task::Stream, Task::Console, Task::Unknown] {
          assert!(!wanted(task, &options(true)));
       }
    }

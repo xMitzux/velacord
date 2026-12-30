@@ -2,6 +2,17 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Quest Completer 0.2.1
+
+December 30, 2026. Only Quest Completer changed. Velacord itself and the other plugins are the same as in Update 42.
+
+- **In the order you accepted them:** before, the plugin mixed the quests up, so one you accepted later could be done first. Now they are done one after the other. Only a quest with less than 3 hours left goes before the others.
+- **You see what is waiting:** /questcomplete now says "being done now" or "waiting for its turn" on every quest. Before, a video behind a 15 minute game just stayed at 0%, which looked like it didn't work.
+- **Stuck at 99%:** when a game quest was interrupted, Discord's own display kept counting up to 99%, although much less was really counted. The plugin now tells Discord when it stops, so the number stays right.
+- **"Quest completed"** only comes when Discord has really counted the quest.
+- **New "Look now" button:** for quests you accepted on your phone. Without it, the plugin looks for new ones about every 5 minutes when it has nothing to do. Before, that could take 30 minutes.
+- **Console quests** now say that you have to play them yourself. Discord checks the linked Xbox or PlayStation account directly, so the plugin can't do them.
+
 ## Beta, Update 42
 
 More of the rewrite, no more missing server after a start, a "What's new" button, your own picture for your stream, and fixes for macOS.

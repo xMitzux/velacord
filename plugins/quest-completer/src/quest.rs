@@ -4,14 +4,17 @@ use velacord_sdk::{
    wording,
 };
 
-const KINDS: [(&str, Task); 5] = [
+const KINDS: [(&str, Task); 7] = [
    ("WATCH_VIDEO", Task::Video),
    ("WATCH_VIDEO_ON_MOBILE", Task::Video),
    ("PLAY_ACTIVITY", Task::Activity),
    ("PLAY_ON_DESKTOP", Task::Game),
    ("STREAM_ON_DESKTOP", Task::Stream),
+   ("PLAY_ON_XBOX", Task::Console),
+   ("PLAY_ON_PLAYSTATION", Task::Console),
 ];
 const LISTS: [&str; 2] = ["config/task_config_v2/tasks", "config/task_config/tasks"];
+const HURRY: u64 = 3 * clock::HOUR;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Task {
@@ -19,6 +22,7 @@ pub enum Task {
    Activity,
    Game,
    Stream,
+   Console,
    #[default]
    Unknown,
 }
@@ -35,6 +39,7 @@ pub struct Quest {
    pub target:    u64,
    pub ends:      u64,
    pub claim_by:  u64,
+   pub since:     u64,
    pub accepted:  bool,
    pub completed: bool,
    pub claimed:   bool,
@@ -47,6 +52,7 @@ impl Task {
          Self::Activity => "Play the activity",
          Self::Game => "Play the game",
          Self::Stream => "Stream the game",
+         Self::Console => "Play the game on your console",
          Self::Unknown => "See the quest in Discord",
       }
    }
@@ -116,6 +122,7 @@ impl Quest {
          target: target.unwrap_or(0),
          ends: time(value, "config/expires_at"),
          claim_by: time(value, "config/rewards_config/rewards_expire_at"),
+         since: time(value, "user_status/enrolled_at"),
          accepted: value.word("user_status/enrolled_at").is_some(),
          completed: value.word("user_status/completed_at").is_some(),
          claimed: value.word("user_status/claimed_at").is_some(),
@@ -150,6 +157,11 @@ impl Quest {
       deadline > 0 && deadline <= now
    }
 
+   pub const fn turn(&self, now: u64) -> (bool, u64) {
+      let hurries = self.ends > 0 && self.ends <= now.saturating_add(HURRY);
+      (!hurries, if hurries { self.ends } else { self.since })
+   }
+
    pub fn left(&self, now: u64) -> Option<String> {
       let left = self.deadline().checked_sub(now)?;
       (left > 0).then(|| clock::words(left))
@@ -173,8 +185,40 @@ mod tests {
       );
       assert_eq!(task(&["PLAY_ON_DESKTOP", "WATCH_VIDEO"]), Some(Task::Video));
       assert_eq!(task(&["STREAM_ON_DESKTOP"]), Some(Task::Stream));
+      assert_eq!(task(&["PLAY_ON_XBOX", "PLAY_ON_DESKTOP"]), Some(Task::Game));
+      assert_eq!(task(&["PLAY_ON_XBOX"]), Some(Task::Console));
+      assert_eq!(task(&["PLAY_ON_PLAYSTATION"]), Some(Task::Console));
       assert_eq!(task(&["ACHIEVEMENT_IN_ACTIVITY"]), None);
       assert_eq!(task(&[]), None);
+   }
+
+   #[test]
+   fn the_first_accepted_quest_goes_first_unless_one_is_about_to_end() {
+      let quest = |id: &str, since, ends| {
+         Quest {
+            id: id.to_owned(),
+            since,
+            ends,
+            ..Quest::default()
+         }
+      };
+      let day = clock::DAY;
+      let mut quests = [
+         quest("third", 30, 2 * day),
+         quest("first", 10, 9 * day),
+         quest("ends soon", 40, clock::HOUR),
+         quest("second", 20, 0),
+         quest("ends sooner", 50, clock::MINUTE),
+      ];
+      quests.sort_by_key(|quest| quest.turn(0));
+      let order = quests.iter().map(|quest| quest.id.as_str());
+      assert_eq!(order.collect::<Vec<_>>(), [
+         "ends sooner",
+         "ends soon",
+         "first",
+         "second",
+         "third"
+      ]);
    }
 
    #[test]

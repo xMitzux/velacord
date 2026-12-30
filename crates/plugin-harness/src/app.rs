@@ -241,9 +241,13 @@ impl App {
 
    #[must_use]
    pub fn loads(&self, path: &str, answer: Value) -> Json {
-      let route = format!("GET {path}");
+      self.hears("GET", path, answer)
+   }
+
+   pub fn hears(&self, method: &str, path: &str, answer: Value) -> Json {
+      let route = format!("{method} {path}");
       let answer = written(&route, answer);
-      let shown = match discord::expect_response("GET", &format!("{API}{path}")) {
+      let shown = match discord::expect_response(method, &format!("{API}{path}")) {
          Some(watched) => discord::tell_response_watchers(watched, 200, answer).1,
          None => answer,
       };

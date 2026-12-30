@@ -37,6 +37,7 @@ enum Hook {
    Accepted,
    Window,
    Switch,
+   Look,
    Work,
 }
 
@@ -66,15 +67,21 @@ velacord_sdk::options! {
       "Waits a little longer between the steps. Slower, and Discord can still notice it";
 }
 
+struct Rest {
+   id:     String,
+   until:  u64,
+   failed: bool,
+}
+
 #[derive(Default)]
 struct State {
    page:    Option<Page>,
    quests:  Vec<Quest>,
-   resting: Vec<(String, u64)>,
+   resting: Vec<Rest>,
    status:  String,
    seen:    u64,
    place:   Option<u64>,
-   is_busy: bool,
+   busy:    Option<String>,
 }
 
 velacord_sdk::memory! {
@@ -113,7 +120,7 @@ fn tell(status: &str) {
 }
 
 fn wake() {
-   STATE.with_borrow_mut(|state| state.is_busy = false);
+   STATE.with_borrow_mut(|state| state.busy = None);
    let round = ROUND.get() + 1;
    ROUND.set(round);
    app::later(Hook::Work, round);
@@ -151,8 +158,20 @@ fn begin() {
    }
 }
 
+async fn look() {
+   if let Some(me) = app::me()
+      && STATE.with_borrow(|state| state.busy.is_some())
+   {
+      let round = ROUND.get();
+      work::look(Run { round, me }).await;
+   } else {
+      wake();
+   }
+}
+
 async fn end() {
    ON.set(false);
+   STATE.with_borrow_mut(|state| state.busy = None);
    tell(STOPPED);
    presence::clear().await;
 }
@@ -165,7 +184,7 @@ struct QuestCompleter;
    description: "Does the quests you accepted for you: videos, activities and games. /questcomplete shows the progress",
    warning: "During a game quest, everyone sees that game on your profile. Saves the account's ID on this PC",
    risk: "Discord doesn't allow this and can take quests away or suspend the account. Don't use one you want to keep.",
-   version: "0.2.0",
+   version: "0.2.1",
    author: "Velacord",
    platform: "desktop",
    enabled: false,
@@ -214,8 +233,8 @@ impl Plugin for QuestCompleter {
 
    async fn answered(_tag: Hook, request: Request, status: u16, _body: &Tree) {
       let accepted = request.path.ends_with("/enroll") && matches!(status, 200..300);
-      if accepted && ON.get() && !STATE.with_borrow(|state| state.is_busy) {
-         wake();
+      if accepted && ON.get() {
+         look().await;
       }
    }
 
@@ -229,6 +248,7 @@ impl Plugin for QuestCompleter {
          (Hook::Window, Touch::Closed) => window::close(),
          (Hook::Switch, Touch::Pressed) if is_running() => end().await,
          (Hook::Switch, Touch::Pressed) => begin(),
+         (Hook::Look, Touch::Pressed) if is_running() => look().await,
          _ => {},
       }
    }

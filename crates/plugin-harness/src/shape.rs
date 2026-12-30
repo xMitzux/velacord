@@ -107,6 +107,7 @@ const SHAPES: &[(&str, &str)] = &[
          "quests": [{
             "id": "id",
             "config": {
+               "expires_at?": "",
                "messages": { "quest_name": "" },
                "rewards_config": { "rewards": [{ "messages": { "name": "" } }] },
                "task_config_v2?": { "tasks": { "*": { "target": 0 } } }
@@ -126,6 +127,7 @@ const SHAPES: &[(&str, &str)] = &[
       "POST /quests/*/heartbeat",
       r#"{ "completed_at?": "", "progress?": { "*": { "value": 0 } } }"#,
    ),
+   ("POST /quests/*/enroll", r#"{ "enrolled_at": "" }"#),
    ("GET /users/@me/channels", r#"[{ "id": "id" }]"#),
    ("https://discord.com/api/v9/gateway", r#"{ "url": "" }"#),
    (
