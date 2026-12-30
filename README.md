@@ -73,7 +73,7 @@ If your Discord is too old for Velacord, you get a "Download" button. Press it a
 If you have the older Discord Phoenix app, its shortcuts open Velacord too. Uninstalling gives the entries back to Discord. Only an entry that was removed doesn't come back by itself, turn it on again in Discord's settings.
 
 **How do I remove a plugin?**
-Open Discord's settings, go to **Plugins**, press the gear on the plugin and then **Uninstall**. Only this plugin is removed. Your settings for it stay on your computer, and you can get it back from the Plugin Catalog any time.
+Open Discord's settings, go to **Plugins**, press the gear or the "i" on the plugin and then **Uninstall**. Only this plugin is removed. Your settings for it stay on your computer, and you can get it back from the Plugin Catalog any time.
 
 **How do I uninstall Velacord?**
 Open Discord's settings, go to **Velacord** and press **Uninstall** at the bottom. You are asked first, and you choose if your Velacord settings are deleted too. Discord closes, and Discord itself and your login stay. If you delete your settings, fonts you added with Font Changer are removed from Windows too.
